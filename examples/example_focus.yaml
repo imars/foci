@@ -1,0 +1,31 @@
+# example_focus.yaml
+version: 1.0
+focus_id: "foci-hello-world-v1"
+title: "Create minimal hello-world script with version check"
+description: |
+  As the first real Focus, produce a tiny Python file that:
+  - Prints "Foci v0.1 is alive!" 
+  - Also prints the current Python version (sys.version)
+  - Writes the file to the project root as hello_foci.py
+  - Commits it using conventional commit style
+
+success_criteria: |
+  The following must ALL be true:
+  1. File exists at ./hello_foci.py
+  2. File contains the exact line: print("Foci v0.1 is alive!")
+  3. File contains: import sys; print(sys.version)  (or equivalent)
+  4. Running `python hello_foci.py` prints both messages without error
+  5. Git shows a clean commit with message like "feat: add initial hello_foci.py script"
+  6. No syntax errors (passes python -m py_compile hello_foci.py)
+
+max_iterations: 8
+timeout_seconds: 600
+dependencies: []                # no prerequisites for this one
+tags: [mvp, onboarding, hello]
+
+# Optional — used by tester/reflector
+evaluation_hints: |
+  - Be strict about exact string match for the print message
+  - Allow minor formatting differences in sys.version output
+  - Fail if file is created in wrong location
+  - Fail if no git commit was made
