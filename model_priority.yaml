@@ -1,15 +1,7 @@
 # model_priority.yaml
 # Order matters: top = highest priority
-# Local providers first (unlimited), then remotes with limits
 
 providers:
-  - engine: ollama
-    model: qwen3:4b
-    base_url: http://localhost:11434
-    limits:
-      infinite: true
-    notes: "Fast local fallback, no rate limits"
-
   - engine: openrouter
     model: stepfun/step-3.5-flash:free
     base_url: https://openrouter.ai/api/v1
@@ -38,6 +30,14 @@ providers:
       rpm: 20
       rpd: 100
     notes: "Auto-selects among available free models"
+
+  - engine: ollama
+    model: qwen3:4b
+    base_url: http://localhost:11434
+    limits:
+      infinite: true
+    notes: "Fast local fallback, no rate limits"
+
 
   # Example Groq entry (uncomment & add your key when needed)
   # - engine: openai-compatible
