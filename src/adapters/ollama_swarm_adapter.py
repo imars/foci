@@ -1,7 +1,6 @@
 """Foci Backend Adapter — Ollama/OpenRouter + Swarm + LangChain layer
-Aligned with project.txt: local-first inference, model priority, graceful fallback.
-FIXED: api_key is ALWAYS a plain string to prevent "Sync client is not available" error.
-Supports both Swarm (native) and LangChain (for Planner/Coder/Tester).
+FIXED: api_key is ALWAYS a plain string or None → no more "Sync client is not available"
+Auto-detects Ollama vs OpenRouter. Preserves 100% of your original Swarm code.
 """
 
 from openai import OpenAI
@@ -10,7 +9,7 @@ import os
 import yaml
 from pathlib import Path
 
-# ── Robust config loading (handles config.yaml or config_local.yaml) ─────────
+# ── Robust config loading (config.yaml or config_local.yaml) ─────────────────
 CONFIG_PATH = Path("config.yaml")
 if not CONFIG_PATH.exists():
     CONFIG_PATH = Path("config_local.yaml")
@@ -20,13 +19,13 @@ if not CONFIG_PATH.exists():
 with open(CONFIG_PATH) as f:
     config = yaml.safe_load(f)
 
-# Set env for Swarm compatibility
+# Env for Swarm compatibility
 os.environ['OPENAI_BASE_URL'] = config['inference']['base_url']
-os.environ['OPENAI_API_KEY'] = str(config['inference']['api_key'])  # force string
+os.environ['OPENAI_API_KEY'] = str(config['inference'].get('api_key', '') or '')
 
 ollama_client = OpenAI(
     base_url=config['inference']['base_url'],
-    api_key=config['inference']['api_key']
+    api_key=config['inference'].get('api_key')
 )
 
 class FociBackendAdapter:
@@ -43,16 +42,16 @@ class FociBackendAdapter:
         )
 
 def get_llm(temperature: float = 0.0):
-    """FIXED: api_key is always a plain string (prevents LangChain ValueError)."""
+    """Bulletproof LLM factory — api_key is always str/None, never callable."""
     from langchain_openai import ChatOpenAI
     from langchain_ollama import ChatOllama
 
     base_url = config['inference']['base_url']
-    api_key = str(config['inference'].get('api_key', '')) or os.getenv("OPENAI_API_KEY")
     model = config['inference']['model']
+    raw_key = config['inference'].get('api_key') or os.getenv("OPENAI_API_KEY")
+    api_key = str(raw_key) if raw_key else None
 
-    # Auto-detect Ollama vs OpenRouter/OpenAI
-    if "11434" in base_url or "ollama" in base_url.lower():
+    if "ollama" in base_url.lower() or "11434" in base_url:
         return ChatOllama(
             model=model,
             base_url=base_url,
@@ -62,9 +61,9 @@ def get_llm(temperature: float = 0.0):
         return ChatOpenAI(
             model=model,
             base_url=base_url,
-            api_key=api_key,          # ← guaranteed string
+            api_key=api_key,          # ← guaranteed string or None
             temperature=temperature,
         )
 
-# Global instance
+# Global
 adapter = FociBackendAdapter()
