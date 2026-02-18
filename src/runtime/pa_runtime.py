@@ -281,6 +281,14 @@ class PARuntime:
     def add_task(self, user_query: str, focus_manifest: dict | None = None):
         task_id = str(uuid.uuid4())
 
+        # Auto-create agent branch when manifest exists
+        if focus_manifest:
+            focus_id = focus_manifest.get("focus_id", task_id[:8])
+            title = focus_manifest.get("title", "untitled")
+            from src.skills.git_skill import git_create_focus_branch
+            branch_result = git_create_focus_branch(focus_id, title)
+            print(f"→ Git branch setup: {branch_result}")
+
         initial_state = AgentState(
             task_id=task_id,
             query=user_query,
@@ -314,7 +322,7 @@ if __name__ == "__main__":
 
     manifest = None
     try:
-        with open("example_focus.yaml", "r") as f:
+        with open("examples/example_focus.yaml", "r") as f:
             manifest = yaml.safe_load(f)
         print(f"Loaded Focus: {manifest.get('title', 'Untitled')}")
     except FileNotFoundError:
