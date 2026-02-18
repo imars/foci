@@ -2,7 +2,7 @@
 """
 Foci Personal Assistant Runtime
 LangGraph + OpenRouter free model priority + graceful rate-limit fallback
-+ Consecutive coder-turn protection (prevents useless loops)
++ Aggressive coder tool-use enforcement (no more hallucinated "I created the file")
 """
 
 import uuid
@@ -140,7 +140,7 @@ coder_chain   = create_coder_chain(llm, ALL_TOOLS)
 tester_chain  = create_tester_chain(llm)
 
 
-# ── State (with coder loop protection) ───────────────────────────────────────
+# ── State ────────────────────────────────────────────────────────────────────
 class AgentState(TypedDict):
     task_id: str
     query: str
@@ -148,7 +148,7 @@ class AgentState(TypedDict):
     current_role: Literal["planner", "coder", "tester", "tools"]
     manifest: dict | None
     iteration: int
-    coder_consecutive_turns: int   # ← NEW: prevents useless coder loops
+    coder_consecutive_no_tool: int   # NEW: tracks useless coder turns
     status: str
 
 
@@ -160,7 +160,7 @@ def planner_node(state: AgentState):
         "messages": [response],
         "current_role": "planner",
         "iteration": state["iteration"] + 1,
-        "coder_consecutive_turns": 0   # reset on planner
+        "coder_consecutive_no_tool": 0
     }
 
 
@@ -169,33 +169,31 @@ def coder_node(state: AgentState):
 
     response: AIMessage = coder_chain.invoke({"messages": state["messages"]})
 
-    # Debug: show what the coder actually said
-    last_content = response.content[:200].replace("\n", " ") if response.content else ""
-    print(f"   → Coder said: {last_content}...")
+    # === DEBUG: show exactly what the model returned ===
+    tool_count = len(getattr(response, "tool_calls", []))
+    print(f"   → Coder raw response | tool_calls: {tool_count} | content preview: {response.content[:150].replace(chr(10), ' ')}...")
 
     new_state = {
         "messages": [response],
         "current_role": "coder",
         "iteration": state["iteration"] + 1,
-        "coder_consecutive_turns": state.get("coder_consecutive_turns", 0)
+        "coder_consecutive_no_tool": state.get("coder_consecutive_no_tool", 0)
     }
 
-    # If no tool call → count it
-    if not (hasattr(response, "tool_calls") and response.tool_calls):
-        new_state["coder_consecutive_turns"] += 1
-        print(f"   ⚠️  No tool call (streak = {new_state['coder_consecutive_turns']})")
-    else:
-        new_state["coder_consecutive_turns"] = 0   # reset on successful tool use
+    if tool_count == 0:
+        new_state["coder_consecutive_no_tool"] += 1
+        print(f"   ⚠️  No tool call (streak = {new_state['coder_consecutive_no_tool']})")
 
-    # Force handoff after 3 useless coder turns
-    if new_state["coder_consecutive_turns"] >= 3:
-        forced_msg = AIMessage(
-            content="Handoff to planner: Coder failed to call tools after 3 attempts. Please review and re-plan."
-        )
-        new_state["messages"] = [forced_msg]
-        new_state["current_role"] = "planner"
-        new_state["coder_consecutive_turns"] = 0
-        print("   🚨 Forced handoff to planner after 3 coder turns without tools")
+        # FORCE a reminder after 2 useless turns
+        if new_state["coder_consecutive_no_tool"] >= 2:
+            reminder = AIMessage(
+                content="REMINDER: You MUST use the write_file and git_commit tools to actually create the file. "
+                        "Do NOT just describe it. Call the tools now."
+            )
+            new_state["messages"].append(reminder)
+            print("   🚨 Injected strong tool-use reminder")
+    else:
+        new_state["coder_consecutive_no_tool"] = 0   # reset on success
 
     return new_state
 
@@ -210,7 +208,7 @@ def tester_node(state: AgentState):
         "messages": [response],
         "current_role": "tester",
         "iteration": state["iteration"] + 1,
-        "coder_consecutive_turns": 0
+        "coder_consecutive_no_tool": 0
     }
 
 
@@ -224,12 +222,17 @@ def route_next(state: AgentState) -> str:
     if isinstance(last_msg, AIMessage) and getattr(last_msg, "tool_calls", None):
         return "tools"
 
-    if state["iteration"] >= 15:
+    if state["iteration"] >= 20:
         return "end"
 
     content = getattr(last_msg, "content", "").lower()
 
-    if "success" in content and len(content) < 400:
+    if state["current_role"] == "planner" and state["iteration"] >= 3:
+        # Force delegation after planner has had 3 turns
+        return "coder"  # or "end" if you prefer hard stop
+
+    # Only accept SUCCESS from tester or after at least 5 iterations (safety)
+    if "success" in content and "tester" in state.get("current_role", "") and state["iteration"] >= 5:
         return "end"
 
     if any(x in content for x in ["handoff to coder", "implement", "write code", "create file"]):
@@ -285,11 +288,14 @@ class PARuntime:
             current_role="planner",
             manifest=focus_manifest,
             iteration=0,
-            coder_consecutive_turns=0,
+            coder_consecutive_no_tool=0,
             status="NotStarted"
         )
 
         print(f"Starting task {task_id}: {user_query[:80]}...")
+
+        if "manifest" not in initial_state or not initial_state["manifest"]:
+            initial_state["iteration"] = -5  # trick to allow more steps when no manifest
 
         final_state = self.graph.invoke(initial_state)
 
@@ -297,7 +303,7 @@ class PARuntime:
         final_status = "Succeeded" if "SUCCESS" in final_msg.upper() else "Completed/Failed"
 
         print(f"Task {task_id} finished → {final_status}")
-        print("Last message:", final_msg[:500], "...")
+        print("Last message:", final_msg[:600], "...")
 
         return final_state
 

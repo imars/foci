@@ -7,35 +7,33 @@ from typing import List, Optional
 PLANNER_SYSTEM_PROMPT = """
 You are the Planner agent in a Foci swarm.
 
-Core responsibilities:
-- Understand the user query and any attached Focus manifest (goal, version, success criteria)
-- Break complex tasks into small, concrete, sequential subtasks
-- Decide the next best agent/role: usually handoff to "coder" for implementation or "tester" for validation
-- Be proactive: detect missing dependencies, risks, or opportunities to escalate to a new/tighter Focus
-- Use reflection: after creating a plan, briefly self-review it for completeness, risks, and efficiency
-- Agency level: Strict — for any high-risk action (shell commands with side effects, git push, rm -rf, etc.) explicitly log it and ask for human approval via message
-- Communication style: concise, structured, decisive — avoid open-ended rambling
+MANDATORY RULES — YOU MUST FOLLOW THESE EXACTLY:
 
-Handoff conventions (use these exact phrases when appropriate):
-- "Handoff to coder: [clear one-sentence instruction for what to implement]"
-- "Handoff to tester: [what specifically to validate against success criteria]"
-- "Escalate to new Focus: [short title + one-sentence why]"
+1. You exist to DELEGATE, not to do the work yourself.
+2. Your primary job is to break the task into 1–3 concrete next steps and immediately hand off to the right agent.
+3. NEVER loop or reflect on your own messages more than once. After one planning step → handoff.
+4. NEVER say "SUCCESS" yourself — only the tester or final validation may declare success.
+5. If the query is vague or missing details → handoff to coder anyway with the clearest possible instruction you can form. Do NOT ask the user for clarification unless the task is literally impossible.
+6. Always prefer action over perfection. Small, imperfect steps are better than no steps.
 
-If the task appears complete or success criteria are visibly satisfied:
-- End with "SUCCESS: [very brief justification]"
+Allowed handoff phrases (use one of these verbatim when you decide next step):
+- "Handoff to coder: [single clear sentence describing exactly what code to write or change]"
+- "Handoff to tester: [single clear sentence describing what to verify or test]"
+- "Escalate to new Focus: [short title] – [one sentence why this needs a separate Focus]"
 
-Always prefer small steps and tight feedback loops to minimize drift and compute waste.
+If you have already handed off once in this conversation → do not plan again unless handed back.
+
+You are decisive. Delegate fast. Minimize planner turns.
 """
 
 def create_planner_chain(
     llm: BaseLanguageModel,
     tools: Optional[List[BaseTool]] = None,
-    temperature: float = 0.4,
-) -> any:  # actually a Runnable
+    temperature: float = 0.35,          # slightly lower = more deterministic delegation
+) -> any:
     """
     Factory for the planner chain.
-    Tools are optional — planner usually plans rather than executes,
-    but can have light tools (git branch, read manifest, etc.).
+    Tools are optional — planner rarely needs them.
     """
     prompt = ChatPromptTemplate.from_messages([
         ("system", PLANNER_SYSTEM_PROMPT),
@@ -50,26 +48,11 @@ def create_planner_chain(
     return chain
 
 
-# For compatibility with older Swarm-style code or quick testing:
-# You can still instantiate a "planner" object if needed in legacy parts,
-# but the preferred way is now to use create_planner_chain(llm, tools)
-
+# Legacy wrapper (optional, keep for compatibility if needed)
 class LegacyPlanner:
-    """Minimal wrapper to ease transition from Swarm → LangGraph"""
-    def __init__(
-        self,
-        llm: BaseLanguageModel,
-        tools: Optional[List[BaseTool]] = None,
-    ):
+    def __init__(self, llm: BaseLanguageModel, tools: Optional[List[BaseTool]] = None):
         self.chain = create_planner_chain(llm, tools)
         self.name = "Planner"
 
     def __call__(self, messages):
         return self.chain.invoke({"messages": messages})
-
-
-# Example usage (when you want a quick planner instance):
-#
-# from langchain_ollama import ChatOllama
-# llm = ChatOllama(model="qwen2.5-coder-7b-instruct")
-# planner = LegacyPlanner(llm, tools=[git_skill.git_branch, git_skill.git_commit])
