@@ -19,9 +19,13 @@ def main():
 
     name = focus_manifest.get("name") or focus_manifest.get("title") or "Hello Foci Script"
     print(f"✅ Loaded Focus manifest: {name}")
-    user_query = focus_manifest.get("goal") or focus_manifest.get("focus_prompt") or focus_manifest.get("description", "")
-    print(f"Goal: {user_query[:120]}{'...' if len(user_query) > 120 else ''}")
-    
+    user_query = (
+        focus_manifest.get("goal") or
+        focus_manifest.get("focus_prompt") or
+        focus_manifest.get("description") or
+        "Implement the focus as described."
+    )
+    print(f"Goal: {user_query[:120]}{'...' if len(user_query) > 120 else ''}")    
     runtime = PARuntime()
 
     # Proper call with real query + manifest (fixes empty query)
