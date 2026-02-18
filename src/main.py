@@ -17,10 +17,11 @@ def main():
     with open(manifest_path) as f:
         focus_manifest = yaml.safe_load(f)
 
-    print(f"✅ Loaded Focus manifest: {focus_manifest.get('name', 'Unknown')}")
-    user_query = focus_manifest.get("goal", focus_manifest.get("focus_prompt", ""))
-    print(f"Goal: {user_query[:100]}{'...' if len(user_query) > 100 else ''}")
-
+    name = focus_manifest.get("name") or focus_manifest.get("title") or "Hello Foci Script"
+    print(f"✅ Loaded Focus manifest: {name}")
+    user_query = focus_manifest.get("goal") or focus_manifest.get("focus_prompt") or focus_manifest.get("description", "")
+    print(f"Goal: {user_query[:120]}{'...' if len(user_query) > 120 else ''}")
+    
     runtime = PARuntime()
 
     # Proper call with real query + manifest (fixes empty query)
