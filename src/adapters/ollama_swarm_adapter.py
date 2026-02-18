@@ -1,6 +1,6 @@
 """Foci Backend Adapter — Ollama/OpenRouter + Swarm + LangChain layer
-FINAL FIX: explicit OpenAI client passed to ChatOpenAI (bypasses all api_key callable issues)
-Aligned with project.txt: local-first inference, graceful fallback.
+FINAL FIX: legacy openai_api_base / openai_api_key (resolves sync client error forever)
+Aligned with project.txt: local-first inference.
 """
 
 from openai import OpenAI
@@ -19,11 +19,10 @@ if not CONFIG_PATH.exists():
 with open(CONFIG_PATH) as f:
     config = yaml.safe_load(f)
 
-# Env for Swarm compatibility
+# Env for Swarm + LangChain compatibility (always string)
 os.environ['OPENAI_BASE_URL'] = config['inference']['base_url']
 os.environ['OPENAI_API_KEY'] = str(config['inference'].get('api_key') or '')
 
-# Explicit client (prevents LangChain async callable error)
 ollama_client = OpenAI(
     base_url=config['inference']['base_url'],
     api_key=config['inference'].get('api_key')
@@ -43,7 +42,7 @@ class FociBackendAdapter:
         )
 
 def get_llm(temperature: float = 0.0):
-    """Bulletproof LLM — explicit client passed to ChatOpenAI (no api_key param)."""
+    """Bulletproof LLM factory using legacy parameters (fixes OpenRouter sync error)."""
     from langchain_openai import ChatOpenAI
     from langchain_ollama import ChatOllama
 
@@ -58,11 +57,11 @@ def get_llm(temperature: float = 0.0):
             temperature=temperature,
         )
 
-    # OpenRouter / custom → ChatOpenAI with explicit client
+    # OpenRouter / custom → ChatOpenAI with legacy params (most reliable)
     return ChatOpenAI(
         model=model,
-        base_url=base_url,
-        client=ollama_client,   # ← THIS ELIMINATES THE SYNC CLIENT ERROR
+        openai_api_base=base_url,
+        openai_api_key=os.environ['OPENAI_API_KEY'],  # guaranteed string from env
         temperature=temperature,
     )
 
