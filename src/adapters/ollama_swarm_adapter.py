@@ -1,6 +1,6 @@
 """Foci Backend Adapter — Ollama/OpenRouter + Swarm + LangChain layer
-Aligned with project.txt: local-first inference.
-FIXED: NO api_key= passed to ChatOpenAI (uses env var only) → eliminates "Sync client is not available" forever.
+FINAL FIX: explicit OpenAI client passed to ChatOpenAI (bypasses all api_key callable issues)
+Aligned with project.txt: local-first inference, graceful fallback.
 """
 
 from openai import OpenAI
@@ -19,10 +19,11 @@ if not CONFIG_PATH.exists():
 with open(CONFIG_PATH) as f:
     config = yaml.safe_load(f)
 
-# Env for Swarm + LangChain compatibility (always string)
+# Env for Swarm compatibility
 os.environ['OPENAI_BASE_URL'] = config['inference']['base_url']
 os.environ['OPENAI_API_KEY'] = str(config['inference'].get('api_key') or '')
 
+# Explicit client (prevents LangChain async callable error)
 ollama_client = OpenAI(
     base_url=config['inference']['base_url'],
     api_key=config['inference'].get('api_key')
@@ -42,14 +43,14 @@ class FociBackendAdapter:
         )
 
 def get_llm(temperature: float = 0.0):
-    """Bulletproof LLM factory — no api_key passed to ChatOpenAI (uses env only)."""
+    """Bulletproof LLM — explicit client passed to ChatOpenAI (no api_key param)."""
     from langchain_openai import ChatOpenAI
     from langchain_ollama import ChatOllama
 
     base_url = config['inference']['base_url']
     model = config['inference']['model']
 
-    # Local Ollama → ChatOllama (no key needed)
+    # Local Ollama → ChatOllama
     if "ollama" in base_url.lower() or "11434" in base_url:
         return ChatOllama(
             model=model,
@@ -57,11 +58,11 @@ def get_llm(temperature: float = 0.0):
             temperature=temperature,
         )
 
-    # OpenRouter / OpenAI compatible → ChatOpenAI with env-only key
+    # OpenRouter / custom → ChatOpenAI with explicit client
     return ChatOpenAI(
         model=model,
         base_url=base_url,
-        # NO api_key= here — LangChain reads OPENAI_API_KEY from env (set above)
+        client=ollama_client,   # ← THIS ELIMINATES THE SYNC CLIENT ERROR
         temperature=temperature,
     )
 
