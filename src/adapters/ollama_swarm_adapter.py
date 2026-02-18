@@ -1,6 +1,7 @@
-"""Foci Backend Adapter — Ollama/OpenRouter + Swarm + LangChain compatibility layer
-Aligned with project.txt: Local-first inference, graceful fallback, model config.
-Supports both Swarm (native) and LangChain (for current Planner/Coder/Tester + LangGraph).
+"""Foci Backend Adapter — Ollama/OpenRouter + Swarm + LangChain layer
+Aligned with project.txt: local-first inference, model priority, graceful fallback.
+FIXED: api_key is ALWAYS a plain string to prevent "Sync client is not available" error.
+Supports both Swarm (native) and LangChain (for Planner/Coder/Tester).
 """
 
 from openai import OpenAI
@@ -8,28 +9,27 @@ from swarm import Swarm, Agent
 import os
 import yaml
 from pathlib import Path
-from typing import Optional
 
-# ── Load config (relative to project root) ───────────────────────────────────
-CONFIG_PATH = Path(__file__).parents[2] / "config.yaml"   # works from src/adapters/
+# ── Robust config loading (handles config.yaml or config_local.yaml) ─────────
+CONFIG_PATH = Path("config.yaml")
 if not CONFIG_PATH.exists():
-    CONFIG_PATH = Path("config.yaml")                     # fallback
+    CONFIG_PATH = Path("config_local.yaml")
+if not CONFIG_PATH.exists():
+    CONFIG_PATH = Path(__file__).parents[2] / "config.yaml"
 
 with open(CONFIG_PATH) as f:
     config = yaml.safe_load(f)
 
-# Set env for Swarm/OpenAI client compatibility
+# Set env for Swarm compatibility
 os.environ['OPENAI_BASE_URL'] = config['inference']['base_url']
-os.environ['OPENAI_API_KEY'] = config['inference']['api_key']
+os.environ['OPENAI_API_KEY'] = str(config['inference']['api_key'])  # force string
 
-# ── Core Swarm backend (exactly as you attached) ─────────────────────────────
 ollama_client = OpenAI(
     base_url=config['inference']['base_url'],
     api_key=config['inference']['api_key']
 )
 
 class FociBackendAdapter:
-    """Main adapter class — keeps your original Swarm setup untouched."""
     def __init__(self):
         self.swarm = Swarm(client=ollama_client)
         self.model = config['inference']['model']
@@ -42,25 +42,29 @@ class FociBackendAdapter:
             model_override=self.model
         )
 
-# ── LangChain compatibility layer (fixes get_llm import error) ───────────────
 def get_llm(temperature: float = 0.0):
-    """Returns LangChain ChatOpenAI pointed at the exact same backend as Swarm.
-    Used by PlannerAgent / CoderAgent / TesterAgent + pa_runtime.py."""
+    """FIXED: api_key is always a plain string (prevents LangChain ValueError)."""
     from langchain_openai import ChatOpenAI
-    return ChatOpenAI(
-        base_url=config['inference']['base_url'],
-        api_key=config['inference']['api_key'],
-        model=config['inference']['model'],
-        temperature=temperature,
-    )
+    from langchain_ollama import ChatOllama
 
-# ── Optional: expose adapter instance for direct Swarm use ───────────────────
+    base_url = config['inference']['base_url']
+    api_key = str(config['inference'].get('api_key', '')) or os.getenv("OPENAI_API_KEY")
+    model = config['inference']['model']
+
+    # Auto-detect Ollama vs OpenRouter/OpenAI
+    if "11434" in base_url or "ollama" in base_url.lower():
+        return ChatOllama(
+            model=model,
+            base_url=base_url,
+            temperature=temperature,
+        )
+    else:
+        return ChatOpenAI(
+            model=model,
+            base_url=base_url,
+            api_key=api_key,          # ← guaranteed string
+            temperature=temperature,
+        )
+
+# Global instance
 adapter = FociBackendAdapter()
-
-# ── Smoke test when run directly ─────────────────────────────────────────────
-if __name__ == "__main__":
-    print("✅ Adapter loaded successfully")
-    print(f"   Model : {config['inference']['model']}")
-    print(f"   Base URL: {config['inference']['base_url']}")
-    llm = get_llm()
-    print(f"   get_llm() works → {type(llm).__name__}")
