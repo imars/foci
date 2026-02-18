@@ -1,53 +1,54 @@
-"""Foci SimpleMemory — Persistent JSON key-value store
+"""Foci SimpleMemory — Persistent JSON key-value store (Singleton pattern)
 Aligned with project.txt: deep long-term memory for PA + agents.
-Original implementation preserved + set/get for pa_runtime compatibility.
+Original store/retrieve preserved + set/get + singleton (fixes multiple inits).
 """
 
 import json
-import os
 from pathlib import Path
+from typing import Any, Optional
 
 class SimpleMemory:
-    def __init__(self, path='data/memory.json'):
+    _instance: Optional["SimpleMemory"] = None
+
+    def __new__(cls, path: str = "data/memory.json"):
+        if cls._instance is None:
+            cls._instance = super().__new__(cls)
+            cls._instance._initialized = False
+        return cls._instance
+
+    def __init__(self, path: str = "data/memory.json"):
+        if getattr(self, "_initialized", False):
+            return
+        self._initialized = True
         self.path = Path(path)
-        # Ensure data/ directory exists
         self.path.parent.mkdir(parents=True, exist_ok=True)
         if not self.path.exists():
-            with open(self.path, 'w') as f:
-                json.dump({}, f)
-        print(f"✅ SimpleMemory initialized at {self.path}")
+            with open(self.path, "w") as f:
+                json.dump({}, f, indent=2)
+        print(f"✅ SimpleMemory singleton initialized at {self.path}")
 
-    def store(self, key, data):
-        """Original store method — untouched."""
-        with open(self.path, 'r+') as f:
+    def set(self, key: str, data: Any):
+        """Alias for store — used by PARuntime."""
+        with open(self.path, "r+") as f:
             mem = json.load(f)
             mem[str(key)] = data
             f.seek(0)
             json.dump(mem, f, indent=2)
             f.truncate()
 
-    def retrieve(self, key):
-        """Original retrieve method — untouched."""
-        try:
-            with open(self.path, 'r') as f:
-                mem = json.load(f)
-                return mem.get(str(key))
-        except (FileNotFoundError, json.JSONDecodeError):
-            return None
-
-    # ── Added for pa_runtime.py & tester_node compatibility ─────────────────
-    def set(self, key, data):
-        """Alias for store — used by PARuntime.add_task()"""
-        self.store(key, data)
-
-    def get(self, key, default=None):
+    def get(self, key: str, default: Any = None) -> Any:
         """Alias for retrieve with safe default — used by tester_node etc."""
-        result = self.retrieve(key)
-        return result if result is not None else default
+        try:
+            with open(self.path, "r") as f:
+                mem = json.load(f)
+                return mem.get(str(key), default)
+        except (FileNotFoundError, json.JSONDecodeError):
+            return default
 
-# ── Standalone smoke test ───────────────────────────────────────────────────
-if __name__ == "__main__":
-    mem = SimpleMemory()
-    mem.set("test_key", {"hello": "foci"})
-    print("Retrieved:", mem.get("test_key"))
-    print("get with default:", mem.get("missing", "DEFAULT"))
+    # Original names kept for backward compatibility
+    store = set
+    retrieve = get
+
+
+# Global singleton (used everywhere)
+memory = SimpleMemory()
