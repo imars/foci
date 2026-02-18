@@ -4,7 +4,7 @@ Foci Personal Assistant Runtime
 LangGraph + OpenRouter free model priority + graceful rate-limit fallback
 + Aggressive coder tool-use enforcement (no more hallucinated "I created the file")
 """
-
+import git
 import uuid
 import yaml
 import time
@@ -17,6 +17,8 @@ from langgraph.prebuilt import ToolNode
 
 from langchain_core.messages import BaseMessage, AIMessage, HumanMessage
 from langchain_core.tools import tool
+
+from src.skills.git_skill import git_status, git_commit, git_branch
 
 # ── Config & Model Priority ──────────────────────────────────────────────────
 CONFIG_PATH = Path(__file__).parent.parent.parent / "config.yaml"
@@ -136,10 +138,17 @@ from src.agents.coder   import create_coder_chain
 from src.agents.tester  import create_tester_chain
 
 planner_chain = create_planner_chain(llm)
-coder_chain   = create_coder_chain(llm, ALL_TOOLS)
+coder_chain = create_coder_chain(llm, ALL_TOOLS, prefer_structured=False)
 tester_chain  = create_tester_chain(llm)
 
+print(f"Chains created:")
+print(f"  planner_chain: {planner_chain is not None}")
+print(f"  coder_chain:   {coder_chain is not None}")
+print(f"  tester_chain:  {tester_chain is not None}")
 
+if coder_chain is None:
+    raise RuntimeError("coder_chain failed to initialize - check src/agents/coder.py")
+    
 # ── State ────────────────────────────────────────────────────────────────────
 class AgentState(TypedDict):
     task_id: str
@@ -163,15 +172,36 @@ def planner_node(state: AgentState):
         "coder_consecutive_no_tool": 0
     }
 
-
 def coder_node(state: AgentState):
+    """
+    Coder node with:
+    - Stronger debugging output
+    - Prepending git status to every coder invocation (helps model remember what it already did)
+    - Much more forceful reminder injection (multi-turn escalation)
+    - Safety cap on consecutive no-tool turns before forcing handoff
+    """
     print(f"[{state['task_id']}] Coder (iter {state['iteration']})")
 
-    response: AIMessage = coder_chain.invoke({"messages": state["messages"]})
+    # === NEW: Always give coder visibility into current git state ===
+    current_status = git_status()  # from git_skill.py
+    status_message = HumanMessage(
+        content=f"[CURRENT GIT STATUS - READ THIS FIRST]\n{current_status}\n"
+                f"Branch: {git.Repo('.', search_parent_directories=True).active_branch.name if git.Repo('.', search_parent_directories=True).active_branch else 'unknown'}\n"
+                "Only commit when you have actually written files."
+    )
 
-    # === DEBUG: show exactly what the model returned ===
-    tool_count = len(getattr(response, "tool_calls", []))
-    print(f"   → Coder raw response | tool_calls: {tool_count} | content preview: {response.content[:150].replace(chr(10), ' ')}...")
+    # Prepend status to messages (model sees it before generating response)
+    messages_with_status = [status_message] + state["messages"]
+
+    # Invoke chain
+    response: AIMessage = coder_chain.invoke({"messages": messages_with_status})
+
+    # === DEBUG: detailed output ===
+    tool_calls = getattr(response, "tool_calls", [])
+    tool_count = len(tool_calls)
+    content_preview = (response.content or "").replace("\n", " ")[:180]
+    tool_preview = ", ".join([t["name"] for t in tool_calls]) if tool_calls else "none"
+    print(f"   → Coder response | tools: {tool_count} ({tool_preview}) | content preview: {content_preview}...")
 
     new_state = {
         "messages": [response],
@@ -182,18 +212,47 @@ def coder_node(state: AgentState):
 
     if tool_count == 0:
         new_state["coder_consecutive_no_tool"] += 1
-        print(f"   ⚠️  No tool call (streak = {new_state['coder_consecutive_no_tool']})")
+        streak = new_state["coder_consecutive_no_tool"]
+        print(f"   ⚠️ No tool calls detected (streak = {streak})")
 
-        # FORCE a reminder after 2 useless turns
-        if new_state["coder_consecutive_no_tool"] >= 2:
-            reminder = AIMessage(
-                content="REMINDER: You MUST use the write_file and git_commit tools to actually create the file. "
-                        "Do NOT just describe it. Call the tools now."
-            )
+        # Escalating reminders – stronger each time
+        if streak >= 2:
+            level = min(streak - 1, 4)  # cap escalation at level 4
+            reminders = [
+                "REMINDER: You are REQUIRED to call write_file and git_commit tools. "
+                "Do NOT output handoff text until AFTER you have called both tools.",
+                
+                "URGENT RULE VIOLATION: You just wrote prose instead of calling tools. "
+                "STOP. CALL write_file NOW with the full file content. THEN git_commit.",
+
+                "CRITICAL: You are breaking your core instructions. "
+                "You are FORBIDDEN from handoff before tools are called. "
+                "Output tool calls IMMEDIATELY or you will be reset.",
+
+                "LAST WARNING: You have ignored reminders 3 times. "
+                "Call write_file + git_commit RIGHT NOW or the swarm will terminate this Focus.",
+
+                "TERMINATION IMMINENT: Final attempt. Call tools or handoff will be forced."
+            ]
+
+            reminder_text = reminders[level]
+            reminder = AIMessage(content=reminder_text)
             new_state["messages"].append(reminder)
-            print("   🚨 Injected strong tool-use reminder")
+            print(f"   🚨 Injected level {level+1} enforcement: {reminder_text[:60]}...")
     else:
-        new_state["coder_consecutive_no_tool"] = 0   # reset on success
+        new_state["coder_consecutive_no_tool"] = 0
+        print("   ✓ Tool calls detected → streak reset")
+
+    # Hard cap: after 5 useless coder turns → force handoff to planner
+    if new_state["coder_consecutive_no_tool"] >= 5:
+        forced = AIMessage(
+            content="Handoff to planner: Coder failed to use tools after 5 attempts. "
+                    "Review plan and re-delegate or clarify instructions."
+        )
+        new_state["messages"] = [forced]
+        new_state["current_role"] = "planner"
+        new_state["coder_consecutive_no_tool"] = 0
+        print("   ⛔ FORCED HANDOFF TO PLANNER after excessive no-tool turns")
 
     return new_state
 
@@ -211,9 +270,7 @@ def tester_node(state: AgentState):
         "coder_consecutive_no_tool": 0
     }
 
-
 tool_node = ToolNode(tools=ALL_TOOLS)
-
 
 # ── Router ───────────────────────────────────────────────────────────────────
 def route_next(state: AgentState) -> str:
