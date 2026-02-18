@@ -1,52 +1,17 @@
 # model_priority.yaml
-# Order matters: top = highest priority
+priority_order:
+  - "stepfun/step-3.5-flash:free"                 # fastest & most reliable free tier right now
+  - "z-ai/glm-4.5-air:free"                       # excellent reasoning + tool use, stable limits
+  - "arcee-ai/trinity-large-preview:free"
+  - "deepseek/deepseek-r1-0528:free"
+  - "qwen/qwen3-next-80b-a3b-instruct:free"
+  - "openai/gpt-oss-120b:free"                    # strong but often congested
+  - "openrouter/free"                             # auto fallback
 
-providers:
-  - engine: openrouter
-    model: stepfun/step-3.5-flash:free
-    base_url: https://openrouter.ai/api/v1
-    api_key: "REDACTED_OPENROUTER_KEY"
-    limits:
-      rpm: 30     # requests per minute (approximate)
-      rpd: 200    # requests per day
-      tpm: null   # tokens per minute (null = unknown/unlimited)
-      tpd: null
-    notes: "Very fast, good tool use, currently reliable free tier"
+fallback_local:
+  - "qwen3:4b"
+  - "llama3.2:latest"
 
-  - engine: openrouter
-    model: z-ai/glm-4.5-air:free
-    base_url: https://openrouter.ai/api/v1
-    api_key: "REDACTED_OPENROUTER_KEY"
-    limits:
-      rpm: 30
-      rpd: 200
-    notes: "Strong reasoning & code, alternative when StepFun is slow"
-
-  - engine: openrouter
-    model: openrouter/free
-    base_url: https://openrouter.ai/api/v1
-    api_key: "REDACTED_OPENROUTER_KEY"
-    limits:
-      rpm: 20
-      rpd: 100
-    notes: "Auto-selects among available free models"
-
-  - engine: ollama
-    model: qwen3:4b
-    base_url: http://localhost:11434
-    limits:
-      infinite: true
-    notes: "Fast local fallback, no rate limits"
-
-
-  # Example Groq entry (uncomment & add your key when needed)
-  # - engine: openai-compatible
-  #   model: llama-3.3-70b-versatile
-  #   base_url: https://api.groq.com/openai/v1
-  #   api_key: "gsk_..."
-  #   limits:
-  #     rpm: 30
-  #     rpd: 1000
-  #     tpm: 12000
-  #     tpd: 100000
-  #   notes: "Extremely fast inference, excellent tool calling"
+notes: |
+  Reordered 2026-02-18 to avoid popular congested models first.
+  All :free models still require a real OpenRouter API key.

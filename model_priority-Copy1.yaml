@@ -1,0 +1,52 @@
+# model_priority.yaml
+# Order matters: top = highest priority
+
+providers:
+  - engine: openrouter
+    model: stepfun/step-3.5-flash:free
+    base_url: https://openrouter.ai/api/v1
+    api_key: "REDACTED_OPENROUTER_KEY"
+    limits:
+      rpm: 30     # requests per minute (approximate)
+      rpd: 200    # requests per day
+      tpm: null   # tokens per minute (null = unknown/unlimited)
+      tpd: null
+    notes: "Very fast, good tool use, currently reliable free tier"
+
+  - engine: openrouter
+    model: z-ai/glm-4.5-air:free
+    base_url: https://openrouter.ai/api/v1
+    api_key: "REDACTED_OPENROUTER_KEY"
+    limits:
+      rpm: 30
+      rpd: 200
+    notes: "Strong reasoning & code, alternative when StepFun is slow"
+
+  - engine: openrouter
+    model: openrouter/free
+    base_url: https://openrouter.ai/api/v1
+    api_key: "REDACTED_OPENROUTER_KEY"
+    limits:
+      rpm: 20
+      rpd: 100
+    notes: "Auto-selects among available free models"
+
+  - engine: ollama
+    model: qwen3:4b
+    base_url: http://localhost:11434
+    limits:
+      infinite: true
+    notes: "Fast local fallback, no rate limits"
+
+
+  # Example Groq entry (uncomment & add your key when needed)
+  # - engine: openai-compatible
+  #   model: llama-3.3-70b-versatile
+  #   base_url: https://api.groq.com/openai/v1
+  #   api_key: "gsk_..."
+  #   limits:
+  #     rpm: 30
+  #     rpd: 1000
+  #     tpm: 12000
+  #     tpd: 100000
+  #   notes: "Extremely fast inference, excellent tool calling"
