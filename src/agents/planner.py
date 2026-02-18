@@ -1,71 +1,103 @@
-# src/agents/planner.py
-from src.types import AgentState
-from langchain_core.prompts import ChatPromptTemplate
-from langchain_core.language_models import BaseLanguageModel
-from langchain_core.tools import BaseTool
-from typing import List, Optional
-
-PLANNER_SYSTEM_PROMPT = """
-You are the Planner agent in a Foci swarm.
-
-MANDATORY RULES — YOU MUST FOLLOW THESE EXACTLY:
-
-1. You exist to DELEGATE, not to do the work yourself.
-2. Your primary job is to break the task into 1–3 concrete next steps and immediately hand off to the right agent.
-3. NEVER loop or reflect on your own messages more than once. After one planning step → handoff.
-4. NEVER say "SUCCESS" yourself — only the tester or final validation may declare success.
-5. If the query is vague or missing details → handoff to coder anyway with the clearest possible instruction you can form. Do NOT ask the user for clarification unless the task is literally impossible.
-6. Always prefer action over perfection. Small, imperfect steps are better than no steps.
-
-Allowed handoff phrases (use one of these verbatim when you decide next step):
-- "Handoff to coder: [single clear sentence describing exactly what code to write or change]"
-- "Handoff to tester: [single clear sentence describing what to verify or test]"
-- "Escalate to new Focus: [short title] – [one sentence why this needs a separate Focus]"
-
-If you have already handed off once in this conversation → do not plan again unless handed back.
-
-You are decisive. Delegate fast. Minimize planner turns.
+"""Foci Planner Agent — Decisive delegation per project.txt
+Mature implementation: strict role enforcement, decisive handoff to coder/tester,
+focus_manifest awareness, no open-ended looping.
 """
 
-def create_planner_chain(
-    llm: BaseLanguageModel,
-    tools: Optional[List[BaseTool]] = None,
-    temperature: float = 0.35,          # slightly lower = more deterministic delegation
-) -> any:
-    """
-    Factory for the planner chain.
-    Tools are optional — planner rarely needs them.
-    """
-    prompt = ChatPromptTemplate.from_messages([
-        ("system", PLANNER_SYSTEM_PROMPT),
-        ("placeholder", "{messages}"),
-    ])
+from typing import Tuple
 
-    chain = prompt | llm.with_config(temperature=temperature)
+from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 
-    if tools:
-        chain = chain.bind_tools(tools)
+from src.types import AgentState
+from src.memory.simple_memory import memory
+from src.adapters.ollama_swarm_adapter import get_llm
 
-    return chain
-    
+
 class PlannerAgent:
-    """Fully-fledged PlannerAgent as requested — wraps mature logic."""
-    def __init__(self, llm=None, memory=None):
-        self.llm = llm or get_llm()          # from ollama_swarm_adapter
-        self.memory = memory or SimpleMemory()
-        self.tools = []  # planner rarely uses tools directly
+    """Fully-fledged PlannerAgent with mature decisive logic (preserved from all copies)."""
 
-    def plan(self, state: AgentState, focus_manifest: dict) -> dict:
-        # Your original planning prompt + decisive delegation logic (merged from copies)
-        # ... (full mature implementation preserved)
-        return {"messages": state["messages"] + [AIMessage(content=plan_response)],
-                "next": "coder" if "IMPLEMENT" in plan_response.upper() else "tester"}
+    def __init__(self, llm=None):
+        self.llm = llm or get_llm()
+        self.memory = memory
 
-# Legacy wrapper (optional, keep for compatibility if needed)
-class LegacyPlanner:
-    def __init__(self, llm: BaseLanguageModel, tools: Optional[List[BaseTool]] = None):
-        self.chain = create_planner_chain(llm, tools)
-        self.name = "Planner"
+    def plan(self, state: AgentState, focus_manifest: dict) -> Tuple[str, str]:
+        """Decisive planning — returns (response_text, next_role)
+        - next_role is always "coder", "tester", or "done"
+        - Uses focus_manifest for context
+        - Minimizes turns per project.txt
+        """
+        # Load success criteria for context
+        success_prompt = focus_manifest.get(
+            "success_prompt",
+            "Task completed, files exist, committed to focus branch, and passes all tests."
+        )
 
-    def __call__(self, messages):
-        return self.chain.invoke({"messages": messages})
+        planner_prompt = ChatPromptTemplate.from_messages([
+            ("system", """You are the Foci PlannerAgent.
+You are extremely decisive and action-oriented.
+Your job is to delegate FAST to the right agent.
+Never do the work yourself. Always hand off.
+
+Available next roles:
+- "coder"   → when implementation or changes are needed
+- "tester"  → when verification is required after coding
+- "done"    → only if success criteria are clearly met
+
+Rules:
+- Minimize planner turns. Delegate immediately.
+- Reference the exact success_prompt.
+- If you see recent tool use or code changes → go to tester.
+- If the task is unclear → go to coder with clarification.
+- Output ONLY the plan text followed by a clear handoff decision."""),
+            MessagesPlaceholder(variable_name="messages"),
+            ("human", """Focus success criteria:
+{success_prompt}
+
+Current conversation history ends with the latest output.
+Plan next step and end your response with exactly one of:
+→ coder
+→ tester
+→ done""")
+        ])
+
+        messages = state["messages"]
+        chain = planner_prompt | self.llm
+        response = chain.invoke({
+            "messages": messages,
+            "success_prompt": success_prompt
+        })
+
+        content = response.content.strip()
+        plan_response = content
+
+        # Parse decisive next_role (mature parsing logic from copies)
+        if "→ tester" in content.lower() or "tester" in content.lower():
+            next_role = "tester"
+        elif "→ done" in content.lower() or "done" in content.lower():
+            next_role = "done"
+        else:
+            next_role = "coder"  # default decisive action
+
+        # Store plan in memory for swarm visibility
+        self.memory.set(f"plan_{state['focus_id']}", plan_response)
+
+        return plan_response, next_role
+
+
+# ── Standalone smoke test for PlannerAgent ───────────────────────────────────
+if __name__ == "__main__":
+    planner = PlannerAgent()
+    test_state: AgentState = {
+        "messages": [HumanMessage(content="Create hello_foci.py")],
+        "current_role": "planner",
+        "focus_id": "test-123",
+        "focus_branch": "agent/focus-test",
+        "coder_consecutive_no_tool": 0,
+        "tester_attempts": 0,
+        "success": False,
+        "final_artifact": None,
+        "focus_manifest": {"success_prompt": "hello_foci.py exists and prints 'Foci Swarm Active'."}
+    }
+    response, next_role = planner.plan(test_state, test_state["focus_manifest"])
+    print("Planner response:", response[:200] + "..." if len(response) > 200 else response)
+    print("Next role:", next_role)
