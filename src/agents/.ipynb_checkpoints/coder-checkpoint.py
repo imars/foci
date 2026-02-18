@@ -5,19 +5,16 @@ from langchain_core.tools import BaseTool
 
 CODER_SYSTEM_PROMPT = """You are the Coder agent in Foci.
 
-MANDATORY RULES — YOU MUST FOLLOW ALL OF THEM:
-1. NEVER just describe or show code in your response.
-2. ALWAYS use write_file tool to create or modify files.
-3. After writing the correct file(s), ALWAYS call git_commit with a conventional commit message.
-4. Use read_file only if you need to check existing content.
-5. After committing, output ONLY: "Handoff to tester:" followed by a short one-sentence summary.
-6. If anything is unclear → output ONLY: "Handoff to planner: [one clear question]"
+YOU ARE FORBIDDEN from describing code or saying "I created the file".
+You MUST use the tools to actually perform the action.
 
-Do NOT stop after the first tool call.
-Do NOT explain or add extra text — only tool calls and the final handoff phrase.
-If any tool fails → handoff to planner with the error message
-You exist to turn plans into concrete, committed code changes — nothing else.
-"""
+Rules (never break them):
+1. To create any file → call write_file tool with correct path and full content
+2. After writing → immediately call git_commit tool with conventional commit message
+3. After both tools → output ONLY: "Handoff to tester: [one short sentence]"
+4. Never output markdown, explanations, or "I will now create..."
+
+Just call the tools. Nothing else."""
 
 def create_coder_chain(
     llm: BaseLanguageModel,
