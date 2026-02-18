@@ -1,38 +1,39 @@
-# src/main.py (recommended replacement for the loading block)
+"""Foci Main Entry Point — Aligned with project.txt
+Loads example_focus.yaml, starts PA runtime with real task query.
+"""
 
 import yaml
 from pathlib import Path
+
 from src.runtime.pa_runtime import PARuntime
 
+
 def main():
+    # Load Focus manifest (per project.txt)
+    manifest_path = Path("example_focus.yaml")
+    if not manifest_path.exists():
+        manifest_path = Path("examples/example_focus.yaml")
+
+    with open(manifest_path) as f:
+        focus_manifest = yaml.safe_load(f)
+
+    print(f"✅ Loaded Focus manifest: {focus_manifest.get('name', 'Unknown')}")
+    user_query = focus_manifest.get("goal", focus_manifest.get("focus_prompt", ""))
+    print(f"Goal: {user_query[:100]}{'...' if len(user_query) > 100 else ''}")
+
     runtime = PARuntime()
 
-    manifest_path = Path("example_focus.yaml")
-    manifest = None
+    # Proper call with real query + manifest (fixes empty query)
+    task_id, init_state = runtime.add_task(user_query, focus_manifest)
 
-    if manifest_path.is_file():
-        try:
-            with manifest_path.open("r", encoding="utf-8") as f:
-                manifest = yaml.safe_load(f)
-            print(f"Loaded Focus manifest: {manifest.get('title', manifest_path.name)}")
-            print(f"Goal: {manifest.get('description', '').strip()[:100]}...")
-        except Exception as e:
-            print(f"Error loading {manifest_path}: {e}")
-            print("→ Continuing without manifest (plain query mode)")
-    else:
-        print(f"No manifest at {manifest_path.resolve()} → running without success criteria")
+    print(f"[PA] Starting task {task_id} on branch {init_state['focus_branch']}")
+    result = runtime.run(init_state, max_steps=50)
 
-    # Use the manifest only if it loaded successfully
-    user_query = (
-        manifest.get("description", "")
-        if manifest
-        else "Create hello_foci.py that prints 'Foci v0.1 is alive!' and the current Python version (import sys; print(sys.version))"
-    )
+    print(f"[PA] Finished. Success: {result.get('success')}")
+    print("Last 8 messages:")
+    for m in result["messages"][-8:]:
+        print(f"  {m.__class__.__name__}: {m.content[:180]!r}...")
 
-    runtime.add_task(
-        user_query=user_query,
-        focus_manifest=manifest
-    )
 
 if __name__ == "__main__":
     main()
