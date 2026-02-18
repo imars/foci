@@ -2,6 +2,7 @@
 """
 Foci Personal Assistant Runtime
 LangGraph + OpenRouter free model priority + graceful rate-limit fallback
++ Consecutive coder-turn protection (prevents useless loops)
 """
 
 import uuid
@@ -30,12 +31,11 @@ except FileNotFoundError:
 
 INF = CONFIG.get("inference", {})
 
-# Load priority list
 try:
     with PRIORITY_PATH.open("r") as f:
         PRIORITY = yaml.safe_load(f)
     PRIORITY_ORDER = PRIORITY.get("priority_order", ["openrouter/free"])
-    FALLBACK_LOCAL = PRIORITY.get("fallback_local", ["qwen3:4b", "llama3.2:latest"])
+    FALLBACK_LOCAL = PRIORITY.get("fallback_local", ["qwen3:4b"])
 except FileNotFoundError:
     print(f"Warning: {PRIORITY_PATH} not found → using built-in defaults")
     PRIORITY_ORDER = [
@@ -86,19 +86,17 @@ def create_llm():
                         max_retries=1,
                         timeout=90.0
                     )
-                    # Quick health check
                     llm.invoke("Say 'OK' if connected.")
                     print(f"✅ Connected successfully → {model_id}")
                     return llm
                 except RateLimitError:
-                    print(f"   429 Rate limit on {model_id} — backing off and trying next...")
+                    print(f"   429 Rate limit on {model_id} — backing off...")
                     time.sleep(2 ** attempt)
                     continue
                 except Exception as e:
-                    print(f"   Failed {model_id}: {str(e)[:80]}... trying next model")
-                    break  # move to next model
+                    print(f"   Failed {model_id}: {str(e)[:80]}... trying next")
+                    break
 
-    # Local fallback
     print("→ All remote free models exhausted → falling back to local Ollama")
     if not ChatOllama:
         raise ImportError("langchain-ollama not installed")
@@ -116,7 +114,7 @@ def create_llm():
         except Exception:
             continue
 
-    raise RuntimeError("Could not connect to any LLM. Check OpenRouter key or Ollama server.")
+    raise RuntimeError("Could not connect to any LLM.")
 
 
 llm = create_llm()
@@ -124,11 +122,10 @@ llm = create_llm()
 
 # ── Skills / Tools ───────────────────────────────────────────────────────────
 from src.skills.git_skill import git_commit, git_branch
-from src.skills.file_skills import write_file, read_file   # ← ensure this file exists
+from src.skills.file_skills import write_file, read_file
 
 git_commit_tool = tool(git_commit)
 git_branch_tool = tool(git_branch)
-
 
 ALL_TOOLS = [write_file, read_file, git_commit_tool, git_branch_tool]
 
@@ -143,7 +140,7 @@ coder_chain   = create_coder_chain(llm, ALL_TOOLS)
 tester_chain  = create_tester_chain(llm)
 
 
-# ── State ────────────────────────────────────────────────────────────────────
+# ── State (with coder loop protection) ───────────────────────────────────────
 class AgentState(TypedDict):
     task_id: str
     query: str
@@ -151,6 +148,7 @@ class AgentState(TypedDict):
     current_role: Literal["planner", "coder", "tester", "tools"]
     manifest: dict | None
     iteration: int
+    coder_consecutive_turns: int   # ← NEW: prevents useless coder loops
     status: str
 
 
@@ -161,18 +159,45 @@ def planner_node(state: AgentState):
     return {
         "messages": [response],
         "current_role": "planner",
-        "iteration": state["iteration"] + 1
+        "iteration": state["iteration"] + 1,
+        "coder_consecutive_turns": 0   # reset on planner
     }
 
 
 def coder_node(state: AgentState):
     print(f"[{state['task_id']}] Coder (iter {state['iteration']})")
+
     response: AIMessage = coder_chain.invoke({"messages": state["messages"]})
-    return {
+
+    # Debug: show what the coder actually said
+    last_content = response.content[:200].replace("\n", " ") if response.content else ""
+    print(f"   → Coder said: {last_content}...")
+
+    new_state = {
         "messages": [response],
         "current_role": "coder",
-        "iteration": state["iteration"] + 1
+        "iteration": state["iteration"] + 1,
+        "coder_consecutive_turns": state.get("coder_consecutive_turns", 0)
     }
+
+    # If no tool call → count it
+    if not (hasattr(response, "tool_calls") and response.tool_calls):
+        new_state["coder_consecutive_turns"] += 1
+        print(f"   ⚠️  No tool call (streak = {new_state['coder_consecutive_turns']})")
+    else:
+        new_state["coder_consecutive_turns"] = 0   # reset on successful tool use
+
+    # Force handoff after 3 useless coder turns
+    if new_state["coder_consecutive_turns"] >= 3:
+        forced_msg = AIMessage(
+            content="Handoff to planner: Coder failed to call tools after 3 attempts. Please review and re-plan."
+        )
+        new_state["messages"] = [forced_msg]
+        new_state["current_role"] = "planner"
+        new_state["coder_consecutive_turns"] = 0
+        print("   🚨 Forced handoff to planner after 3 coder turns without tools")
+
+    return new_state
 
 
 def tester_node(state: AgentState):
@@ -184,7 +209,8 @@ def tester_node(state: AgentState):
     return {
         "messages": [response],
         "current_role": "tester",
-        "iteration": state["iteration"] + 1
+        "iteration": state["iteration"] + 1,
+        "coder_consecutive_turns": 0
     }
 
 
@@ -239,7 +265,7 @@ workflow.add_conditional_edges(
     {"planner": "planner", "end": END}
 )
 
-workflow.add_edge("tools", "coder")   # return control to coder after tool execution
+workflow.add_edge("tools", "coder")
 
 graph = workflow.compile()
 
@@ -259,6 +285,7 @@ class PARuntime:
             current_role="planner",
             manifest=focus_manifest,
             iteration=0,
+            coder_consecutive_turns=0,
             status="NotStarted"
         )
 
