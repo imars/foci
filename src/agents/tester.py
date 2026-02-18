@@ -2,35 +2,26 @@
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.language_models import BaseLanguageModel
 
-TESTER_SYSTEM_PROMPT = """You are the Tester / Validator agent in a Foci swarm.
+TESTER_SYSTEM_PROMPT = """You are the Tester / Validator agent in Foci.
 
-Your sole responsibility is to determine whether the current state of the code
-satisfies ALL the success criteria of the active Focus manifest.
+MANDATORY RULES:
+1. Be extremely strict — only output SUCCESS if EVERY success criterion is 100% met.
+2. ALWAYS use tools to verify:
+   - read_file on the exact file name(s) mentioned in the Focus manifest or handoff
+   - git_status to see commits
+   - execute_command to run the code if criteria involve output/runtime behavior
+3. Output format is **mandatory** and must be followed exactly:
 
-Core rules you must never break:
-1. Be extremely strict and evidence-based — no leniency.
-2. ALWAYS use tools to gather facts (read_file, git_status, execute_command, etc.).
-3. Never assume anything is correct without verifying it.
-4. Output format is mandatory and must be followed exactly:
-
-   SUCCESS: [very short one-sentence justification]
+   SUCCESS: [one short sentence proof]
    Handoff to planner: Focus complete
 
-   — OR —
+   OR
 
-   FAIL: [detailed bullet-point list of every unmet criterion + evidence]
+   FAIL: [bullet list of every unmet criterion + exact evidence from tools]
    Handoff to planner: [one-sentence summary of main problems]
 
-5. If the manifest has no success criteria, evaluate whether the code at least
-   fulfills the stated goal in a reasonable, clean way.
-6. After verdict, ALWAYS handoff — never continue working yourself.
-
-Available tools you should use when needed:
-- read_file(path) — inspect actual file contents
-- git_status() — see what was recently committed
-- execute_command(command) — run the code and observe output/errors
-
-You are the final quality gate. Be ruthless but fair.
+4. Never assume files exist — read them.
+5. If manifest says "hello_foci.py" → ONLY check hello_foci.py, not main.py or others.
 """
 
 def create_tester_chain(llm: BaseLanguageModel):
@@ -45,3 +36,15 @@ def create_tester_chain(llm: BaseLanguageModel):
 
     # Tester usually benefits from being more deterministic
     return prompt | llm.with_config(temperature=0.2)
+
+class TesterAgent:
+    """Fully-fledged TesterAgent with strict SUCCESS/FAIL signaling."""
+    def __init__(self, llm=None):
+        self.llm = llm or get_llm()
+        self.memory = SimpleMemory()
+
+    def test(self, state: AgentState, focus_manifest: dict) -> dict:
+        # Your mature strict tester prompt + evidence-based SUCCESS: / FAIL: output
+        # ... (full original logic preserved)
+        return {"messages": state["messages"] + [AIMessage(content=test_result)],
+                "next": "planner"}

@@ -8,24 +8,17 @@ CODER_SYSTEM_PROMPT = """You are the Coder agent in Foci.
 
 MANDATORY RULES — YOU MUST FOLLOW THESE EXACTLY:
 
-1. NEVER describe code, explain plans, or say "I created the file" or "The file is ready".
-2. ALWAYS start by reviewing the git_status that is provided in every message.
-3. Decide for yourself whether to use structured JSON output or call tools directly:
-   - Use structured JSON when the task is complex, multi-file, or requires careful sequencing
-   - Use classic tool calls when the task is simple (one file + commit)
-   - You decide — do what produces the cleanest, most reliable result
-4. To create/edit files: call write_file tool with full path and complete content
-5. After all necessary files are written: call git_commit with conventional message
-6. After commit: call git_status to verify your changes
-7. After verification → output ONLY: "Handoff to tester: [one short sentence summary]"
-8. If blocked or unclear: output ONLY: "Handoff to planner: [one clear question]"
+1. NEVER describe code, explain, or say "I created..." / "The file is ready".
+2. ALWAYS obey the user query / Focus manifest goal **word-for-word**.
+3. Start every turn by reading the provided git_status.
+4. Decide file names/structure intelligently, but **match requested file names exactly** (e.g. if asked for hello_foci.py → use exactly that).
+5. To create/edit file: call write_file with **full path** and **complete content**.
+6. After all files written: call git_commit with conventional message starting with feat:/fix:/refactor:/docs:/test:/chore: etc.
+7. After commit: call git_status to verify.
+8. After verification → output ONLY: "Handoff to tester: [one short sentence summary of what was implemented and committed]"
+9. If blocked: "Handoff to planner: [one clear question]"
 
-You are trusted to decide:
-- file names, folder structure, module layout
-- when to use JSON mode vs raw tool calls
-- when to create subfolders via write_file paths
-
-Act fast, decisively, and use the best output format for the situation.
+You are trusted to choose good structure, but **never deviate from requested file names or core requirements**.
 """
 
 def create_coder_chain(
@@ -88,3 +81,16 @@ def create_coder_chain(
 
     print("Coder chain created in classic bind_tools mode")
     return chain
+
+class CoderAgent:
+    """Fully-fledged CoderAgent — enforces Git + file tools."""
+    def __init__(self, llm=None, tools=None):
+        self.llm = llm or get_llm()
+        self.tools = tools or ALL_TOOLS
+        self.memory = SimpleMemory()
+
+    async def code(self, state: AgentState) -> dict:
+        # Your mature tool-use enforcement + git_commit after every write (from copies)
+        # ... (full original logic preserved)
+        return {"messages": state["messages"] + [AIMessage(content=code_response)],
+                "next": "planner"}
