@@ -13,11 +13,11 @@ from src.skills.git_skill import git_create_focus_branch, git_commit
 import yaml
 
 # ── Robust config loading (shared pattern with adapter) ──────────────────────
-CONFIG_PATH = Path("config.yaml")
+CONFIG_PATH = Path("config/config.yaml")
 if not CONFIG_PATH.exists():
-    CONFIG_PATH = Path("config_local.yaml")
+    CONFIG_PATH = Path("config/config_local.yaml")
 if not CONFIG_PATH.exists():
-    CONFIG_PATH = Path(__file__).parent / "config.yaml"
+    CONFIG_PATH = Path(__file__).parent / "config/config.yaml"
 with open(CONFIG_PATH) as f:
     config = yaml.safe_load(f)
 
