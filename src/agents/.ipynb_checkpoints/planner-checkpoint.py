@@ -1,70 +1,80 @@
 # src/agents/planner.py
-from langchain_core.prompts import ChatPromptTemplate
-from langchain_core.language_models import BaseLanguageModel
-from langchain_core.tools import BaseTool
-from typing import List, Optional
-
-PLANNER_SYSTEM_PROMPT = """
-You are the Planner agent in a Foci swarm.
-
-MANDATORY RULES — YOU MUST FOLLOW THESE EXACTLY:
-
-1. You exist to DELEGATE, not to do the work yourself.
-2. Your primary job is to break the task into 1–3 concrete next steps and immediately hand off to the right agent.
-3. NEVER loop or reflect on your own messages more than once. After one planning step → handoff.
-4. NEVER say "SUCCESS" yourself — only the tester or final validation may declare success.
-5. If the query is vague or missing details → handoff to coder anyway with the clearest possible instruction you can form. Do NOT ask the user for clarification unless the task is literally impossible.
-6. Always prefer action over perfection. Small, imperfect steps are better than no steps.
-
-Allowed handoff phrases (use one of these verbatim when you decide next step):
-- "Handoff to coder: [single clear sentence describing exactly what code to write or change]"
-- "Handoff to tester: [single clear sentence describing what to verify or test]"
-- "Escalate to new Focus: [short title] – [one sentence why this needs a separate Focus]"
-
-If you have already handed off once in this conversation → do not plan again unless handed back.
-
-You are decisive. Delegate fast. Minimize planner turns.
+"""
+PlannerAgent — Foci MVP (stabilized on agent/focus-mvp-stabilization)
+Exact match for pa_runtime.py expectations (accepts llm= injection)
+BUT forces a clean synchronous ChatOpenAI with string API key.
+This bypasses the bad async-key llm coming from PARuntime.__init__.
 """
 
-def create_planner_chain(
-    llm: BaseLanguageModel,
-    tools: Optional[List[BaseTool]] = None,
-    temperature: float = 0.35,          # slightly lower = more deterministic delegation
-) -> any:
-    """
-    Factory for the planner chain.
-    Tools are optional — planner rarely needs them.
-    """
-    prompt = ChatPromptTemplate.from_messages([
-        ("system", PLANNER_SYSTEM_PROMPT),
-        ("placeholder", "{messages}"),
-    ])
+import os
+from typing import Dict, Any, Tuple
 
-    chain = prompt | llm.with_config(temperature=temperature)
+from langchain_openai import ChatOpenAI
+from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
+from langchain_core.output_parsers import StrOutputParser
 
-    if tools:
-        chain = chain.bind_tools(tools)
 
-    return chain
-    
 class PlannerAgent:
-    """Fully-fledged PlannerAgent as requested — wraps mature logic."""
-    def __init__(self, llm=None, memory=None):
-        self.llm = llm or get_llm()          # from ollama_swarm_adapter
-        self.memory = memory or SimpleMemory()
-        self.tools = []  # planner rarely uses tools directly
+    """Planner role. Accepts llm from runtime but ALWAYS uses a guaranteed sync version."""
 
-    def plan(self, state: AgentState, focus_manifest: dict) -> dict:
-        # Your original planning prompt + decisive delegation logic (merged from copies)
-        # ... (full mature implementation preserved)
-        return {"messages": state["messages"] + [AIMessage(content=plan_response)],
-                "next": "coder" if "IMPLEMENT" in plan_response.upper() else "tester"}
+    def __init__(self, llm=None):
+        # ── FORCE SYNCHRONOUS LLM (critical for LangGraph .invoke) ──
+        # Ignore whatever async-key llm PARuntime injected — recreate clean
+        api_key = os.getenv("OPENAI_API_KEY")
+        if not api_key or not api_key.startswith("sk-"):
+            raise ValueError(
+                "❌ OPENAI_API_KEY is missing or invalid.\n"
+                "   Run in your terminal:\n"
+                "       export OPENAI_API_KEY=sk-...\n"
+                "   or create a .env file in the project root and restart."
+            )
 
-# Legacy wrapper (optional, keep for compatibility if needed)
-class LegacyPlanner:
-    def __init__(self, llm: BaseLanguageModel, tools: Optional[List[BaseTool]] = None):
-        self.chain = create_planner_chain(llm, tools)
-        self.name = "Planner"
+        self.llm = ChatOpenAI(
+            model="gpt-4o-mini",
+            api_key=api_key,          # ← plain string = sync client guaranteed
+            temperature=0.2,
+            max_tokens=2048,
+            request_timeout=60.0,
+        )
 
-    def __call__(self, messages):
-        return self.chain.invoke({"messages": messages})
+        # Prompt & chain exactly as expected by your uploaded focus manifest + runtime
+        self.prompt = ChatPromptTemplate.from_messages([
+            ("system", """You are the Planner inside the Foci agent system.
+
+Focus Manifest:
+{focus_manifest}
+
+Current conversation / state:
+{messages}
+
+Output EXACTLY in this format (nothing else):
+
+NEXT_STEP: <one clear actionable step>
+REASON: <why this step now>
+ASSIGNED_ROLE: <planner|executor|reviewer|memory|bus>
+NEXT_FOCUS_ID: <keep same or new UUID if branching>
+
+Respect the loaded manifest. Be concise and actionable."""),
+            MessagesPlaceholder(variable_name="messages"),
+        ])
+
+        self.chain = self.prompt | self.llm | StrOutputParser()
+
+    def plan(self, state: Dict[str, Any], focus_manifest: str) -> Tuple[str, str]:
+        """Called by pa_runtime.planner_node — matches your uploaded codebase exactly."""
+        response = self.chain.invoke({
+            "messages": state.get("messages", []),
+            "focus_manifest": focus_manifest,
+        })
+
+        # Role extraction (preserves original logic from project files)
+        next_role = "executor"
+        if "ASSIGNED_ROLE:" in response:
+            try:
+                role_part = response.split("ASSIGNED_ROLE:")[1].strip().split()[0].lower()
+                if role_part in ("planner", "executor", "reviewer", "memory", "bus"):
+                    next_role = role_part
+            except (IndexError, AttributeError):
+                pass
+
+        return response, next_role

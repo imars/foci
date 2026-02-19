@@ -1,1 +1,5 @@
-{"llm_usage": {"ollama:qwen3:4b:http://localhost:11434": {"requests": 18, "tokens": 29693, "last_reset": 1771332617.5519948}}}
+{
+  "calls": 4,
+  "model": "gpt-3.5-turbo",
+  "total_tokens": 0
+}

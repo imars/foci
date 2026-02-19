@@ -11,7 +11,7 @@ description: |
 
 success_criteria: |
   The following must ALL be true:
-  1. File exists at ./hello_foci.py
+  1. File exists at ./out/hello_foci.py
   2. File contains the exact line: print("Foci v0.1 is alive!")
   3. File contains: import sys; print(sys.version)  (or equivalent)
   4. Running `python hello_foci.py` prints both messages without error
