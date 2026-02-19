@@ -9,7 +9,7 @@ help:  ## Show this help
 clean: clean-cache  ## Alias for clean-cache (recommended)
 
 clean-cache:  ## Remove all Python cache files (__pycache__, *.pyc, *.pyo)
-	python clean_cache.py
+	python tools/clean_cache.py
 
 test:  ## Run basic smoke test (expand later)
 	python -m pytest tests/ -q --tb=no || echo "No tests directory yet — skipping"

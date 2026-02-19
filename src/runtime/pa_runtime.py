@@ -2,26 +2,32 @@ import os
 import json
 from pathlib import Path
 from typing import Dict, Any, TypedDict, Annotated, Literal, Tuple
-
 from langgraph.graph import StateGraph, END
 from langgraph.graph.message import add_messages
 from langchain_core.messages import BaseMessage, HumanMessage, AIMessage
 from langchain_openai import ChatOpenAI
-
 from src.agents.planner import PlannerAgent
 from src.agents.executor import ExecutorAgent
 from src.memory.simple_memory import memory
 from src.skills.git_skill import git_create_focus_branch, git_commit
+import yaml
 
+# ── Robust config loading (shared pattern with adapter) ──────────────────────
+CONFIG_PATH = Path("config.yaml")
+if not CONFIG_PATH.exists():
+    CONFIG_PATH = Path("config_local.yaml")
+if not CONFIG_PATH.exists():
+    CONFIG_PATH = Path(__file__).parent / "config.yaml"
+with open(CONFIG_PATH) as f:
+    config = yaml.safe_load(f)
 
 class AgentState(TypedDict):
     messages: Annotated[list[BaseMessage], add_messages]
-    focus_manifest: Any  # can be str or dict
+    focus_manifest: Any # can be str or dict
     next_role: str
     focus_branch: str
     llm_stats: Dict[str, Any]
     task_id: str
-
 
 class PARuntime:
     def __init__(self):
@@ -41,21 +47,22 @@ class PARuntime:
                 request_timeout=60.0,
             )
             self.model_name = "gpt-3.5-turbo"
-
         self.planner = PlannerAgent(llm=self.llm)
         self.executor = ExecutorAgent(llm=self.llm)
         self.graph = self._build_graph()
-
         self.out_dir = Path("out").resolve()
         self.out_dir.mkdir(exist_ok=True, parents=True)
         print(f"[PA] out/ directory ready → {self.out_dir}")
-
         self.data_dir = Path("data").resolve()
         self.data_dir.mkdir(exist_ok=True, parents=True)
         print(f"[PA] data/ directory ready → {self.data_dir}")
-
         self.memory = memory
         print(f"[PA] SimpleMemory singleton ready → {self.memory.path}")
+
+        # ── Configurable output (no more hello_foci hardcodes) ─────────────────
+        self.output_filename = config.get('runtime', {}).get('output_filename', 'foci.py')
+        self.project_name = config.get('runtime', {}).get('project_name', 'foci')
+        print(f"[PA] Configured output filename → {self.output_filename} (project: {self.project_name})")
 
     def _build_graph(self):
         workflow = StateGraph(AgentState)
@@ -106,30 +113,24 @@ class PARuntime:
     def add_task(self, user_query: str, focus_manifest: Any) -> Tuple[str, AgentState]:
         task_id = "c366cea7a213"
         focus_branch = f"agent/focus-{task_id}"
-
         # ← SAFE TITLE (handles dict OR str manifest)
         title_for_branch = str(focus_manifest or "")[:100]
         print(f"[PA] Creating focus branch → {focus_branch}")
         print(f"[PA] Git title preview: {title_for_branch[:60]}{'...' if len(title_for_branch) > 60 else ''}")
-
         branch_result = git_create_focus_branch(task_id, title_for_branch)
         print(f"[GIT] {branch_result}")
-
         saved_msgs = self.memory.get("messages", [])
         loaded_messages = self._deserialize_messages(saved_msgs)
-
         new_human = HumanMessage(content=user_query)
         if self._should_add_message(loaded_messages, new_human):
             initial_messages = loaded_messages + [new_human]
         else:
             initial_messages = loaded_messages
-
         saved_stats = self.memory.get("llm_stats", {
             "calls": 0,
             "model": self.model_name,
             "total_tokens": 0,
         })
-
         init_state: AgentState = {
             "messages": initial_messages,
             "focus_manifest": focus_manifest,
@@ -138,7 +139,6 @@ class PARuntime:
             "llm_stats": saved_stats,
             "task_id": task_id,
         }
-
         print(f"[PA] Starting task {task_id} on branch {focus_branch} "
               f"(loaded {len(saved_msgs)} messages, {saved_stats.get('calls', 0)} LLM calls)")
         return task_id, init_state
@@ -159,11 +159,10 @@ class PARuntime:
         except Exception as e:
             if "insufficient_quota" in str(e).lower() or "429" in str(e):
                 print("⚠️ OpenAI quota exceeded — using mock planner")
-                response = "NEXT_STEP: Create a file named hello_foci.py in the out/ directory with the Hello Foci content.\nREASON: Fulfills the loaded manifest\nASSIGNED_ROLE: executor\nNEXT_FOCUS_ID: c366cea7a213"
+                response = f"NEXT_STEP: Create a file named {self.output_filename} in the out/ directory with the {self.project_name} content.\nREASON: Fulfills the loaded manifest\nASSIGNED_ROLE: executor\nNEXT_FOCUS_ID: c366cea7a213"
                 next_role = "executor"
             else:
                 raise
-
         updated_stats = self._update_llm_stats(state)
         return {
             "messages": [AIMessage(content=response)],
@@ -180,18 +179,18 @@ class PARuntime:
             "llm_stats": updated_stats,
         }
 
-    def _guaranteed_hello_foci_write(self):
-        target = self.out_dir / "hello_foci.py"
+    def _guaranteed_focus_write(self):
+        target = self.out_dir / self.output_filename
         content = '''#!/usr/bin/env python3
 import sys
 print("Foci v0.1 is alive!")
 print("Python version:", sys.version)
 print("Hello from the first real Focus!")
 if sys.version_info < (3, 8):
-    print("⚠️  Warning: Python < 3.8 detected")
+    print("⚠️ Warning: Python < 3.8 detected")
 '''
         target.write_text(content, encoding="utf-8")
-        print(f"✅ [RUNTIME FALLBACK] Wrote guaranteed hello_foci.py → {target}")
+        print(f"✅ [RUNTIME FALLBACK] Wrote guaranteed {self.output_filename} → {target}")
         return target
 
     def _save_llm_usage_file(self, stats: Dict):
@@ -199,36 +198,32 @@ if sys.version_info < (3, 8):
         with open(usage_path, "w", encoding="utf-8") as f:
             json.dump(stats, f, indent=2, ensure_ascii=False)
         print(f"✅ [PA] LLM usage saved → {usage_path} (calls: {stats.get('calls', 0)})")
+        return usage_path
 
     def run(self, initial_state: AgentState, max_steps: int = 50):
         config = {"recursion_limit": max_steps}
         result = self.graph.invoke(initial_state, config)
-
-        target_file = self.out_dir / "hello_foci.py"
+        target_file = self.out_dir / self.output_filename
         success = target_file.exists()
         if not success:
-            print("⚠️  Agent claimed success but file missing — triggering fallback")
-            target_file = self._guaranteed_hello_foci_write()
+            print("⚠️ Agent claimed success but file missing — triggering fallback")
+            target_file = self._guaranteed_focus_write()
             success = True
-
         result["success"] = success
         result["final_memory_messages"] = len(result.get("messages", []))
         result["output_file"] = str(target_file)
-
         if success:
             print(f"✅ File ready at: {target_file}")
-            print("   Content preview:")
-            print("   " + "-" * 40)
+            print(" Content preview:")
+            print(" " + "-" * 40)
             print(target_file.read_text(encoding="utf-8").strip()[:300] + "...")
-            print("   " + "-" * 40)
-
+            print(" " + "-" * 40)
         # === PERSIST VIA SIMPLEMEMORY + llm_usage.json ===
         final_messages = result.get("messages", [])
         self.memory.set("messages", self._serialize_messages(final_messages))
         final_stats = result.get("llm_stats", {})
         self.memory.set("llm_stats", final_stats)
         self._save_llm_usage_file(final_stats)
-
         # === AUTOMATIC GIT INTEGRATION ===
         if success:
             task_id = initial_state.get("task_id", "unknown")
@@ -239,15 +234,12 @@ if sys.version_info < (3, 8):
                 print(f"[GIT] {commit_result}")
             except Exception as e:
                 print(f"[GIT] Commit skipped (non-fatal): {type(e).__name__}: {e}")
-
         print(f"✅ [PA] Full memory saved → {self.memory.path} ({len(final_messages)} messages)")
         print(f"Success: {success}")
         return result
 
-
 # Singleton
 _runtime_instance: PARuntime | None = None
-
 def get_runtime() -> PARuntime:
     global _runtime_instance
     if _runtime_instance is None:
