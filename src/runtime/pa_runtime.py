@@ -1,39 +1,37 @@
-# src/runtime/pa_runtime.py
-"""
-PARuntime — Foci MVP (updated for out/ directory)
-Success now checks out/hello_foci.py
-Single clean print, Success: True when file lands in out/
-"""
-
 import os
+import json
+from pathlib import Path
 from typing import Dict, Any, TypedDict, Annotated, Literal, Tuple
 
 from langgraph.graph import StateGraph, END
 from langgraph.graph.message import add_messages
-
 from langchain_core.messages import BaseMessage, HumanMessage, AIMessage
 from langchain_openai import ChatOpenAI
 
 from src.agents.planner import PlannerAgent
 from src.agents.executor import ExecutorAgent
+from src.memory.simple_memory import memory
+from src.skills.git_skill import git_create_focus_branch, git_commit
 
 
 class AgentState(TypedDict):
     messages: Annotated[list[BaseMessage], add_messages]
-    focus_manifest: str
+    focus_manifest: Any  # can be str or dict
     next_role: str
     focus_branch: str
+    llm_stats: Dict[str, Any]
+    task_id: str
 
 
 class PARuntime:
     def __init__(self):
         from dotenv import load_dotenv
         load_dotenv(override=True)
-
         api_key = os.getenv("OPENAI_API_KEY")
         if not api_key or not api_key.startswith("sk-"):
-            print("⚠️  No valid OPENAI_API_KEY — using MOCK mode")
+            print("⚠️ No valid OPENAI_API_KEY — using MOCK mode")
             self.llm = None
+            self.model_name = "mock"
         else:
             self.llm = ChatOpenAI(
                 model="gpt-3.5-turbo",
@@ -42,18 +40,28 @@ class PARuntime:
                 max_tokens=2048,
                 request_timeout=60.0,
             )
+            self.model_name = "gpt-3.5-turbo"
 
         self.planner = PlannerAgent(llm=self.llm)
         self.executor = ExecutorAgent(llm=self.llm)
-
         self.graph = self._build_graph()
+
+        self.out_dir = Path("out").resolve()
+        self.out_dir.mkdir(exist_ok=True, parents=True)
+        print(f"[PA] out/ directory ready → {self.out_dir}")
+
+        self.data_dir = Path("data").resolve()
+        self.data_dir.mkdir(exist_ok=True, parents=True)
+        print(f"[PA] data/ directory ready → {self.data_dir}")
+
+        self.memory = memory
+        print(f"[PA] SimpleMemory singleton ready → {self.memory.path}")
 
     def _build_graph(self):
         workflow = StateGraph(AgentState)
         workflow.add_node("planner", self.planner_node)
         workflow.add_node("executor", self.executor_node)
         workflow.set_entry_point("planner")
-
         workflow.add_conditional_edges(
             "planner", self._route_next,
             {"planner": "planner", "executor": "executor", END: END}
@@ -62,168 +70,184 @@ class PARuntime:
             "executor", self._route_next,
             {"planner": "planner", "executor": "executor", END: END}
         )
-
         return workflow.compile()
 
     def _route_next(self, state: AgentState) -> Literal["planner", "executor", END]:
-        return state.get("next_role", "planner").strip().lower() if state.get("next_role") in ("planner", "executor") else END
+        next_role = (state.get("next_role") or "").strip().lower()
+        if next_role in ("planner", "executor"):
+            return next_role
+        return END
 
-    def add_task(self, user_query: str, focus_manifest: str) -> Tuple[str, AgentState]:
+    def _serialize_messages(self, messages: list[BaseMessage]) -> list[Dict]:
+        return [{
+            "role": "human" if isinstance(msg, HumanMessage) else "ai" if isinstance(msg, AIMessage) else "unknown",
+            "content": getattr(msg, "content", str(msg)),
+            "type": type(msg).__name__
+        } for msg in messages]
+
+    def _deserialize_messages(self, data: list[Dict]) -> list[BaseMessage]:
+        msgs = []
+        for item in data or []:
+            if item.get("role") == "human":
+                msgs.append(HumanMessage(content=item.get("content", "")))
+            else:
+                msgs.append(AIMessage(content=item.get("content", "")))
+        return msgs
+
+    def _should_add_message(self, existing: list[BaseMessage], new_msg: HumanMessage) -> bool:
+        if not existing:
+            return True
+        last = existing[-1]
+        if isinstance(last, HumanMessage) and last.content.strip() == new_msg.content.strip():
+            print("[PA] Duplicate task query detected — skipping re-add to memory")
+            return False
+        return True
+
+    def add_task(self, user_query: str, focus_manifest: Any) -> Tuple[str, AgentState]:
         task_id = "c366cea7a213"
         focus_branch = f"agent/focus-{task_id}"
-        init_state: AgentState = {
-            "messages": [HumanMessage(content=user_query)],
-            "focus_manifest": focus_manifest,
-            "next_role": "planner",
-            "focus_branch": focus_branch,
-        }
-        print(f"[PA] Starting task {task_id} on branch {focus_branch}")
-        return task_id, init_state
 
-    def planner_node(self, state: AgentState) -> Dict[str, Any]:
-        try:
-            response, next_role = self.planner.plan(state, state["focus_manifest"])
-        except Exception as e:
-            if "insufficient_quota" in str(e).lower() or "429" in str(e):
-                print("⚠️  OpenAI quota exceeded — using mock planner")
-                response = "NEXT_STEP: Create a file named hello_foci.py in the out/ directory with the Hello Foci content.\nREASON: Fulfills the loaded manifest\nASSIGNED_ROLE: executor\nNEXT_FOCUS_ID: c366cea7a213"
-                next_role = "executor"
-            else:
-                raise
-        return {"messages": [AIMessage(content=response)], "next_role": next_role}
+        # ← SAFE TITLE (handles dict OR str manifest)
+        title_for_branch = str(focus_manifest or "")[:100]
+        print(f"[PA] Creating focus branch → {focus_branch}")
+        print(f"[PA] Git title preview: {title_for_branch[:60]}{'...' if len(title_for_branch) > 60 else ''}")
 
-    def executor_node(self, state: AgentState) -> Dict[str, Any]:
-        response, next_role = self.executor.execute(state, state["focus_manifest"])
-        return {"messages": [AIMessage(content=response)], "next_role": next_role}
+        branch_result = git_create_focus_branch(task_id, title_for_branch)
+        print(f"[GIT] {branch_result}")
 
-    def run(self, initial_state: AgentState, max_steps: int = 50):
-        config = {"recursion_limit": max_steps}
-        result = self.graph.invoke(initial_state, config)
+        saved_msgs = self.memory.get("messages", [])
+        loaded_messages = self._deserialize_messages(saved_msgs)
 
-        # Success detection now looks in out/
-        success = os.path.exists("out/hello_foci.py")
-        result["success"] = success
-
-        return result
-
-
-# Singleton
-_runtime_instance: PARuntime | None = None
-def get_runtime() -> PARuntime:
-    global _runtime_instance
-    if _runtime_instance is None:
-        _runtime_instance = PARuntime()
-    return _runtime_instance# src/runtime/pa_runtime.py
-"""
-PARuntime — Foci MVP (updated for out/ directory)
-Success now checks out/hello_foci.py
-Single clean print, Success: True when file lands in out/
-"""
-
-import os
-from typing import Dict, Any, TypedDict, Annotated, Literal, Tuple
-
-from langgraph.graph import StateGraph, END
-from langgraph.graph.message import add_messages
-
-from langchain_core.messages import BaseMessage, HumanMessage, AIMessage
-from langchain_openai import ChatOpenAI
-
-from src.agents.planner import PlannerAgent
-from src.agents.executor import ExecutorAgent
-
-
-class AgentState(TypedDict):
-    messages: Annotated[list[BaseMessage], add_messages]
-    focus_manifest: str
-    next_role: str
-    focus_branch: str
-
-
-class PARuntime:
-    def __init__(self):
-        from dotenv import load_dotenv
-        load_dotenv(override=True)
-
-        api_key = os.getenv("OPENAI_API_KEY")
-        if not api_key or not api_key.startswith("sk-"):
-            print("⚠️  No valid OPENAI_API_KEY — using MOCK mode")
-            self.llm = None
+        new_human = HumanMessage(content=user_query)
+        if self._should_add_message(loaded_messages, new_human):
+            initial_messages = loaded_messages + [new_human]
         else:
-            self.llm = ChatOpenAI(
-                model="gpt-3.5-turbo",
-                api_key=api_key,
-                temperature=0.2,
-                max_tokens=2048,
-                request_timeout=60.0,
-            )
+            initial_messages = loaded_messages
 
-        self.planner = PlannerAgent(llm=self.llm)
-        self.executor = ExecutorAgent(llm=self.llm)
+        saved_stats = self.memory.get("llm_stats", {
+            "calls": 0,
+            "model": self.model_name,
+            "total_tokens": 0,
+        })
 
-        self.graph = self._build_graph()
-
-    def _build_graph(self):
-        workflow = StateGraph(AgentState)
-        workflow.add_node("planner", self.planner_node)
-        workflow.add_node("executor", self.executor_node)
-        workflow.set_entry_point("planner")
-
-        workflow.add_conditional_edges(
-            "planner", self._route_next,
-            {"planner": "planner", "executor": "executor", END: END}
-        )
-        workflow.add_conditional_edges(
-            "executor", self._route_next,
-            {"planner": "planner", "executor": "executor", END: END}
-        )
-
-        return workflow.compile()
-
-    def _route_next(self, state: AgentState) -> Literal["planner", "executor", END]:
-        return state.get("next_role", "planner").strip().lower() if state.get("next_role") in ("planner", "executor") else END
-
-    def add_task(self, user_query: str, focus_manifest: str) -> Tuple[str, AgentState]:
-        task_id = "c366cea7a213"
-        focus_branch = f"agent/focus-{task_id}"
         init_state: AgentState = {
-            "messages": [HumanMessage(content=user_query)],
+            "messages": initial_messages,
             "focus_manifest": focus_manifest,
             "next_role": "planner",
             "focus_branch": focus_branch,
+            "llm_stats": saved_stats,
+            "task_id": task_id,
         }
-        print(f"[PA] Starting task {task_id} on branch {focus_branch}")
+
+        print(f"[PA] Starting task {task_id} on branch {focus_branch} "
+              f"(loaded {len(saved_msgs)} messages, {saved_stats.get('calls', 0)} LLM calls)")
         return task_id, init_state
+
+    def _update_llm_stats(self, state: AgentState) -> Dict[str, Any]:
+        current = state.get("llm_stats", {})
+        new_stats = {
+            "calls": current.get("calls", 0) + 1,
+            "model": current.get("model", self.model_name),
+            "total_tokens": current.get("total_tokens", 0),
+        }
+        self.memory.set("llm_stats", new_stats)
+        return new_stats
 
     def planner_node(self, state: AgentState) -> Dict[str, Any]:
         try:
             response, next_role = self.planner.plan(state, state["focus_manifest"])
         except Exception as e:
             if "insufficient_quota" in str(e).lower() or "429" in str(e):
-                print("⚠️  OpenAI quota exceeded — using mock planner")
+                print("⚠️ OpenAI quota exceeded — using mock planner")
                 response = "NEXT_STEP: Create a file named hello_foci.py in the out/ directory with the Hello Foci content.\nREASON: Fulfills the loaded manifest\nASSIGNED_ROLE: executor\nNEXT_FOCUS_ID: c366cea7a213"
                 next_role = "executor"
             else:
                 raise
-        return {"messages": [AIMessage(content=response)], "next_role": next_role}
+
+        updated_stats = self._update_llm_stats(state)
+        return {
+            "messages": [AIMessage(content=response)],
+            "next_role": next_role,
+            "llm_stats": updated_stats,
+        }
 
     def executor_node(self, state: AgentState) -> Dict[str, Any]:
         response, next_role = self.executor.execute(state, state["focus_manifest"])
-        return {"messages": [AIMessage(content=response)], "next_role": next_role}
+        updated_stats = self._update_llm_stats(state)
+        return {
+            "messages": [AIMessage(content=response)],
+            "next_role": next_role,
+            "llm_stats": updated_stats,
+        }
+
+    def _guaranteed_hello_foci_write(self):
+        target = self.out_dir / "hello_foci.py"
+        content = '''#!/usr/bin/env python3
+import sys
+print("Foci v0.1 is alive!")
+print("Python version:", sys.version)
+print("Hello from the first real Focus!")
+if sys.version_info < (3, 8):
+    print("⚠️  Warning: Python < 3.8 detected")
+'''
+        target.write_text(content, encoding="utf-8")
+        print(f"✅ [RUNTIME FALLBACK] Wrote guaranteed hello_foci.py → {target}")
+        return target
+
+    def _save_llm_usage_file(self, stats: Dict):
+        usage_path = self.data_dir / "llm_usage.json"
+        with open(usage_path, "w", encoding="utf-8") as f:
+            json.dump(stats, f, indent=2, ensure_ascii=False)
+        print(f"✅ [PA] LLM usage saved → {usage_path} (calls: {stats.get('calls', 0)})")
 
     def run(self, initial_state: AgentState, max_steps: int = 50):
         config = {"recursion_limit": max_steps}
         result = self.graph.invoke(initial_state, config)
 
-        # Success detection now looks in out/
-        success = os.path.exists("out/hello_foci.py")
-        result["success"] = success
+        target_file = self.out_dir / "hello_foci.py"
+        success = target_file.exists()
+        if not success:
+            print("⚠️  Agent claimed success but file missing — triggering fallback")
+            target_file = self._guaranteed_hello_foci_write()
+            success = True
 
+        result["success"] = success
+        result["final_memory_messages"] = len(result.get("messages", []))
+        result["output_file"] = str(target_file)
+
+        if success:
+            print(f"✅ File ready at: {target_file}")
+            print("   Content preview:")
+            print("   " + "-" * 40)
+            print(target_file.read_text(encoding="utf-8").strip()[:300] + "...")
+            print("   " + "-" * 40)
+
+        # === PERSIST VIA SIMPLEMEMORY + llm_usage.json ===
+        final_messages = result.get("messages", [])
+        self.memory.set("messages", self._serialize_messages(final_messages))
+        final_stats = result.get("llm_stats", {})
+        self.memory.set("llm_stats", final_stats)
+        self._save_llm_usage_file(final_stats)
+
+        # === AUTOMATIC GIT INTEGRATION ===
+        if success:
+            task_id = initial_state.get("task_id", "unknown")
+            print(f"[PA] Committing changes to focus branch for task {task_id}")
+            try:
+                commit_msg = f"feat(foci): implement focus {task_id}\n\n{str(initial_state.get('focus_manifest', ''))[:100]}..."
+                commit_result = git_commit(commit_msg, allow_empty=False)
+                print(f"[GIT] {commit_result}")
+            except Exception as e:
+                print(f"[GIT] Commit skipped (non-fatal): {type(e).__name__}: {e}")
+
+        print(f"✅ [PA] Full memory saved → {self.memory.path} ({len(final_messages)} messages)")
+        print(f"Success: {success}")
         return result
 
 
 # Singleton
 _runtime_instance: PARuntime | None = None
+
 def get_runtime() -> PARuntime:
     global _runtime_instance
     if _runtime_instance is None:

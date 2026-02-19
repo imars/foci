@@ -4,9 +4,9 @@ Loads example_focus.yaml, starts PA runtime with real task query.
 
 import yaml
 from pathlib import Path
-
 from src.runtime.pa_runtime import PARuntime
-
+from dotenv import load_dotenv
+load_dotenv(override=True)  # ← add this if missing
 
 def main():
     # Load Focus manifest (per project.txt)

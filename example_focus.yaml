@@ -1,6 +1,0 @@
-title: Hello Foci Script
-success_criteria: |
-  - File hello_foci.py exists in current directory
-  - Contains print("Foci v0.1 is alive!")
-  - Contains import sys; print(sys.version) or equivalent
-  - Running the file prints both lines without error

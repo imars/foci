@@ -1,8 +1,10 @@
 # src/agents/coder.py
+from src.types.agent_state import AgentState
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.language_models import BaseLanguageModel
 from langchain_core.tools import BaseTool
 from langchain_core.runnables import Runnable
+from src.memory.simple_memory import SimpleMemory
 
 CODER_SYSTEM_PROMPT = """You are the Coder agent in Foci.
 
@@ -94,3 +96,4 @@ class CoderAgent:
         # ... (full original logic preserved)
         return {"messages": state["messages"] + [AIMessage(content=code_response)],
                 "next": "planner"}
+        

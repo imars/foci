@@ -8,7 +8,7 @@ from typing import Dict, Any
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 
-from src.types import AgentState
+from src.types.agent_state import AgentState
 from src.memory.simple_memory import SimpleMemory
 from src.adapters.ollama_swarm_adapter import get_llm
 
