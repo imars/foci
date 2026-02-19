@@ -1,3 +1,4 @@
+# src/runtime/pa_runtime.py
 import os
 import json
 from pathlib import Path
@@ -12,12 +13,14 @@ from src.memory.simple_memory import memory
 from src.skills.git_skill import git_create_focus_branch, git_commit
 import yaml
 
-# ── Robust config loading (shared pattern with adapter) ──────────────────────
+# ── Robust config loading (respects your new config/ directory) ───────────────
 CONFIG_PATH = Path("config/config.yaml")
 if not CONFIG_PATH.exists():
     CONFIG_PATH = Path("config/config_local.yaml")
 if not CONFIG_PATH.exists():
-    CONFIG_PATH = Path(__file__).parent / "config/config.yaml"
+    CONFIG_PATH = Path(__file__).parents[2] / "config/config.yaml"
+if not CONFIG_PATH.exists():
+    CONFIG_PATH = Path("config.yaml")  # legacy fallback
 with open(CONFIG_PATH) as f:
     config = yaml.safe_load(f)
 
@@ -33,20 +36,15 @@ class PARuntime:
     def __init__(self):
         from dotenv import load_dotenv
         load_dotenv(override=True)
-        api_key = os.getenv("OPENAI_API_KEY")
-        if not api_key or not api_key.startswith("sk-"):
-            print("⚠️ No valid OPENAI_API_KEY — using MOCK mode")
-            self.llm = None
-            self.model_name = "mock"
-        else:
-            self.llm = ChatOpenAI(
-                model="gpt-3.5-turbo",
-                api_key=api_key,
-                temperature=0.2,
-                max_tokens=2048,
-                request_timeout=60.0,
-            )
-            self.model_name = "gpt-3.5-turbo"
+
+        # ── Provider-aware LLM setup ─────────────────────────────────────────
+        inference = config.get('inference', {})
+        self.engine = inference.get('engine', 'openai').lower()
+        self.base_url = inference.get('base_url')
+        self.model = inference.get('model', 'gpt-3.5-turbo')
+
+        self._init_llm()
+
         self.planner = PlannerAgent(llm=self.llm)
         self.executor = ExecutorAgent(llm=self.llm)
         self.graph = self._build_graph()
@@ -59,10 +57,62 @@ class PARuntime:
         self.memory = memory
         print(f"[PA] SimpleMemory singleton ready → {self.memory.path}")
 
-        # ── Configurable output (no more hello_foci hardcodes) ─────────────────
-        self.output_filename = config.get('runtime', {}).get('output_filename', 'foci.py')
-        self.project_name = config.get('runtime', {}).get('project_name', 'foci')
+        # ── Configurable output ─────────────────────────────────────────────
+        runtime = config.get('runtime', {})
+        self.output_filename = runtime.get('output_filename', 'foci.py')
+        self.project_name = runtime.get('project_name', 'foci')
         print(f"[PA] Configured output filename → {self.output_filename} (project: {self.project_name})")
+
+    def _init_llm(self):
+        api_key = os.getenv("OPENAI_API_KEY") or os.getenv("OPENROUTER_API_KEY")
+        if not api_key or not api_key.startswith("sk-"):
+            print("⚠️ No valid API_KEY — using MOCK mode")
+            self.llm = None
+            self.model_name = "mock"
+            return
+
+        try:
+            if "openrouter" in self.engine or (self.base_url and "openrouter" in self.base_url):
+                self.llm = ChatOpenAI(
+                    model=self.model,
+                    openai_api_base=self.base_url or "https://openrouter.ai/api/v1",
+                    openai_api_key=api_key,
+                    temperature=0.2,
+                    max_tokens=2048,
+                    request_timeout=60.0,
+                )
+            else:
+                self.llm = ChatOpenAI(
+                    model="gpt-3.5-turbo",
+                    api_key=api_key,
+                    temperature=0.2,
+                    max_tokens=2048,
+                    request_timeout=60.0,
+                )
+            self.model_name = self.model
+        except Exception as e:
+            print(f"⚠️ LLM init failed, falling back to mock: {e}")
+            self.llm = None
+            self.model_name = "mock"
+
+    def _switch_to_openrouter(self):
+        """Recreate planner + executor with OpenRouter LLM (fixes quota issues)"""
+        or_key = os.getenv("OPENROUTER_API_KEY")
+        if not or_key:
+            print("⚠️ No OPENROUTER_API_KEY in .env — cannot fallback")
+            raise ValueError("No OpenRouter key")
+        or_llm = ChatOpenAI(
+            model=self.model,
+            openai_api_base=self.base_url or "https://openrouter.ai/api/v1",
+            openai_api_key=or_key,
+            temperature=0.2,
+            max_tokens=2048,
+            request_timeout=60.0,
+        )
+        self.llm = or_llm
+        self.planner = PlannerAgent(llm=self.llm)
+        self.executor = ExecutorAgent(llm=self.llm)
+        print("[PA] ✅ Switched to OpenRouter LLM (planner/executor recreated)")
 
     def _build_graph(self):
         workflow = StateGraph(AgentState)
@@ -83,6 +133,9 @@ class PARuntime:
         next_role = (state.get("next_role") or "").strip().lower()
         if next_role in ("planner", "executor"):
             return next_role
+        if next_role in ("coder", "tester"):
+            print(f"[PA] Routing {next_role} → executor")
+            return "executor"
         return END
 
     def _serialize_messages(self, messages: list[BaseMessage]) -> list[Dict]:
@@ -113,7 +166,6 @@ class PARuntime:
     def add_task(self, user_query: str, focus_manifest: Any) -> Tuple[str, AgentState]:
         task_id = "c366cea7a213"
         focus_branch = f"agent/focus-{task_id}"
-        # ← SAFE TITLE (handles dict OR str manifest)
         title_for_branch = str(focus_manifest or "")[:100]
         print(f"[PA] Creating focus branch → {focus_branch}")
         print(f"[PA] Git title preview: {title_for_branch[:60]}{'...' if len(title_for_branch) > 60 else ''}")
@@ -157,10 +209,16 @@ class PARuntime:
         try:
             response, next_role = self.planner.plan(state, state["focus_manifest"])
         except Exception as e:
-            if "insufficient_quota" in str(e).lower() or "429" in str(e):
-                print("⚠️ OpenAI quota exceeded — using mock planner")
-                response = f"NEXT_STEP: Create a file named {self.output_filename} in the out/ directory with the {self.project_name} content.\nREASON: Fulfills the loaded manifest\nASSIGNED_ROLE: executor\nNEXT_FOCUS_ID: c366cea7a213"
-                next_role = "executor"
+            err_str = str(e).lower()
+            if any(x in err_str for x in ["insufficient_quota", "429", "rate limit", "quota"]):
+                print("⚠️ OpenAI rate limit detected — falling back to OpenRouter")
+                try:
+                    self._switch_to_openrouter()
+                    response, next_role = self.planner.plan(state, state["focus_manifest"])
+                except Exception as fb_e:
+                    print(f"⚠️ OpenRouter fallback also failed: {fb_e} — using mock planner")
+                    response = f"NEXT_STEP: Create a file named {self.output_filename} in the out/ directory with the {self.project_name} content.\nREASON: Fulfills the loaded manifest\nASSIGNED_ROLE: executor\nNEXT_FOCUS_ID: c366cea7a213"
+                    next_role = "executor"
             else:
                 raise
         updated_stats = self._update_llm_stats(state)

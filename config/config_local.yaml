@@ -1,6 +1,6 @@
 inference:
   engine: "ollama"
-  #model: "deepseek-r1:1.5b"
-  model: "deepseek-r1:latest"
-  temperature: 0.3
+  model: "deepseek-r1:1.5b"
+  #model: "deepseek-r1:latest"
+  temperature: 0.1
   base_url: "http://localhost:11434"
