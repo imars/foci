@@ -6,12 +6,10 @@ from typing import Dict, Any, TypedDict, Annotated, Literal, Tuple
 from langgraph.graph import StateGraph, END
 from langgraph.graph.message import add_messages
 from langchain_core.messages import BaseMessage, HumanMessage, AIMessage
-from langchain_openai import ChatOpenAI
-from src.agents.planner import PlannerAgent
-from src.agents.executor import ExecutorAgent
 from src.memory.simple_memory import memory
 from src.skills.git_skill import git_create_focus_branch, git_commit
 import yaml
+from .llm_provider import LLMProvider   # keeps all LLM logic separate
 
 # ── Robust config loading (respects your new config/ directory) ───────────────
 CONFIG_PATH = Path("config/config.yaml")
@@ -37,16 +35,9 @@ class PARuntime:
         from dotenv import load_dotenv
         load_dotenv(override=True)
 
-        # ── Provider-aware LLM setup (priority: OpenRouter free models) ────────
-        inference = config.get('inference', {})
-        self.engine = inference.get('engine', 'openrouter').lower()
-        self.base_url = inference.get('base_url', "https://openrouter.ai/api/v1")
-        self.model = inference.get('model', "meta-llama/llama-3.3-70b-instruct:free")
+        self.llm_provider = LLMProvider(config)
+        self.planner, self.executor = self.llm_provider.recreate_agents()
 
-        self._init_llm()
-
-        self.planner = PlannerAgent(llm=self.llm)
-        self.executor = ExecutorAgent(llm=self.llm)
         self.graph = self._build_graph()
         self.out_dir = Path("out").resolve()
         self.out_dir.mkdir(exist_ok=True, parents=True)
@@ -63,77 +54,38 @@ class PARuntime:
         self.project_name = runtime.get('project_name', 'foci')
         print(f"[PA] Configured output filename → {self.output_filename} (project: {self.project_name})")
 
-    def _init_llm(self):
-        api_key = os.getenv("OPENROUTER_API_KEY") or os.getenv("OPENAI_API_KEY")
-        if not api_key or not api_key.startswith("sk-"):
-            print("⚠️ No valid API_KEY — using MOCK mode")
-            self.llm = None
-            self.model_name = "mock"
-            return
-
-        try:
-            self.llm = ChatOpenAI(
-                model=self.model,
-                openai_api_base=self.base_url,
-                openai_api_key=api_key,
-                temperature=0.2,
-                max_tokens=2048,
-                request_timeout=60.0,
-            )
-            self.model_name = self.model
-            print(f"[PA] LLM ready → {self.model_name} via {self.engine}")
-        except Exception as e:
-            print(f"⚠️ LLM init failed, falling back to mock: {e}")
-            self.llm = None
-            self.model_name = "mock"
-
-    def _switch_to_free_openrouter(self):
-        """Force free model + OpenRouter on quota"""
-        or_key = os.getenv("OPENROUTER_API_KEY")
-        if not or_key:
-            print("⚠️ No OPENROUTER_API_KEY in .env — cannot fallback")
-            return False
-        try:
-            free_llm = ChatOpenAI(
-                model="meta-llama/llama-3.3-70b-instruct:free",
-                openai_api_base="https://openrouter.ai/api/v1",
-                openai_api_key=or_key,
-                temperature=0.2,
-                max_tokens=2048,
-                request_timeout=60.0,
-            )
-            self.llm = free_llm
-            self.planner = PlannerAgent(llm=self.llm)
-            self.executor = ExecutorAgent(llm=self.llm)
-            self.model_name = "meta-llama/llama-3.3-70b-instruct:free"
-            print("[PA] ✅ Switched to FREE OpenRouter model (planner/executor recreated)")
-            return True
-        except Exception as e:
-            print(f"⚠️ Free fallback failed: {e}")
-            return False
-
     def _build_graph(self):
+        """Full swarm graph: planner → coder → tester → executor → ..."""
         workflow = StateGraph(AgentState)
         workflow.add_node("planner", self.planner_node)
+        workflow.add_node("coder", self.coder_node)
+        workflow.add_node("tester", self.tester_node)
         workflow.add_node("executor", self.executor_node)
         workflow.set_entry_point("planner")
+
+        # All roles can go to any other role or END (planner decides the flow)
         workflow.add_conditional_edges(
             "planner", self._route_next,
-            {"planner": "planner", "executor": "executor", END: END}
+            {"planner": "planner", "coder": "coder", "tester": "tester", "executor": "executor", END: END}
+        )
+        workflow.add_conditional_edges(
+            "coder", self._route_next,
+            {"planner": "planner", "coder": "coder", "tester": "tester", "executor": "executor", END: END}
+        )
+        workflow.add_conditional_edges(
+            "tester", self._route_next,
+            {"planner": "planner", "coder": "coder", "tester": "tester", "executor": "executor", END: END}
         )
         workflow.add_conditional_edges(
             "executor", self._route_next,
-            {"planner": "planner", "executor": "executor", END: END}
+            {"planner": "planner", "coder": "coder", "tester": "tester", "executor": "executor", END: END}
         )
         return workflow.compile()
 
-    def _route_next(self, state: AgentState) -> Literal["planner", "executor", END]:
+    def _route_next(self, state: AgentState) -> Literal["planner", "coder", "tester", "executor", END]:
         next_role = (state.get("next_role") or "").strip().lower()
-        if next_role in ("planner", "executor"):
+        if next_role in ("planner", "coder", "tester", "executor"):
             return next_role
-        if next_role in ("coder", "tester"):
-            print(f"[PA] Routing {next_role} → executor")
-            return "executor"
         return END
 
     def _serialize_messages(self, messages: list[BaseMessage]) -> list[Dict]:
@@ -178,7 +130,7 @@ class PARuntime:
             initial_messages = loaded_messages
         saved_stats = self.memory.get("llm_stats", {
             "calls": 0,
-            "model": self.model_name,
+            "model": self.llm_provider.model_name,
             "total_tokens": 0,
         })
         init_state: AgentState = {
@@ -197,7 +149,7 @@ class PARuntime:
         current = state.get("llm_stats", {})
         new_stats = {
             "calls": current.get("calls", 0) + 1,
-            "model": current.get("model", self.model_name),
+            "model": current.get("model", self.llm_provider.model_name),
             "total_tokens": current.get("total_tokens", 0),
         }
         self.memory.set("llm_stats", new_stats)
@@ -210,7 +162,8 @@ class PARuntime:
             err_str = str(e).lower()
             if any(x in err_str for x in ["insufficient_quota", "429", "rate limit", "quota"]):
                 print("⚠️ Rate limit detected — trying FREE OpenRouter model...")
-                if self._switch_to_free_openrouter():
+                if self.llm_provider.switch_to_free_openrouter():
+                    self.planner, self.executor = self.llm_provider.recreate_agents()
                     try:
                         response, next_role = self.planner.plan(state, state["focus_manifest"])
                     except Exception as fb_e:
@@ -230,7 +183,28 @@ class PARuntime:
             "llm_stats": updated_stats,
         }
 
+    def coder_node(self, state: AgentState) -> Dict[str, Any]:
+        print("[PA] 🎯 Coder invoked (delegating to ExecutorAgent for now)")
+        response, next_role = self.executor.execute(state, state["focus_manifest"])
+        updated_stats = self._update_llm_stats(state)
+        return {
+            "messages": [AIMessage(content=response)],
+            "next_role": next_role,
+            "llm_stats": updated_stats,
+        }
+
+    def tester_node(self, state: AgentState) -> Dict[str, Any]:
+        print("[PA] 🧪 Tester invoked (delegating to ExecutorAgent for now)")
+        response, next_role = self.executor.execute(state, state["focus_manifest"])
+        updated_stats = self._update_llm_stats(state)
+        return {
+            "messages": [AIMessage(content=response)],
+            "next_role": next_role,
+            "llm_stats": updated_stats,
+        }
+
     def executor_node(self, state: AgentState) -> Dict[str, Any]:
+        print("[PA] ⚙️ Executor invoked")
         response, next_role = self.executor.execute(state, state["focus_manifest"])
         updated_stats = self._update_llm_stats(state)
         return {
