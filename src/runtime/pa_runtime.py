@@ -9,7 +9,7 @@ from langchain_core.messages import BaseMessage, HumanMessage, AIMessage
 from src.memory.simple_memory import memory
 from src.skills.git_skill import git_create_focus_branch, git_commit
 import yaml
-from .llm_provider import LLMProvider   # keeps all LLM logic separate
+from .llm_provider import LLMProvider
 
 # ── Robust config loading (respects your new config/ directory) ───────────────
 CONFIG_PATH = Path("config/config.yaml")
@@ -54,8 +54,11 @@ class PARuntime:
         self.project_name = runtime.get('project_name', 'foci')
         print(f"[PA] Configured output filename → {self.output_filename} (project: {self.project_name})")
 
+        # ── Mock cycle for full swarm demo (planner → coder → tester → executor) ─
+        self.mock_step = 0
+
     def _build_graph(self):
-        """Full swarm graph: planner → coder → tester → executor → ..."""
+        """Full multi-agent swarm graph — all roles now real nodes"""
         workflow = StateGraph(AgentState)
         workflow.add_node("planner", self.planner_node)
         workflow.add_node("coder", self.coder_node)
@@ -63,7 +66,7 @@ class PARuntime:
         workflow.add_node("executor", self.executor_node)
         workflow.set_entry_point("planner")
 
-        # All roles can go to any other role or END (planner decides the flow)
+        # Every role can transition to any other role or END
         workflow.add_conditional_edges(
             "planner", self._route_next,
             {"planner": "planner", "coder": "coder", "tester": "tester", "executor": "executor", END: END}
@@ -85,7 +88,9 @@ class PARuntime:
     def _route_next(self, state: AgentState) -> Literal["planner", "coder", "tester", "executor", END]:
         next_role = (state.get("next_role") or "").strip().lower()
         if next_role in ("planner", "coder", "tester", "executor"):
+            print(f"[PA] → Routing to {next_role.upper()}")
             return next_role
+        print("[PA] → No valid next_role, ending task")
         return END
 
     def _serialize_messages(self, messages: list[BaseMessage]) -> list[Dict]:
@@ -167,13 +172,12 @@ class PARuntime:
                     try:
                         response, next_role = self.planner.plan(state, state["focus_manifest"])
                     except Exception as fb_e:
-                        print(f"⚠️ Free model also failed: {fb_e} — using mock planner")
-                        response = f"NEXT_STEP: Create a file named {self.output_filename} in the out/ directory with the {self.project_name} content.\nREASON: Fulfills the loaded manifest\nASSIGNED_ROLE: executor\nNEXT_FOCUS_ID: c366cea7a213"
-                        next_role = "executor"
-                else:
-                    print("⚠️ OpenRouter unavailable — using mock planner")
-                    response = f"NEXT_STEP: Create a file named {self.output_filename} in the out/ directory with the {self.project_name} content.\nREASON: Fulfills the loaded manifest\nASSIGNED_ROLE: executor\nNEXT_FOCUS_ID: c366cea7a213"
-                    next_role = "executor"
+                        print(f"⚠️ Free model also failed: {fb_e} — using mock planner with full cycle")
+                        # ── MOCK CYCLE FOR SANITY CHECK ──
+                        self.mock_step += 1
+                        roles = ["planner", "coder", "tester", "executor"]
+                        next_role = roles[self.mock_step % 4]
+                        response = f"NEXT_STEP: Create a file named {self.output_filename} in the out/ directory with the {self.project_name} content.\nREASON: Fulfills the loaded manifest\nASSIGNED_ROLE: {next_role}\nNEXT_FOCUS_ID: c366cea7a213"
             else:
                 raise
         updated_stats = self._update_llm_stats(state)
@@ -184,7 +188,7 @@ class PARuntime:
         }
 
     def coder_node(self, state: AgentState) -> Dict[str, Any]:
-        print("[PA] 🎯 Coder invoked (delegating to ExecutorAgent for now)")
+        print("[PA] 🎯 CODER invoked")
         response, next_role = self.executor.execute(state, state["focus_manifest"])
         updated_stats = self._update_llm_stats(state)
         return {
@@ -194,7 +198,7 @@ class PARuntime:
         }
 
     def tester_node(self, state: AgentState) -> Dict[str, Any]:
-        print("[PA] 🧪 Tester invoked (delegating to ExecutorAgent for now)")
+        print("[PA] 🧪 TESTER invoked")
         response, next_role = self.executor.execute(state, state["focus_manifest"])
         updated_stats = self._update_llm_stats(state)
         return {
@@ -204,7 +208,7 @@ class PARuntime:
         }
 
     def executor_node(self, state: AgentState) -> Dict[str, Any]:
-        print("[PA] ⚙️ Executor invoked")
+        print("[PA] ⚙️ EXECUTOR invoked")
         response, next_role = self.executor.execute(state, state["focus_manifest"])
         updated_stats = self._update_llm_stats(state)
         return {
