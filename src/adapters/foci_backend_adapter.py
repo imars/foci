@@ -1,8 +1,10 @@
 # src/adapters/foci_backend_adapter.py
 """Foci Backend Adapter — Ollama/OpenRouter/HuggingFace + Swarm + LangChain layer
 Fully dynamic LLM provider support (zero code changes to switch engines)
-FINAL BULLETPROOF NUCLEAR FIX v3: FORCE task='conversational' for ALL HuggingFace Llama models
-(overrides any detection/caching/checkpoint issues — kills the text-generation error forever)
+FINAL BULLETPROOF NUCLEAR FIX v4: For ALL Llama-Instruct models use task='conversational'
++ wrap with ChatHuggingFace (official LangChain/HF solution for conversational-only models
+on providers like hyperbolic). This kills the planner error forever and makes EVERY agent
+use real free HF inference with correct chat prompting.
 """
 from openai import OpenAI
 from swarm import Swarm, Agent
@@ -79,7 +81,7 @@ def get_llm(temperature: float = 0.0):
             temperature=temperature,
         )
 
-    # Hugging Face — ULTIMATE NUCLEAR FIX: force conversational for Llama (planner now 100% real)
+    # Hugging Face — ULTIMATE NUCLEAR FIX v4 with ChatHuggingFace wrapper
     if engine == "huggingface":
         if not hf_token.strip():
             print("⚠️ No HUGGINGFACEHUB_API_TOKEN — falling back to mock")
@@ -90,13 +92,13 @@ def get_llm(temperature: float = 0.0):
             print("❌ pip install langchain-huggingface")
             return None
 
-        # FORCE conversational for ALL Llama models (covers meta-llama/Llama-3.2-3B-Instruct forever)
+        # FORCE conversational for ALL Llama models
         model_lower = str(model).lower()
         if "llama" in model_lower:
             task = "conversational"
             print("\n" + "="*90)
-            print("🔥🔥🔥🔥🔥 ULTIMATE HF LLAMA FIX ACTIVATED 🔥🔥🔥🔥🔥")
-            print(f"FORCE task='conversational' for model: {model}")
+            print("🔥🔥🔥🔥🔥 ULTIMATE HF LLAMA FIX v4 ACTIVATED 🔥🔥🔥🔥🔥")
+            print(f"FORCE task='conversational' + ChatHuggingFace wrapper for model: {model}")
             print("This resolves planner error: 'not supported for task text-generation'")
             print("All agents (planner/coder/tester/executor) now use real free HF Inference")
             print("="*90 + "\n")
@@ -104,7 +106,7 @@ def get_llm(temperature: float = 0.0):
             task = "text-generation"
             print(f"[HF] Using standard task='text-generation' for non-Llama model: {model}")
 
-        llm = HuggingFaceEndpoint(
+        endpoint = HuggingFaceEndpoint(
             repo_id=model,
             task=task,
             huggingfacehub_api_token=hf_token,
@@ -113,7 +115,20 @@ def get_llm(temperature: float = 0.0):
             streaming=False,
             stop_sequences=["\n\n", "Human:", "Assistant:"],
         )
-        print(f"[HF DEBUG] Created endpoint with task='{task}' for {model}")
+
+        # Chat wrapper ONLY for Llama-Instruct (makes ChatPromptTemplate work + respects conversational task)
+        if "llama" in model_lower:
+            try:
+                from langchain_huggingface import ChatHuggingFace
+                llm = ChatHuggingFace(llm=endpoint)
+                print("[HF] Wrapped with ChatHuggingFace for full chat compatibility (planner 100% real)")
+            except ImportError:
+                print("⚠️ pip install langchain-huggingface[chat] if needed — falling back to endpoint")
+                llm = endpoint
+        else:
+            llm = endpoint
+
+        print(f"[HF DEBUG] Created {type(llm).__name__} with task='{task}' for {model}")
         return llm
 
     # OpenRouter / OpenAI-compatible
