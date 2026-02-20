@@ -1,0 +1,16 @@
+# examples/multi_file_focus.yaml
+version: 1.0
+focus_id: "foci-multi-file-v1"
+title: "Create a small CLI tool with main, utils, and README"
+description: "Build a simple CLI tool"
+files:
+  - path: "out/cli_tool/main.py"
+    description: "Main CLI entrypoint"
+  - path: "out/cli_tool/utils.py"
+    description: "Utility functions"
+  - path: "out/README.md"
+    description: "Project documentation"
+success_criteria: |
+  - All files exist at the specified paths
+  - main.py runs without error
+  - README has clear instructions
