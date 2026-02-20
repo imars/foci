@@ -11,7 +11,7 @@ from src.skills.git_skill import git_create_focus_branch, git_commit
 import yaml
 import re
 from .llm_provider import LLMProvider
-
+from src.agents.tester import TesterAgent  # ← REAL TESTERAGENT INTEGRATED
 # ── Robust config loading (respects your new config/ directory) ───────────────
 CONFIG_PATH = Path("config/config.yaml")
 if not CONFIG_PATH.exists():
@@ -19,10 +19,9 @@ if not CONFIG_PATH.exists():
 if not CONFIG_PATH.exists():
     CONFIG_PATH = Path(__file__).parents[2] / "config/config.yaml"
 if not CONFIG_PATH.exists():
-    CONFIG_PATH = Path("config.yaml")  # legacy fallback
+    CONFIG_PATH = Path("config.yaml") # legacy fallback
 with open(CONFIG_PATH) as f:
     config = yaml.safe_load(f)
-
 class AgentState(TypedDict):
     messages: Annotated[list[BaseMessage], add_messages]
     focus_manifest: Any # can be str or dict
@@ -30,15 +29,13 @@ class AgentState(TypedDict):
     focus_branch: str
     llm_stats: Dict[str, Any]
     task_id: str
-
 class PARuntime:
     def __init__(self):
         from dotenv import load_dotenv
         load_dotenv(override=True)
-
         self.llm_provider = LLMProvider(config)
         self.planner, self.executor = self.llm_provider.recreate_agents()
-
+        self.tester = TesterAgent(llm=self.llm_provider.llm)  # ← REAL TESTER WITH SHARED LLM
         self.graph = self._build_graph()
         self.out_dir = Path("out").resolve()
         self.out_dir.mkdir(exist_ok=True, parents=True)
@@ -48,14 +45,11 @@ class PARuntime:
         print(f"[PA] data/ directory ready → {self.data_dir}")
         self.memory = memory
         print(f"[PA] SimpleMemory singleton ready → {self.memory.path}")
-
         runtime = config.get('runtime', {})
         self.default_filename = runtime.get('output_filename', 'foci.py')
         self.project_name = runtime.get('project_name', 'foci')
         print(f"[PA] Configured default output filename → {self.default_filename} (project: {self.project_name})")
-
         self.mock_step = 0
-
     def _get_target_filename(self, focus_manifest: Any) -> str:
         """Strict detection for hello_foci.py from manifest (exact match to example_focus.py)"""
         if isinstance(focus_manifest, dict):
@@ -70,7 +64,6 @@ class PARuntime:
             if match:
                 return match.group(1)
         return self.default_filename
-
     def _build_graph(self):
         workflow = StateGraph(AgentState)
         workflow.add_node("planner", self.planner_node)
@@ -78,7 +71,6 @@ class PARuntime:
         workflow.add_node("tester", self.tester_node)
         workflow.add_node("executor", self.executor_node)
         workflow.set_entry_point("planner")
-
         workflow.add_conditional_edges(
             "planner", self._route_next,
             {"planner": "planner", "coder": "coder", "tester": "tester", "executor": "executor", END: END}
@@ -96,7 +88,6 @@ class PARuntime:
             {"planner": "planner", "coder": "coder", "tester": "tester", "executor": "executor", END: END}
         )
         return workflow.compile()
-
     def _route_next(self, state: AgentState) -> Literal["planner", "coder", "tester", "executor", END]:
         next_role = (state.get("next_role") or "").strip().lower()
         if next_role in ("planner", "coder", "tester", "executor"):
@@ -104,14 +95,12 @@ class PARuntime:
             return next_role
         print("[PA] → No valid next_role, ending task")
         return END
-
     def _serialize_messages(self, messages: list[BaseMessage]) -> list[Dict]:
         return [{
             "role": "human" if isinstance(msg, HumanMessage) else "ai" if isinstance(msg, AIMessage) else "unknown",
             "content": getattr(msg, "content", str(msg)),
             "type": type(msg).__name__
         } for msg in messages]
-
     def _deserialize_messages(self, data: list[Dict]) -> list[BaseMessage]:
         msgs = []
         for item in data or []:
@@ -120,7 +109,6 @@ class PARuntime:
             else:
                 msgs.append(AIMessage(content=item.get("content", "")))
         return msgs
-
     def _should_add_message(self, existing: list[BaseMessage], new_msg: HumanMessage) -> bool:
         if not existing:
             return True
@@ -129,7 +117,6 @@ class PARuntime:
             print("[PA] Duplicate task query detected — skipping re-add to memory")
             return False
         return True
-
     def add_task(self, user_query: str, focus_manifest: Any) -> Tuple[str, AgentState]:
         task_id = "c366cea7a213"
         focus_branch = f"agent/focus-{task_id}"
@@ -161,7 +148,6 @@ class PARuntime:
         print(f"[PA] Starting task {task_id} on branch {focus_branch} "
               f"(loaded {len(saved_msgs)} messages, {saved_stats.get('calls', 0)} LLM calls)")
         return task_id, init_state
-
     def _update_llm_stats(self, state: AgentState) -> Dict[str, Any]:
         current = state.get("llm_stats", {})
         new_stats = {
@@ -171,7 +157,6 @@ class PARuntime:
         }
         self.memory.set("llm_stats", new_stats)
         return new_stats
-
     def planner_node(self, state: AgentState) -> Dict[str, Any]:
         try:
             response, next_role = self.planner.plan(state, state["focus_manifest"])
@@ -188,7 +173,6 @@ class PARuntime:
                         self.mock_step += 1
                         roles = ["planner", "coder", "tester", "executor"]
                         next_role = roles[self.mock_step % 4]
-                        # ← NOW USES MANIFEST-DRIVEN FILENAME
                         filename = self._get_target_filename(state.get("focus_manifest"))
                         response = f"NEXT_STEP: Create a file named {filename} in the out/ directory with the {self.project_name} content.\nREASON: Fulfills the loaded manifest\nASSIGNED_ROLE: {next_role}\nNEXT_FOCUS_ID: c366cea7a213"
             else:
@@ -199,7 +183,6 @@ class PARuntime:
             "next_role": next_role,
             "llm_stats": updated_stats,
         }
-
     def coder_node(self, state: AgentState) -> Dict[str, Any]:
         print("[PA] 🎯 CODER invoked")
         response, next_role = self.executor.execute(state, state["focus_manifest"])
@@ -209,17 +192,15 @@ class PARuntime:
             "next_role": next_role,
             "llm_stats": updated_stats,
         }
-
     def tester_node(self, state: AgentState) -> Dict[str, Any]:
-        print("[PA] 🧪 TESTER invoked")
-        response, next_role = self.executor.execute(state, state["focus_manifest"])
+        print("[PA] 🧪 TESTER invoked (REAL TesterAgent with ChatHuggingFace)")
+        response, next_role = self.tester.test(state, state["focus_manifest"])
         updated_stats = self._update_llm_stats(state)
         return {
             "messages": [AIMessage(content=response)],
             "next_role": next_role,
             "llm_stats": updated_stats,
         }
-
     def executor_node(self, state: AgentState) -> Dict[str, Any]:
         print("[PA] ⚙️ EXECUTOR invoked")
         response, next_role = self.executor.execute(state, state["focus_manifest"])
@@ -229,7 +210,6 @@ class PARuntime:
             "next_role": next_role,
             "llm_stats": updated_stats,
         }
-
     def _guaranteed_focus_write(self, target_filename: str):
         target = self.out_dir / target_filename
         content = """#!/usr/bin/env python3
@@ -243,44 +223,36 @@ if sys.version_info < (3, 8):
         target.write_text(content, encoding="utf-8")
         print(f"✅ [RUNTIME FALLBACK] Wrote guaranteed {target_filename} → {target}")
         return target
-
     def _save_llm_usage_file(self, stats: Dict):
         usage_path = self.data_dir / "llm_usage.json"
         with open(usage_path, "w", encoding="utf-8") as f:
             json.dump(stats, f, indent=2, ensure_ascii=False)
         print(f"✅ [PA] LLM usage saved → {usage_path} (calls: {stats.get('calls', 0)})")
         return usage_path
-
     def run(self, initial_state: AgentState, max_steps: int = 50):
         config = {"recursion_limit": max_steps}
         result = self.graph.invoke(initial_state, config)
-
         target_filename = self._get_target_filename(initial_state.get("focus_manifest"))
         target_file = self.out_dir / target_filename
         success = target_file.exists()
-
         if not success:
             print("⚠️ Agent claimed success but file missing — triggering fallback")
             target_file = self._guaranteed_focus_write(target_filename)
             success = True
-
         result["success"] = success
         result["final_memory_messages"] = len(result.get("messages", []))
         result["output_file"] = str(target_file)
-
         if success:
             print(f"✅ File ready at: {target_file}")
             print(" Content preview:")
             print(" " + "-" * 40)
             print(target_file.read_text(encoding="utf-8").strip()[:300] + "...")
             print(" " + "-" * 40)
-
         final_messages = result.get("messages", [])
         self.memory.set("messages", self._serialize_messages(final_messages))
         final_stats = result.get("llm_stats", {})
         self.memory.set("llm_stats", final_stats)
         self._save_llm_usage_file(final_stats)
-
         if success:
             task_id = initial_state.get("task_id", "unknown")
             print(f"[PA] Committing changes to focus branch for task {task_id}")
@@ -290,11 +262,9 @@ if sys.version_info < (3, 8):
                 print(f"[GIT] {commit_result}")
             except Exception as e:
                 print(f"[GIT] Commit skipped (non-fatal): {type(e).__name__}: {e}")
-
         print(f"✅ [PA] Full memory saved → {self.memory.path} ({len(final_messages)} messages)")
         print(f"Success: {success}")
         return result
-
 # Singleton
 _runtime_instance: PARuntime | None = None
 def get_runtime() -> PARuntime:
