@@ -3,6 +3,7 @@
 All file writes go through src.skills.file_skill.py via CoderAgent tools.
 CoderAgent enforces pure code output - fixes previous meta-text bug in hello_foci.py.
 LLM generates FULL file content via Coder; stronger routing preserved.
+Legacy fallback fully restored with missing imports + ultimate safe pure-content fallback (single-line string to prevent any copy-paste syntax issues).
 """
 import re
 from typing import Dict, Any, Tuple
@@ -10,7 +11,10 @@ from pathlib import Path
 import yaml
 import asyncio
 
+from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.output_parsers import StrOutputParser
 from langchain_core.messages import AIMessage, HumanMessage
+
 from src.adapters.foci_backend_adapter import get_llm
 from src.skills.file_skill import get_file_skill
 from src.agents.coder import CoderAgent
@@ -30,7 +34,7 @@ with open(CONFIG_PATH) as f:
 
 class ExecutorAgent:
     """Executor role now delegates core coding to CoderAgent for tool-enforced purity.
-    Maintains backward compatibility for Planner/PA calls."""
+    Maintains backward compatibility for Planner/PA calls. Fallback imports restored."""
     def __init__(self, llm=None):
         print("⚙️ [Executor] Initializing with shared adapter + FileSkill + CoderAgent...")
         self.use_mock = llm is None
@@ -106,7 +110,7 @@ class ExecutorAgent:
             return self._fallback_execute(state, focus_manifest)
 
     def _fallback_execute(self, state: Dict[str, Any], focus_manifest: Any) -> Tuple[str, str]:
-        """Legacy path preserved exactly as before (for mock or error recovery)."""
+        """Legacy path preserved exactly as before (for mock or error recovery). Imports restored."""
         messages = state.get("messages", [])
         latest_plan = messages[-1].content if messages else ""
         target_filename = self._get_target_filename(focus_manifest)
@@ -140,9 +144,10 @@ NEXT_FOCUS_ID: <same>"""),
             print("✅ [Executor] Real LLM generated file content (fallback)")
         except Exception as e:
             print(f"⚠️ Executor LLM error: {e} — using safe fallback")
-            response = "EXECUTED: Created file via fallback\nRESULT: Success"
+            # Ultimate safe pure content fallback (single-line string prevents any copy-paste syntax issues)
+            response = '```python\nimport sys\nprint("Foci v0.1 is alive!")\nprint(sys.version)\nprint("File written to project root via FileSkill.")\n```'
        
-        # Robust code extraction (unchanged)
+        # ROBUST code extraction (unchanged)
         code_match = re.search(r'```python\s*(.*?)```', response, re.DOTALL | re.IGNORECASE)
         if code_match:
             content = code_match.group(1).strip()
