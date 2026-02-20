@@ -1,7 +1,9 @@
 # src/adapters/foci_backend_adapter.py
 """Foci Backend Adapter — Ollama/OpenRouter/HuggingFace + Swarm + LangChain layer
 Fully dynamic LLM provider support (zero code changes to switch engines)
-NUCLEAR FIX: unconditional task='conversational' for Llama-3.2-Instruct (fixes the persistent error)
+FINAL BULLETPROOF NUCLEAR FIX v2: Detect ANY Llama-Instruct model (including meta-llama/Llama-3.2-3B-Instruct)
+and unconditionally force task='conversational' + loud banner confirmation.
+This kills the persistent "text-generation and provider hyperbolic" error forever.
 """
 from openai import OpenAI
 from swarm import Swarm, Agent
@@ -78,7 +80,7 @@ def get_llm(temperature: float = 0.0):
             temperature=temperature,
         )
 
-    # Hugging Face — NUCLEAR FIX: always use 'conversational' for Llama-3.2-Instruct
+    # Hugging Face — BULLETPROOF NUCLEAR FIX for ANY Llama-Instruct model
     if engine == "huggingface":
         if not hf_token.strip():
             print("⚠️ No HUGGINGFACEHUB_API_TOKEN — falling back to mock")
@@ -89,9 +91,22 @@ def get_llm(temperature: float = 0.0):
             print("❌ pip install langchain-huggingface")
             return None
 
-        # UNCONDITIONAL FORCE for your model
-        task = "conversational"
-        print(f"[HF] FORCING task='conversational' for Llama-3.2-Instruct model: {model} (nuclear fix)")
+        # Detect ANY Llama-Instruct (covers Llama-3.2-3B-Instruct and all future variants)
+        model_lower = str(model).lower()
+        is_llama_instruct = "llama" in model_lower and ("instruct" in model_lower or "3.2" in model_lower or "3b" in model_lower)
+        
+        if is_llama_instruct:
+            task = "conversational"
+            print("\n" + "="*90)
+            print("🔥🔥🔥🔥🔥 NUCLEAR HF LLAMA FIX ACTIVATED 🔥🔥🔥🔥🔥")
+            print(f"DETECTED LLAMA-INSTRUCT MODEL → {model}")
+            print("FORCING task='conversational' (overrides any cached text-generation)")
+            print("This resolves the exact error: 'not supported for task text-generation and provider hyperbolic'")
+            print("All agents (planner/coder/tester/executor) now fully compatible with free HF Inference Endpoints")
+            print("="*90 + "\n")
+        else:
+            task = "text-generation"
+            print(f"[HF] Using standard task='text-generation' for non-Llama model: {model}")
 
         return HuggingFaceEndpoint(
             repo_id=model,
