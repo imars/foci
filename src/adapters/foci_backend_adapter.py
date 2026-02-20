@@ -1,8 +1,9 @@
 # src/adapters/foci_backend_adapter.py
 """Foci Backend Adapter — Ollama/OpenRouter/HuggingFace + Swarm + LangChain layer
 Fully dynamic LLM provider support (zero code changes to switch engines)
-FINAL BULLETPROOF NUCLEAR FIX v4 + SANITY CHECKS: token length masked, live test invoke on first creation,
-clear "✅ REAL HF" / "⚠️ MOCK" banner so every run tells you exactly what LLM is active.
+FINAL BULLETPROOF NUCLEAR FIX v4 + MODEL PRIORITY CONSOLIDATION:
+If config/model_priority.py exists, we load it preferentially and override model
+from config/config.yaml. This centralises all model selection in one place.
 """
 from openai import OpenAI
 from swarm import Swarm, Agent
@@ -24,7 +25,25 @@ with open(CONFIG_PATH) as f:
 inference = config.get('inference', {})
 engine = inference.get('engine', 'openrouter').lower()
 base_url = inference.get('base_url')
-model = inference.get('model')
+model = inference.get('model')  # may be overridden by model_priority.py
+
+# ── MODEL PRIORITY CONSOLIDATION (new) ─────────────────────────────────────────────
+MODEL_PRIORITY_PATH = Path("config/model_priority.py")
+if MODEL_PRIORITY_PATH.exists():
+    print(f"✅ Using centralized model priority from {MODEL_PRIORITY_PATH}")
+    import sys
+    sys.path.insert(0, str(MODEL_PRIORITY_PATH.parent))
+    import model_priority
+    if engine == "huggingface":
+        model = model_priority.priority_huggingface[0]
+        print(f"   → Overrode model to priority_huggingface[0]: {model}")
+    elif engine == "ollama" or "ollama" in str(base_url).lower():
+        model = model_priority.priority_ollama[0]
+        print(f"   → Overrode model to priority_ollama[0]: {model}")
+    else:
+        print("   → No override for current engine")
+else:
+    print("ℹ️  config/model_priority.py not found — falling back to config/config.yaml model")
 
 # ── SECURITY: API keys from .env (never commit keys) ───────────────────────────
 try:
@@ -36,13 +55,13 @@ except ImportError:
 api_key = os.getenv("OPENROUTER_API_KEY") or inference.get('api_key') or ""
 hf_token = os.getenv("HUGGINGFACEHUB_API_TOKEN") or ""
 
-# ── SANITY CHECK: show masked token length at startup (proves key was loaded) ─────
-if engine == "huggingface":
-    print(f"🔑 [HF SANITY] HUGGINGFACEHUB_API_TOKEN loaded: {len(hf_token)} chars (masked: {hf_token[:4]}...{hf_token[-4:] if len(hf_token)>8 else ''})")
-elif engine in ("openrouter", "ollama"):
-    print(f"🔑 [API SANITY] {engine.upper()} key loaded: {len(api_key)} chars")
-else:
-    print(f"🔑 [API SANITY] No key needed for engine: {engine}")
+# ── MODEL SANITY CHECK (loud banner) ───────────────────────────────────────────
+print("\n" + "="*80)
+print(f"🚀 LLM STARTUP SANITY CHECK")
+print(f"   Engine : {engine.upper()}")
+print(f"   Model  : {model}")
+print(f"   HF Token length : {len(hf_token)} chars")
+print("="*80 + "\n")
 
 if not api_key.strip() and engine != 'huggingface':
     print("⚠️ WARNING: OPENROUTER_API_KEY not set in .env")
@@ -75,8 +94,7 @@ class FociBackendAdapter:
         )
 
 def get_llm(temperature: float = 0.0):
-    """Fully dynamic LLM factory — any provider is chosen ONLY from config.yaml + .env
-    Now with explicit REAL vs MOCK banner + live test call for HF sanity."""
+    """Fully dynamic LLM factory — any provider is chosen ONLY from config.yaml + .env"""
     from langchain_openai import ChatOpenAI
     from langchain_ollama import ChatOllama
 
@@ -100,7 +118,6 @@ def get_llm(temperature: float = 0.0):
             print("❌ pip install langchain-huggingface")
             return None
 
-        # FORCE conversational for ALL Llama models
         model_lower = str(model).lower()
         if "llama" in model_lower:
             task = "conversational"
@@ -108,7 +125,7 @@ def get_llm(temperature: float = 0.0):
             print("🔥🔥🔥🔥🔥 ULTIMATE HF LLAMA FIX v4 ACTIVATED 🔥🔥🔥🔥🔥")
             print(f"FORCE task='conversational' + ChatHuggingFace wrapper for model: {model}")
             print("This resolves planner error: 'not supported for task text-generation'")
-            print("✅ REAL HF INFERENCE ACTIVE (free tier via HUGGINGFACEHUB_API_TOKEN)")
+            print(f"✅ REAL HF INFERENCE ACTIVE — {model} (free tier)")
             print("="*90 + "\n")
         else:
             task = "text-generation"
@@ -124,7 +141,6 @@ def get_llm(temperature: float = 0.0):
             stop_sequences=["\n\n", "Human:", "Assistant:"],
         )
 
-        # Chat wrapper ONLY for Llama-Instruct
         if "llama" in model_lower:
             try:
                 from langchain_huggingface import ChatHuggingFace
