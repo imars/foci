@@ -1,7 +1,7 @@
 # src/adapters/foci_backend_adapter.py
 """Foci Backend Adapter — Ollama/OpenRouter/HuggingFace + Swarm + LangChain layer
 Fully dynamic LLM provider support (zero code changes to switch engines)
-Fixed Hugging Face task error for Llama-3.2-Instruct (uses 'conversational' by default)
+Smart auto-detection of Hugging Face task (conversational for Llama-Instruct models)
 """
 from openai import OpenAI
 from swarm import Swarm, Agent
@@ -24,7 +24,6 @@ inference = config.get('inference', {})
 engine = inference.get('engine', 'openrouter').lower()
 base_url = inference.get('base_url')
 model = inference.get('model')
-task = inference.get('task', "text-generation")  # default for most models
 
 # ── SECURITY: API keys from .env (never commit keys) ───────────────────────────
 try:
@@ -79,7 +78,7 @@ def get_llm(temperature: float = 0.0):
             temperature=temperature,
         )
 
-    # Hugging Face — fixed for Llama instruct models (conversational task)
+    # Hugging Face — SMART TASK DETECTION (no config change needed)
     if engine == "huggingface":
         if not hf_token.strip():
             print("⚠️ No HUGGINGFACEHUB_API_TOKEN — falling back to mock")
@@ -89,14 +88,20 @@ def get_llm(temperature: float = 0.0):
         except ImportError:
             print("❌ pip install langchain-huggingface")
             return None
+
+        # Auto-detect correct task for common models
+        task = "text-generation"
+        if any(x in model.lower() for x in ["instruct", "chat", "llama-3", "qwen2", "gemma-2"]):
+            task = "conversational"   # fixes your exact error for Llama-3.2-Instruct
+
         return HuggingFaceEndpoint(
             repo_id=model,
-            task=task,  # "conversational" for Llama-3.2-Instruct (fixes your error)
+            task=task,
             huggingfacehub_api_token=hf_token,
             temperature=temperature,
             max_new_tokens=2048,
             streaming=False,
-            stop_sequences=["\n\n", "Human:", "Assistant:"],  # better stop for instruct models
+            stop_sequences=["\n\n", "Human:", "Assistant:"],
         )
 
     # OpenRouter / OpenAI-compatible
