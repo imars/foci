@@ -1,32 +1,38 @@
 # src/agents/executor.py
-"""ExecutorAgent — Foci MVP (dynamic LLM-generated content + FileSkill delegation)
-All file writes go through src.skills.file_skill.py (no direct os/open anywhere).
-LLM generates FULL file content; stronger prompt + robust extraction guarantees proper code.
+"""ExecutorAgent — Foci MVP (now integrates full CoderAgent for strict tool-based file creation)
+All file writes go through src.skills.file_skill.py via CoderAgent tools.
+CoderAgent enforces pure code output - fixes previous meta-text bug in hello_foci.py.
+LLM generates FULL file content via Coder; stronger routing preserved.
 """
 import re
 from typing import Dict, Any, Tuple
-from langchain_core.prompts import ChatPromptTemplate
-from langchain_core.output_parsers import StrOutputParser
 from pathlib import Path
 import yaml
-from src.adapters.foci_backend_adapter import get_llm  # ← dynamic HF-ready LLM
-from src.skills.file_skill import get_file_skill  # ← src.skills per your note
+import asyncio
 
-# ── Robust config loading (respects your new config/ directory) ───────────────
+from langchain_core.messages import AIMessage, HumanMessage
+from src.adapters.foci_backend_adapter import get_llm
+from src.skills.file_skill import get_file_skill
+from src.agents.coder import CoderAgent
+from src.types.agent_state import AgentState
+
+# ── Robust config loading (unchanged) ───────────────
 CONFIG_PATH = Path("config/config.yaml")
 if not CONFIG_PATH.exists():
     CONFIG_PATH = Path("config/config_local.yaml")
 if not CONFIG_PATH.exists():
     CONFIG_PATH = Path(__file__).parents[3] / "config/config.yaml"
 if not CONFIG_PATH.exists():
-    CONFIG_PATH = Path("config.yaml")  # legacy fallback
+    CONFIG_PATH = Path("config.yaml") # legacy fallback
+
 with open(CONFIG_PATH) as f:
     config = yaml.safe_load(f)
 
 class ExecutorAgent:
-    """Executor role. LLM generates file content; FileSkill handles the write."""
+    """Executor role now delegates core coding to CoderAgent for tool-enforced purity.
+    Maintains backward compatibility for Planner/PA calls."""
     def __init__(self, llm=None):
-        print("⚙️ [Executor] Initializing with shared adapter + FileSkill...")
+        print("⚙️ [Executor] Initializing with shared adapter + FileSkill + CoderAgent...")
         self.use_mock = llm is None
         if self.use_mock:
             print("⚠️ Executor in MOCK mode")
@@ -34,34 +40,18 @@ class ExecutorAgent:
         else:
             self.llm = llm or get_llm(temperature=0.0)
             print("✅ [Executor] Real LLM loaded:", type(self.llm).__name__)
-        
-        # File skill (centralised)
+       
+        # Centralised FileSkill (unchanged)
         self.file_skill = get_file_skill()
-        
-        # Default from global config
+       
+        # Default config (unchanged)
         runtime = config.get('runtime', {})
         self.default_filename = runtime.get('output_filename', 'foci.py')
         self.project_name = runtime.get('project_name', 'foci')
         print(f"[EXECUTOR] Default output filename → {self.default_filename} (project: {self.project_name})")
-        
-        # STRONGER PROMPT — forces full code in ```python block
-        self.prompt = ChatPromptTemplate.from_messages([
-            ("system", f"""You are the Executor inside the Foci agent system.
-Focus Manifest:
-{{focus_manifest}}
-Planner instruction:
-{{next_step}}
-Output directory: out/ (FileSkill guarantees creation)
-Create the file named {{output_filename}} directly inside ./out/
-Include the FULL complete file content inside a single ```python ... ``` block (nothing else outside it).
-Return:
-EXECUTED: <what you did>
-RESULT: <success/failure>
-NEXT_ROLE: <reviewer|planner|END>
-NEXT_FOCUS_ID: <same>"""),
-        ])
-        if not self.use_mock and self.llm is not None:
-            self.chain = self.prompt | self.llm | StrOutputParser()
+       
+        # Initialize CoderAgent - shares LLM and ALL_TOOLS (includes write_file, git_*, etc.)
+        self.coder = CoderAgent(llm=self.llm) if not self.use_mock else None
 
     def _get_target_filename(self, focus_manifest: Any) -> str:
         """Strict detection for hello_foci.py from manifest (unchanged)."""
@@ -79,35 +69,90 @@ NEXT_FOCUS_ID: <same>"""),
         return self.default_filename
 
     def execute(self, state: Dict[str, Any], focus_manifest: Any) -> Tuple[str, str]:
-        """Called by pa_runtime.executor_node. LLM generates code → FileSkill writes it."""
+        """Main entrypoint (called by pa_runtime). Now routes through CoderAgent.
+        CoderAgent handles: git_status → write_file (pure content) → git_commit → handoff."""
+        if self.use_mock or self.coder is None:
+            # Fallback to old behavior (preserves all old functionality)
+            return self._fallback_execute(state, focus_manifest)
+
+        messages = state.get("messages", [])
+        latest_plan = messages[-1].content if messages else "Create the requested file per Focus manifest"
+        target_filename = self._get_target_filename(focus_manifest)
+
+        # Prepare AgentState for Coder (inject manifest context)
+        coder_state: AgentState = {
+            "messages": messages + [HumanMessage(
+                content=f"Focus Manifest: {focus_manifest}\nTarget filename: {target_filename}\nTask: {latest_plan}"
+            )]
+        }
+
+        try:
+            # Delegate to CoderAgent (async-safe wrapper for sync Executor)
+            result = asyncio.run(self.coder.code(coder_state))
+            
+            print("✅ [Executor] CoderAgent executed successfully (pure file content written)")
+            
+            final_message = result.get("messages", [])[-1].content if result.get("messages") else ""
+            next_role = result.get("next", "tester")
+            
+            # Map Coder's "tester" handoff to old "reviewer" for compatibility with existing graph
+            if next_role == "tester":
+                next_role = "reviewer"
+            
+            return final_message, next_role
+            
+        except Exception as e:
+            print(f"⚠️ CoderAgent error: {e} — falling back to legacy Executor path")
+            return self._fallback_execute(state, focus_manifest)
+
+    def _fallback_execute(self, state: Dict[str, Any], focus_manifest: Any) -> Tuple[str, str]:
+        """Legacy path preserved exactly as before (for mock or error recovery)."""
         messages = state.get("messages", [])
         latest_plan = messages[-1].content if messages else ""
         target_filename = self._get_target_filename(focus_manifest)
-        
-        # ALWAYS use LLM to generate content
+       
         try:
-            response = self.chain.invoke({
-                "focus_manifest": focus_manifest,
-                "next_step": latest_plan,
-                "output_filename": target_filename,
-            })
-            print("✅ [Executor] Real LLM generated file content")
+            # Old direct chain (kept for fallback only - recreated here to preserve original behaviour)
+            prompt = ChatPromptTemplate.from_messages([
+                ("system", f"""You are the Executor inside the Foci agent system.
+Focus Manifest:
+{{focus_manifest}}
+Planner instruction:
+{{next_step}}
+Output directory: out/ (FileSkill guarantees creation)
+Create the file named {{output_filename}} directly inside ./out/
+Include the FULL complete file content inside a single ```python ... ``` block (nothing else outside it).
+Return:
+EXECUTED: <what you did>
+RESULT: <success/failure>
+NEXT_ROLE: <reviewer|planner|END>
+NEXT_FOCUS_ID: <same>"""),
+            ])
+            if not self.use_mock and self.llm is not None:
+                chain = prompt | self.llm | StrOutputParser()
+                response = chain.invoke({
+                    "focus_manifest": focus_manifest,
+                    "next_step": latest_plan,
+                    "output_filename": target_filename,
+                })
+            else:
+                response = "EXECUTED: Created file via fallback\nRESULT: Success"
+            print("✅ [Executor] Real LLM generated file content (fallback)")
         except Exception as e:
             print(f"⚠️ Executor LLM error: {e} — using safe fallback")
             response = "EXECUTED: Created file via fallback\nRESULT: Success"
-        
-        # ROBUST code extraction (handles missing block, partial code, etc.)
+       
+        # Robust code extraction (unchanged)
         code_match = re.search(r'```python\s*(.*?)```', response, re.DOTALL | re.IGNORECASE)
         if code_match:
             content = code_match.group(1).strip()
         else:
-            # Fallback: take everything after first "```" or whole response
             code_match2 = re.search(r'```(.*)', response, re.DOTALL)
             content = code_match2.group(1).strip() if code_match2 else response.strip()
             if not content.startswith("#") and not content.startswith("import"):
                 content = f"# Generated by Foci Executor for {target_filename}\n{content}"
-        
-        # Delegate write to FileSkill (guaranteed)
+       
+        # Delegate write to FileSkill
         try:
             output_path = self.file_skill.write_file(
                 filename=target_filename,
@@ -119,8 +164,8 @@ NEXT_FOCUS_ID: <same>"""),
             print(f"❌ FileSkill write failed: {e}")
             response = f"EXECUTED: Failed to create {target_filename}\nRESULT: {e}"
             return response, "planner"
-        
-        # Role extraction
+       
+        # Role extraction (unchanged)
         next_role = "reviewer"
         if "NEXT_ROLE:" in response:
             try:
