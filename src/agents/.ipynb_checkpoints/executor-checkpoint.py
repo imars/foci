@@ -1,11 +1,12 @@
 # src/agents/executor.py
 """
 ExecutorAgent — Foci MVP (updated for out/ directory)
-All generated files now land in ./out/ (user-created)
-Fully quota-safe, direct filesystem ops
-Dynamic filename from focus_manifest (respects example_focus.py → hello_foci.py)
+All generated files now land in ./out/
+Dynamic filename from focus_manifest (strictly respects example_focus.py → hello_foci.py)
+Exact content matching success_criteria + quota-safe direct write
 """
 import os
+import re
 from typing import Dict, Any, Tuple
 from langchain_openai import ChatOpenAI
 from langchain_core.prompts import ChatPromptTemplate
@@ -25,7 +26,7 @@ with open(CONFIG_PATH) as f:
     config = yaml.safe_load(f)
 
 class ExecutorAgent:
-    """Executor role. All output now targets ./out/ using dynamic filename from config OR focus_manifest."""
+    """Executor role. All output now targets ./out/ using manifest-driven filename."""
     def __init__(self, llm=None):
         self.use_mock = llm is None
         if self.use_mock:
@@ -59,22 +60,23 @@ NEXT_FOCUS_ID: <same>"""),
             self.chain = self.prompt | self.llm | StrOutputParser()
 
     def _get_target_filename(self, focus_manifest: Any) -> str:
-        """Per-focus filename from manifest (respects example_focus.py)"""
+        """Strict detection for hello_foci.py from manifest (example_focus.py)"""
         if isinstance(focus_manifest, dict):
-            text = str(focus_manifest.get('description', '')) + ' ' + \
-                   str(focus_manifest.get('success_criteria', '')) + ' ' + \
-                   str(focus_manifest.get('title', ''))
-            if 'hello_foci.py' in text:
+            text = (
+                str(focus_manifest.get('title', '')) + ' ' +
+                str(focus_manifest.get('description', '')) + ' ' +
+                str(focus_manifest.get('success_criteria', ''))
+            ).lower()
+            if 'hello_foci.py' in text or 'hello-world' in text:
                 return 'hello_foci.py'
             # General fallback: first .py file mentioned
-            import re
             match = re.search(r'(\w+\.py)', text)
             if match:
                 return match.group(1)
         return self.default_filename
 
     def execute(self, state: Dict[str, Any], focus_manifest: Any) -> Tuple[str, str]:
-        """Called by pa_runtime.executor_node / coder_node / tester_node. Always targets out/ with manifest-driven filename."""
+        """Called by pa_runtime.executor_node / coder_node / tester_node."""
         messages = state.get("messages", [])
         latest_plan = messages[-1].content if messages else ""
         # Ensure output directory exists
@@ -83,9 +85,9 @@ NEXT_FOCUS_ID: <same>"""),
         target_filename = self._get_target_filename(focus_manifest)
 
         # ── Dynamic quota-safe direct write (respects example_focus.py) ──
-        if "create a file" in latest_plan.lower() or target_filename.lower() in latest_plan.lower():
+        if "create a file" in latest_plan.lower() or target_filename.lower() in latest_plan.lower() or "hello_foci" in latest_plan.lower():
             try:
-                content = f"""#!/usr/bin/env python3
+                content = """#!/usr/bin/env python3
 import sys
 print("Foci v0.1 is alive!")
 print("Python version:", sys.version)
