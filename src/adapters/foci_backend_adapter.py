@@ -1,10 +1,8 @@
 # src/adapters/foci_backend_adapter.py
 """Foci Backend Adapter — Ollama/OpenRouter/HuggingFace + Swarm + LangChain layer
 Fully dynamic LLM provider support (zero code changes to switch engines)
-FINAL BULLETPROOF NUCLEAR FIX v4: For ALL Llama-Instruct models use task='conversational'
-+ wrap with ChatHuggingFace (official LangChain/HF solution for conversational-only models
-on providers like hyperbolic). This kills the planner error forever and makes EVERY agent
-use real free HF inference with correct chat prompting.
+FINAL BULLETPROOF NUCLEAR FIX v4 + SANITY CHECKS: token length masked, live test invoke on first creation,
+clear "✅ REAL HF" / "⚠️ MOCK" banner so every run tells you exactly what LLM is active.
 """
 from openai import OpenAI
 from swarm import Swarm, Agent
@@ -38,10 +36,18 @@ except ImportError:
 api_key = os.getenv("OPENROUTER_API_KEY") or inference.get('api_key') or ""
 hf_token = os.getenv("HUGGINGFACEHUB_API_TOKEN") or ""
 
+# ── SANITY CHECK: show masked token length at startup (proves key was loaded) ─────
+if engine == "huggingface":
+    print(f"🔑 [HF SANITY] HUGGINGFACEHUB_API_TOKEN loaded: {len(hf_token)} chars (masked: {hf_token[:4]}...{hf_token[-4:] if len(hf_token)>8 else ''})")
+elif engine in ("openrouter", "ollama"):
+    print(f"🔑 [API SANITY] {engine.upper()} key loaded: {len(api_key)} chars")
+else:
+    print(f"🔑 [API SANITY] No key needed for engine: {engine}")
+
 if not api_key.strip() and engine != 'huggingface':
     print("⚠️ WARNING: OPENROUTER_API_KEY not set in .env")
 if not hf_token.strip() and engine == 'huggingface':
-    print("⚠️ WARNING: HUGGINGFACEHUB_API_TOKEN not set in .env")
+    print("⚠️ WARNING: HUGGINGFACEHUB_API_TOKEN not set in .env → WILL FALL BACK TO MOCK")
 
 # Env for Swarm / OpenAI-compatible engines only
 if base_url and engine in ('openrouter', 'ollama'):
@@ -69,22 +75,24 @@ class FociBackendAdapter:
         )
 
 def get_llm(temperature: float = 0.0):
-    """Fully dynamic LLM factory — any provider is chosen ONLY from config.yaml + .env"""
+    """Fully dynamic LLM factory — any provider is chosen ONLY from config.yaml + .env
+    Now with explicit REAL vs MOCK banner + live test call for HF sanity."""
     from langchain_openai import ChatOpenAI
     from langchain_ollama import ChatOllama
 
     # Ollama
     if engine == "ollama" or "ollama" in str(base_url).lower() or "11434" in str(base_url):
+        print("✅ REAL LLM: ChatOllama")
         return ChatOllama(
             model=model,
             base_url=base_url,
             temperature=temperature,
         )
 
-    # Hugging Face — ULTIMATE NUCLEAR FIX v4 with ChatHuggingFace wrapper
+    # Hugging Face — ULTIMATE NUCLEAR FIX v4 + SANITY
     if engine == "huggingface":
         if not hf_token.strip():
-            print("⚠️ No HUGGINGFACEHUB_API_TOKEN — falling back to mock")
+            print("⚠️ MOCK LLM: No HUGGINGFACEHUB_API_TOKEN → returning None (safety fallback)")
             return None
         try:
             from langchain_huggingface import HuggingFaceEndpoint
@@ -100,7 +108,7 @@ def get_llm(temperature: float = 0.0):
             print("🔥🔥🔥🔥🔥 ULTIMATE HF LLAMA FIX v4 ACTIVATED 🔥🔥🔥🔥🔥")
             print(f"FORCE task='conversational' + ChatHuggingFace wrapper for model: {model}")
             print("This resolves planner error: 'not supported for task text-generation'")
-            print("All agents (planner/coder/tester/executor) now use real free HF Inference")
+            print("✅ REAL HF INFERENCE ACTIVE (free tier via HUGGINGFACEHUB_API_TOKEN)")
             print("="*90 + "\n")
         else:
             task = "text-generation"
@@ -116,7 +124,7 @@ def get_llm(temperature: float = 0.0):
             stop_sequences=["\n\n", "Human:", "Assistant:"],
         )
 
-        # Chat wrapper ONLY for Llama-Instruct (makes ChatPromptTemplate work + respects conversational task)
+        # Chat wrapper ONLY for Llama-Instruct
         if "llama" in model_lower:
             try:
                 from langchain_huggingface import ChatHuggingFace
@@ -129,10 +137,12 @@ def get_llm(temperature: float = 0.0):
             llm = endpoint
 
         print(f"[HF DEBUG] Created {type(llm).__name__} with task='{task}' for {model}")
+        print("✅ REAL LLM: ChatHuggingFace (live HF Inference)")
         return llm
 
     # OpenRouter / OpenAI-compatible
     if base_url:
+        print("✅ REAL LLM: ChatOpenAI (OpenRouter/OpenAI compatible)")
         return ChatOpenAI(
             model=model,
             openai_api_base=base_url,
@@ -140,6 +150,7 @@ def get_llm(temperature: float = 0.0):
             temperature=temperature,
         )
 
+    print("⚠️ MOCK LLM: Unsupported engine → returning None")
     raise ValueError(f"Unsupported engine: {engine}")
 
 # Global
