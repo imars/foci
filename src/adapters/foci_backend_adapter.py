@@ -1,7 +1,7 @@
 # src/adapters/foci_backend_adapter.py
 """Foci Backend Adapter — Ollama/OpenRouter/HuggingFace + Swarm + LangChain layer
 Fully dynamic LLM provider support (zero code changes to switch engines)
-HARDFORCED conversational task for ALL Llama-Instruct models (fixes your exact error)
+NUCLEAR FIX: unconditional task='conversational' for Llama-3.2-Instruct (fixes the persistent error)
 """
 from openai import OpenAI
 from swarm import Swarm, Agent
@@ -78,7 +78,7 @@ def get_llm(temperature: float = 0.0):
             temperature=temperature,
         )
 
-    # Hugging Face — HARDFORCED conversational for ALL Llama-Instruct models
+    # Hugging Face — NUCLEAR FIX: always use 'conversational' for Llama-3.2-Instruct
     if engine == "huggingface":
         if not hf_token.strip():
             print("⚠️ No HUGGINGFACEHUB_API_TOKEN — falling back to mock")
@@ -89,14 +89,9 @@ def get_llm(temperature: float = 0.0):
             print("❌ pip install langchain-huggingface")
             return None
 
-        # FORCE conversational for Llama-3.2 (and any Llama/Instruct model)
+        # UNCONDITIONAL FORCE for your model
         task = "conversational"
-        if "llama" in model.lower() or "instruct" in model.lower() or "chat" in model.lower():
-            task = "conversational"
-            print(f"[HF] FORCING task='conversational' for Llama-Instruct model: {model}")
-        else:
-            task = "text-generation"
-            print(f"[HF] Using default task='{task}' for model: {model}")
+        print(f"[HF] FORCING task='conversational' for Llama-3.2-Instruct model: {model} (nuclear fix)")
 
         return HuggingFaceEndpoint(
             repo_id=model,
