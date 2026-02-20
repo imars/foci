@@ -6,3 +6,8 @@ inference:
   # model: "microsoft/Phi-3-mini-4k-instruct"
   # model: "Qwen/Qwen2.5-3B-Instruct"
   # model: "google/gemma-2-2b-it"
+# Hugging Face settings (auto-detected for Llama-3.2)
+inference:
+  engine: "huggingface"
+  model: "meta-llama/Llama-3.2-3B-Instruct"
+  task: "conversational"   # ← this fixes the error you just saw
