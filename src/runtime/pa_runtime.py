@@ -49,7 +49,6 @@ class PARuntime:
         self.memory = memory
         print(f"[PA] SimpleMemory singleton ready → {self.memory.path}")
 
-        # ── Configurable output (no more hello_foci hardcodes) ─────────────────
         runtime = config.get('runtime', {})
         self.default_filename = runtime.get('output_filename', 'foci.py')
         self.project_name = runtime.get('project_name', 'foci')
@@ -67,14 +66,12 @@ class PARuntime:
             ).lower()
             if 'hello_foci.py' in text or 'hello-world' in text:
                 return 'hello_foci.py'
-            # General fallback: first .py file mentioned
             match = re.search(r'(\w+\.py)', text)
             if match:
                 return match.group(1)
         return self.default_filename
 
     def _build_graph(self):
-        """Full multi-agent swarm graph — all roles now real nodes"""
         workflow = StateGraph(AgentState)
         workflow.add_node("planner", self.planner_node)
         workflow.add_node("coder", self.coder_node)
@@ -191,7 +188,9 @@ class PARuntime:
                         self.mock_step += 1
                         roles = ["planner", "coder", "tester", "executor"]
                         next_role = roles[self.mock_step % 4]
-                        response = f"NEXT_STEP: Create a file named {self.default_filename} in the out/ directory with the {self.project_name} content.\nREASON: Fulfills the loaded manifest\nASSIGNED_ROLE: {next_role}\nNEXT_FOCUS_ID: c366cea7a213"
+                        # ← NOW USES MANIFEST-DRIVEN FILENAME
+                        filename = self._get_target_filename(state.get("focus_manifest"))
+                        response = f"NEXT_STEP: Create a file named {filename} in the out/ directory with the {self.project_name} content.\nREASON: Fulfills the loaded manifest\nASSIGNED_ROLE: {next_role}\nNEXT_FOCUS_ID: c366cea7a213"
             else:
                 raise
         updated_stats = self._update_llm_stats(state)
@@ -256,7 +255,6 @@ if sys.version_info < (3, 8):
         config = {"recursion_limit": max_steps}
         result = self.graph.invoke(initial_state, config)
 
-        # Dynamic filename from manifest (sync with executor)
         target_filename = self._get_target_filename(initial_state.get("focus_manifest"))
         target_file = self.out_dir / target_filename
         success = target_file.exists()
@@ -277,14 +275,12 @@ if sys.version_info < (3, 8):
             print(target_file.read_text(encoding="utf-8").strip()[:300] + "...")
             print(" " + "-" * 40)
 
-        # === PERSIST VIA SIMPLEMEMORY + llm_usage.json ===
         final_messages = result.get("messages", [])
         self.memory.set("messages", self._serialize_messages(final_messages))
         final_stats = result.get("llm_stats", {})
         self.memory.set("llm_stats", final_stats)
         self._save_llm_usage_file(final_stats)
 
-        # === AUTOMATIC GIT INTEGRATION ===
         if success:
             task_id = initial_state.get("task_id", "unknown")
             print(f"[PA] Committing changes to focus branch for task {task_id}")
