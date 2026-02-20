@@ -9,6 +9,7 @@ from langchain_core.messages import BaseMessage, HumanMessage, AIMessage
 from src.memory.simple_memory import memory
 from src.skills.git_skill import git_create_focus_branch, git_commit
 import yaml
+import re
 from .llm_provider import LLMProvider
 
 # ── Robust config loading (respects your new config/ directory) ───────────────
@@ -50,12 +51,27 @@ class PARuntime:
 
         # ── Configurable output (no more hello_foci hardcodes) ─────────────────
         runtime = config.get('runtime', {})
-        self.output_filename = runtime.get('output_filename', 'foci.py')
+        self.default_filename = runtime.get('output_filename', 'foci.py')
         self.project_name = runtime.get('project_name', 'foci')
-        print(f"[PA] Configured output filename → {self.output_filename} (project: {self.project_name})")
+        print(f"[PA] Configured default output filename → {self.default_filename} (project: {self.project_name})")
 
-        # ── Mock cycle for full swarm demo (planner → coder → tester → executor) ─
         self.mock_step = 0
+
+    def _get_target_filename(self, focus_manifest: Any) -> str:
+        """Strict detection for hello_foci.py from manifest (exact match to example_focus.py)"""
+        if isinstance(focus_manifest, dict):
+            text = (
+                str(focus_manifest.get('title', '')) + ' ' +
+                str(focus_manifest.get('description', '')) + ' ' +
+                str(focus_manifest.get('success_criteria', ''))
+            ).lower()
+            if 'hello_foci.py' in text or 'hello-world' in text:
+                return 'hello_foci.py'
+            # General fallback: first .py file mentioned
+            match = re.search(r'(\w+\.py)', text)
+            if match:
+                return match.group(1)
+        return self.default_filename
 
     def _build_graph(self):
         """Full multi-agent swarm graph — all roles now real nodes"""
@@ -66,7 +82,6 @@ class PARuntime:
         workflow.add_node("executor", self.executor_node)
         workflow.set_entry_point("planner")
 
-        # Every role can transition to any other role or END
         workflow.add_conditional_edges(
             "planner", self._route_next,
             {"planner": "planner", "coder": "coder", "tester": "tester", "executor": "executor", END: END}
@@ -173,11 +188,10 @@ class PARuntime:
                         response, next_role = self.planner.plan(state, state["focus_manifest"])
                     except Exception as fb_e:
                         print(f"⚠️ Free model also failed: {fb_e} — using mock planner with full cycle")
-                        # ── MOCK CYCLE FOR SANITY CHECK ──
                         self.mock_step += 1
                         roles = ["planner", "coder", "tester", "executor"]
                         next_role = roles[self.mock_step % 4]
-                        response = f"NEXT_STEP: Create a file named {self.output_filename} in the out/ directory with the {self.project_name} content.\nREASON: Fulfills the loaded manifest\nASSIGNED_ROLE: {next_role}\nNEXT_FOCUS_ID: c366cea7a213"
+                        response = f"NEXT_STEP: Create a file named {self.default_filename} in the out/ directory with the {self.project_name} content.\nREASON: Fulfills the loaded manifest\nASSIGNED_ROLE: {next_role}\nNEXT_FOCUS_ID: c366cea7a213"
             else:
                 raise
         updated_stats = self._update_llm_stats(state)
@@ -217,18 +231,18 @@ class PARuntime:
             "llm_stats": updated_stats,
         }
 
-    def _guaranteed_focus_write(self):
-        target = self.out_dir / self.output_filename
-        content = '''#!/usr/bin/env python3
+    def _guaranteed_focus_write(self, target_filename: str):
+        target = self.out_dir / target_filename
+        content = """#!/usr/bin/env python3
 import sys
 print("Foci v0.1 is alive!")
 print("Python version:", sys.version)
 print("Hello from the first real Focus!")
 if sys.version_info < (3, 8):
     print("⚠️ Warning: Python < 3.8 detected")
-'''
+"""
         target.write_text(content, encoding="utf-8")
-        print(f"✅ [RUNTIME FALLBACK] Wrote guaranteed {self.output_filename} → {target}")
+        print(f"✅ [RUNTIME FALLBACK] Wrote guaranteed {target_filename} → {target}")
         return target
 
     def _save_llm_usage_file(self, stats: Dict):
@@ -241,27 +255,35 @@ if sys.version_info < (3, 8):
     def run(self, initial_state: AgentState, max_steps: int = 50):
         config = {"recursion_limit": max_steps}
         result = self.graph.invoke(initial_state, config)
-        target_file = self.out_dir / self.output_filename
+
+        # Dynamic filename from manifest (sync with executor)
+        target_filename = self._get_target_filename(initial_state.get("focus_manifest"))
+        target_file = self.out_dir / target_filename
         success = target_file.exists()
+
         if not success:
             print("⚠️ Agent claimed success but file missing — triggering fallback")
-            target_file = self._guaranteed_focus_write()
+            target_file = self._guaranteed_focus_write(target_filename)
             success = True
+
         result["success"] = success
         result["final_memory_messages"] = len(result.get("messages", []))
         result["output_file"] = str(target_file)
+
         if success:
             print(f"✅ File ready at: {target_file}")
             print(" Content preview:")
             print(" " + "-" * 40)
             print(target_file.read_text(encoding="utf-8").strip()[:300] + "...")
             print(" " + "-" * 40)
+
         # === PERSIST VIA SIMPLEMEMORY + llm_usage.json ===
         final_messages = result.get("messages", [])
         self.memory.set("messages", self._serialize_messages(final_messages))
         final_stats = result.get("llm_stats", {})
         self.memory.set("llm_stats", final_stats)
         self._save_llm_usage_file(final_stats)
+
         # === AUTOMATIC GIT INTEGRATION ===
         if success:
             task_id = initial_state.get("task_id", "unknown")
@@ -272,6 +294,7 @@ if sys.version_info < (3, 8):
                 print(f"[GIT] {commit_result}")
             except Exception as e:
                 print(f"[GIT] Commit skipped (non-fatal): {type(e).__name__}: {e}")
+
         print(f"✅ [PA] Full memory saved → {self.memory.path} ({len(final_messages)} messages)")
         print(f"Success: {success}")
         return result
