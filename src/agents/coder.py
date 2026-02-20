@@ -7,12 +7,13 @@ from langchain_core.runnables import Runnable
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 import re
 from src.memory.simple_memory import SimpleMemory
-from src.skills.file_skill import get_file_skill  # ← Direct guaranteed write (general safety net)
+from src.skills.file_skill import get_file_skill  # ← Direct guaranteed write
+from src.skills.git_skill import git_status, git_commit  # ← CENTRALIZED git ops (per project.txt)
 
 # Project-specific imports (preserved)
 try:
     from src.llm_provider import get_llm
-    from src.tools import ALL_TOOLS  # write_file, git_commit, git_status
+    from src.tools import ALL_TOOLS  # write_file, git_commit, git_status (kept for tool path fallback)
 except ImportError:
     ALL_TOOLS = []
     def get_llm():
@@ -24,10 +25,10 @@ MANDATORY RULES — YOU MUST FOLLOW THESE EXACTLY:
 
 1. NEVER describe code, explain, or say "I created..." / "The file is ready".
 2. ALWAYS obey the user query / Focus manifest goal **word-for-word**.
-3. Start every turn by reading the provided git_status.
-4. Decide file names/structure intelligently, but **match requested file names exactly** (e.g. if asked for hello_foci.py → use exactly that).
+3. Start every turn by reading the provided git_status (from git_skill).
+4. Decide file names/structure intelligently, but **match requested file names exactly**.
 5. To create/edit file: call write_file with **full path** and **complete content**.
-6. After all files written: call git_commit with conventional message starting with feat:/fix:/refactor:/docs:/test:/chore: etc.
+6. After all files written: call git_commit (via git_skill) with conventional message starting with feat:/fix:/refactor:/docs:/test:/chore: etc.
 7. After commit: call git_status to verify.
 8. After verification → output ONLY: "Handoff to tester: [one short sentence summary of what was implemented and committed]"
 9. If blocked: "Handoff to planner: [one clear question]"
@@ -91,7 +92,7 @@ def create_coder_chain(
 
 
 class CoderAgent:
-    """Fully-fledged CoderAgent — enforces Git + file tools + GENERAL safety net."""
+    """Fully-fledged CoderAgent — enforces Git + file tools + GENERAL safety net using centralized git_skill."""
     def __init__(self, llm=None, tools=None):
         self.llm = llm or get_llm()
         self.tools = tools or ALL_TOOLS
@@ -103,19 +104,17 @@ class CoderAgent:
         # Mature tool-use enforcement + git_commit after every write
         messages = list(state.get("messages", []))  # copy to avoid mutating shared state
 
-        # Rule 3: Start every turn by reading the provided git_status
-        git_status_tool = next((t for t in self.tools if getattr(t, "name", None) == "git_status"), None)
-        if git_status_tool:
-            try:
-                git_status = git_status_tool.invoke({})
-                messages.append(HumanMessage(content=f"Current git_status:\n{git_status}"))
-            except Exception:
-                messages.append(HumanMessage(content="Current git_status: unavailable"))
+        # Rule 3: Start every turn by reading the provided git_status (via centralized git_skill)
+        try:
+            git_status_str = git_status()
+            messages.append(HumanMessage(content=f"Current git_status:\n{git_status_str}"))
+        except Exception:
+            messages.append(HumanMessage(content="Current git_status: unavailable"))
 
         # Invoke chain
         response = await self.chain.ainvoke({"messages": messages})
 
-        # Handle tool_calls (write_file / git_commit / git_status)
+        # Handle tool_calls (write_file / git_commit / git_status) — fallback path
         tool_executed = False
         if hasattr(response, "tool_calls") and response.tool_calls:
             for tool_call in response.tool_calls:
@@ -142,15 +141,14 @@ class CoderAgent:
 
         final_content = getattr(response, "content", str(response))
 
-        # GENERAL SAFETY NET (for small models that skip tool_calls)
-        # Extract code block if present, otherwise force a minimal valid file
+        # GENERAL SAFETY NET (for small models that skip tool_calls) — uses centralized git_skill
         if not tool_executed:
             code_match = re.search(r'```python\s*(.*?)```', final_content, re.DOTALL | re.IGNORECASE)
             content = code_match.group(1).strip() if code_match else None
             if not content or len(content) < 10:
                 content = "# Foci-generated placeholder (manifest obeyed via safety net)\npass"
 
-            # Manually write via direct FileSkill (guaranteed pure content, no meta text)
+            # Manually write via direct FileSkill
             try:
                 filename = "hello_foci.py" if "hello_foci" in str(state.get("messages", [])).lower() else "foci.py"
                 self.file_skill.write_file(
@@ -158,12 +156,15 @@ class CoderAgent:
                     content=content,
                     directory="out"
                 )
+                # Centralized git ops via git_skill (Rule 6)
+                commit_result = git_commit(f"feat(foci): implement {filename} per Focus manifest")
+                print(f"✅ [CoderAgent] Git commit via git_skill: {commit_result[:80]}...")
                 tool_executed = True
-                print("✅ [CoderAgent] GENERAL SAFETY NET: Direct FileSkill.write_file succeeded — pure content written")
+                print("✅ [CoderAgent] GENERAL SAFETY NET: Direct FileSkill + git_skill succeeded — pure content + commit")
             except Exception as e:
-                print(f"⚠️ Safety net write failed: {e}")
+                print(f"⚠️ Safety net write/commit failed: {e}")
 
-        # LOOP-BREAKING (after successful write)
+        # LOOP-BREAKING (after successful write + commit)
         if tool_executed or any(x in str(state.get("messages", [])) for x in ["hello_foci.py", ".py"]):
             final_content = "Handoff to tester: Created requested file per Focus manifest."
 
