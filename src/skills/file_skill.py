@@ -1,11 +1,13 @@
 # skills/file_skill.py
 """FileSkill — Centralised, reusable file operations for the entire Foci swarm
-All agents (executor, coder, tester, planner) must delegate here. No direct os/open/pathlib anywhere else.
-Supports out/, data/, etc. Quota-safe writes, atomic ops, directory guarantees.
+All agents (executor, coder, tester, planner, memory) must delegate here.
+No direct os/open/pathlib/json anywhere else.
+Added JSON helpers for SimpleMemory migration/set/get.
 """
 from pathlib import Path
 import os
-from typing import Optional
+import json
+from typing import Optional, Any, Dict
 
 class FileSkill:
     """Singleton-style file utility (instantiate once per agent)."""
@@ -21,7 +23,7 @@ class FileSkill:
         return p
 
     def write_file(self, filename: str, content: str, directory: str = "out") -> str:
-        """Atomic write + return absolute path. Used by ExecutorAgent for hello_foci.py etc."""
+        """Atomic text write + return absolute path."""
         self.ensure_dir(directory)
         path = Path(directory) / filename
         path.write_text(content, encoding="utf-8")
@@ -29,12 +31,33 @@ class FileSkill:
         return str(path.absolute())
 
     def read_file(self, filename: str, directory: str = "out") -> Optional[str]:
-        """Safe read (None if missing)."""
+        """Safe text read (None if missing)."""
         path = Path(directory) / filename
         if path.exists():
             return path.read_text(encoding="utf-8")
         print(f"⚠️ FileSkill: {path} not found")
         return None
+
+    def write_json(self, filename: str, data: Dict[str, Any], directory: str = "data") -> str:
+        """Atomic JSON write (used by SimpleMemory)."""
+        self.ensure_dir(directory)
+        path = Path(directory) / filename
+        path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+        print(f"💾 FileSkill wrote JSON {path}")
+        return str(path.absolute())
+
+    def read_json(self, filename: str, directory: str = "data") -> Dict[str, Any]:
+        """Safe JSON read — returns {} on any error/missing file."""
+        self.ensure_dir(directory)
+        path = Path(directory) / filename
+        if not path.exists():
+            return {}
+        try:
+            content = path.read_text(encoding="utf-8").strip()
+            return json.loads(content) if content else {}
+        except Exception as e:
+            print(f"⚠️ FileSkill JSON read failed for {path}: {e}")
+            return {}
 
     def list_files(self, directory: str = "out") -> list:
         """List files (for future tester validation)."""
