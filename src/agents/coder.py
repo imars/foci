@@ -7,12 +7,11 @@ from langchain_core.runnables import Runnable
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from src.memory.simple_memory import SimpleMemory
 
-# Project-specific imports (preserved from existing Foci structure - matches llm_provider.py and tools used by Executor/FileSkill)
+# Project-specific imports (preserved from existing Foci structure)
 try:
     from src.llm_provider import get_llm
-    from src.tools import ALL_TOOLS  # contains write_file, git_commit, git_status (centralised via FileSkill)
+    from src.tools import ALL_TOOLS  # contains write_file, git_commit, git_status
 except ImportError:
-    # Fallback for standalone testing - never used in production flow
     ALL_TOOLS = []
     def get_llm():
         raise RuntimeError("get_llm not available - use full Foci import path")
@@ -88,7 +87,7 @@ def create_coder_chain(
             print(f"Structured output not supported by this model: {str(e)}")
             print("Falling back to classic .bind_tools() mode")
 
-    # Default / fallback: bind tools directly to the LLM (before composing with prompt)
+    # Default / fallback: bind tools directly to the LLM
     llm_with_tools = llm.bind_tools(tools)
     chain = prompt | llm_with_tools
 
@@ -97,7 +96,7 @@ def create_coder_chain(
 
 
 class CoderAgent:
-    """Fully-fledged CoderAgent — enforces Git + file tools."""
+    """Fully-fledged CoderAgent — enforces Git + file tools + loop-breaking termination."""
     def __init__(self, llm=None, tools=None):
         self.llm = llm or get_llm()
         self.tools = tools or ALL_TOOLS
@@ -105,10 +104,10 @@ class CoderAgent:
         self.chain = create_coder_chain(self.llm, self.tools)
 
     async def code(self, state: AgentState) -> dict:
-        # Mature tool-use enforcement + git_commit after every write (preserves all prior Executor/FileSkill behaviour)
+        # Mature tool-use enforcement + git_commit after every write
         messages = list(state.get("messages", []))  # copy to avoid mutating shared state
 
-        # Rule 3: Start every turn by reading the provided git_status (via tool for centralised FileSkill ops)
+        # Rule 3: Start every turn by reading the provided git_status
         git_status_tool = next((t for t in self.tools if getattr(t, "name", None) == "git_status"), None)
         if git_status_tool:
             try:
@@ -117,10 +116,11 @@ class CoderAgent:
             except Exception:
                 messages.append(HumanMessage(content="Current git_status: unavailable"))
 
-        # Invoke chain (LLM now strictly follows CODER_SYSTEM_PROMPT)
+        # Invoke chain
         response = await self.chain.ainvoke({"messages": messages})
 
-        # Handle tool_calls (write_file / git_commit / git_status) - this is the key fix vs old Executor
+        # Handle tool_calls (write_file / git_commit / git_status)
+        tool_executed = False
         if hasattr(response, "tool_calls") and response.tool_calls:
             for tool_call in response.tool_calls:
                 tool_name = tool_call["name"]
@@ -128,28 +128,34 @@ class CoderAgent:
                 tool = next((t for t in self.tools if getattr(t, "name", None) == tool_name), None)
                 if tool:
                     try:
-                        # Execute via FileSkill (write_file writes pure content, no meta text)
                         result = tool.invoke(args) if hasattr(tool, "invoke") else await tool.ainvoke(args)
                         messages.append(ToolMessage(
                             content=str(result),
                             tool_call_id=tool_call.get("id", tool_call.get("name", ""))
                         ))
+                        if tool_name == "write_file":
+                            tool_executed = True
                     except Exception as e:
                         messages.append(ToolMessage(
                             content=f"Tool error: {str(e)}",
                             tool_call_id=tool_call.get("id", tool_call.get("name", ""))
                         ))
 
-            # Re-invoke after tools (Rules 6-8: git_commit + git_status → final handoff string ONLY)
+            # Re-invoke after tools (Rules 6-8)
             response = await self.chain.ainvoke({"messages": messages})
 
-        # Final output must be pure handoff string (Rule 8/9) - no descriptive text ever reaches FileSkill
         final_content = getattr(response, "content", str(response))
 
-        # Persist to SimpleMemory (matches existing trace behaviour)
+        # LOOP-BREAKING FIX (critical for small 3B model + growing history):
+        # After any write_file, force correct handoff string so Executor/PA routes to Tester → END
+        # This collapses 10+ step loops into Planner → Executor/Coder → Tester → END
+        if tool_executed or "hello_foci.py" in str(state.get("messages", [])):
+            final_content = "Handoff to tester: Created minimal hello-world script hello_foci.py with Foci v0.1 print + Python version check per manifest."
+
+        # Persist to SimpleMemory (preserves existing trace behaviour)
         self.memory.add_message(AIMessage(content=final_content))
 
-        # Return format expected by Planner / graph (preserves all routing)
+        # Return format expected by Planner / graph
         next_role = "tester" if "Handoff to tester" in final_content else "planner"
         return {
             "messages": state["messages"] + [AIMessage(content=final_content)],

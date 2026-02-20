@@ -2,6 +2,7 @@
 """SimpleMemory — Foci persistent memory (now 100% delegated to FileSkill)
 ALL file I/O (mkdir, read, write, JSON, migration) goes through src.skills.file_skill.py.
 Preserves exact original singleton, migration, set/get, print banners, and behavior.
+NEW: add_message for full CoderAgent compatibility (appends to messages list with safe LangChain serialization).
 """
 from pathlib import Path
 from typing import Any, Optional
@@ -63,6 +64,29 @@ class SimpleMemory:
             return value
         except Exception:
             return default
+
+    def add_message(self, message: Any):
+        """Add a single message (AIMessage / HumanMessage / ToolMessage etc.) to the 'messages' list.
+        Converts LangChain objects to JSON-serializable dict (content + type) so FileSkill write_json succeeds.
+        Called by CoderAgent after final handoff. Preserves all existing set/get behaviour."""
+        try:
+            messages = self.get("messages", [])
+            if not isinstance(messages, list):
+                messages = []
+            # Safe serialization for any LangChain message object
+            if hasattr(message, "content"):
+                msg_dict = {
+                    "type": type(message).__name__.replace("Message", "").lower(),
+                    "content": getattr(message, "content", str(message)),
+                    "additional_kwargs": getattr(message, "additional_kwargs", {}),
+                }
+            else:
+                msg_dict = message if isinstance(message, dict) else {"content": str(message), "type": "unknown"}
+            messages.append(msg_dict)
+            self.set("messages", messages)
+            print(f"💾 [SimpleMemory] Added 1 message (total now: {len(messages)})")
+        except Exception as e:
+            print(f"❌ [SimpleMemory] add_message failed: {e}")
 
     store = set
     retrieve = get
