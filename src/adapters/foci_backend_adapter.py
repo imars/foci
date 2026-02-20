@@ -71,7 +71,6 @@ def get_llm(temperature: float = 0.0):
     """Bulletproof LLM factory supporting ollama, openrouter, and free-tier Hugging Face."""
     from langchain_openai import ChatOpenAI
     from langchain_ollama import ChatOllama
-    from langchain_huggingface import HuggingFaceEndpoint
 
     # Local Ollama → ChatOllama
     if engine == "ollama" or "ollama" in str(base_url).lower() or "11434" in str(base_url):
@@ -81,10 +80,15 @@ def get_llm(temperature: float = 0.0):
             temperature=temperature,
         )
 
-    # Hugging Face free tier → HuggingFaceEndpoint
+    # Hugging Face free tier → HuggingFaceEndpoint (lazy import)
     if engine == "huggingface":
         if not hf_token.strip():
             print("⚠️ No HUGGINGFACEHUB_API_TOKEN — falling back to mock")
+            return None
+        try:
+            from langchain_huggingface import HuggingFaceEndpoint
+        except ImportError:
+            print("❌ langchain-huggingface not installed. Run: pip install langchain-huggingface")
             return None
         return HuggingFaceEndpoint(
             repo_id=model,
