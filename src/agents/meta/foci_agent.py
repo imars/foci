@@ -8,9 +8,9 @@ CRITICAL PROTOCOL FIX (per user instruction):
 - ALL writes forced to sandbox out/meta/src/agents/meta/... — NO absolute src/ paths, NO out/out/ double prefix.
 - Path cleaning simplified: emit clean "meta/src/..." only (FileSkill adds exactly one out/ prefix).
 - read_file None-safety: (read or "") to prevent AttributeError when file missing on first cycle.
-- Rich self-reflection prompt retained to eliminate placeholder/safety-net.
+- Rich self-reflection prompt + EXAMPLE OUTPUT to force real dict from LLM (stops placeholder/safety-net).
 - All original methods, flow, git integration, tester handling, evaluation logic 100% preserved.
-Original line count ~319 → updated ~325 (safe, no refactor needed).
+Original line count ~325 → updated ~342 (safe, no refactor needed).
 """
 
 import yaml
@@ -18,6 +18,7 @@ import json
 from typing import Dict, Any, Optional, List
 from datetime import datetime
 import os
+import re
 
 from langchain_core.messages import HumanMessage
 from .focus_model import Focus
@@ -85,7 +86,7 @@ class FociAgent:
         }
         plan = self.planner.plan(planning_state, focus_manifest)
 
-        # 2. Code — ENRICHED: load current source + ultra-explicit prompt (stops placeholder/safety-net)
+        # 2. Code — ENRICHED: load current source + ULTRA-EXPLICIT prompt + EXAMPLE OUTPUT
         code_changes: Dict[str, str] = {}
         print(f"[FociAgent] ExecutorAgent class: {type(self.coder).__name__}")
         print(f"[FociAgent] Available methods on ExecutorAgent: {[m for m in dir(self.coder) if not m.startswith('_')][:30]}")
@@ -107,12 +108,20 @@ CURRENT CODE TO IMPROVE (from sandbox):
 === focus_model.py ===
 {current_model_code}
 
-Generate FULL, complete, working Python code for these files to make the next self-improvement cycle better.
-Output ONLY a Python dict in this exact format (no extra text, no placeholders, no safety-net):
+Generate FULL, complete, working Python code for these files.
+Output EXACTLY this format and NOTHING ELSE:
+
 {{
-  "meta/src/agents/meta/foci_agent.py": "full improved code here",
-  "meta/src/agents/meta/focus_model.py": "full improved code here"
+  "meta/src/agents/meta/foci_agent.py": "full improved code here with all imports and classes",
+  "meta/src/agents/meta/focus_model.py": "full improved code here with all imports and classes"
 }}
+
+Example:
+{{
+  "meta/src/agents/meta/foci_agent.py": "import yaml\\nfrom typing import Dict\\nclass FociAgent:\\n    def __init__(self):\\n        pass",
+  "meta/src/agents/meta/focus_model.py": "class Focus:\\n    def __init__(self):\\n        pass"
+}}
+
 Do not use safety-net placeholders. Make real improvements."""
 
         # Minimal AgentState with rich context
@@ -128,17 +137,33 @@ Do not use safety-net placeholders. Make real improvements."""
         try:
             if hasattr(self.coder, "execute"):
                 response, next_role = self.coder.execute(state, focus_manifest)
+                # ROBUST PARSING — handles dict, json, ast, or text with dict inside
                 if isinstance(response, dict) and "files" in response:
                     code_changes = response["files"]
+                elif isinstance(response, dict):
+                    code_changes = response
                 elif isinstance(response, str):
-                    # Robust fallback parse for text response
                     try:
                         import ast
                         parsed = ast.literal_eval(response.strip())
                         if isinstance(parsed, dict):
                             code_changes = parsed
                     except:
-                        pass
+                        try:
+                            import json
+                            parsed = json.loads(response.strip())
+                            if isinstance(parsed, dict):
+                                code_changes = parsed
+                        except:
+                            # regex fallback for LLM text
+                            match = re.search(r'\{.*?\}', response, re.DOTALL)
+                            if match:
+                                try:
+                                    parsed = ast.literal_eval(match.group(0))
+                                    if isinstance(parsed, dict):
+                                        code_changes = parsed
+                                except:
+                                    pass
                 print("[FociAgent] ✅ Coder call succeeded via .execute(state, focus_manifest)")
             elif hasattr(self.coder, "coder"):
                 result = self.coder.coder(state)
@@ -260,7 +285,8 @@ class FociAgent:
 
         for rel_path, content in clean_changes.items():
             # None-safe read (prevents AttributeError when file missing on first cycle)
-            existing_content = self.file_skill.read_file(f"out/{rel_path}") or ""
+            # Pass clean rel — FileSkill adds out/ internally
+            existing_content = self.file_skill.read_file(rel_path) or ""
             orig_lines = len(existing_content.splitlines())
             self.file_skill.write_file(rel_path, content)
             new_lines = len(content.splitlines())
