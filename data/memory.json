@@ -844,6 +844,11 @@
       "role": "ai",
       "content": "Handoff to tester: Created requested file per Focus manifest.",
       "type": "AIMessage"
+    },
+    {
+      "type": "ai",
+      "content": "Handoff to tester: Created requested file per Focus manifest.",
+      "additional_kwargs": {}
     }
   ]
 }

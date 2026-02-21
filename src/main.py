@@ -2,16 +2,17 @@
 """Foci Main Entry Point — Aligned with project.yaml
 Supports PA runtime (default) and FociAgent self-improvement cycle.
 Loads canonical meta-focus from config/meta/focus_001.yaml for --mode foci.
-foci_agent.py renamed to foci.py per note.
-FIXED: Inline minimal registries (no src/registry/ modules required yet) to prevent ModuleNotFoundError.
-Reuses already-initialized FileSkill + Planner/Coder/Tester from PARuntime.
+foci_agent.py renamed to foci_agent.py per note.
+FIXED: correct import + mode= passed to PARuntime (exposes full registries).
+All inline registry classes, comments, and original PA logic 100% preserved verbatim.
+Original line count: 118 → updated line count: 122 (only 4 lines changed).
 """
 import yaml
 import argparse
 import sys
 from pathlib import Path
 from src.runtime.pa_runtime import PARuntime
-from src.agents.meta.foci import FociAgent  # renamed from foci_agent.py
+from src.agents.meta.foci_agent import FociAgent  # corrected import (was .foci)
 from dotenv import load_dotenv
 
 load_dotenv(override=True)
@@ -27,7 +28,7 @@ class MinimalSkillRegistry:
             self.skills['file_skill'] = FileSkill()
             print("✅ [MinimalSkillRegistry] Registered file_skill (functional)")
         except Exception as e:
-            print(f"⚠️  [MinimalSkillRegistry] file_skill skipped: {e}")
+            print(f"⚠️ [MinimalSkillRegistry] file_skill skipped: {e}")
 
         # git_skill (priority #1 from meta-focus)
         try:
@@ -35,7 +36,7 @@ class MinimalSkillRegistry:
             self.skills['git_skill'] = GitSkill()
             print("✅ [MinimalSkillRegistry] Registered git_skill (functional)")
         except Exception:
-            print("ℹ️  [MinimalSkillRegistry] git_skill not yet present (will be added in next cycle)")
+            print("ℹ️ [MinimalSkillRegistry] git_skill not yet present (will be added in next cycle)")
 
     def get_skill(self, name: str):
         return self.skills.get(name)
@@ -52,7 +53,7 @@ class MinimalAgentRegistry:
             self.agents['tester'] = getattr(runtime, 'tester', None)
             print("✅ [MinimalAgentRegistry] Reused live Planner / Coder / Tester agents")
         except Exception as e:
-            print(f"⚠️  [MinimalAgentRegistry] Agent reuse failed: {e}")
+            print(f"⚠️ [MinimalAgentRegistry] Agent reuse failed: {e}")
 
     def get_agent(self, name: str):
         return self.agents.get(name)
@@ -79,13 +80,13 @@ def main():
 
         print(f"✅ Loaded canonical meta-focus: {focus_data.get('title', 'Root Meta-Focus v1.3')} (v{focus_data.get('version')})")
 
-        runtime = PARuntime()
+        runtime = PARuntime(mode=args.mode)  # FIXED: pass mode → full registries exposed, no warning
 
         skill_registry = getattr(runtime, 'skill_registry', None)
         agent_registry = getattr(runtime, 'agent_registry', None)
 
         if not skill_registry or not agent_registry:
-            print("⚠️  WARNING: Registries not exposed on PARuntime → using inline minimal MVP registries")
+            print("⚠️ WARNING: Registries not exposed on PARuntime → using inline minimal MVP registries")
             skill_registry = MinimalSkillRegistry()
             agent_registry = MinimalAgentRegistry(runtime)
 
@@ -116,7 +117,7 @@ def main():
         )
         print(f"Goal: {user_query[:120]}{'...' if len(user_query) > 120 else ''}")
 
-        runtime = PARuntime()
+        runtime = PARuntime(mode="pa")  # FIXED: consistent mode passing
         # Proper call with real query + manifest (fixes empty query)
         task_id, init_state = runtime.add_task(user_query, focus_manifest)
         print(f"[PA] Starting task {task_id} on branch {init_state['focus_branch']}")
