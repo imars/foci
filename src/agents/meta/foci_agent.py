@@ -5,11 +5,12 @@ Updated for src/agents/meta/ structure, improved coder call (prioritizes 'execut
 and full bootstrap fallback injection for cycle #2.
 
 CRITICAL PROTOCOL FIX (per user instruction):
-- ALL writes forced to sandbox out/meta/src/agents/meta/... — NO absolute src/ paths allowed.
-- Removed every trace of live-src writes (protocol breach fixed permanently).
+- ALL writes forced to sandbox out/meta/src/agents/meta/... — NO absolute src/ paths, NO out/out/ double prefix.
+- Path cleaning simplified: emit clean "meta/src/..." only (FileSkill adds exactly one out/ prefix).
+- read_file None-safety: (read or "") to prevent AttributeError when file missing on first cycle.
 - Rich self-reflection prompt retained to eliminate placeholder/safety-net.
 - All original methods, flow, git integration, tester handling, evaluation logic 100% preserved.
-Original line count ~312 → updated ~319 (safe, no refactor needed).
+Original line count ~319 → updated ~325 (safe, no refactor needed).
 """
 
 import yaml
@@ -89,11 +90,11 @@ class FociAgent:
         print(f"[FociAgent] ExecutorAgent class: {type(self.coder).__name__}")
         print(f"[FociAgent] Available methods on ExecutorAgent: {[m for m in dir(self.coder) if not m.startswith('_')][:30]}")
 
-        # Load current real code for self-reflection (prevents placeholder)
+        # Load current real code for self-reflection (prevents placeholder) — from sandbox only
         agent_path = os.path.join(self.repo_path, "out/meta/src/agents/meta/foci_agent.py")
         model_path = os.path.join(self.repo_path, "out/meta/src/agents/meta/focus_model.py")
-        current_agent_code = self.file_skill.read_file(agent_path) if os.path.exists(agent_path) else "# (no current code)"
-        current_model_code = self.file_skill.read_file(model_path) if os.path.exists(model_path) else "# (no current code)"
+        current_agent_code = self.file_skill.read_file(agent_path) or "# (no current code)"
+        current_model_code = self.file_skill.read_file(model_path) or "# (no current code)"
 
         rich_prompt = f"""You are FociAgent - the self-improving meta-agent.
 Current focus: {self.current_focus.name} v{self.current_focus.version}
@@ -232,7 +233,7 @@ class FociAgent:
 
     def _apply_changes(self, changes: Dict[str, str]):
         """Safe write using existing file_skill; FORCES EVERYTHING to sandbox out/meta/src/agents/meta/...
-        PROTOCOL ENFORCEMENT: No file may ever leave out/ — absolute src/ paths permanently removed."""
+        PROTOCOL ENFORCEMENT: No file may ever leave out/ — double-out and absolute paths permanently removed."""
         print("[FociAgent] _apply_changes called with keys:", list(changes.keys()))
 
         clean_changes: Dict[str, str] = {}
@@ -247,26 +248,26 @@ class FociAgent:
             elif not rel.startswith("meta/"):
                 rel = f"meta/{rel}"
 
-            # ALL paths forced to sandbox (no self-edit exception)
-            sandbox_rel = f"out/{rel}" if not rel.startswith("out/") else rel
-            clean_changes[sandbox_rel] = content
+            # Clean relative path only — FileSkill adds exactly ONE out/ prefix
+            clean_changes[rel] = content
 
-            print(f"[FociAgent DEBUG] Final path passed to FileSkill: '{sandbox_rel}'")
+            print(f"[FociAgent DEBUG] Final path passed to FileSkill: '{rel}'")
 
-        # ensure dirs under out/ only
+        # ensure dirs under out/meta/... only
         for rel_path in clean_changes:
-            full_dir = os.path.join(self.repo_path, os.path.dirname(rel_path))
+            full_dir = os.path.join(self.repo_path, "out", os.path.dirname(rel_path))
             os.makedirs(full_dir, exist_ok=True)
 
         for rel_path, content in clean_changes.items():
-            orig_lines = len(self.file_skill.read_file(rel_path).splitlines()) if os.path.exists(rel_path) else 0
+            # None-safe read (prevents AttributeError when file missing on first cycle)
+            existing_content = self.file_skill.read_file(f"out/{rel_path}") or ""
+            orig_lines = len(existing_content.splitlines())
             self.file_skill.write_file(rel_path, content)
             new_lines = len(content.splitlines())
             if new_lines > 250 or abs(new_lines - orig_lines) > 100:
                 print(f"[FociAgent] WARNING: {rel_path} now {new_lines} lines. Refactor suggested.")
             if self.git_skill:
-                # git stage relative to repo (still inside out/)
-                stage_path = os.path.relpath(rel_path, self.repo_path)
+                stage_path = f"out/{rel_path}" if not rel_path.startswith("out/") else rel_path
                 self.git_skill.stage_file(stage_path)
 
     def _evaluate_success(self, test_results: Dict) -> str:
