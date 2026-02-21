@@ -1,26 +1,122 @@
-focus_id: [will be computed on publish]
-lineage_id: root-meta-foci-001
-version: 1
-created_at: 2026-02-18T10:40:00Z
-updated_at: 2026-02-18T10:40:00Z
-title: "Root Meta-Focus: Bootstrap Foci v1.3 Core Implementation"
-tags: [meta, bootstrap, protocol, git-skill, backend-adapter]
-dependencies: []
-focus_prompt: |-
-  You are the Foci systems architect agent.
-  Your goal is to generate the first complete, working implementation of the Foci protocol v1.3.
-  Specifically:
-  1. Implement git-skill (full Git workflow via libgit2 + GitHub API)
-  2. Implement FociBackendAdapter (Nanobot → memU pluggable backend)
-  3. Implement minimal Coordination Bus (local NATS/ZeroMQ for MVP)
-  4. Produce working code artifacts, tests, and PRs in the designated Foci Code Home repo
-  5. Output only complete, merge-ready code + documentation
-success_prompt: |-
-  You are the Foci success judge.
-  Evaluate the produced artifacts strictly against v1.3 spec.
-  Answer ONLY with:
-  SUCCESS: <short reason>
-  PARTIAL: <issues>
-  FAILURE: <critical blockers>
-  Criteria: All MVP success criteria from section 11 are demonstrably met.
-agency_level: Strict
+name: focus_001
+version: "0.2.1"
+codename: foci_master_blueprint
+last_updated: "2026-02-21"
+author: systems_architect (Grok)
+
+purpose: |
+  This YAML is the canonical, sufficiently detailed specification that enables any compliant meta_foci_agent (or human/system executor)
+  to generate, bootstrap, and evolve the entire Foci system — including runtime, parser, meta-agent, focus lifecycle,
+  persistence, interfaces, testing harness, and self-improvement loop — using the already-implemented protocol primitives and any newly create ones.
+
+description: |
+  Foci = Focused Orchestration of Collective Intelligence.
+  A hierarchical, dynamically composable multi-agent architecture where every "focus" is a first-class, versioned,
+  self-describing agent configuration (YAML + optional code artifacts) that can be discovered, activated, suspended,
+  composed, or retired at runtime by the meta_foci_agent.
+  The system is designed for continuous self-improvement and protocol maturation.
+
+bootstrap_strategy:
+  enabled: true
+  dependencies_on_existing_protocol:
+    - project.yaml (now canonical; meta_foci_agent owns it)
+    - agent_communication_v1 (already implemented via project.yaml)
+    - state_persistence_hooks (already implemented via project.yaml)
+    - yaml_schema_validator (already implemented via project.yaml)
+    - collaboration_primitives (already implemented via project.yaml)
+  seeding_sequence:
+    - Load current project.yaml and all focus_*.yaml files via existing parser
+    - Instantiate meta_foci_agent using implemented agent_messaging primitives
+    - Hand meta_foci_agent this very file (focus_001.yaml) as its initial goal
+    - Enter self-improvement loop (meta agent may propose further updates to itself or project.yaml)
+
+architecture:
+  high_level: hierarchical_dynamic
+  layers:
+    - meta_foci_agent: orchestrator, focus lifecycle manager, protocol maintainer
+    - domain_foci: leaf agents (focus_002.yaml, focus_003.yaml, …) each owning a narrow, high-coherence domain
+    - execution_runtime: sandboxed Python 3.12+ REPL + tool registry (already partially implemented)
+    - persistence: focus_state.sqlite + artifact_store (leverage existing state hooks)
+    - interfaces: YAML API, chatroom (team comms), CLI, optional REST/WebSocket
+
+core_components:
+  - name: focus_schema
+    version: 1.0
+    required_fields:
+      - name
+      - version
+      - purpose (multi-line string, >= 3 sentences)
+      - inputs (list of typed ports)
+      - outputs (list of typed ports)
+      - workflow (sequence or graph of steps, each referencing tools/agents)
+    recommended_fields:
+      - metrics (KPIs with thresholds)
+      - safety_constraints (guardrails, refusal patterns)
+      - dependencies (other focus names or external packages)
+      - bootstrap_code (optional inline Python snippet for initialisation)
+    validation: JSON Schema + custom FociLinter (to be generated)
+
+  - name: meta_foci_agent
+    responsibilities:
+      - Continuous discovery & cataloguing of all focus_*.yaml
+      - Priority & resource arbitration between active foci
+      - Conflict detection & resolution (overlapping goals, resource contention)
+      - Protocol evolution: propose & apply updates to project.yaml and focus_*.yaml
+      - Self-bootstrap & self-healing
+    initial_prompt_template: |
+      You are the meta_foci_agent. Your sole top-level goal is to execute the current focus_001.yaml
+      using the already-implemented protocol primitives. Maintain project.yaml as the living protocol definition.
+      Always propose concrete updates when the protocol can be improved.
+
+  - name: focus_lifecycle
+    states: [defined, bootstrapped, active, suspended, archived, deprecated]
+    transitions:
+      - defined → bootstrapped: meta agent validates + seeds
+      - bootstrapped → active: explicit activation command
+      - active → suspended: timeout, resource pressure, or goal completion
+      - any → archived: successful retirement with artifact capture
+
+implementation_phases:   # executable roadmap the meta agent will follow
+  - phase: 0_bootstrap
+    depends_on: existing_protocol
+    deliverables:
+      - foci_parser.py (full YAML → agent instantiation)
+      - meta_foci_agent.py (initial skeleton using chatroom_send/wait)
+      - updated project.yaml with any further refinements
+  - phase: 1_core_runtime
+    deliverables:
+      - focus_registry & state manager
+      - execution sandbox with tool registration
+      - basic focus switching & composition
+  - phase: 2_interfaces_and_monitoring
+    deliverables:
+      - REST/CLI/WebSocket adapters
+      - real-time focus dashboard spec
+      - metrics & logging integration
+  - phase: 3_self_improvement
+    deliverables:
+      - meta agent can edit its own YAML + project.yaml
+      - versioned rollback
+      - automated testing pipeline for new foci
+
+standards_and_conventions:
+  yaml: 1.2
+  language: Python 3.12.3 (use only pre-installed libs listed in tool registry)
+  versioning: semantic (major.minor.patch); every focus_*.yaml must declare version
+  testing: every generated component must ship with unit + integration tests
+  documentation: every focus must contain a "purpose" field long enough for an LLM to act autonomously
+
+evolution_guidelines:
+  - Any agent (including meta) may propose a new focus_*.yaml or an edit to project.yaml.
+  - Proposal format: diff + justification + validation_results.
+  - Architect (or meta_foci_agent acting as architect) reviews and merges.
+  - All changes are committed to the living project.yaml and focus catalog.
+
+validation_criteria:
+  - The meta_foci_agent, when seeded with this file + project.yaml + existing protocol, must be able to generate a working foci system end-to-end.
+  - Zero manual intervention required after initial bootstrap.
+  - System must remain coherent after 10+ self-improvement cycles.
+
+references:
+  - project.yaml (living protocol definition – single source of truth)
+  - Implemented primitives: chatroom_send, wait, code_execution, browse_page, etc.
