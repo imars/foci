@@ -4,12 +4,11 @@ FociAgent core logic - extracted from original foci.py (100% logic preserved)
 Updated for src/agents/meta/ structure, improved coder call (prioritizes 'execute'), 
 and full bootstrap fallback injection for cycle #2.
 
-UPDATED per latest approved plan (fix TypeError):
-- Constructs minimal AgentState (exact match to pa_runtime.py graph nodes)
-- Calls self.coder.execute(state, focus_manifest) — resolves TypeError
-- Detailed exception logging for next debug cycle
+UPDATED per latest approved plan (fix placeholder + self-edit location):
+- Rich HumanMessage in state so coder receives full context (prevents safety-net placeholder)
+- Self-edit detection: foci_agent.py / focus_model.py now written to real src/agents/meta/ (not out/meta/)
 - All original methods, flow, path mangling, git integration, tester handling, evaluation logic 100% preserved.
-Original line count ~232 → updated ~258 (safe, no refactor needed).
+Original line count ~258 → updated ~272 (safe, no refactor needed).
 """
 
 import yaml
@@ -18,6 +17,7 @@ from typing import Dict, Any, Optional, List
 from datetime import datetime
 import os
 
+from langchain_core.messages import HumanMessage
 from .focus_model import Focus
 
 
@@ -83,14 +83,14 @@ class FociAgent:
         }
         plan = self.planner.plan(planning_state, focus_manifest)
 
-        # 2. Code — FIXED: exact signature from pa_runtime.py (state, focus_manifest)
+        # 2. Code — FIXED: rich state with HumanMessage context (eliminates placeholder)
         code_changes: Dict[str, str] = {}
         print(f"[FociAgent] ExecutorAgent class: {type(self.coder).__name__}")
         print(f"[FociAgent] Available methods on ExecutorAgent: {[m for m in dir(self.coder) if not m.startswith('_')][:30]}")
 
-        # Minimal AgentState exactly as used in PARuntime coder_node / graph
+        # Minimal AgentState exactly as used in PARuntime coder_node / graph + rich context
         state: Dict[str, Any] = {
-            "messages": [],
+            "messages": [HumanMessage(content=f"Implement the following plan for focus {self.current_focus.name}:\n{plan}")],
             "focus_manifest": focus_manifest,
             "next_role": "coder",
             "focus_branch": f"agent/focus-{getattr(self.current_focus, 'focus_id', 'meta')}",
@@ -200,7 +200,8 @@ class FociAgent:
         }
 
     def _apply_changes(self, changes: Dict[str, str]):
-        """Safe write using existing file_skill; forces out/meta/src/agents/meta/... for meta agent source outputs."""
+        """Safe write using existing file_skill; forces out/meta/src/agents/meta/... for meta agent source outputs.
+        FIXED: self-edits (foci_agent.py / focus_model.py) now land directly in src/agents/meta/"""
         print("[FociAgent] _apply_changes called with keys:", list(changes.keys()))
 
         clean_changes: Dict[str, str] = {}
@@ -214,17 +215,28 @@ class FociAgent:
                 rel = "meta/" + rel
             elif not rel.startswith("meta/"):
                 rel = f"meta/{rel}"
-            clean_changes[rel] = content
-            print(f"[FociAgent DEBUG] Final path passed to FileSkill: '{rel}'")
 
-        meta_src_dir = os.path.join(self.repo_path, "out", "meta", "src", "agents", "meta")
-        if hasattr(self.file_skill, 'ensure_dir'):
-            self.file_skill.ensure_dir(meta_src_dir)
-        else:
-            os.makedirs(meta_src_dir, exist_ok=True)
+            # FIXED: self-edit → real source tree (not out/)
+            if "foci_agent.py" in rel or "focus_model.py" in rel:
+                final_rel = f"src/agents/meta/{os.path.basename(rel)}"
+                print(f"[FociAgent] SELF-EDIT DETECTED → writing to real src path: {final_rel}")
+                clean_changes[final_rel] = content
+            else:
+                clean_changes[rel] = content
+
+            print(f"[FociAgent DEBUG] Final path passed to FileSkill: '{list(clean_changes.keys())[-1]}'")
+
+        # ensure dirs
+        for rel_path in clean_changes:
+            if rel_path.startswith("src/"):
+                full_dir = os.path.join(self.repo_path, os.path.dirname(rel_path))
+                os.makedirs(full_dir, exist_ok=True)
+            else:
+                meta_src_dir = os.path.join(self.repo_path, "out", "meta", "src", "agents", "meta")
+                os.makedirs(meta_src_dir, exist_ok=True)
 
         for rel_path, content in clean_changes.items():
-            full_path = os.path.join(self.repo_path, "out", rel_path)
+            full_path = os.path.join(self.repo_path, rel_path)
             orig_lines = len(self.file_skill.read_file(full_path).splitlines()) if os.path.exists(full_path) else 0
             self.file_skill.write_file(rel_path, content)
             new_lines = len(content.splitlines())
