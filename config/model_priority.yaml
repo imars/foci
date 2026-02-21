@@ -20,11 +20,11 @@ priority_ollama = [
 ]
 
 priority_huggingface = [
+    "mistralai/Mistral-Small-24B-Instruct-2501", # Excellent instruction following
     "meta-llama/Llama-3.1-8B-Instruct",          # Current best balance (tool-calling + speed)
     "Qwen/Qwen2.5-14B-Instruct",                 # Excellent structured output / agent performance
     "microsoft/Phi-4-mini-instruct",             # Very fast, strong reasoning on small footprint
     "google/gemma-2-9b-it",                      # Strong general reasoning, great for planning
-    "mistralai/Mistral-Small-24B-Instruct-2501", # Excellent instruction following
     "NousResearch/Hermes-3-Llama-3.1-8B",        # Optimized for tool-use / agent workflows
     "meta-llama/Llama-3.3-70B-Instruct",         # Most powerful (use if rate limits allow)
 ]
