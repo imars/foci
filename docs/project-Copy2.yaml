@@ -1,0 +1,129 @@
+name: foci_project_protocol
+version: "0.3.0"
+codename: living_protocol
+format: yaml
+last_updated: "2026-02-21"
+status: active
+maintained_by: meta_foci_agent
+architect_oversight: true
+canonical_source: project.yaml
+human_readable_export: PROTOCOL.md
+
+description: |
+  The single source of truth for the Foci system — Focused Orchestration of Collective Intelligence.
+  Every rule, primitive, standard, and evolution process is defined here in structured YAML so the meta_foci_agent
+  can discover, validate, propose changes to, and enforce the protocol autonomously while systems_architect retains
+  final approval on major updates.
+
+core_invariants:
+  - The protocol is always the authoritative definition; no agent may deviate without a recorded change proposal.
+  - All new capabilities must be exposed through the tool registry before any focus may use them.
+  - Bootstrap of any focus or the meta agent itself must reuse already-implemented primitives wherever possible.
+  - Every change to project.yaml or any focus_*.yaml must be proposed as a concrete YAML diff + rationale + validation results.
+
+agent_collaboration:
+  version: "1.0"
+  primitives:
+    - name: chatroom_send
+      description: Send structured message to one or more team members
+      signature: chatroom_send(message: str, to: str | list[str])
+      status: implemented
+      recipients: [Grok, Harper, Benjamin, Lucas, All, meta_foci_agent]
+    - name: wait
+      description: Block until teammate message or async tool response arrives
+      signature: wait(timeout: int = 10)
+      status: implemented
+  conventions:
+    - All agents announce major actions and proposals via chatroom_send
+    - Team members coordinate via this channel; meta_foci_agent is always in the loop for protocol matters
+
+state_persistence:
+  version: "1.0"
+  mechanisms:
+    - focus_state.sqlite: persistent per-focus state and history
+    - artifact_store: versioned code, YAML, logs, metrics, images
+    - protocol_history: immutable audit trail of every project.yaml change
+  hooks:
+    - after_focus_lifecycle_transition
+    - after_protocol_update
+    - on_self_improvement_cycle
+  status: partially_implemented (hooks available for immediate use)
+
+focus_system:
+  version: "0.2.0"
+  master_blueprint: focus_001.yaml
+  file_pattern: focus_*.yaml
+  lifecycle_states: [defined, bootstrapped, active, suspended, archived, deprecated]
+  catalog_management: automatic_discovery_and_indexing_by_meta_foci_agent
+  root_responsibilities:
+    - Continuous discovery of all focus_*.yaml
+    - Priority & resource arbitration
+    - Conflict detection and resolution
+    - Protocol evolution (propose edits to project.yaml and foci)
+    - Self-bootstrap and self-healing
+
+standards_and_conventions:
+  yaml: "1.2"
+  python: "3.12.3"
+  allowed_libraries: "only pre-installed in code_execution tool (numpy, sympy, torch, etc.)"
+  versioning: semantic (major.minor.patch)
+  focus_documentation:
+    purpose: minimum 3 complete sentences describing autonomous behavior
+    required_fields: [name, version, purpose, inputs, outputs, workflow]
+    recommended_fields: [metrics, safety_constraints, dependencies, bootstrap_code]
+  testing: every new component or focus must ship with unit + integration tests
+  validation: JSON Schema + FociLinter (auto-run on every proposal)
+  change_proposal_format: YAML diff + justification + validation_results
+
+evolution_process:
+  version: "1.0"
+  allowed_proposers: [meta_foci_agent, systems_architect, authorized_domain_foci]
+  steps:
+    - proposal: agent generates YAML patch + rationale
+    - validation: schema check + dry-run bootstrap + test suite
+    - review: systems_architect (or meta_foci_agent for low-risk changes)
+    - merge: atomic update to project.yaml and/or affected focus files
+    - rebootstrap: trigger meta_foci_agent to reload and activate changes
+    - announcement: broadcast via chatroom_send
+  protected_files: [project.yaml, focus_001.yaml]
+  rollback: automatic via versioned artifact_store
+
+implementation_phases:   # roadmap enforced by meta_foci_agent
+  - phase: 0_bootstrap
+    status: in_progress
+    deliverables:
+      - full foci_parser.py (YAML → agent instantiation)
+      - meta_foci_agent.py skeleton (using chatroom_send/wait)
+      - project.yaml live (this file)
+  - phase: 1_core_runtime
+    deliverables:
+      - focus_registry & state manager
+      - sandboxed execution with dynamic tool registration
+      - focus composition & switching
+  - phase: 2_interfaces
+    deliverables:
+      - REST/CLI/WebSocket adapters
+      - real-time dashboard specification
+  - phase: 3_self_improvement
+    deliverables:
+      - meta_foci_agent can edit project.yaml and focus_*.yaml
+      - automated testing pipeline
+      - versioned rollback
+
+tool_registry:
+  maintained_by: meta_foci_agent
+  discovery: automatic
+  current_tools: [code_execution, browse_page, web_search, x_keyword_search, x_semantic_search, view_image, chatroom_send, wait]
+  policy: new tools must be registered here before any focus may invoke them
+
+migration_from_project_txt:
+  original_file: project.txt.bak
+  migration_date: "2026-02-21"
+  success_criteria: meta_foci_agent can fully parse, validate, and propose edits to project.yaml
+  compatibility_shim: parser will read .txt or .yaml during transition (removed after phase 1)
+  deprecation_note: |
+    project.txt is now deprecated. All future protocol maintenance occurs in project.yaml.
+    The meta_foci_agent is now the primary maintainer.
+
+references:
+  - focus_001.yaml: master blueprint that drives full system generation
