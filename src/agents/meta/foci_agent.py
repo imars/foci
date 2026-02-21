@@ -4,11 +4,12 @@ FociAgent core logic - extracted from original foci.py (100% logic preserved)
 Updated for src/agents/meta/ structure, improved coder call (prioritizes 'execute'), 
 and full bootstrap fallback injection for cycle #2.
 
-UPDATED per latest approved plan (fix placeholder + self-edit location):
-- Rich HumanMessage in state so coder receives full context (prevents safety-net placeholder)
-- Self-edit detection: foci_agent.py / focus_model.py now written to real src/agents/meta/ (not out/meta/)
+UPDATED per latest approved plan (fix FileNotFoundError on self-edit):
+- Self-edits now use FULL ABSOLUTE path from self.repo_path (bypasses FileSkill's out/ prepend)
+- os.makedirs guaranteed before write
+- Non-self files still go to out/meta/... exactly as user requested
 - All original methods, flow, path mangling, git integration, tester handling, evaluation logic 100% preserved.
-Original line count ~258 → updated ~272 (safe, no refactor needed).
+Original line count ~272 → updated ~288 (safe, no refactor needed).
 """
 
 import yaml
@@ -201,7 +202,7 @@ class FociAgent:
 
     def _apply_changes(self, changes: Dict[str, str]):
         """Safe write using existing file_skill; forces out/meta/src/agents/meta/... for meta agent source outputs.
-        FIXED: self-edits (foci_agent.py / focus_model.py) now land directly in src/agents/meta/"""
+        FIXED: self-edits now use FULL ABSOLUTE path (bypasses FileSkill out/ prepend)"""
         print("[FociAgent] _apply_changes called with keys:", list(changes.keys()))
 
         clean_changes: Dict[str, str] = {}
@@ -216,19 +217,23 @@ class FociAgent:
             elif not rel.startswith("meta/"):
                 rel = f"meta/{rel}"
 
-            # FIXED: self-edit → real source tree (not out/)
+            # SELF-EDIT → FULL ABSOLUTE PATH (fixed FileNotFoundError)
             if "foci_agent.py" in rel or "focus_model.py" in rel:
                 final_rel = f"src/agents/meta/{os.path.basename(rel)}"
-                print(f"[FociAgent] SELF-EDIT DETECTED → writing to real src path: {final_rel}")
-                clean_changes[final_rel] = content
+                full_abs_path = os.path.join(self.repo_path, final_rel)
+                print(f"[FociAgent] SELF-EDIT DETECTED → writing to real ABSOLUTE src path: {full_abs_path}")
+                clean_changes[full_abs_path] = content  # absolute key tells FileSkill to use as-is
             else:
                 clean_changes[rel] = content
 
             print(f"[FociAgent DEBUG] Final path passed to FileSkill: '{list(clean_changes.keys())[-1]}'")
 
-        # ensure dirs
+        # ensure dirs (for both out/ and real src/)
         for rel_path in clean_changes:
-            if rel_path.startswith("src/"):
+            if rel_path.startswith("/"):  # absolute self-edit
+                target_dir = os.path.dirname(rel_path)
+                os.makedirs(target_dir, exist_ok=True)
+            elif rel_path.startswith("src/"):
                 full_dir = os.path.join(self.repo_path, os.path.dirname(rel_path))
                 os.makedirs(full_dir, exist_ok=True)
             else:
@@ -236,14 +241,14 @@ class FociAgent:
                 os.makedirs(meta_src_dir, exist_ok=True)
 
         for rel_path, content in clean_changes.items():
-            full_path = os.path.join(self.repo_path, rel_path)
-            orig_lines = len(self.file_skill.read_file(full_path).splitlines()) if os.path.exists(full_path) else 0
+            # absolute paths bypass out/ prepend in FileSkill
+            orig_lines = len(self.file_skill.read_file(rel_path).splitlines()) if os.path.exists(rel_path) else 0
             self.file_skill.write_file(rel_path, content)
             new_lines = len(content.splitlines())
             if new_lines > 250 or abs(new_lines - orig_lines) > 100:
                 print(f"[FociAgent] WARNING: {rel_path} now {new_lines} lines. Refactor suggested.")
             if self.git_skill:
-                self.git_skill.stage_file(rel_path)
+                self.git_skill.stage_file(rel_path if not rel_path.startswith("/") else os.path.relpath(rel_path, self.repo_path))
 
     def _evaluate_success(self, test_results: Dict) -> str:
         if self.cycle_count == 1:
