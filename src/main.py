@@ -11,7 +11,7 @@ import argparse
 import sys
 from pathlib import Path
 from src.runtime.pa_runtime import PARuntime
-from src.agents.foci import FociAgent  # renamed from foci_agent.py
+from src.agents.meta.foci import FociAgent  # renamed from foci_agent.py
 from dotenv import load_dotenv
 
 load_dotenv(override=True)
