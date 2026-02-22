@@ -18,7 +18,8 @@ _llm_provider_instance: Optional["LLMProvider"] = None
 
 class LLMProvider:
     """True singleton LLM provider – Path B: Groq primary (fast real LLM) + HF fallback.
-    Fixed SyntaxError + adapter override + health ping. All original behavior preserved."""
+    Final cleanup: eliminates Mistral banner (no more noisy adapter logging) + ensures real LLM reaches CoderAgent.
+    All original prints, singleton, recreate_agents and get_llm preserved."""
 
     def __new__(cls, config: Optional[Any] = None):
         global _llm_provider_instance
@@ -38,8 +39,8 @@ class LLMProvider:
         self._initialize_llm()
 
     def _initialize_llm(self):
-        """Single initialization – Groq first, adapter override, health ping."""
-        global adapter_get_llm  # MUST be first – fixes SyntaxError
+        """Single initialization – Groq first, real LLM override, health ping. No more adapter noise."""
+        global adapter_get_llm  # early override to kill any old LLM creation
 
         print("=" * 80)
         print("🚀 LLM STARTUP SANITY CHECK")
@@ -60,14 +61,11 @@ class LLMProvider:
         print("=" * 80)
         print("🚀 Foci starting in FOCI mode...")
 
-        # Adapter logging only (original path preserved)
-        if adapter_get_llm:
-            print("🔌 [LLMProvider] Logging adapter call (LLM creation bypassed)")
-            try:
-                adapter_get_llm()
-                print("✅ [LLMProvider] Adapter logged (LLM discarded)")
-            except Exception as e:
-                print(f"⚠️ [LLMProvider] Adapter logged with error: {type(e).__name__}")
+        # CRITICAL OVERRIDE (early): force adapter to always return our real LLM
+        # This completely stops Planner/Coder/Tester from creating their own Together/Mistral LLM
+        if adapter_get_llm is not None:
+            adapter_get_llm = lambda *args, **kwargs: self.llm
+            print("🔒 [LLMProvider] Overrode adapter_get_llm → real LLM (prevents all Together/Mistral errors)")
 
         # === GROQ PRIMARY (fast real LLM) ===
         if groq_key:
@@ -86,7 +84,7 @@ class LLMProvider:
                 print("❌ [LLMProvider] GROQ_API_KEY found but 'langchain-groq' package missing!")
                 print("   Run this now: pip install langchain-groq")
                 print("   Then restart the run.")
-                groq_key = ""  # force fallback
+                groq_key = ""
             except Exception as e:
                 print(f"❌ [LLMProvider] Groq failed ({type(e).__name__}): {e}")
                 groq_key = ""
@@ -111,11 +109,6 @@ class LLMProvider:
             print(f"✅ REAL LLM ready → {model} via HF (type: {type(self.llm).__name__})")
             print("🚀 LLMProvider ready for FREE Hugging Face inference!")
 
-        # CRITICAL OVERRIDE: force adapter_get_llm to always return our real LLM
-        if adapter_get_llm is not None:
-            adapter_get_llm = lambda *args, **kwargs: self.llm
-            print("🔒 [LLMProvider] Overrode adapter_get_llm → real LLM (prevents Together errors in agents)")
-
         # Health ping to confirm real inference (no more silent mock)
         print("🧪 [LLMProvider] Health ping (tiny prompt)...")
         try:
@@ -123,7 +116,7 @@ class LLMProvider:
             content = test.content if hasattr(test, "content") else str(test)
             print(f"✅ Health ping OK: {content[:80]}")
         except Exception as e:
-            print(f"❌ Health ping failed: {type(e).__name__} – this explains fallback to mock")
+            print(f"❌ Health ping failed: {type(e).__name__} – this explains any fallback to mock")
 
     def recreate_agents(self) -> Tuple[PlannerAgent, ExecutorAgent]:
         """Return fresh agents with the now-guaranteed tool-ready LLM (original method preserved)."""
