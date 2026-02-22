@@ -1,14 +1,17 @@
 codename: Loki
 final_product_name: Foci
-version: "2.0.1"
+version: "2.0.2"
 format: yaml
 document_date: "2026-02-21"
-last_updated: "2026-02-21"
+last_updated: "2026-02-22"
 status: living_protocol_definition
 maintained_by: meta_foci_agent (with systems_architect oversight)
 license: MIT
 
 changelog:
+  - version: "2.0.2"
+    date: "2026-02-22"
+    summary: "Added technical detail: Agents have access to any available model; multiple agents using different models can interoperate seamlessly. Explicitly stated as runtime invariant."
   - version: "2.0.1"
     date: "2026-02-21"
     summary: "Full expansion of every original section without abbreviation. All descriptive text, lists, and examples preserved verbatim. Bumped for completeness."
@@ -48,6 +51,7 @@ project_metadata:
     - yaml-protocol
     - self-improving
     - meta-foci
+    - multi-model
   license: MIT
 
 one_sentence_purpose: |
@@ -193,6 +197,7 @@ protocol_evolution_rules:
     - meta_foci_agent is the sole maintainer of project.yaml and the focus catalog
     - Every change must improve coherence, measurability, efficiency, or self-improvement capability
     - All focus_*.yaml files remain compatible with this definition
+    - Agents have access to any available model; multiple agents using different models interoperate seamlessly (new v2.0.2 invariant)
 
 focus_manifest_schema:
   description: minimal schema
@@ -246,6 +251,7 @@ coordination_architecture:
 agent_runtime:
   backend_strategy: "Pluggable Adapter Pattern: Short-term Nanobot (MVP), Long-term memU."
   key_responsibilities: "Task Manager, Progress emitter, Agency loop, Proactive checks, Escalation, Admin channel, Personality & memory delegation, Skill invocation."
+  model_access: "Any available model (local or remote) may be selected per-agent or per-task; full interop guaranteed via standardized messaging and content-addressed artifacts (v2.0.2)"
 
 architecture_layers:
   - "Human / Admin UI → Web (React/Svelte) + Cytoscape.js + WebSocket/REST"
@@ -257,7 +263,11 @@ architecture_layers:
   - "Memory & Personality → Backend-dependent"
   - "Visualization → NetworkX (backend) + Cytoscape.js (frontend)"
 
-models_and_inference: "Local-first (Ollama, vLLM, llama.cpp, etc.) with remote fallback (OpenRouter, xAI Grok API, etc.) via FociBackendAdapter."
+models_and_inference: |
+  Agents have transparent, pluggable access to any available model through the FociBackendAdapter.
+  Supported models include (but are not limited to) local-first options (Ollama, vLLM, llama.cpp, etc.) and remote fallback options (OpenRouter, xAI Grok API, Anthropic, OpenAI, etc.).
+  Multiple agents can simultaneously use different models — including mixtures of local and remote — and interoperate seamlessly through standardized message formats, chatroom primitives, content-addressed artifacts, and the common Foci protocol.
+  Model selection is configurable at Focus level, per-task, or via runtime arbitration by the meta_foci_agent. The adapter layer guarantees format compatibility and context hand-off regardless of underlying model.
 
 security_and_trust_model:
   authentication: "Per-agent Ed25519 keypair; signed join requests"
@@ -297,6 +307,7 @@ guiding_slogans:
   - "Skills are the agent's expertise — give them meaningful names and rich context."
   - "Local-first inference for privacy; remote for power."
   - "Git is the collaboration language — agents speak it fluently."
+  - "Any model, any agent, full interop (v2.0.2)"
 
 meta_focus_self_bootstrapping_and_improvement: |
   The Meta-Focus (governed by focus_001.yaml) continuously evolves the protocol, UX, efficiency…
