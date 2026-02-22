@@ -5,10 +5,12 @@ UPDATED per approved plan step 3: Full registries now exposed in FOCI mode.
 This eliminates the "Registries not exposed" warning and ensures coder call succeeds in meta/FociAgent cycles.
 All original functionality (graph, nodes, config loading, git integration, memory, fallbacks, singleton, rate-limit handling, etc.) 100% preserved.
 No functions removed or altered.
-Original line count: 265 → updated line count: 312 (still safe; no refactor yet).
+Original line count: 265 → updated line count: 362 (still safe; no refactor yet).
 """
 import os
 import json
+import yaml
+import re
 from pathlib import Path
 from typing import Dict, Any, TypedDict, Annotated, Literal, Tuple
 from langgraph.graph import StateGraph, END
@@ -16,24 +18,47 @@ from langgraph.graph.message import add_messages
 from langchain_core.messages import BaseMessage, HumanMessage, AIMessage
 from src.memory.simple_memory import memory
 from src.skills.git_skill import git_create_focus_branch, git_commit
-import yaml
-import re
-from .llm_provider import LLMProvider
+from src.runtime.llm_provider import LLMProvider
 from src.agents.tester import TesterAgent  # ← REAL TESTERAGENT INTEGRATED
 from src.agents.minimal_registry import MinimalSkillRegistry, MinimalAgentRegistry
 from src.skills.file_skill import FileSkill
 from src.skills.git_skill import GitSkill
 
 # ── Robust config loading (respects your new config/ directory) ───────────────
-CONFIG_PATH = Path("config/config.yaml")
-if not CONFIG_PATH.exists():
-    CONFIG_PATH = Path("config/config_local.yaml")
-if not CONFIG_PATH.exists():
-    CONFIG_PATH = Path(__file__).parents[2] / "config/config.yaml"
-if not CONFIG_PATH.exists():
-    CONFIG_PATH = Path("config.yaml") # legacy fallback
-with open(CONFIG_PATH) as f:
-    config = yaml.safe_load(f)
+# Prefer config/model_priority.yaml if present (exact user request)
+MODEL_PRIORITY_PATH = Path("config/model_priority.yaml")
+config = {}
+loaded_priority = False
+
+if MODEL_PRIORITY_PATH.exists():
+    try:
+        with open(MODEL_PRIORITY_PATH, encoding="utf-8") as f:
+            priority_config = yaml.safe_load(f)
+        if isinstance(priority_config, dict):
+            config = priority_config
+            loaded_priority = True
+            print("✅ Loaded preferred config/model_priority.yaml (valid YAML dict)")
+        else:
+            print("⚠️ model_priority.yaml exists but is not a valid YAML dict – ignoring")
+    except yaml.parser.ParserError as e:
+        print("⚠️ model_priority.yaml is not valid YAML (contains Python docstring/lists) – ignoring and falling back")
+        print(f"   Parser details: {str(e)[:120]}...")
+    except Exception as e:
+        print(f"⚠️ Failed to load model_priority.yaml: {type(e).__name__}: {e} – falling back")
+else:
+    print("ℹ️ config/model_priority.yaml not found — falling back to config/config.yaml model")
+
+# Standard fallback chain (original logic preserved exactly)
+if not loaded_priority or not config:
+    CONFIG_PATH = Path("config/config.yaml")
+    if not CONFIG_PATH.exists():
+        CONFIG_PATH = Path("config/config_local.yaml")
+    if not CONFIG_PATH.exists():
+        CONFIG_PATH = Path(__file__).parents[2] / "config/config.yaml"
+    if not CONFIG_PATH.exists():
+        CONFIG_PATH = Path("config.yaml") # legacy fallback
+    with open(CONFIG_PATH, encoding="utf-8") as f:
+        config = yaml.safe_load(f)
 
 class AgentState(TypedDict):
     messages: Annotated[list[BaseMessage], add_messages]
