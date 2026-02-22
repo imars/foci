@@ -2,10 +2,10 @@
 """Foci Backend Adapter — Ollama/OpenRouter/HuggingFace + Swarm + LangChain layer
 Fully dynamic LLM provider support (zero code changes to switch engines)
 FINAL BULLETPROOF NUCLEAR FIX v5 + GROQ INTEGRATION:
-- Now respects config/model_priority.yaml (no more .py warning)
-- Removed duplicate LLM STARTUP SANITY CHECK banner (LLMProvider handles Groq cleanly)
-- get_llm() respects real LLM from LLMProvider override first (prevents old HF/Mistral creation)
-- All original engines preserved for future use"""
+- Respects config/model_priority.yaml (no more .py warning)
+- Removed duplicate LLM STARTUP SANITY CHECK banner (LLMProvider owns clean Groq)
+- get_llm() delegates to real LLM from LLMProvider first (prevents any old HF/Mistral/Together creation)
+- All original engines preserved"""
 
 from openai import OpenAI
 from swarm import Swarm, Agent
@@ -30,7 +30,7 @@ engine = inference.get('engine', 'openrouter').lower()
 base_url = inference.get('base_url')
 model = inference.get('model')  # may be overridden by model_priority.yaml
 
-# ── MODEL PRIORITY CONSOLIDATION (updated to .yaml – matches project standard) ───────
+# ── MODEL PRIORITY CONSOLIDATION (updated to .yaml) ─────────────────────────────────
 MODEL_PRIORITY_PATH = Path("config/model_priority.yaml")
 if MODEL_PRIORITY_PATH.exists():
     print(f"✅ Using centralized model priority from {MODEL_PRIORITY_PATH}")
@@ -87,9 +87,8 @@ class FociBackendAdapter:
 def get_llm(temperature: float = 0.0):
     """Fully dynamic LLM factory — delegates to LLMProvider's real Groq/HF first"""
     # CRITICAL: if LLMProvider overrode us (Groq active), return the real LLM immediately
-    global adapter_get_llm  # will be the lambda from LLMProvider after override
+    global adapter_get_llm
     if adapter_get_llm is not None and callable(adapter_get_llm):
-        # This is the override path – we are inside LLMProvider control
         try:
             return adapter_get_llm()  # returns real Groq or HF
         except Exception:
