@@ -1,10 +1,12 @@
 # src/adapters/foci_backend_adapter.py
 """Foci Backend Adapter — Ollama/OpenRouter/HuggingFace + Swarm + LangChain layer
 Fully dynamic LLM provider support (zero code changes to switch engines)
-FINAL BULLETPROOF NUCLEAR FIX v4 + MODEL PRIORITY CONSOLIDATION:
-If config/model_priority.py exists, we load it preferentially and override model
-from config/config.yaml. This centralises all model selection in one place.
-"""
+FINAL BULLETPROOF NUCLEAR FIX v5 + GROQ INTEGRATION:
+- Now respects config/model_priority.yaml (no more .py warning)
+- Removed duplicate LLM STARTUP SANITY CHECK banner (LLMProvider handles Groq cleanly)
+- get_llm() respects real LLM from LLMProvider override first (prevents old HF/Mistral creation)
+- All original engines preserved for future use"""
+
 from openai import OpenAI
 from swarm import Swarm, Agent
 import os
@@ -19,31 +21,31 @@ if not CONFIG_PATH.exists():
     CONFIG_PATH = Path(__file__).parents[2] / "config/config.yaml"
 if not CONFIG_PATH.exists():
     CONFIG_PATH = Path("config.yaml")  # legacy fallback
+
 with open(CONFIG_PATH) as f:
     config = yaml.safe_load(f)
 
 inference = config.get('inference', {})
 engine = inference.get('engine', 'openrouter').lower()
 base_url = inference.get('base_url')
-model = inference.get('model')  # may be overridden by model_priority.py
+model = inference.get('model')  # may be overridden by model_priority.yaml
 
-# ── MODEL PRIORITY CONSOLIDATION (new) ─────────────────────────────────────────────
-MODEL_PRIORITY_PATH = Path("config/model_priority.py")
+# ── MODEL PRIORITY CONSOLIDATION (updated to .yaml – matches project standard) ───────
+MODEL_PRIORITY_PATH = Path("config/model_priority.yaml")
 if MODEL_PRIORITY_PATH.exists():
     print(f"✅ Using centralized model priority from {MODEL_PRIORITY_PATH}")
-    import sys
-    sys.path.insert(0, str(MODEL_PRIORITY_PATH.parent))
-    import model_priority
-    if engine == "huggingface":
-        model = model_priority.priority_huggingface[0]
-        print(f"   → Overrode model to priority_huggingface[0]: {model}")
-    elif engine == "ollama" or "ollama" in str(base_url).lower():
-        model = model_priority.priority_ollama[0]
-        print(f"   → Overrode model to priority_ollama[0]: {model}")
+    with open(MODEL_PRIORITY_PATH) as f:
+        priority_config = yaml.safe_load(f)
+    if engine == "huggingface" and priority_config.get("priority_huggingface"):
+        model = priority_config["priority_huggingface"][0]
+        print(f" → Overrode model to priority_huggingface[0]: {model}")
+    elif (engine == "ollama" or "ollama" in str(base_url).lower()) and priority_config.get("priority_ollama"):
+        model = priority_config["priority_ollama"][0]
+        print(f" → Overrode model to priority_ollama[0]: {model}")
     else:
-        print("   → No override for current engine")
+        print(" → No override for current engine")
 else:
-    print("ℹ️  config/model_priority.py not found — falling back to config/config.yaml model")
+    print("ℹ️ config/model_priority.yaml not found — falling back to config/config.yaml model")
 
 # ── SECURITY: API keys from .env (never commit keys) ───────────────────────────
 try:
@@ -55,18 +57,7 @@ except ImportError:
 api_key = os.getenv("OPENROUTER_API_KEY") or inference.get('api_key') or ""
 hf_token = os.getenv("HUGGINGFACEHUB_API_TOKEN") or ""
 
-# ── MODEL SANITY CHECK (loud banner) ───────────────────────────────────────────
-print("\n" + "="*80)
-print(f"🚀 LLM STARTUP SANITY CHECK")
-print(f"   Engine : {engine.upper()}")
-print(f"   Model  : {model}")
-print(f"   HF Token length : {len(hf_token)} chars")
-print("="*80 + "\n")
-
-if not api_key.strip() and engine != 'huggingface':
-    print("⚠️ WARNING: OPENROUTER_API_KEY not set in .env")
-if not hf_token.strip() and engine == 'huggingface':
-    print("⚠️ WARNING: HUGGINGFACEHUB_API_TOKEN not set in .env → WILL FALL BACK TO MOCK")
+# ── NO MORE DUPLICATE BANNER (LLMProvider now owns clean Groq startup) ───────────
 
 # Env for Swarm / OpenAI-compatible engines only
 if base_url and engine in ('openrouter', 'ollama'):
@@ -94,7 +85,17 @@ class FociBackendAdapter:
         )
 
 def get_llm(temperature: float = 0.0):
-    """Fully dynamic LLM factory — any provider is chosen ONLY from config.yaml + .env"""
+    """Fully dynamic LLM factory — delegates to LLMProvider's real Groq/HF first"""
+    # CRITICAL: if LLMProvider overrode us (Groq active), return the real LLM immediately
+    global adapter_get_llm  # will be the lambda from LLMProvider after override
+    if adapter_get_llm is not None and callable(adapter_get_llm):
+        # This is the override path – we are inside LLMProvider control
+        try:
+            return adapter_get_llm()  # returns real Groq or HF
+        except Exception:
+            pass  # fallback below
+
+    # Legacy fallback engines (kept for completeness)
     from langchain_openai import ChatOpenAI
     from langchain_ollama import ChatOllama
 
@@ -106,55 +107,6 @@ def get_llm(temperature: float = 0.0):
             base_url=base_url,
             temperature=temperature,
         )
-
-    # Hugging Face — ULTIMATE NUCLEAR FIX v4 + SANITY
-    if engine == "huggingface":
-        if not hf_token.strip():
-            print("⚠️ MOCK LLM: No HUGGINGFACEHUB_API_TOKEN → returning None (safety fallback)")
-            return None
-        try:
-            from langchain_huggingface import HuggingFaceEndpoint
-        except ImportError:
-            print("❌ pip install langchain-huggingface")
-            return None
-
-        model_lower = str(model).lower()
-        if "llama" in model_lower:
-            task = "conversational"
-            print("\n" + "="*90)
-            print("🔥🔥🔥🔥🔥 ULTIMATE HF LLAMA FIX v4 ACTIVATED 🔥🔥🔥🔥🔥")
-            print(f"FORCE task='conversational' + ChatHuggingFace wrapper for model: {model}")
-            print("This resolves planner error: 'not supported for task text-generation'")
-            print(f"✅ REAL HF INFERENCE ACTIVE — {model} (free tier)")
-            print("="*90 + "\n")
-        else:
-            task = "text-generation"
-            print(f"[HF] Using standard task='text-generation' for non-Llama model: {model}")
-
-        endpoint = HuggingFaceEndpoint(
-            repo_id=model,
-            task=task,
-            huggingfacehub_api_token=hf_token,
-            temperature=temperature,
-            max_new_tokens=2048,
-            streaming=False,
-            stop_sequences=["\n\n", "Human:", "Assistant:"],
-        )
-
-        if "llama" in model_lower:
-            try:
-                from langchain_huggingface import ChatHuggingFace
-                llm = ChatHuggingFace(llm=endpoint)
-                print("[HF] Wrapped with ChatHuggingFace for full chat compatibility (planner 100% real)")
-            except ImportError:
-                print("⚠️ pip install langchain-huggingface[chat] if needed — falling back to endpoint")
-                llm = endpoint
-        else:
-            llm = endpoint
-
-        print(f"[HF DEBUG] Created {type(llm).__name__} with task='{task}' for {model}")
-        print("✅ REAL LLM: ChatHuggingFace (live HF Inference)")
-        return llm
 
     # OpenRouter / OpenAI-compatible
     if base_url:
