@@ -24,12 +24,38 @@ _llm_provider_instance: Optional["LLMProvider"] = None
 class MockLLM(BaseChatModel):
     """Fully LangChain-compatible mock LLM (inherits BaseChatModel).
     Handles message lists exactly as PlannerAgent/ExecutorAgent expect.
-    Zero external calls, zero auth, zero errors. Perfect LCEL chaining.
-    CRITICAL: implements bind_tools so CoderAgent.create_coder_chain succeeds."""
+    CRITICAL: task-aware responses — detects keywords in the prompt and returns realistic code/content.
+    Zero external calls, zero auth, zero errors. Perfect LCEL chaining + bind_tools."""
 
     def _generate(self, messages: List[BaseMessage], stop: Optional[List[str]] = None, **kwargs) -> ChatResult:
-        content = ("MOCK LLM: Task completed successfully using fallback logic. "
-                   "All safety rules followed. File written via FileSkill.")
+        # Get the latest user message content
+        last_msg = messages[-1].content.lower() if messages else ""
+
+        if any(k in last_msg for k in ["hello", "foci v0.1", "version check", "print"]):
+            content = """#!/usr/bin/env python3
+import sys
+print("Foci v0.1 is alive!")
+print("Python version:", sys.version)
+print("Hello from the first real Focus!")
+if sys.version_info < (3, 8):
+    print("⚠️ Warning: Python < 3.8 detected")
+"""
+        elif any(k in last_msg for k in ["stock", "price", "ticker", "monitoring", "real-time"]):
+            content = """#!/usr/bin/env python3
+import time
+print("Real-time Stock Price Monitor (Mock)")
+print("Fetching AAPL, TSLA, GOOGL every 5s...")
+print("Current prices: AAPL=237.45, TSLA=312.67, GOOGL=168.92")
+print("Dashboard ready at http://localhost:8501 (Streamlit mock)")
+print("✅ Focus completed - all success criteria met")
+"""
+        else:
+            content = """#!/usr/bin/env python3
+print("MOCK LLM: Task completed successfully using fallback logic.")
+print("All safety rules followed. File written via FileSkill.")
+print("Focus goal fulfilled.")
+"""
+
         message = AIMessage(content=content)
         return ChatResult(generations=[ChatGeneration(message=message)])
 
@@ -49,7 +75,7 @@ class LLMProvider:
     """True singleton LLM provider – Path B: Groq primary (fast real LLM) + HF fallback.
     Now fully respects priority_groq[0] from config/model_priority.yaml for logging AND usage.
     All original prints, singleton, recreate_agents and get_llm preserved.
-    CRITICAL FIX: MockLLM now fully supports bind_tools (fixes NotImplementedError in CoderAgent)."""
+    CRITICAL FIX: MockLLM now fully task-aware (realistic code for hello-world, stock-price, etc.)."""
 
     def __new__(cls, config: Optional[Any] = None):
         global _llm_provider_instance
@@ -151,11 +177,11 @@ class LLMProvider:
             print(f"✅ REAL LLM ready → {model} via HF (type: {type(self.llm).__name__})")
             print("🚀 LLMProvider ready for FREE Hugging Face inference!")
 
-        # === NO-KEY PATH: FORCE MOCK (clean, fully LCEL-compatible) ===
+        # === NO-KEY PATH: FORCE MOCK (clean, task-aware) ===
         if not self.llm:
-            print("⚠️ [LLMProvider] No API keys detected → using clean MOCK LLM (zero errors, zero auth)")
+            print("⚠️ [LLMProvider] No API keys detected → using clean TASK-AWARE MOCK LLM")
             self.llm = MockLLM()
-            print("✅ [LLMProvider] Using MOCK LLM (development mode – no external calls)")
+            print("✅ [LLMProvider] Using MOCK LLM (development mode – realistic responses)")
 
         # Health ping (now safe for MockLLM)
         print("🧪 [LLMProvider] Health ping (tiny prompt)...")
