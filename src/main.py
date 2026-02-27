@@ -147,6 +147,7 @@ def main():
         print("🧪 Running ArchitectAgent test (upscale command)...")
         try:
             from src.agents.architect import ArchitectAgent
+            from datetime import datetime
             context = {
                 "master_blueprints": {
                     "focus_001": {"core_components": {"focus_schema": {}}}
@@ -155,8 +156,24 @@ def main():
             architect = ArchitectAgent(context)
             sample_spec = "Create a new focus for real-time stock price monitoring."
             result = architect.process(sample_spec, command="upscale")
+
+            # === PERSIST OUTPUT FILES (so you can find them!) ===
+            out_dir = Path("out/architect_test")
+            out_dir.mkdir(exist_ok=True, parents=True)
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            saved_paths = []
+            for i, yaml_str in enumerate(result.get("generated_focuses", [])):
+                filename = f"generated_focus_{timestamp}_{i+1:02d}.yaml"
+                path = out_dir / filename
+                path.write_text(yaml_str, encoding="utf-8")
+                saved_paths.append(str(path))
+                print(f"💾 Saved architect output → {path}")
+
             print(f"✅ Architect test successful: Generated {len(result['generated_focuses'])} focus manifests")
             print("Validation summary:", result["validation_summary"])
+            print(f"📁 Output files saved to: {out_dir}/")
+            for p in saved_paths:
+                print(f"   • {p}")
         except Exception as e:
             print(f"⚠️ Architect test skipped or failed (module/path may need adjustment): {e}")
 if __name__ == "__main__":
