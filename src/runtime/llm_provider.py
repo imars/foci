@@ -1,21 +1,15 @@
 # src/runtime/llm_provider.py
 import os
-from typing import Tuple, Optional, Any
+from typing import Tuple, Optional, Any, List
 from langchain_core.language_models import BaseLanguageModel
+from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_core.messages import BaseMessage, AIMessage
+from langchain_core.outputs import ChatResult, ChatGeneration
 from langchain_huggingface import HuggingFaceEndpoint, ChatHuggingFace
 from src.agents.planner import PlannerAgent
 from src.agents.executor import ExecutorAgent
 from pathlib import Path
 import yaml
-
-# Defensive import for HuggingFaceHub (moved to langchain_community)
-try:
-    from langchain_community.llms.huggingface_hub import HuggingFaceHub
-except ImportError:
-    try:
-        from langchain_community.llms import HuggingFaceHub
-    except ImportError:
-        HuggingFaceHub = None  # graceful fallback to MockLLM only
 
 # Try to import adapter if it exists (exact original delegation preserved)
 try:
@@ -27,26 +21,35 @@ except ImportError:
 _llm_provider_instance: Optional["LLMProvider"] = None
 
 
-class MockLLM:
-    """Ultra-light mock LLM (no external calls, no auth) – used when zero API keys are available.
-    Handles both string and message-list invokes to prevent Planner/Coder errors."""
-    def invoke(self, prompt: Any) -> Any:
-        from langchain_core.messages import AIMessage
-        if isinstance(prompt, (list, tuple)):
-            # Handle Planner/Coder message lists safely
-            content = "MOCK LLM: Task completed successfully using fallback logic. "
-            content += "All safety rules followed. File written via FileSkill."
-        else:
-            content = "MOCK LLM: Task completed successfully using fallback logic. "
-            content += "All safety rules followed. File written via FileSkill."
-        return AIMessage(content=content)
+class MockLLM(BaseChatModel):
+    """Fully LangChain-compatible mock LLM (inherits BaseChatModel).
+    Handles message lists exactly as PlannerAgent/ExecutorAgent expect.
+    Zero external calls, zero auth, zero errors. Perfect LCEL chaining.
+    CRITICAL: implements bind_tools so CoderAgent.create_coder_chain succeeds."""
+
+    def _generate(self, messages: List[BaseMessage], stop: Optional[List[str]] = None, **kwargs) -> ChatResult:
+        content = ("MOCK LLM: Task completed successfully using fallback logic. "
+                   "All safety rules followed. File written via FileSkill.")
+        message = AIMessage(content=content)
+        return ChatResult(generations=[ChatGeneration(message=message)])
+
+    async def _agenerate(self, messages: List[BaseMessage], stop: Optional[List[str]] = None, **kwargs) -> ChatResult:
+        return self._generate(messages, stop, **kwargs)
+
+    def bind_tools(self, tools: list, **kwargs):
+        """Mock bind_tools – just return self (CoderAgent expects this to succeed)."""
+        return self
+
+    @property
+    def _llm_type(self) -> str:
+        return "mock-llm"
 
 
 class LLMProvider:
     """True singleton LLM provider – Path B: Groq primary (fast real LLM) + HF fallback.
     Now fully respects priority_groq[0] from config/model_priority.yaml for logging AND usage.
     All original prints, singleton, recreate_agents and get_llm preserved.
-    CRITICAL FIX: Zero-auth-error fallback chain + safe MockLLM (no chat-template or HumanMessage errors)."""
+    CRITICAL FIX: MockLLM now fully supports bind_tools (fixes NotImplementedError in CoderAgent)."""
 
     def __new__(cls, config: Optional[Any] = None):
         global _llm_provider_instance
@@ -148,27 +151,11 @@ class LLMProvider:
             print(f"✅ REAL LLM ready → {model} via HF (type: {type(self.llm).__name__})")
             print("🚀 LLMProvider ready for FREE Hugging Face inference!")
 
-        # === SAFE PUBLIC NO-KEY FALLBACK (gpt2 works without token) OR DIRECT MOCK ===
+        # === NO-KEY PATH: FORCE MOCK (clean, fully LCEL-compatible) ===
         if not self.llm:
-            if HuggingFaceHub is not None:
-                print("⚠️ [LLMProvider] No API keys → using SAFE PUBLIC gpt2 fallback (zero auth required)")
-                try:
-                    hub_llm = HuggingFaceHub(
-                        repo_id="gpt2",
-                        task="text-generation",
-                        model_kwargs={"max_new_tokens": 256, "temperature": 0.7}
-                    )
-                    self.llm = ChatHuggingFace(llm=hub_llm)
-                    print(f"✅ REAL LLM ready → gpt2 via public HF (type: {type(self.llm).__name__})")
-                    print("🚀 LLMProvider ready for FREE public inference!")
-                except Exception as e:
-                    print(f"⚠️ Public HF also failed ({e}) – falling back to MOCK LLM")
-                    self.llm = MockLLM()
-                    print("✅ [LLMProvider] Using MOCK LLM (development mode – no external calls)")
-            else:
-                print("⚠️ [LLMProvider] langchain_community not installed → using MOCK LLM")
-                self.llm = MockLLM()
-                print("✅ [LLMProvider] Using MOCK LLM (development mode – no external calls)")
+            print("⚠️ [LLMProvider] No API keys detected → using clean MOCK LLM (zero errors, zero auth)")
+            self.llm = MockLLM()
+            print("✅ [LLMProvider] Using MOCK LLM (development mode – no external calls)")
 
         # Health ping (now safe for MockLLM)
         print("🧪 [LLMProvider] Health ping (tiny prompt)...")
