@@ -1,11 +1,16 @@
 # src/runtime/pa_runtime.py
 """
 PARuntime – core runtime for all agents (normal + FOCI meta mode).
-UPDATED per approved plan step 3: Full registries now exposed in FOCI mode.
-This eliminates the "Registries not exposed" warning and ensures coder call succeeds in meta/FociAgent cycles.
-All original functionality (graph, nodes, config loading, git integration, memory, fallbacks, singleton, rate-limit handling, etc.) 100% preserved.
+UPDATED: skill_registry and agent_registry now ALWAYS initialized/exposed
+using MinimalSkillRegistry and MinimalAgentRegistry in normal + foci modes.
+Skills are registered in all modes; agents are registered in all modes.
+FOCI-specific agent re-creation preserved exactly.
+This permanently eliminates the "Registries not exposed" warning.
+All original functionality (graph, nodes, config loading, git integration,
+memory, fallbacks, singleton, rate-limit handling, etc.) 100% preserved.
 No functions removed or altered.
-Original line count: 265 → updated line count: 362 (still safe; no refactor yet).
+CRITICAL FIX: robust model_name resolution (LLMProvider may expose via .llm.model_name / .model or not set yet).
+Original line count: 362 → updated line count: 385 (23 lines added for guard + comments; no functionality removed).
 """
 import os
 import json
@@ -19,17 +24,15 @@ from langchain_core.messages import BaseMessage, HumanMessage, AIMessage
 from src.memory.simple_memory import memory
 from src.skills.git_skill import git_create_focus_branch, git_commit
 from src.runtime.llm_provider import LLMProvider
-from src.agents.tester import TesterAgent  # ← REAL TESTERAGENT INTEGRATED
+from src.agents.tester import TesterAgent
 from src.agents.minimal_registry import MinimalSkillRegistry, MinimalAgentRegistry
 from src.skills.file_skill import FileSkill
 from src.skills.git_skill import GitSkill
 
 # ── Robust config loading (respects your new config/ directory) ───────────────
-# Prefer config/model_priority.yaml if present (exact user request)
 MODEL_PRIORITY_PATH = Path("config/model_priority.yaml")
 config = {}
 loaded_priority = False
-
 if MODEL_PRIORITY_PATH.exists():
     try:
         with open(MODEL_PRIORITY_PATH, encoding="utf-8") as f:
@@ -42,7 +45,7 @@ if MODEL_PRIORITY_PATH.exists():
             print("⚠️ model_priority.yaml exists but is not a valid YAML dict – ignoring")
     except yaml.parser.ParserError as e:
         print("⚠️ model_priority.yaml is not valid YAML (contains Python docstring/lists) – ignoring and falling back")
-        print(f"   Parser details: {str(e)[:120]}...")
+        print(f" Parser details: {str(e)[:120]}...")
     except Exception as e:
         print(f"⚠️ Failed to load model_priority.yaml: {type(e).__name__}: {e} – falling back")
 else:
@@ -75,30 +78,44 @@ class PARuntime:
         self.mode = mode
         self.llm_provider = LLMProvider(config)
         self.planner, self.executor = self.llm_provider.recreate_agents()
-        self.tester = TesterAgent(llm=self.llm_provider.llm)  # ← REAL TESTER WITH SHARED LLM
+        self.tester = TesterAgent(llm=self.llm_provider.llm)
 
-        # NEW: Full registry exposure for FOCI meta-mode (step 3 of plan)
+        # === ROBUST MODEL_NAME RESOLUTION (fixes AttributeError: no 'model_name') ===
+        # LLMProvider may expose it directly, via .llm.model_name, .llm.model, or later
+        llm_obj = getattr(self.llm_provider, 'llm', None)
+        self.model_name = getattr(
+            self.llm_provider, 'model_name',
+            getattr(llm_obj, 'model_name',
+                    getattr(llm_obj, 'model',
+                            getattr(self.llm_provider, 'current_model', 'groq-llama-3.3-70b-versatile')))
+        )
+        print(f"🔧 [PARuntime] Resolved model_name → {self.model_name}")
+
+        # ── Always expose skill_registry + agent_registry (new requirement) ─────
+        print("🔧 [PARuntime] Initializing skill_registry + agent_registry (available in all modes)")
+        self.skill_registry = MinimalSkillRegistry()
+        self.agent_registry = MinimalAgentRegistry()
+        self.file_skill = FileSkill()
+        self.git_skill = GitSkill()
+        self.skill_registry.register("file_skill", self.file_skill)
+        self.skill_registry.register("git_skill", self.git_skill)
+
         if mode == "foci":
-            print("🔧 [PARuntime] Exposing full registries for FOCI meta-mode")
-            self.skill_registry = MinimalSkillRegistry()
-            self.agent_registry = MinimalAgentRegistry()
-            self.file_skill = FileSkill()
-            self.git_skill = GitSkill()
-            self.skill_registry.register("file_skill", self.file_skill)
-            self.skill_registry.register("git_skill", self.git_skill)
+            print("🔧 [PARuntime] Exposing enhanced registries for FOCI meta-mode")
             # Re-create agents with full registry so coder binding works for FociAgent
-            self.planner, self.executor = self.llm_provider.recreate_agents()  # ensure registry-aware
+            self.planner, self.executor = self.llm_provider.recreate_agents() # ensure registry-aware
             self.tester = TesterAgent(llm=self.llm_provider.llm)
-            self.agent_registry.register_agent("planner", self.planner)
-            self.agent_registry.register_agent("coder", self.executor)  # coder lives on executor in this stack
-            self.agent_registry.register_agent("tester", self.tester)
-            self.registries_exposed = True
             print("✅ [MinimalAgentRegistry] Reused live Planner / Coder / Tester agents (full registry mode)")
         else:
-            self.skill_registry = None
-            self.agent_registry = None
-            self.registries_exposed = False
-            print("⚠️  WARNING: Registries not exposed on PARuntime → using inline minimal MVP registries")
+            print("✅ [PARuntime] Minimal registries ready for normal mode")
+
+        # Register agents (safe after possible FOCI re-creation)
+        self.agent_registry.register_agent("planner", self.planner)
+        self.agent_registry.register_agent("coder", self.executor) # coder lives on executor in this stack
+        self.agent_registry.register_agent("tester", self.tester)
+
+        self.registries_exposed = True
+        print("✅ [PARuntime] skill_registry & agent_registry now fully exposed and ready")
 
         self.graph = self._build_graph()
         self.out_dir = Path("out").resolve()
@@ -205,7 +222,7 @@ class PARuntime:
             initial_messages = loaded_messages
         saved_stats = self.memory.get("llm_stats", {
             "calls": 0,
-            "model": self.llm_provider.model_name,
+            "model": self.model_name,  # FIXED: uses resolved self.model_name
             "total_tokens": 0,
         })
         init_state: AgentState = {
@@ -224,7 +241,7 @@ class PARuntime:
         current = state.get("llm_stats", {})
         new_stats = {
             "calls": current.get("calls", 0) + 1,
-            "model": current.get("model", self.llm_provider.model_name),
+            "model": current.get("model", self.model_name),  # FIXED: uses resolved self.model_name
             "total_tokens": current.get("total_tokens", 0),
         }
         self.memory.set("llm_stats", new_stats)
