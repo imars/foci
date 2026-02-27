@@ -1,4 +1,4 @@
-# architect.py
+# src/agents/architect.py
 """
 Architect Agent - Implementation of focus_002.yaml v0.1.2
 Codename: architect_specialist
@@ -48,6 +48,8 @@ class ArchitectAgent:
         # Step 1 preparation: internalize ANY master blueprints supplied in context
         self.master_blueprints = self._internalize_blueprints()
         self.schema = self._extract_focus_schema()
+        # CRITICAL: instantiate validator (was missing → AttributeError on process())
+        self.validator = YamlValidator()
 
     def _internalize_blueprints(self) -> Dict[str, Any]:
         """Blueprint-agnostic internalization: scan context for any master blueprint manifests.
@@ -269,7 +271,11 @@ class ArchitectAgent:
         if isinstance(v, str):
             if "\n" in v:
                 return "|" + "\n      " + v.replace("\n", "\n      ")
-            return f'"{v.replace('"', '\\"')}"' if ' ' in str(v) else v
+            # FIXED: removed fragile f-string ternary that caused "unmatched '('" syntax error
+            escaped = v.replace('"', '\\"')
+            if ' ' in v:
+                return f'"{escaped}"'
+            return escaped
         return str(v)
 
 
