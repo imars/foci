@@ -143,11 +143,10 @@ def main():
         for m in result["messages"][-8:]:
             print(f" {m.__class__.__name__}: {m.content[:180]!r}...")
     # === ARCHITECT TEST (added per user request - optional, zero impact on existing modes) ===
-    if getattr(args, 'test_architect', False):
+    if getattr(args, 'test-architect', False):
         print("🧪 Running ArchitectAgent test (upscale command)...")
         try:
             from src.agents.architect import ArchitectAgent
-            from src.runtime.llm_provider import LLMProvider
             from datetime import datetime
 
             context = {
@@ -155,9 +154,9 @@ def main():
                     "focus_001": {"core_components": {"focus_schema": {}}}
                 }
             }
-            # Reuse production LLMProvider for true LLM-powered architect (smart generation!)
-            llm_provider = LLMProvider({})
-            architect = ArchitectAgent(context, llm=llm_provider.llm)
+            # REUSE runtime's LLMProvider (shares config, avoids duplicate auth errors)
+            llm_provider = getattr(runtime, 'llm_provider', None)
+            architect = ArchitectAgent(context, llm_provider=llm_provider)
 
             sample_spec = "Create a new focus for real-time stock price monitoring."
             result = architect.process(sample_spec, command="upscale")
