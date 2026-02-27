@@ -1,0 +1,43 @@
+<DOCUMENT filename="focus_003.yaml">
+name: focus_003
+version: "0.1.0"
+codename: yaml_parser_validator
+last_updated: "2026-02-27"
+author: systems_architect
+
+purpose: |
+  Owns the parsing, schema validation, and linting of all focus_*.yaml and project.yaml files.
+  Ensures every focus conforms to the canonical schema defined in focus_001.yaml.
+  Provides FociLinter functionality and content-addressable ID generation (hashing).
+  Critical foundation for bootstrap and all self-modification operations.
+
+inputs:
+  - name: yaml_content
+    type: string
+    description: Raw YAML string to parse/validate
+
+outputs:
+  - name: parsed_manifest
+    type: dict
+    description: Validated Python dict representation
+  - name: validation_result
+    type: object
+    description: {valid: bool, errors: list, warnings: list, focus_id: hash}
+
+workflow:
+  - Load YAML safely using PyYAML (via code_execution tool)
+  - Validate against core schema (required fields, types, purpose length)
+  - Run custom FociLinter rules (narrow scope, measurable success, etc.)
+  - Compute content hash for focus_id
+  - Return structured result or detailed error report
+
+metrics:
+  - validation_success_rate: > 99.5%
+  - average_validation_time_ms: < 50
+
+safety_constraints:
+  - Reject malformed or malicious YAML
+
+dependencies:
+  - focus_001
+</DOCUMENT>

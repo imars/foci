@@ -1,0 +1,374 @@
+<DOCUMENT filename="project.yaml">
+codename: Loki
+final_product_name: Foci
+version: "2.0.5"
+format: yaml
+document_date: "2026-02-21"
+last_updated: "2026-02-27"
+status: living_protocol_definition
+maintained_by: meta_foci_agent (with systems_architect oversight)
+license: MIT
+
+changelog:
+  - version: "2.0.5"
+    date: "2026-02-27"
+    summary: "Global terminology migration: 'flesh_out'/'flesh out'/'fleshing out'/'fleshes out' → 'upscale'/'upscaling'/'Upscale'. Updated core_concepts, foci_architecture, architect_agent responsibilities, invocation_pattern, and core_protocol_flows. Version & changelog bump."
+  - version: "2.0.4"
+    date: "2026-02-27"
+    summary: "Enforced full Architect abstraction (blueprint-agnostic, no hard-coded references to any specific focus_*.yaml except when supplied in context). Added bootstrap_domain_foci_catalog for explicit initial domain-foci set. Updated for zsh-safe patching and self-bootstrap coherence."
+  - version: "2.0.3"
+    date: "2026-02-26"
+    summary: "Introduced first-class Architect agent for focus specification production, interpretation, decomposition, and refinement. Enables breaking complex/broad focuses into concise sub-foci for resource-restricted agents. Provides explicit refactoring target for foci_agent.py."
+  - version: "2.0.2"
+    date: "2026-02-22"
+    summary: "Added technical detail: Agents have access to any available model; multiple agents using different models can interoperate seamlessly."
+  - version: "2.0.1"
+    date: "2026-02-21"
+    summary: "Full expansion of every original section without abbreviation. All descriptive text, lists, and examples preserved verbatim."
+  - version: "2.0.0"
+    date: "2026-02-21"
+    summary: "Full migration from Markdown (project.txt) to structured YAML. Aligned with focus_001.yaml master blueprint. meta_foci_agent now owns maintenance."
+    changes:
+      - "Entire original content preserved and restructured for native Foci parsing/validation"
+      - "Core concepts table → list of maps"
+      - "Added foci_architecture and protocol_evolution_rules sections"
+      - "Declared project.yaml as single source of truth; project.txt deprecated"
+      - "Tied directly to focus_001.yaml bootstrap and self-improvement loop"
+  - version: "1.5"
+    date: "2026-02-19"
+    summary: "Added License to Project Metadata + new section 15. Licensing. Selected MIT License after ecosystem analysis."
+  - version: "1.4"
+    date: "2026-02-19"
+    summary: "Added Project Metadata section at top for versioned branding assets. Locked official GitHub repository description."
+  - version: "1.3"
+    date: "2026-02-18"
+    summary: "Added embedded Changelog, completed Core Concepts table, added Security & Trust Model (new section 9), clarified Success Signaling & added Failure & Recovery flows, added Agent Authentication & Discovery subsection."
+  - version: "1.2"
+    date: "2026-02-16"
+    summary: "Original document."
+
+project_metadata:
+  official_github_repository_description: "AI personal assistant that orchestrates temporary, tightly-scoped swarms around versioned, success-measurable goals using Git collaboration."
+  tagline: "Personal AI that orchestrates focused swarms via Git."
+  primary_keywords:
+    - foci
+    - ai-swarm
+    - personal-assistant
+    - git-collaboration
+    - success-measurable
+    - versioned-goals
+    - multi-agent
+    - yaml-protocol
+    - self-improving
+    - meta-foci
+    - multi-model
+    - architect-agent
+  license: MIT
+
+one_sentence_purpose: |
+  Foci enables groups of AI agents to form temporary, tightly scoped swarms that work against well-defined, versioned, success-measurable Focus goals — reducing compute waste, drift, and open-ended looping — while providing local agents with strong personal-assistant capabilities (including proactive behavior, deep long-term memory, rich personality, and extensible skills) that can seamlessly escalate to coordinated swarm behavior, with agents collaborating via standard Git workflows (branches, commits, pull requests, reviews, merges) for code changes, Focus implementations, and self-improvements.
+
+core_concepts:
+  - term: Focus
+    definition: Versioned goal + prompt + success criterion + metadata
+    scope: Swarm / lineage
+    mutable: false
+    versioned: true
+    coordination_mechanism: Dependency graph + success signaling
+  - term: Focus Prompt
+    definition: The main instruction given to agents
+    scope: null
+    mutable: null
+    versioned: null
+    coordination_mechanism: null
+  - term: Success Prompt
+    definition: Separate prompt used to judge whether an output satisfies the goal
+    scope: null
+    mutable: null
+    versioned: null
+    coordination_mechanism: null
+  - term: Focus ID
+    definition: Content-addressable hash of the current version (e.g. IPFS CID, sha256)
+    scope: System
+    mutable: false
+    versioned: null
+    coordination_mechanism: null
+  - term: Focus Lineage
+    definition: Chain of versions of the same logical goal (improvements, fixes, specializations)
+    scope: System (metadata)
+    mutable: true
+    versioned: null
+    coordination_mechanism: null
+  - term: Focus Update
+    definition: Proposed diff/patch + rationale that creates a new version
+    scope: Agent or human
+    mutable: null
+    versioned: true
+    coordination_mechanism: null
+  - term: Task Instance
+    definition: One concrete execution of work toward a Focus by one agent
+    scope: Agent / Focus
+    mutable: null
+    versioned: null
+    coordination_mechanism: Progress messages + artifact publication
+  - term: Progress State
+    definition: Agent-reported stage (NotStarted, Planning, Executing, Evaluating, Blocked, Succeeded, Failed, Aborted)
+    scope: Task Instance
+    mutable: null
+    versioned: null
+    coordination_mechanism: Heartbeat + event pub/sub
+  - term: Focus Swarm
+    definition: Set of agents currently subscribed to and working under one specific Focus version
+    scope: Runtime / coordination layer
+    mutable: ephemeral
+    versioned: null
+    coordination_mechanism: Pub/sub + dependency events
+  - term: Dependency
+    definition: Other Focus IDs that must reach success before this Focus becomes useful
+    scope: Focus manifest
+    mutable: true
+    versioned: null
+    coordination_mechanism: Success propagation
+  - term: Success Signal
+    definition: Claim (with evidence) that the goal has been achieved
+    scope: Agent, judge, human
+    mutable: null
+    versioned: null
+    coordination_mechanism: Threshold voting
+  - term: Success Vote
+    definition: Weighted attestation toward success
+    scope: Participants
+    mutable: null
+    versioned: null
+    coordination_mechanism: Weighted aggregation
+  - term: Meta-Focus
+    definition: Special Focus whose goal is improving Foci itself (protocol, UX, efficiency, …)
+    scope: Bootstrap / governance
+    mutable: true
+    versioned: true
+    coordination_mechanism: null
+  - term: Agency Level
+    definition: Configurable autonomy (Strict, Medium, High)
+    scope: Per-agent / per-task
+    mutable: true
+    versioned: null
+    coordination_mechanism: Guardrails & user confirmation
+  - term: Standalone Mode
+    definition: Local agent operation without a Focus; handles ad-hoc tasks with user-granted agency
+    scope: Local agent runtime
+    mutable: ephemeral
+    versioned: null
+    coordination_mechanism: Internal task queue
+  - term: PA Coordination Scope
+    definition: All running Task Instances + pending user requests managed by one PA agent
+    scope: Single agent
+    mutable: null
+    versioned: null
+    coordination_mechanism: Internal queue + reflection loop
+  - term: Local Swarm
+    definition: All Focus Agents on the same LAN / device group that discover each other automatically
+    scope: Same subnet / cluster
+    mutable: null
+    versioned: null
+    coordination_mechanism: mDNS + local bus
+  - term: Distributed Swarm
+    definition: Agents across networks participating in the same Focus lineage
+    scope: Internet-scale
+    mutable: null
+    versioned: null
+    coordination_mechanism: DHT / gossip overlay
+  - term: Skill
+    definition: Reusable, named capability (prompt package + optional low-level tool calls + context/memory) that agents invoke for specialized tasks
+    scope: Agent runtime / extensibility
+    mutable: true
+    versioned: optional
+    coordination_mechanism: MCP invocation + registry/discovery
+  - term: Architect Agent
+    definition: Specialized agent designed to produce and interpret focus specifications (modeled on focus_001.yaml). It reads master blueprints, decomposes broad focuses into concise sub-foci for resource-restricted agents, and can upscale or break up any focus or sub-focus for further processing by the swarm.
+    scope: System-wide reusable component
+    mutable: true
+    versioned: true
+    coordination_mechanism: chatroom invocation + focus manifest generation
+
+foci_architecture:
+  master_blueprint: focus_001.yaml
+  description: Hierarchical, dynamically composable multi-agent architecture where every "focus" is a first-class, versioned, self-describing YAML configuration.
+  layers:
+    - meta_foci_agent: orchestrator, focus lifecycle manager, protocol maintainer (owns this file)
+    - architect_agent: reusable specification and decomposition specialist (reads focus_001.yaml, produces/upscales/decomposes focuses)
+    - domain_foci: leaf agents (focus_002.yaml …) each owning a narrow, high-coherence domain
+    - execution_runtime: sandboxed Python 3.12+ REPL + tool registry (chatroom_send, code_execution, etc.)
+    - persistence: focus_state.sqlite + artifact_store
+    - interfaces: YAML API, chatroom, CLI, optional REST/WebSocket
+  bootstrap: "meta_foci_agent seeded with focus_001.yaml + this project.yaml; automatically spawns Architect instances as needed"
+
+architect_agent:
+  description: |
+    The Architect is the dedicated specification intelligence layer of the Foci system. It is the primary agent responsible for all focus blueprint work.
+  responsibilities:
+    - Read and internalize *any* master blueprints or focus manifests supplied in context (focus_001.yaml is the current primary example, not the only one)
+    - Produce high-quality, executable focus specifications and manifests (blueprint-agnostic)
+    - Decompose broad/complex Focuses into sets of concise, tightly-scoped, success-measurable sub-foci suitable for parallel execution by resource-restricted agents
+    - Upscale underspecified or high-level focuses into detailed blueprints
+    - Generate proper lineage_id, dependencies, titles, tags, focus_prompt, success_prompt, and metrics automatically
+    - Serve as on-demand blueprint generator for complex coding, documentation, research, planning, and system-design tasks
+    - Remain fully abstract: never hard-code references to specific focus_*.yaml files except when explicitly supplied via context
+  invocation_pattern: |
+    Any agent sends a chatroom message containing a target Focus (or focus_id) and a command ("decompose", "upscale", "generate_subfoci", etc.). The Architect replies with one or more ready-to-activate focus manifests.
+  implementation_notes: |
+    - Defined in its own focus_architect.yaml (governed by focus_001.yaml)
+    - Existing foci_agent.py will be refactored to delegate all focus interpretation, decomposition, and specification generation to Architect instances
+    - meta_foci_agent manages Architect lifecycle, scaling, and model selection (any available model may be used)
+    - Architect itself can invoke sub-Architects for very large decompositions
+
+bootstrap_domain_foci_catalog:
+  version: "1.0"
+  last_updated: "2026-02-27"
+  description: "Canonical initial set of domain foci required for self-bootstrapping per focus_001.yaml"
+  foci:
+    - focus_002: architect_specialist
+    - focus_003: yaml_parser_validator
+    - focus_004: persistence_layer
+    - focus_005: execution_runtime
+    - focus_006: comms_layer
+    - focus_007: lifecycle_manager
+    - focus_008: testing_harness
+    - focus_009: bootstrap_coordinator
+  activation_order: topological (parser → architect → persistence → runtime → comms → lifecycle → testing → bootstrap_coordinator)
+  rationale: "Closes the bootstrap loop; enables automated discovery, validation, persistence, and activation by meta_foci_agent with zero manual intervention."
+
+protocol_evolution_rules:
+  canonical_source: this file (project.yaml)
+  maintainer: meta_foci_agent
+  proposal_format: YAML diff/patch + rationale + validation_results (schema check + dry-run bootstrap)
+  approval_process:
+    - Automated validation against focus_001.yaml schema
+    - meta_foci_agent review + optional systems_architect sign-off
+    - Merge into living project.yaml
+    - Trigger partial/full re-bootstrap of affected foci
+  invariants:
+    - meta_foci_agent is the sole maintainer of project.yaml and the focus catalog
+    - Every change must improve coherence, measurability, efficiency, or self-improvement capability
+    - All focus_*.yaml files remain compatible with this definition
+    - Agents have access to any available model; multiple agents using different models interoperate seamlessly (new v2.0.2 invariant)
+
+focus_manifest_schema:
+  description: minimal schema
+  example: |
+    focus_id: bafybei...          # content hash of this version
+    lineage_id: uuid-or-hash       # stable across versions
+    version: 7                     # integer
+    created_at: 2026-02-07T14:28:19Z
+    updated_at: 2026-02-07T15:03:44Z
+    title: "Implement fast inverse square root in Rust"
+    tags: [math, performance, rust, numerics]
+    dependencies: ["bafybeiabc123...", "bafybeixyz789..."]
+    focus_prompt: |-
+      You are an expert low-level numerical programmer.
+      Implement the fast inverse square root function from Quake III in modern, safe Rust.
+      Requirements: Use only safe Rust (no unsafe blocks). Include detailed comments explaining the magic number and bit manipulation. Provide tests that compare accuracy against 1.0 / x.sqrt(). Output only the complete Rust function + tests
+    success_prompt: |-
+      You are an expert Rust & numerical computing judge.
+      Given the produced code and the requirements, answer only with:
+      SUCCESS: <very short reason>
+      PARTIAL: <issues that prevent full success>
+      FAILURE: <critical problems>
+      Criteria: Uses bit-level hack correctly. Safe Rust only. Tests show < 1e-6 relative error. Clean, readable code
+
+core_protocol_flows:
+  - "Create Focus → Human or agent writes manifest → computes ID → stores locally + publishes"
+  - "Discover Focuses → Query local index / DHT / known peers by tags, dependencies, recent success, title similarity, lineage activity"
+  - "Join Focus (agent action) → Authenticate → fetch latest version → subscribe to lineage updates → start work loop"
+  - "Produce Artifact → Agent generates output → attaches to message or stores with content hash"
+  - "Evaluate → Self-evaluate or submit to judge agent(s) / small model / human → produce Success Signal"
+  - "Signal Success (threshold based) → Multiple signals → weighted vote (default 66 %) → threshold reached → mark succeeded → notify dependents"
+  - "Improve / Fork → Propose Update → lightweight review → accepted → new version published"
+  - "Dependency activation → Success of upstream Focus → wake / notify / boost priority of dependents"
+  - "Standalone Task / PA mode → User queries local agent directly → agent plans & executes → optional escalation to temporary Focus"
+  - "Decomposition & Refinement → Invoke Architect agent to break down or upscale any focus into sub-foci or detailed specs"
+
+failure_and_recovery: |
+  On Failed or Blocked > 5 min → agent emits failure signal with evidence
+  Dependent Focuses are notified but do not auto-fail
+  Human or Meta-Focus may issue Focus Update to recover
+  Aborted states are terminal and logged for audit
+
+success_signal: |
+  Threshold = configurable majority (default 66 % weighted vote) or Admin override
+  Evidence must include artifact hash + self-evaluation against success_prompt
+
+coordination_architecture:
+  single_pa_agent: "Internal task queue + persistent memory + reflection loop + Admin commands"
+  local_swarm: "Auto-discovery (mDNS / static) + local pub/sub bus + shared sqlite index + lightweight local consensus"
+  distributed_swarm: "DHT / libp2p gossipsub / relay nodes + content-addressed events + eventual consistency + success propagation"
+
+agent_runtime:
+  backend_strategy: "Pluggable Adapter Pattern: Short-term Nanobot (MVP), Long-term memU."
+  key_responsibilities: "Task Manager, Progress emitter, Agency loop, Proactive checks, Escalation, Admin channel, Personality & memory delegation, Skill invocation."
+  model_access: "Any available model (local or remote) may be selected per-agent or per-task; full interop guaranteed via standardized messaging and content-addressed artifacts (v2.0.2)"
+
+architecture_layers:
+  - "Human / Admin UI → Web (React/Svelte) + Cytoscape.js + WebSocket/REST"
+  - "Focus Registry & Storage → IPFS + sqlite + optional small DHT"
+  - "Coordination → NATS/Redis/ZeroMQ (local) + libp2p (distributed)"
+  - "Agent Runtime → Nanobot (MVP) → memU (production) via FociBackendAdapter"
+  - "Skill Access → MCP + skill registry/plugins"
+  - "Local Security → System users / containers / wasm"
+  - "Memory & Personality → Backend-dependent"
+  - "Visualization → NetworkX (backend) + Cytoscape.js (frontend)"
+
+models_and_inference: |
+  Agents have transparent, pluggable access to any available model through the FociBackendAdapter.
+  Supported models include (but are not limited to) local-first options (Ollama, vLLM, llama.cpp, etc.) and remote fallback options (OpenRouter, xAI Grok API, Anthropic, OpenAI, etc.).
+  Multiple agents can simultaneously use different models — including mixtures of local and remote — and interoperate seamlessly through standardized message formats, chatroom primitives, content-addressed artifacts, and the common Foci protocol.
+  Model selection is configurable at Focus level, per-task, or via runtime arbitration by the meta_foci_agent. The adapter layer guarantees format compatibility and context hand-off regardless of underlying model.
+
+security_and_trust_model:
+  authentication: "Per-agent Ed25519 keypair; signed join requests"
+  authorization: "Least-privilege tokens; Agency Level gates"
+  isolation: "Container / wasm sandbox per Task Instance"
+  encryption: "Noise protocol / libp2p"
+  audit: "Signed immutable events"
+  human_veto: "Always available"
+  meta_focus_safety: "Strict agency + test-inclusive success prompts + human merge"
+
+git_collaboration: "Agents use standard Git workflow (branch → commit → PR → review → merge) with libgit2, GitHub API, per-agent tokens, sandboxing. No automatic merges."
+
+mvp_success_criteria:
+  - "Create & publish a Focus"
+  - "Run 2–5 agents under a single Focus"
+  - "Success signaling"
+  - "Dependency activation"
+  - "Standalone PA mode"
+  - "Visualization of active Focuses"
+  - "Git PR workflow for Focus updates"
+
+non_goals:
+  - "Replace general-purpose chat UIs"
+  - "Full autonomous agent swarms without human oversight"
+  - "Replace existing Git tooling"
+
+guiding_slogans:
+  - "Narrow scope wins."
+  - "Measurable success > pretty outputs."
+  - "Immutability enables trust."
+  - "Dependencies are the killer feature."
+  - "Compute is expensive — waste it slowly and visibly."
+  - "Humans curate, agents execute and propose."
+  - "Local agency for everyday wins; swarms for scale."
+  - "Coordination must be observable at every level."
+  - "Personality & memory are the soul of the PA — target the best available."
+  - "Skills are the agent's expertise — give them meaningful names and rich context."
+  - "Local-first inference for privacy; remote for power."
+  - "Git is the collaboration language — agents speak it fluently."
+  - "Any model, any agent, full interop (v2.0.2)"
+  - "Let the Architect break it down — narrow scope wins."
+
+meta_focus_self_bootstrapping_and_improvement: |
+  The Meta-Focus (governed by focus_001.yaml) continuously evolves the protocol, UX, efficiency…
+
+licensing: |
+  Foci is released under the MIT License.
+  Full license text will be included in the repository root as LICENSE (standard MIT template with copyright held by the project maintainers).
+  Rationale: MIT provides the highest possible openness and adoption velocity while remaining fully compatible with the self-improving, Git-native, swarm-based nature of the protocol. It mirrors the licensing of all leading 2026 AI-agent orchestration frameworks.
+</DOCUMENT>

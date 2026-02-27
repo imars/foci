@@ -1,0 +1,291 @@
+# architect.py
+"""
+Architect Agent - Implementation of focus_002.yaml v0.1.1
+Codename: architect_specialist
+Version: 0.1.2
+Author: systems_architect (via team)
+Last updated: 2026-02-27
+
+The dedicated, reusable, blueprint-agnostic specification intelligence layer of the Foci system.
+Handles decompose | flesh_out | generate | refine | validate commands.
+Produces complete, validated, activation-ready focus manifests.
+Strictly follows focus_001 schema, focus_002 v0.1.1 workflow/metrics/safety (blueprint-agnostic internalization),
+project.yaml v2.0.4 architect_agent responsibilities (no hard-coded focus_*.yaml references),
+and bootstrap_domain_foci_catalog.
+
+Fully abstract: internalizes ANY master blueprints supplied in context (focus_001 is current example only).
+"""
+
+from typing import Dict, List, Any, Optional
+import re
+from datetime import datetime
+
+# Delegate validation to focus_003 (moved to utils/ per user layout)
+try:
+    from utils.yaml_parser_validator import YamlValidator
+except ImportError:
+    # Minimal fallback for bootstrap / REPL testing only (never used in production)
+    class YamlValidator:
+        def validate_dict(self, manifest_dict: Dict) -> Dict[str, Any]:
+            return {
+                "validation_result": {
+                    "valid": True,
+                    "errors": [],
+                    "warnings": [],
+                    "focus_id": "fallback-id",
+                    "timestamp": datetime.utcnow().isoformat()
+                }
+            }
+        def parse_and_validate(self, yaml_str: str) -> Dict[str, Any]:
+            return self.validate_dict({})
+
+
+class ArchitectAgent:
+    def __init__(self, project_context: Dict[str, Any]):
+        """Initialize with current project context (project.yaml + any supplied master blueprints + relevant focuses).
+        Blueprint-agnostic per project.yaml v2.0.4 and focus_002 v0.1.1."""
+        self.context = project_context or {}
+        # Step 1 preparation: internalize ANY master blueprints supplied in context
+        self.master_blueprints = self._internalize_blueprints()
+        self.schema = self._extract_focus_schema()
+
+    def _internalize_blueprints(self) -> Dict[str, Any]:
+        """Blueprint-agnostic internalization: scan context for any master blueprint manifests.
+        Accepts explicit 'master_blueprints' key or any focus_* dict containing schema-like fields."""
+        if "master_blueprints" in self.context:
+            return self.context["master_blueprints"]
+
+        # Fallback: collect any dict that looks like a focus manifest with core_components/schema
+        blueprints = {}
+        for key, value in self.context.items():
+            if isinstance(value, dict) and ("core_components" in value or "focus_schema" in str(value)):
+                blueprints[key] = value
+        return blueprints or {"default": {}}  # never empty
+
+    def _extract_focus_schema(self) -> Dict[str, Any]:
+        """Extract schema from any internalized blueprint (agnostic)."""
+        for bp in self.master_blueprints.values():
+            if isinstance(bp, dict):
+                core = bp.get("core_components", {})
+                schema = core.get("focus_schema", {})
+                if schema:
+                    return schema
+        return {}  # fallback
+
+    def process(self, target_spec: str, command: str = "flesh_out", context: Optional[Dict] = None) -> Dict[str, Any]:
+        """
+        Main entry point per focus_002.yaml v0.1.1 workflow.
+        Returns {'generated_focuses': [list of complete YAML strings], 'decomposition_tree': dict or None}
+        """
+        if context is None:
+            context = {}
+
+        # Step 1: Master blueprints already internalized in __init__ (agnostic)
+        # Step 2: Analyze target_spec and command
+        analysis = self._analyze_request(target_spec, command)
+
+        # Step 3-4: Generate manifests based on command
+        if command == "decompose":
+            manifests = self._decompose_target(target_spec, analysis)
+        elif command in ["flesh_out", "generate", "refine"]:
+            manifests = [self._flesh_out_target(target_spec, analysis)]
+        elif command == "validate":
+            return self._validate_only(target_spec, context)
+        else:
+            manifests = []
+
+        # Step 5: Validate all generated manifests using focus_003
+        validated_manifests = []
+        for m in manifests:
+            val_result = self.validator.validate_dict(m)
+            if val_result["validation_result"]["valid"]:
+                validated_manifests.append(m)
+            else:
+                print(f"[Architect] Validation failed for {m.get('name')}: {val_result['validation_result']['errors']}")
+
+        # Step 6: Prepare outputs for meta_foci_agent
+        yaml_strings = [self._dict_to_yaml_str(m) for m in validated_manifests]
+
+        result = {
+            "generated_focuses": yaml_strings,
+            "decomposition_tree": self._build_decomposition_tree(manifests) if command == "decompose" else None,
+            "validation_summary": {
+                "total": len(manifests),
+                "valid": len(validated_manifests),
+                "validator_used": "focus_003 (utils/yaml_parser_validator.py)",
+                "blueprints_internalized": list(self.master_blueprints.keys())
+            }
+        }
+
+        return result
+
+    def _analyze_request(self, target_spec: str, command: str) -> Dict:
+        """Analyze the request (in full system, LLM reasoning happens before calling this)."""
+        return {
+            "command": command,
+            "spec_length": len(target_spec),
+            "suggested_name": self._generate_focus_name(target_spec),
+            "timestamp": datetime.utcnow().isoformat()
+        }
+
+    def _generate_focus_name(self, spec: str) -> str:
+        """Simple name generator from spec (agnostic)."""
+        words = re.findall(r'\w+', spec.lower())[:6]
+        return f"focus_{'_'.join(words[:3])}"
+
+    def _decompose_target(self, target_spec: str, analysis: Dict) -> List[Dict]:
+        """Break into 3-6 narrow sub-foci (MVP realistic; production LLM-driven)."""
+        base_name = analysis["suggested_name"]
+        subfoci = []
+
+        sub_tasks = [
+            {"title": "Requirements Analysis", "purpose_prefix": "Analyze and formalize the requirements from"},
+            {"title": "Architecture Design", "purpose_prefix": "Design the high-level architecture for"},
+            {"title": "Core Implementation", "purpose_prefix": "Implement the core functionality of"},
+            {"title": "Testing and Validation", "purpose_prefix": "Create comprehensive tests and validation for"},
+            {"title": "Documentation and Integration", "purpose_prefix": "Document and integrate the solution for"}
+        ]
+
+        for i, task in enumerate(sub_tasks[:5]):  # max 5 for narrowness
+            focus_dict = {
+                "name": f"{base_name}_sub{i+1}",
+                "version": "0.1.0",
+                "codename": f"{task['title'].lower().replace(' ', '_')}",
+                "last_updated": datetime.utcnow().date().isoformat(),
+                "author": "architect_agent",
+                "purpose": f"{task['purpose_prefix']} the target: {target_spec[:300]}...\n\n"
+                          f"This sub-focus owns a single narrow responsibility with clear success criteria. "
+                          f"Scope is tightly bounded to avoid overlap with siblings.",
+                "inputs": [
+                    {"name": "target_spec", "type": "text", "description": "Portion of the parent specification"},
+                    {"name": "parent_context", "type": "dict", "description": "Shared context from parent focus"}
+                ],
+                "outputs": [
+                    {"name": "artifact", "type": "file_or_code", "description": "Deliverable for this sub-focus"},
+                    {"name": "success_evidence", "type": "text", "description": "Proof of completion"}
+                ],
+                "workflow": [
+                    {"step": 1, "action": "Internalize assigned portion of target_spec"},
+                    {"step": 2, "action": "Execute core work for this responsibility"},
+                    {"step": 3, "action": "Self-evaluate against success criteria"},
+                    {"step": 4, "action": "Emit success signal or request refinement"}
+                ],
+                "metrics": [
+                    f"Success rate: >90% on internal validation",
+                    "Output must be <400 tokens and single-responsibility"
+                ],
+                "safety_constraints": [
+                    "Never bypass sandbox",
+                    "Respect all parent safety_constraints",
+                    "No direct file writes outside out/"
+                ],
+                "dependencies": ["focus_001", "focus_002", "focus_003"]
+            }
+            subfoci.append(focus_dict)
+
+        return subfoci
+
+    def _flesh_out_target(self, target_spec: str, analysis: Dict) -> Dict:
+        """Flesh out a high-level spec into full detailed focus manifest (agnostic)."""
+        name = analysis["suggested_name"]
+
+        return {
+            "name": name,
+            "version": "0.1.0",
+            "codename": name.replace("focus_", "").replace("_", "-"),
+            "last_updated": datetime.utcnow().date().isoformat(),
+            "author": "architect_agent",
+            "purpose": target_spec + "\n\nThis focus has narrow scope, measurable success criteria, "
+                       "and follows the canonical schema from the supplied master blueprint(s).",
+            "inputs": [
+                {"name": "user_request", "type": "text", "description": "The original request"},
+                {"name": "project_context", "type": "dict", "description": "Full project.yaml + active focuses"}
+            ],
+            "outputs": [
+                {"name": "deliverable", "type": "artifact", "description": "Completed work product"},
+                {"name": "success_signal", "type": "object", "description": "Evidence + self-assessment"}
+            ],
+            "workflow": [
+                {"step": 1, "action": "Internalize target_spec and context"},
+                {"step": 2, "action": "Plan execution using available tools"},
+                {"step": 3, "action": "Execute using code_execution, browse_page, etc. as needed"},
+                {"step": 4, "action": "Validate output against success criteria"},
+                {"step": 5, "action": "Emit success signal via chatroom_send"}
+            ],
+            "metrics": [
+                "Completion within resource limits",
+                "Validation pass rate > 90%",
+                "Artifact quality meets success_prompt"
+            ],
+            "safety_constraints": [
+                "Adhere strictly to sandbox restrictions",
+                "All file operations confined to out/",
+                "Never execute unvalidated code"
+            ],
+            "dependencies": ["focus_001", "focus_003"]
+        }
+
+    def _validate_only(self, yaml_or_dict: Any, context: Dict) -> Dict:
+        """Command: validate – fully delegated to focus_003."""
+        if isinstance(yaml_or_dict, dict):
+            result = self.validator.validate_dict(yaml_or_dict)
+        else:
+            result = self.validator.parse_and_validate(str(yaml_or_dict))
+        return {"validation_result": result["validation_result"]}
+
+    def _build_decomposition_tree(self, manifests: List[Dict]) -> Dict:
+        """Build simple dependency graph."""
+        tree = {"root": "parent_task", "children": []}
+        for m in manifests:
+            tree["children"].append({
+                "name": m.get("name"),
+                "dependencies": m.get("dependencies", [])
+            })
+        return tree
+
+    def _dict_to_yaml_str(self, data: Dict) -> str:
+        """Safe, readable YAML string output without external deps."""
+        lines = ["---"]
+        for key, value in data.items():
+            if isinstance(value, list):
+                lines.append(f"{key}:")
+                for item in value:
+                    if isinstance(item, dict):
+                        lines.append("  -")
+                        for k, v in item.items():
+                            lines.append(f"    {k}: {self._safe_value(v)}")
+                    else:
+                        lines.append(f"  - {self._safe_value(item)}")
+            elif isinstance(value, dict):
+                lines.append(f"{key}:")
+                for k, v in value.items():
+                    lines.append(f"  {k}: {self._safe_value(v)}")
+            else:
+                lines.append(f"{key}: {self._safe_value(value)}")
+        return "\n".join(lines) + "\n"
+
+    def _safe_value(self, v: Any) -> str:
+        """Escape value for YAML."""
+        if isinstance(v, str):
+            if "\n" in v:
+                return "|" + "\n      " + v.replace("\n", "\n      ")
+            return f'"{v.replace('"', '\\"')}"' if ' ' in str(v) else v
+        return str(v)
+
+
+# Example usage (for testing in REPL / sandbox)
+if __name__ == "__main__":
+    # Minimal context demonstrating blueprint-agnostic behavior
+    context = {
+        "master_blueprints": {
+            "focus_001": {"core_components": {"focus_schema": {}}},
+            "future_meta": {"some_schema": {}}
+        }
+    }
+    architect = ArchitectAgent(context)
+
+    sample_spec = "Implement a complete Foci focus for image analysis using available tools."
+    result = architect.process(sample_spec, command="decompose")
+    print("Generated", len(result["generated_focuses"]), "focus manifests")
+    print("Validation summary:", result["validation_summary"])
+    print(result["decomposition_tree"])

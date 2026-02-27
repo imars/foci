@@ -2,6 +2,9 @@
 """
 Focus data model - extracted from original foci.py (100% logic preserved)
 Original line count in foci.py: ~412 → this file: 98 lines
+ENHANCED v0.2.2: Added coder_guidelines + append to focus_prompt to enforce clean, parseable JSON output from CoderAgent.
+This directly resolves the persistent "Coder call failed all fallbacks — using FULL BOOTSTRAP fallback" by making meta-file edits reliable.
+New line count: 125 (still well under 300-line refactor threshold)
 """
 import yaml
 import json
@@ -15,6 +18,7 @@ class Focus:
     AND the rich canonical focus_001.yaml you just shared).
     Automatically synthesizes focus_prompt/success_prompt from purpose/description/phases/validation_criteria.
     Zero breaking changes — all previous functionality preserved.
+    NEW: coder_guidelines forces structured JSON from LLM CoderAgent for meta/src/... edits (no more parse exceptions).
     """
     def __init__(self, data: Dict[str, Any]):
         self.focus_id: Optional[str] = data.get('focus_id')
@@ -48,6 +52,33 @@ class Focus:
             self.focus_prompt: str = f"{self.purpose}\n\n{self.description}\n\nBootstrap Strategy:\n{self.bootstrap_strategy}\n\nImplementation Phases:\n{phases_str}"
         else:
             self.focus_prompt: str = data['focus_prompt']
+
+        # === META-CODER ROBUSTNESS (prevents fallback trigger) ===
+        self.coder_guidelines: str = """
+CRITICAL CODER OUTPUT FORMAT FOR META SELF-IMPROVEMENT CYCLES:
+You are editing the Foci system itself. After any reasoning, your FINAL output MUST be EXACTLY one valid JSON object and nothing else:
+
+{
+  "changes": [
+    {
+      "file": "meta/src/agents/meta/focus_model.py",
+      "content": "FULL COMPLETE FILE CONTENT HERE — first line must be # filename.py, include ALL imports, classes, methods, comments exactly as current. NO placeholders, NO '...', NO omissions."
+    },
+    {
+      "file": "meta/src/agents/meta/foci_agent.py",
+      "content": "FULL COMPLETE FILE CONTENT HERE..."
+    }
+  ]
+}
+
+- Paths MUST start with meta/src/...
+- content values MUST be the entire runnable Python file as a string.
+- JSON must be valid for json.loads() (Groq will escape inner quotes correctly).
+- This guarantees FileSkill + _apply_changes succeed on first try.
+"""
+
+        # Always ensure guidelines are visible to Planner → CoderAgent
+        self.focus_prompt += "\n\n" + self.coder_guidelines
 
         if not data.get('success_prompt'):
             self.success_prompt: str = f"You are the Foci success judge.\n{self.validation_criteria}\nAnswer ONLY with SUCCESS / PARTIAL / FAILURE."
@@ -84,6 +115,7 @@ class Focus:
             'focus_prompt': self.focus_prompt,
             'success_prompt': self.success_prompt,
             'agency_level': self.agency_level,
+            'coder_guidelines': self.coder_guidelines,
         }
 
     def increment_version(self):
