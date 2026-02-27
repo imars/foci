@@ -2,7 +2,7 @@
 """
 Architect Agent - Implementation of focus_002.yaml v0.1.2
 Codename: architect_specialist
-Version: 0.1.3
+Version: 0.1.4  # bumped for LLM-powered upgrade
 Author: systems_architect (via team)
 Last updated: 2026-02-27
 
@@ -13,12 +13,15 @@ Strictly follows focus_001 v0.2.4 schema, focus_002 v0.1.2 workflow/metrics/safe
 project.yaml v2.0.5 architect_agent responsibilities (no hard-coded focus_*.yaml references),
 and bootstrap_domain_foci_catalog.
 
-Fully abstract: internalizes ANY master blueprints supplied in context.
+UPGRADE: FULL LLM-POWERED GENERATION (smart, domain-aware, rich schema) when llm is passed.
+Static fallback preserved verbatim for bootstrap / no-LLM cases.
 """
 
 from typing import Dict, List, Any, Optional
 import re
+import yaml
 from datetime import datetime
+from langchain_core.messages import SystemMessage, HumanMessage
 
 # Delegate validation to focus_003 (moved to utils/ per user layout)
 try:
@@ -41,15 +44,15 @@ except ImportError:
 
 
 class ArchitectAgent:
-    def __init__(self, project_context: Dict[str, Any]):
-        """Initialize with current project context (project.yaml + any supplied master blueprints + relevant focuses).
+    def __init__(self, project_context: Dict[str, Any], llm=None):
+        """Initialize with current project context + optional real LLM (for smart generation).
         Blueprint-agnostic per project.yaml v2.0.5 and focus_002 v0.1.2."""
         self.context = project_context or {}
-        # Step 1 preparation: internalize ANY master blueprints supplied in context
         self.master_blueprints = self._internalize_blueprints()
         self.schema = self._extract_focus_schema()
-        # CRITICAL: instantiate validator (was missing → AttributeError on process())
         self.validator = YamlValidator()
+        self.llm = llm  # NEW: real LLM (ChatGroq/ChatHuggingFace etc.) for intelligent manifests
+        print(f"✅ [ArchitectAgent] Initialized (LLM-powered: {'YES' if llm else 'fallback'})")
 
     def _internalize_blueprints(self) -> Dict[str, Any]:
         """Blueprint-agnostic internalization: scan context for any master blueprint manifests.
@@ -86,15 +89,20 @@ class ArchitectAgent:
         # Step 2: Analyze target_spec and command
         analysis = self._analyze_request(target_spec, command)
 
-        # Step 3-4: Generate manifests based on command
-        if command == "decompose":
+        # Step 3-4: Generate manifests — PREFER LLM WHEN AVAILABLE
+        if command in ["upscale", "generate", "refine"] and self.llm is not None:
+            try:
+                print("🧠 [Architect] Generating rich focus manifest with real LLM...")
+                manifests = [self._llm_upscale_target(target_spec, analysis)]
+            except Exception as e:
+                print(f"⚠️ [Architect] LLM generation failed, falling back to static: {e}")
+                manifests = [self._upscale_target(target_spec, analysis)]
+        elif command == "decompose":
             manifests = self._decompose_target(target_spec, analysis)
-        elif command in ["upscale", "generate", "refine"]:
-            manifests = [self._upscale_target(target_spec, analysis)]
         elif command == "validate":
             return self._validate_only(target_spec, context)
         else:
-            manifests = []
+            manifests = [self._upscale_target(target_spec, analysis)]
 
         # Step 5: Validate all generated manifests using focus_003
         validated_manifests = []
@@ -115,7 +123,8 @@ class ArchitectAgent:
                 "total": len(manifests),
                 "valid": len(validated_manifests),
                 "validator_used": "focus_003 (utils/yaml_parser_validator.py)",
-                "blueprints_internalized": list(self.master_blueprints.keys())
+                "blueprints_internalized": list(self.master_blueprints.keys()),
+                "generation_mode": "LLM-powered" if self.llm else "static-fallback"
             }
         }
 
@@ -134,6 +143,63 @@ class ArchitectAgent:
         """Simple name generator from spec (agnostic)."""
         words = re.findall(r'\w+', spec.lower())[:6]
         return f"focus_{'_'.join(words[:3])}"
+
+    def _llm_upscale_target(self, target_spec: str, analysis: Dict) -> Dict:
+        """LLM-powered upscale: generates rich, domain-aware, full-schema focus manifest."""
+        system_prompt = """You are ArchitectAgent — the expert focus designer for the Foci self-improving AI system.
+
+Create a COMPLETE, production-ready focus manifest in strict YAML format (only valid YAML, no explanations, no ```yaml blocks).
+
+Follow the canonical focus_001 schema exactly. Make it highly specific to the user's request.
+
+Required fields and rich content:
+- name: short slug
+- title: clear human title
+- version: "0.1.0"
+- codename: kebab-case
+- last_updated: YYYY-MM-DD
+- author: "architect_agent"
+- purpose: full paragraph (rich, specific)
+- description: detailed multi-paragraph explanation
+- success_criteria: list of 4-6 measurable items
+- tags: list of 5-8 relevant tags
+- required_tools: list of tools from Foci (file_skill, git_skill, code_execution, browse_page, etc.)
+- estimated_complexity: "low" | "medium" | "high"
+- inputs: list of dicts
+- outputs: list of dicts
+- workflow: list of 5-8 detailed steps
+- metrics: list
+- safety_constraints: list (include sandbox rules)
+- dependencies: list
+- example_usage: short code snippet or command
+
+Make the manifest immediately usable by PARuntime — the generated focus should run end-to-end on first try.
+
+Output ONLY the YAML."""
+
+        try:
+            messages = [
+                SystemMessage(content=system_prompt),
+                HumanMessage(content=f"User specification:\n{target_spec}")
+            ]
+            response = self.llm.invoke(messages)
+            content = response.content.strip()
+
+            # Extract YAML if wrapped in markdown
+            if "```yaml" in content:
+                content = content.split("```yaml")[1].split("```")[0].strip()
+            elif "```" in content:
+                content = content.split("```")[1].split("```")[0].strip()
+
+            manifest = yaml.safe_load(content)
+            if not isinstance(manifest, dict):
+                raise ValueError("LLM did not return valid dict")
+            print(f"✅ [Architect] LLM generated rich focus: {manifest.get('name', 'unknown')}")
+            return manifest
+
+        except Exception as e:
+            print(f"❌ [Architect] LLM parse failed: {e} — returning minimal fallback")
+            return self._upscale_target(target_spec, analysis)  # safe fallback
 
     def _decompose_target(self, target_spec: str, analysis: Dict) -> List[Dict]:
         """Break into 3-6 narrow sub-foci (MVP realistic; production LLM-driven)."""
@@ -188,7 +254,7 @@ class ArchitectAgent:
         return subfoci
 
     def _upscale_target(self, target_spec: str, analysis: Dict) -> Dict:
-        """Upscale a high-level spec into full detailed focus manifest (per project.yaml v2.0.5 migration)."""
+        """Static fallback upscale (original logic — preserved verbatim)."""
         name = analysis["suggested_name"]
 
         return {
@@ -271,7 +337,6 @@ class ArchitectAgent:
         if isinstance(v, str):
             if "\n" in v:
                 return "|" + "\n      " + v.replace("\n", "\n      ")
-            # FIXED: removed fragile f-string ternary that caused "unmatched '('" syntax error
             escaped = v.replace('"', '\\"')
             if ' ' in v:
                 return f'"{escaped}"'
