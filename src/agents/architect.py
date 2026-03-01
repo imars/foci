@@ -2,7 +2,7 @@
 """
 Architect Agent - Implementation of focus_002.yaml v0.1.2
 Codename: architect_specialist
-Version: 0.1.5  # LLM-powered + smart domain-aware static fallback
+Version: 0.1.6  # LLM-powered + robust YAML extraction (fixes parse failures on mock/real LLM)
 Author: systems_architect (via team)
 Last updated: 2026-03-01
 
@@ -13,8 +13,7 @@ Strictly follows focus_001 v0.2.4 schema, focus_002 v0.1.2 workflow/metrics/safe
 project.yaml v2.0.5 architect_agent responsibilities (no hard-coded focus_*.yaml references),
 and bootstrap_domain_foci_catalog.
 
-UPGRADE: FULL LLM-POWERED GENERATION (smart, domain-aware) + ROBUST SMART STATIC FALLBACK for cases with missing API keys.
-Static fallback now detects stock-price / trading / monitoring keywords and produces production-grade manifests.
+UPGRADE: FULL LLM-POWERED GENERATION (smart, domain-aware) + ROBUST YAML EXTRACTION to handle noisy LLM output (code leakage, markdown, leading text) seen in --test-architect trace.
 """
 
 from typing import Dict, List, Any, Optional
@@ -97,7 +96,6 @@ class ArchitectAgent:
 
         if command in ["upscale", "generate", "refine"] and self.llm is not None:
             try:
-                print("🧠 [Architect] Generating rich focus manifest with real LLM...")
                 manifests = [self._llm_upscale_target(target_spec, analysis)]
             except Exception as e:
                 print(f"⚠️ [Architect] LLM generation failed ({e}), using smart static fallback")
@@ -144,26 +142,55 @@ class ArchitectAgent:
         words = re.findall(r'\w+', spec.lower())[:6]
         return f"focus_{'_'.join(words[:3])}"
 
+    def _extract_clean_yaml(self, content: str) -> str:
+        """Robust extraction of YAML from noisy LLM output (code leakage, markdown, leading text)."""
+        content = content.strip()
+
+        # Remove common markdown fences
+        if "```yaml" in content:
+            content = content.split("```yaml")[1].split("```")[0]
+        elif "```" in content:
+            parts = content.split("```")
+            if len(parts) > 1:
+                content = parts[1]
+
+        # Remove any leading text before first YAML indicator
+        lines = content.splitlines()
+        yaml_start = 0
+        for i, line in enumerate(lines):
+            stripped = line.strip()
+            if stripped and stripped.startswith(("name:", "---", "title:", "version:")):
+                yaml_start = i
+                break
+
+        cleaned = "\n".join(lines[yaml_start:]).strip()
+
+        # Safety: if it still looks like code (as seen in trace), raise to force fallback
+        if cleaned.startswith(("print(", "def ", "import ", "#!", "Current prices")):
+            raise ValueError(f"LLM returned non-YAML content: {cleaned[:200]}...")
+
+        return cleaned
+
     def _llm_upscale_target(self, target_spec: str, analysis: Dict) -> Dict:
-        """LLM-powered upscale: generates rich, domain-aware, full-schema focus manifest."""
+        """LLM-powered upscale: generates rich, domain-aware, full-schema focus manifest (with robust cleaning)."""
         system_prompt = self.prompts["llm_upscale_system"]
 
         try:
+            print("🧠 [Architect] Generating rich focus manifest with real LLM...")
             messages = [
                 SystemMessage(content=system_prompt),
-                HumanMessage(content=f"User specification:\n{target_spec}")
+                HumanMessage(content=f"User specification:\n{target_spec}\n\nRespond with ONLY valid YAML (start directly with 'name:').")
             ]
             response = self.llm.invoke(messages)
-            content = response.content.strip()
+            raw_content = response.content.strip()
+            print(f"[Architect] Raw LLM response length: {len(raw_content)} chars (first 120: {raw_content[:120]!r})")
 
-            if "```yaml" in content:
-                content = content.split("```yaml")[1].split("```")[0].strip()
-            elif "```" in content:
-                content = content.split("```")[1].split("```")[0].strip()
+            clean_yaml_str = self._extract_clean_yaml(raw_content)
 
-            manifest = yaml.safe_load(content)
-            if not isinstance(manifest, dict):
-                raise ValueError("LLM did not return valid dict")
+            manifest = yaml.safe_load(clean_yaml_str)
+            if not isinstance(manifest, dict) or "name" not in manifest:
+                raise ValueError("Parsed content is not a valid focus manifest dict")
+
             print(f"✅ [Architect] LLM generated rich focus: {manifest.get('name', 'unknown')}")
             return manifest
 

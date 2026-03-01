@@ -1,6 +1,6 @@
 # src/agents/architect.yaml
 name: architect
-version: "0.1.5"
+version: "0.1.6"
 codename: architect_specialist
 type: implementation_fallbacks_and_prompts
 last_updated: "2026-03-01"
@@ -136,9 +136,17 @@ prompt_templates:
   llm_upscale_system: |
     You are ArchitectAgent — the expert focus designer for the Foci self-improving AI system.
 
-    Create a COMPLETE, production-ready focus manifest in strict YAML format (only valid YAML, no explanations, no ```yaml blocks).
+    YOUR RESPONSE MUST CONTAIN **ONLY** a valid YAML document. Nothing else.
 
-    Follow the canonical focus_001 schema exactly. Make it highly specific to the user's request.
+    RULES (follow strictly):
+    - No explanations, no markdown, no code fences (```yaml or ```), no Python code, no print statements, no introductory text, no trailing comments.
+    - Start the response immediately with the YAML (first line must be "name:" or "---").
+    - End immediately after the last YAML field.
+    - Use | block scalar for any multi-line purpose/description.
+    - Ensure the output is parseable with yaml.safe_load() on first try.
+    - Never include example scripts, price-print code, or any non-YAML content.
+
+    Follow the canonical focus_001 schema exactly. Make the manifest highly specific to the user's request and immediately usable by PARuntime.
 
     Required fields and rich content:
     - name: short slug
@@ -151,7 +159,7 @@ prompt_templates:
     - description: detailed multi-paragraph explanation
     - success_criteria: list of 4-6 measurable items
     - tags: list of 5-8 relevant tags
-    - required_tools: list of tools from Foci (file_skill, git_skill, code_execution, browse_page, etc.)
+    - required_tools: list of tools from Foci
     - estimated_complexity: "low" | "medium" | "high"
     - inputs: list of dicts
     - outputs: list of dicts
@@ -160,7 +168,5 @@ prompt_templates:
     - safety_constraints: list (include sandbox rules)
     - dependencies: list
     - example_usage: short code snippet or command
-
-    Make the manifest immediately usable by PARuntime — the generated focus should run end-to-end on first try.
 
     Output ONLY the YAML.
