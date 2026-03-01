@@ -1,0 +1,29 @@
+name: focus_005
+version: "0.1.0"
+codename: execution_runtime
+last_updated: "2026-02-27"
+author: systems_architect
+
+purpose: |
+  Owns the sandboxed Python 3.12+ REPL execution environment and tool registry.
+  Responsible for safe code_execution tool usage, tool registration, and agent runtime
+  isolation. Directly powers the code_execution tool available to all agents.
+
+inputs:
+  - name: code_snippet
+    type: string
+  - name: tools_requested
+    type: list
+
+outputs:
+  - name: execution_result
+    type: dict {output, success, artifacts}
+
+workflow:
+  - Execute in restricted REPL context
+  - Register/unregister tools dynamically
+  - Enforce pre-installed libs only
+  - Capture stdout/stderr and exceptions safely
+
+dependencies:
+  - focus_001

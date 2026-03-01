@@ -1,3 +1,4 @@
+<DOCUMENT filename="src/agents/architect.py">
 # src/agents/architect.py
 """
 Architect Agent - Implementation of focus_002.yaml v0.1.2
@@ -22,6 +23,10 @@ import re
 import yaml
 from datetime import datetime
 from langchain_core.messages import SystemMessage, HumanMessage
+
+# === Load fallbacks & prompts from side-by-side YAML (locked pattern) ===
+with open("src/agents/architect.yaml") as f:
+    _BOOTSTRAP = yaml.safe_load(f)
 
 # Delegate validation to focus_003 (moved to utils/ per user layout)
 try:
@@ -53,6 +58,8 @@ class ArchitectAgent:
         self.validator = YamlValidator()
         self.llm_provider = llm_provider
         self.llm = llm or (llm_provider.llm if llm_provider else None)
+        self.fallbacks = _BOOTSTRAP["fallback_boilerplate"]["static_fallbacks"]
+        self.prompts = _BOOTSTRAP["prompt_templates"]
         print(f"✅ [ArchitectAgent] Initialized (LLM-powered: {'YES' if self.llm else 'smart-static'})")
 
     def _internalize_blueprints(self) -> Dict[str, Any]:
@@ -147,36 +154,7 @@ class ArchitectAgent:
 
     def _llm_upscale_target(self, target_spec: str, analysis: Dict) -> Dict:
         """LLM-powered upscale: generates rich, domain-aware, full-schema focus manifest."""
-        system_prompt = """You are ArchitectAgent — the expert focus designer for the Foci self-improving AI system.
-
-Create a COMPLETE, production-ready focus manifest in strict YAML format (only valid YAML, no explanations, no ```yaml blocks).
-
-Follow the canonical focus_001 schema exactly. Make it highly specific to the user's request.
-
-Required fields and rich content:
-- name: short slug
-- title: clear human title
-- version: "0.1.0"
-- codename: kebab-case
-- last_updated: YYYY-MM-DD
-- author: "architect_agent"
-- purpose: full paragraph (rich, specific)
-- description: detailed multi-paragraph explanation
-- success_criteria: list of 4-6 measurable items
-- tags: list of 5-8 relevant tags
-- required_tools: list of tools from Foci (file_skill, git_skill, code_execution, browse_page, etc.)
-- estimated_complexity: "low" | "medium" | "high"
-- inputs: list of dicts
-- outputs: list of dicts
-- workflow: list of 5-8 detailed steps
-- metrics: list
-- safety_constraints: list (include sandbox rules)
-- dependencies: list
-- example_usage: short code snippet or command
-
-Make the manifest immediately usable by PARuntime — the generated focus should run end-to-end on first try.
-
-Output ONLY the YAML."""
+        system_prompt = self.prompts["llm_upscale_system"]  # loaded from architect.yaml (locked)
 
         try:
             messages = [
@@ -206,82 +184,12 @@ Output ONLY the YAML."""
         """Smart domain-aware static fallback (activated when LLM unavailable or fails).
         Detects stock-price / trading / monitoring keywords and injects production-grade content."""
         lower_spec = target_spec.lower()
-        if any(k in lower_spec for k in ["stock", "price", "ticker", "trading", "monitoring", "real-time"]):
-            print("🔍 [Architect] Detected stock-price domain — generating rich manifest")
-            return {
-                "name": "focus_real_time_stock_price_monitoring",
-                "title": "Real-Time Stock Price Monitoring System",
-                "version": "0.1.0",
-                "codename": "real-time-stock-price",
-                "last_updated": datetime.utcnow().date().isoformat(),
-                "author": "architect_agent",
-                "purpose": "Build a complete, production-ready real-time stock price monitoring system using available tools. Fetch live quotes, cache data, display dashboard, and alert on price movements.",
-                "description": "Implement a Python service that monitors multiple stock tickers in real-time. Use Polygon.io or yfinance for data, Redis/WebSocket for live updates, Streamlit for dashboard, and Git for version control. Must handle rate limits, errors, and persistence.",
-                "success_criteria": [
-                    "Live quotes update every 5 seconds for 5+ tickers (AAPL, TSLA, GOOGL, etc.)",
-                    "Dashboard shows price chart, volume, % change with real-time refresh",
-                    "Redis cache stores last 24h data",
-                    "Alerts sent on >2% price move",
-                    "Full Git commit history with meaningful messages",
-                    "Runs in out/ and passes all tester validation"
-                ],
-                "tags": ["real-time", "finance", "stock", "websocket", "redis", "polygon", "streamlit", "dashboard"],
-                "required_tools": ["file_skill", "git_skill", "code_execution", "browse_page"],
-                "estimated_complexity": "medium",
-                "inputs": [
-                    {"name": "tickers", "type": "list", "description": "List of stock symbols to monitor"},
-                    {"name": "api_keys", "type": "dict", "description": "Optional Polygon / other API credentials"}
-                ],
-                "outputs": [
-                    {"name": "stock_monitor.py", "type": "file", "description": "Main service script"},
-                    {"name": "dashboard.py", "type": "file", "description": "Streamlit UI"},
-                    {"name": "data_cache", "type": "redis", "description": "Historical price cache"}
-                ],
-                "workflow": [
-                    {"step": 1, "action": "Internalize spec and research best free APIs (Polygon free tier, yfinance)"},
-                    {"step": 2, "action": "Implement data fetcher with rate-limit handling"},
-                    {"step": 3, "action": "Add Redis caching and WebSocket live updates"},
-                    {"step": 4, "action": "Build Streamlit dashboard with charts"},
-                    {"step": 5, "action": "Add price-alert logic"},
-                    {"step": 6, "action": "Test, Git commit, validate success criteria"}
-                ],
-                "metrics": [
-                    "Update latency < 2s",
-                    "100% test coverage for core functions",
-                    "Zero rate-limit violations",
-                    "Dashboard loads in <3s"
-                ],
-                "safety_constraints": [
-                    "Adhere strictly to sandbox restrictions",
-                    "All file operations confined to out/",
-                    "Never execute unvalidated code",
-                    "Respect API rate limits"
-                ],
-                "dependencies": ["focus_001", "focus_003"],
-                "example_usage": "python stock_monitor.py --tickers AAPL TSLA --interval 5"
-            }
+        for fb_name, fb in self.fallbacks.items():
+            if fb_name == "stock_price_domain" and any(k in lower_spec for k in fb["trigger_keywords"]):
+                print("🔍 [Architect] Detected stock-price domain — generating rich manifest")
+                return yaml.safe_load(fb["manifest"])
         # Generic smart fallback for other specs
-        name = self._generate_focus_name(target_spec)
-        return {
-            "name": name,
-            "title": target_spec[:80],
-            "version": "0.1.0",
-            "codename": name.replace("focus_", "").replace("_", "-"),
-            "last_updated": datetime.utcnow().date().isoformat(),
-            "author": "architect_agent",
-            "purpose": f"{target_spec}\n\nThis focus has narrow scope, measurable success criteria, and follows the canonical schema from the supplied master blueprint(s).",
-            "description": f"Detailed implementation of {target_spec}.",
-            "success_criteria": ["Artifact produced in out/", "Git commit created", "TesterAgent passes", "Meets all safety rules"],
-            "tags": ["generated", "focus"],
-            "required_tools": ["file_skill", "git_skill"],
-            "estimated_complexity": "low",
-            "inputs": [{"name": "user_request", "type": "text", "description": "The original request"}],
-            "outputs": [{"name": "deliverable", "type": "artifact", "description": "Completed work product"}],
-            "workflow": [{"step": 1, "action": "Internalize target_spec"}, {"step": 2, "action": "Execute using tools"}, {"step": 3, "action": "Validate and commit"}],
-            "metrics": ["Success on first run", "Clean Git history"],
-            "safety_constraints": ["Sandbox only", "out/ only"],
-            "dependencies": ["focus_001", "focus_003"]
-        }
+        return yaml.safe_load(self.fallbacks["generic"]["manifest"])
 
     def _decompose_target(self, target_spec: str, analysis: Dict) -> List[Dict]:
         """Break into 3-6 narrow sub-foci (MVP realistic; production LLM-driven)."""
@@ -402,3 +310,4 @@ if __name__ == "__main__":
     print("Generated", len(result["generated_focuses"]), "focus manifests")
     print("Validation summary:", result["validation_summary"])
     print(result["decomposition_tree"])
+</DOCUMENT>

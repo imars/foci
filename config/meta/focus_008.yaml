@@ -1,0 +1,27 @@
+name: focus_008
+version: "0.1.0"
+codename: testing_harness
+last_updated: "2026-02-27"
+author: systems_architect
+
+purpose: |
+  Provides unit, integration, and end-to-end testing capabilities for all generated
+  components and new foci. Every deliverable must ship with tests as per standards.
+  Supports validation_criteria from focus_001.
+
+inputs:
+  - name: component_to_test
+    type: code_or_focus
+
+outputs:
+  - name: test_results
+    type: report
+
+workflow:
+  - Generate test cases from success_prompt
+  - Execute in sandbox (via focus_005)
+  - Report coverage and pass/fail
+
+dependencies:
+  - focus_001
+  - focus_005
