@@ -1,4 +1,3 @@
-<DOCUMENT filename="src/agents/architect.py">
 # src/agents/architect.py
 """
 Architect Agent - Implementation of focus_002.yaml v0.1.2
@@ -310,4 +309,3 @@ if __name__ == "__main__":
     print("Generated", len(result["generated_focuses"]), "focus manifests")
     print("Validation summary:", result["validation_summary"])
     print(result["decomposition_tree"])
-</DOCUMENT>
