@@ -1,9 +1,9 @@
-<DOCUMENT filename="src/agents/architect.yaml">
+# src/agents/architect.yaml
 name: architect
 version: "0.1.5"
 codename: architect_specialist
 type: implementation_fallbacks_and_prompts
-last_updated: "2026-02-28"
+last_updated: "2026-03-01"
 author: systems_architect
 
 fallback_boilerplate:
@@ -96,7 +96,7 @@ fallback_boilerplate:
         name: "{{ generated_name }}"
         title: "{{ target_spec[:80] }}"
         version: "0.1.0"
-        codename: "{{ name.replace('focus_', '').replace('_', '-') }}"
+        codename: "{{ codename }}"
         last_updated: "{{ datetime.utcnow().date().isoformat() }}"
         author: "architect_agent"
         purpose: "{{ target_spec }}\n\nThis focus has narrow scope, measurable success criteria, and follows the canonical schema from the supplied master blueprint(s)."
@@ -164,4 +164,3 @@ prompt_templates:
     Make the manifest immediately usable by PARuntime — the generated focus should run end-to-end on first try.
 
     Output ONLY the YAML.
-</DOCUMENT>
