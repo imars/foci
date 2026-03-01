@@ -2,7 +2,7 @@
 """
 Architect Agent - Implementation of focus_002.yaml v0.1.2
 Codename: architect_specialist
-Version: 0.2.1  # LLM path always attempted (shows in trace) + graceful fallback for MockLLM
+Version: 0.2.2  # Stronger prompt + broader MockLLM code detection for new generic task-completion response
 Author: systems_architect (via team)
 Last updated: 2026-03-01
 
@@ -13,7 +13,7 @@ Strictly follows focus_001 v0.2.4 schema, focus_002 v0.1.2 workflow/metrics/safe
 project.yaml v2.0.5 architect_agent responsibilities (no hard-coded focus_*.yaml references),
 and bootstrap_domain_foci_catalog.
 
-UPGRADE v0.2.1: Removed hard MockLLM bypass so LLM path is always attempted and visible in trace (addresses user feedback). Strong prompt + negative/positive examples + ultra-robust extraction ensure clean fallback on MockLLM stock specs. Test now shows "Generating rich focus manifest with real LLM..." followed by graceful fallback.
+UPGRADE v0.2.2: Expanded negative examples + forbidden patterns to catch the new MockLLM generic response ("MOCK LLM: Task completed successfully using fallback logic."). LLM path always attempted and visible. Graceful fallback remains instant and clean.
 """
 
 from typing import Dict, List, Any, Optional
@@ -143,20 +143,22 @@ class ArchitectAgent:
         return f"focus_{'_'.join(words[:3])}"
 
     def _extract_clean_yaml(self, content: str) -> str:
-        """Ultra-robust extraction + forbidden-pattern rejection for MockLLM stock-monitor leakage."""
+        """Ultra-robust extraction + forbidden-pattern rejection for all known MockLLM outputs."""
         content = content.strip()
 
-        # Immediate rejection of exact MockLLM patterns from all traces (including latest)
+        # Immediate rejection of ALL known MockLLM patterns (new generic + stock + old)
         forbidden = [
             "#!/usr/bin/env python3",
-            "import time",
+            'print("MOCK LLM: Task completed successfully using fallback logic.")',
+            'print("All safety rules followed. File written via FileSkill.")',
+            'print("Focus goal fulfilled.")',
             'print("Real-time Stock Price Monitor (Mock)"',
             'print("Fetching AAPL',
             'print("Current prices:',
             'print("Dashboard ready at http',
         ]
         if any(pat in content for pat in forbidden):
-            raise ValueError(f"Detected forbidden MockLLM code pattern in LLM response: {content[:250]}...")
+            raise ValueError(f"Detected forbidden MockLLM code pattern in LLM response: {content[:300]}...")
 
         # Strip any leading non-YAML lines (aggressive skip until first YAML key)
         lines = content.splitlines()
@@ -170,7 +172,7 @@ class ArchitectAgent:
 
         # Final safety: if still looks like code after stripping, reject
         if content.startswith(("#!", "import ", "print(", "def ", "#!/")):
-            raise ValueError(f"LLM response still contains code after cleaning: {content[:180]}...")
+            raise ValueError(f"LLM response still contains code after cleaning: {content[:200]}...")
 
         return content
 
@@ -182,11 +184,11 @@ class ArchitectAgent:
             print("🧠 [Architect] Generating rich focus manifest with real LLM...")
             messages = [
                 SystemMessage(content=system_prompt),
-                HumanMessage(content="Respond with ONLY valid YAML following the positive few-shot example exactly. Never output code.")
+                HumanMessage(content="Respond with ONLY valid YAML following the positive few-shot example exactly. Never output code or mock messages.")
             ]
             response = self.llm.invoke(messages)
             raw_content = response.content.strip()
-            print(f"[Architect] Raw LLM response length: {len(raw_content)} chars (first 250: {raw_content[:250]!r})")
+            print(f"[Architect] Raw LLM response length: {len(raw_content)} chars (first 300: {raw_content[:300]!r})")
 
             clean_yaml_str = self._extract_clean_yaml(raw_content)
 
