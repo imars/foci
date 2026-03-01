@@ -4,7 +4,7 @@ Architect Agent - Implementation of focus_002.yaml v0.1.2
 Codename: architect_specialist
 Version: 0.1.5  # LLM-powered + smart domain-aware static fallback
 Author: systems_architect (via team)
-Last updated: 2026-02-27
+Last updated: 2026-03-01
 
 The dedicated, reusable, blueprint-agnostic specification intelligence layer of the Foci system.
 Handles decompose | upscale | generate | refine | validate commands (per global terminology migration in project.yaml v2.0.5).
@@ -21,13 +21,15 @@ from typing import Dict, List, Any, Optional
 import re
 import yaml
 from datetime import datetime
+from pathlib import Path
 from langchain_core.messages import SystemMessage, HumanMessage
 
-# === Load fallbacks & prompts from side-by-side YAML (locked pattern) ===
-with open("src/agents/architect.yaml") as f:
+# === Load fallbacks & prompts from sibling YAML (robust, relative path) ===
+BOOTSTRAP_PATH = Path(__file__).parent / "architect.yaml"
+with open(BOOTSTRAP_PATH, encoding="utf-8") as f:
     _BOOTSTRAP = yaml.safe_load(f)
 
-# Delegate validation to focus_003 (moved to utils/ per user layout)
+# Delegate validation to focus_003
 try:
     from utils.yaml_parser_validator import YamlValidator
 except ImportError:
@@ -67,12 +69,11 @@ class ArchitectAgent:
         if "master_blueprints" in self.context:
             return self.context["master_blueprints"]
 
-        # Fallback: collect any dict that looks like a focus manifest with core_components/schema
         blueprints = {}
         for key, value in self.context.items():
             if isinstance(value, dict) and ("core_components" in value or "focus_schema" in str(value)):
                 blueprints[key] = value
-        return blueprints or {"default": {}}  # never empty
+        return blueprints or {"default": {}}
 
     def _extract_focus_schema(self) -> Dict[str, Any]:
         """Extract schema from any internalized blueprint (agnostic)."""
@@ -82,7 +83,7 @@ class ArchitectAgent:
                 schema = core.get("focus_schema", {})
                 if schema:
                     return schema
-        return {}  # fallback
+        return {}
 
     def process(self, target_spec: str, command: str = "upscale", context: Optional[Dict] = None) -> Dict[str, Any]:
         """
@@ -92,11 +93,8 @@ class ArchitectAgent:
         if context is None:
             context = {}
 
-        # Step 1: Master blueprints already internalized in __init__ (agnostic)
-        # Step 2: Analyze target_spec and command
         analysis = self._analyze_request(target_spec, command)
 
-        # Step 3-4: Generate manifests — PREFER LLM WHEN AVAILABLE
         if command in ["upscale", "generate", "refine"] and self.llm is not None:
             try:
                 print("🧠 [Architect] Generating rich focus manifest with real LLM...")
@@ -111,7 +109,6 @@ class ArchitectAgent:
         else:
             manifests = [self._smart_static_upscale(target_spec)]
 
-        # Step 5: Validate all generated manifests using focus_003
         validated_manifests = []
         for m in manifests:
             val_result = self.validator.validate_dict(m)
@@ -120,7 +117,6 @@ class ArchitectAgent:
             else:
                 print(f"[Architect] Validation failed for {m.get('name')}: {val_result['validation_result']['errors']}")
 
-        # Step 6: Prepare outputs for meta_foci_agent
         yaml_strings = [self._dict_to_yaml_str(m) for m in validated_manifests]
 
         result = {
@@ -134,11 +130,9 @@ class ArchitectAgent:
                 "generation_mode": "LLM-powered" if self.llm else "smart-static-fallback"
             }
         }
-
         return result
 
     def _analyze_request(self, target_spec: str, command: str) -> Dict:
-        """Analyze the request (in full system, LLM reasoning happens before calling this)."""
         return {
             "command": command,
             "spec_length": len(target_spec),
@@ -147,13 +141,12 @@ class ArchitectAgent:
         }
 
     def _generate_focus_name(self, spec: str) -> str:
-        """Simple name generator from spec (agnostic)."""
         words = re.findall(r'\w+', spec.lower())[:6]
         return f"focus_{'_'.join(words[:3])}"
 
     def _llm_upscale_target(self, target_spec: str, analysis: Dict) -> Dict:
         """LLM-powered upscale: generates rich, domain-aware, full-schema focus manifest."""
-        system_prompt = self.prompts["llm_upscale_system"]  # loaded from architect.yaml (locked)
+        system_prompt = self.prompts["llm_upscale_system"]
 
         try:
             messages = [
@@ -163,7 +156,6 @@ class ArchitectAgent:
             response = self.llm.invoke(messages)
             content = response.content.strip()
 
-            # Extract YAML if wrapped in markdown
             if "```yaml" in content:
                 content = content.split("```yaml")[1].split("```")[0].strip()
             elif "```" in content:
@@ -180,21 +172,24 @@ class ArchitectAgent:
             return self._smart_static_upscale(target_spec)
 
     def _smart_static_upscale(self, target_spec: str) -> Dict:
-        """Smart domain-aware static fallback (activated when LLM unavailable or fails).
-        Detects stock-price / trading / monitoring keywords and injects production-grade content."""
+        """Smart domain-aware static fallback."""
         lower_spec = target_spec.lower()
         for fb_name, fb in self.fallbacks.items():
             if fb_name == "stock_price_domain" and any(k in lower_spec for k in fb["trigger_keywords"]):
                 print("🔍 [Architect] Detected stock-price domain — generating rich manifest")
                 return yaml.safe_load(fb["manifest"])
-        # Generic smart fallback for other specs
-        return yaml.safe_load(self.fallbacks["generic"]["manifest"])
+
+        # Generic fallback with safe template rendering
+        generic = self.fallbacks["generic"]["manifest"]
+        rendered = generic.replace("{{ generated_name }}", self._generate_focus_name(target_spec))
+        rendered = rendered.replace("{{ target_spec[:80] }}", target_spec[:80])
+        rendered = rendered.replace("{{ codename }}", self._generate_focus_name(target_spec).replace("focus_", "").replace("_", "-"))
+        rendered = rendered.replace("{{ target_spec }}", target_spec)
+        return yaml.safe_load(rendered)
 
     def _decompose_target(self, target_spec: str, analysis: Dict) -> List[Dict]:
-        """Break into 3-6 narrow sub-foci (MVP realistic; production LLM-driven)."""
         base_name = analysis["suggested_name"]
         subfoci = []
-
         sub_tasks = [
             {"title": "Requirements Analysis", "purpose_prefix": "Analyze and formalize the requirements from"},
             {"title": "Architecture Design", "purpose_prefix": "Design the high-level architecture for"},
@@ -202,8 +197,7 @@ class ArchitectAgent:
             {"title": "Testing and Validation", "purpose_prefix": "Create comprehensive tests and validation for"},
             {"title": "Documentation and Integration", "purpose_prefix": "Document and integrate the solution for"}
         ]
-
-        for i, task in enumerate(sub_tasks[:5]):  # max 5 for narrowness
+        for i, task in enumerate(sub_tasks[:5]):
             focus_dict = {
                 "name": f"{base_name}_sub{i+1}",
                 "version": "0.1.0",
@@ -239,11 +233,9 @@ class ArchitectAgent:
                 "dependencies": ["focus_001", "focus_002", "focus_003"]
             }
             subfoci.append(focus_dict)
-
         return subfoci
 
     def _validate_only(self, yaml_or_dict: Any, context: Dict) -> Dict:
-        """Command: validate – fully delegated to focus_003."""
         if isinstance(yaml_or_dict, dict):
             result = self.validator.validate_dict(yaml_or_dict)
         else:
@@ -251,7 +243,6 @@ class ArchitectAgent:
         return {"validation_result": result["validation_result"]}
 
     def _build_decomposition_tree(self, manifests: List[Dict]) -> Dict:
-        """Build simple dependency graph."""
         tree = {"root": "parent_task", "children": []}
         for m in manifests:
             tree["children"].append({
@@ -261,7 +252,6 @@ class ArchitectAgent:
         return tree
 
     def _dict_to_yaml_str(self, data: Dict) -> str:
-        """Safe, readable YAML string output without external deps."""
         lines = ["---"]
         for key, value in data.items():
             if isinstance(value, list):
@@ -282,7 +272,6 @@ class ArchitectAgent:
         return "\n".join(lines) + "\n"
 
     def _safe_value(self, v: Any) -> str:
-        """Escape value for YAML."""
         if isinstance(v, str):
             if "\n" in v:
                 return "|" + "\n      " + v.replace("\n", "\n      ")
@@ -295,7 +284,6 @@ class ArchitectAgent:
 
 # Example usage (for testing in REPL / sandbox)
 if __name__ == "__main__":
-    # Minimal context demonstrating blueprint-agnostic behavior
     context = {
         "master_blueprints": {
             "focus_001": {"core_components": {"focus_schema": {}}},
@@ -303,7 +291,6 @@ if __name__ == "__main__":
         }
     }
     architect = ArchitectAgent(context)
-
     sample_spec = "Implement a complete Foci focus for image analysis using available tools."
     result = architect.process(sample_spec, command="upscale")
     print("Generated", len(result["generated_focuses"]), "focus manifests")
