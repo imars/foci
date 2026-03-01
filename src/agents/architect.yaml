@@ -1,6 +1,6 @@
 # src/agents/architect.yaml
 name: architect
-version: "0.2.2"
+version: "0.2.3"
 codename: architect_specialist
 type: implementation_fallbacks_and_prompts
 last_updated: "2026-03-01"
