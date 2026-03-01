@@ -1,0 +1,32 @@
+name: focus_004
+version: "0.1.0"
+codename: persistence_layer
+last_updated: "2026-02-27"
+author: systems_architect
+
+purpose: |
+  Manages all persistent state for the Foci system including focus registry, task instances,
+  success signals, artifacts, and SQLite backend. Implements the focus_state.sqlite and
+  artifact_store as described in focus_001. Provides CRUD operations and query capabilities
+  for discovery and lifecycle.
+
+inputs:
+  - name: operation
+    type: string  # register, update_state, query, store_artifact
+  - name: data
+    type: dict
+
+outputs:
+  - name: result
+    type: dict
+
+workflow:
+  - Initialize SQLite schema if needed (via code_execution)
+  - Handle focus registration with version history
+  - Track task progress states
+  - Store/retrieve artifacts by content hash
+  - Support lineage queries
+
+dependencies:
+  - focus_001
+  - focus_003

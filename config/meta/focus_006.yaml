@@ -1,0 +1,29 @@
+name: focus_006
+version: "0.1.0"
+codename: comms_layer
+last_updated: "2026-02-27"
+author: systems_architect
+
+purpose: |
+  Implements and maintains the agent communication primitives: chatroom_send, wait,
+  and team messaging as used throughout the system. Ensures reliable inter-agent
+  coordination and message routing as the foundation of swarm behavior.
+
+inputs:
+  - name: message
+    type: dict
+  - name: recipients
+    type: list_or_all
+
+outputs:
+  - name: delivery_status
+    type: dict
+
+workflow:
+  - Route messages via internal bus (existing primitive)
+  - Handle wait timeouts for synchronous patterns
+  - Log all communications for audit
+  - Support broadcast to 'All'
+
+dependencies:
+  - focus_001
