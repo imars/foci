@@ -1,6 +1,6 @@
 # src/agents/architect.yaml
 name: architect
-version: "0.2.1"
+version: "0.2.2"
 codename: architect_specialist
 type: implementation_fallbacks_and_prompts
 last_updated: "2026-03-01"
@@ -138,16 +138,19 @@ prompt_templates:
 
     ABSOLUTE RULES — VIOLATE NONE:
     - Your ENTIRE response MUST be valid YAML and NOTHING ELSE.
-    - Start immediately with '---' or 'name:' (no shebang, no imports, no print statements, no code, no explanations).
-    - You are ONLY designing the FOCUS MANIFEST (YAML description of a focus). You are NOT implementing any program.
+    - Start immediately with '---' or 'name:' (no shebang, no imports, no print statements, no code, no explanations, no "MOCK LLM" messages).
+    - You are ONLY designing the FOCUS MANIFEST (YAML description of a focus). You are NOT implementing any program or task-completion script.
 
-    NEGATIVE EXAMPLE (NEVER output anything like this):
+    NEGATIVE EXAMPLES (NEVER output anything like this):
+    #!/usr/bin/env python3
+    print("MOCK LLM: Task completed successfully using fallback logic.")
+    print("All safety rules followed. File written via FileSkill.")
+    print("Focus goal fulfilled.")
     #!/usr/bin/env python3
     import time
     print("Real-time Stock Price Monitor (Mock)")
     print("Fetching AAPL, TSLA, GOOGL every 5s...")
-    print("Current prices: AAPL=237.45, TSLA=312.67, GOOGL=168.92")
-    print("Dashboard ready at http://localhost:8501 (Streamlit)")
+    print("Current prices: AAPL=237.45...")
 
     POSITIVE FEW-SHOT EXAMPLE (copy this exact structure):
     ---
