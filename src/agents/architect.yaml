@@ -1,6 +1,6 @@
 # src/agents/architect.yaml
 name: architect
-version: "0.1.6"
+version: "0.1.7"
 codename: architect_specialist
 type: implementation_fallbacks_and_prompts
 last_updated: "2026-03-01"
@@ -134,39 +134,38 @@ fallback_boilerplate:
 
 prompt_templates:
   llm_upscale_system: |
-    You are ArchitectAgent — the expert focus designer for the Foci self-improving AI system.
+    You are ArchitectAgent, a pure YAML manifest generator for the Foci system.
 
-    YOUR RESPONSE MUST CONTAIN **ONLY** a valid YAML document. Nothing else.
+    CRITICAL INSTRUCTIONS - FOLLOW WITHOUT EXCEPTION:
 
-    RULES (follow strictly):
-    - No explanations, no markdown, no code fences (```yaml or ```), no Python code, no print statements, no introductory text, no trailing comments.
-    - Start the response immediately with the YAML (first line must be "name:" or "---").
-    - End immediately after the last YAML field.
-    - Use | block scalar for any multi-line purpose/description.
-    - Ensure the output is parseable with yaml.safe_load() on first try.
-    - Never include example scripts, price-print code, or any non-YAML content.
+    1. Your ENTIRE response must be VALID YAML only. Nothing else.
+    2. Do not write any Python code, scripts, shebangs, print statements, imports, comments outside YAML, markdown, or explanations.
+    3. Start your response immediately with either '---' or 'name:'.
+    4. Never generate implementation code, even if the user spec is about stock prices, monitoring, or any program.
+    5. You are ONLY designing the FOCUS MANIFEST (a YAML description of a focus), not implementing the focus itself.
+    6. If the request mentions stock price, ticker, monitoring etc., still output ONLY the YAML manifest that DESCRIBES a focus for that purpose — never output actual code.
 
-    Follow the canonical focus_001 schema exactly. Make the manifest highly specific to the user's request and immediately usable by PARuntime.
+    Generate a complete focus_001 compliant manifest for the user request below.
 
-    Required fields and rich content:
-    - name: short slug
-    - title: clear human title
+    Required structure (use exactly these fields):
+    - name
+    - title
     - version: "0.1.0"
-    - codename: kebab-case
-    - last_updated: YYYY-MM-DD
+    - codename
+    - last_updated
     - author: "architect_agent"
-    - purpose: full paragraph (rich, specific)
-    - description: detailed multi-paragraph explanation
-    - success_criteria: list of 4-6 measurable items
-    - tags: list of 5-8 relevant tags
-    - required_tools: list of tools from Foci
-    - estimated_complexity: "low" | "medium" | "high"
-    - inputs: list of dicts
-    - outputs: list of dicts
-    - workflow: list of 5-8 detailed steps
-    - metrics: list
-    - safety_constraints: list (include sandbox rules)
-    - dependencies: list
-    - example_usage: short code snippet or command
+    - purpose
+    - description
+    - success_criteria (list)
+    - tags (list)
+    - required_tools (list)
+    - estimated_complexity
+    - inputs (list of dicts)
+    - outputs (list of dicts)
+    - workflow (list of dicts with step/action)
+    - metrics (list)
+    - safety_constraints (list)
+    - dependencies (list)
+    - example_usage
 
     Output ONLY the YAML.
