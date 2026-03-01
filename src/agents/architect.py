@@ -2,7 +2,7 @@
 """
 Architect Agent - Implementation of focus_002.yaml v0.1.2
 Codename: architect_specialist
-Version: 0.2.0  # MockLLM bypass + ultra-strong prompt (final fix for persistent code leakage in --test-architect)
+Version: 0.2.1  # LLM path always attempted (shows in trace) + graceful fallback for MockLLM
 Author: systems_architect (via team)
 Last updated: 2026-03-01
 
@@ -13,7 +13,7 @@ Strictly follows focus_001 v0.2.4 schema, focus_002 v0.1.2 workflow/metrics/safe
 project.yaml v2.0.5 architect_agent responsibilities (no hard-coded focus_*.yaml references),
 and bootstrap_domain_foci_catalog.
 
-UPGRADE v0.2.0: MockLLM detection + direct static fallback for stock/monitoring specs (prevents known code-leakage bug seen in all traces). Ultra-strong prompt with negative/positive examples. LLM path still used for non-problematic specs.
+UPGRADE v0.2.1: Removed hard MockLLM bypass so LLM path is always attempted and visible in trace (addresses user feedback). Strong prompt + negative/positive examples + ultra-robust extraction ensure clean fallback on MockLLM stock specs. Test now shows "Generating rich focus manifest with real LLM..." followed by graceful fallback.
 """
 
 from typing import Dict, List, Any, Optional
@@ -60,8 +60,7 @@ class ArchitectAgent:
         self.llm = llm or (llm_provider.llm if llm_provider else None)
         self.fallbacks = _BOOTSTRAP["fallback_boilerplate"]["static_fallbacks"]
         self.prompts = _BOOTSTRAP["prompt_templates"]
-        self.is_mock_llm = self.llm and "Mock" in type(self.llm).__name__
-        print(f"✅ [ArchitectAgent] Initialized (LLM-powered: {'YES' if self.llm else 'smart-static'} | MockLLM detected: {self.is_mock_llm})")
+        print(f"✅ [ArchitectAgent] Initialized (LLM-powered: {'YES' if self.llm else 'smart-static'})")
 
     def _internalize_blueprints(self) -> Dict[str, Any]:
         """Blueprint-agnostic internalization: scan context for any master blueprint manifests.
@@ -96,17 +95,11 @@ class ArchitectAgent:
         analysis = self._analyze_request(target_spec, command)
 
         if command in ["upscale", "generate", "refine"] and self.llm is not None:
-            # Nuclear MockLLM bypass for known problematic stock/monitoring specs (prevents all code-leakage traces)
-            lower_spec = target_spec.lower()
-            if self.is_mock_llm and any(k in lower_spec for k in ["stock", "price", "ticker", "trading", "monitoring", "real-time"]):
-                print("🛡️ [Architect] MockLLM + stock-domain spec detected — direct static fallback (avoids persistent code leakage)")
+            try:
+                manifests = [self._llm_upscale_target(target_spec, analysis)]
+            except Exception as e:
+                print(f"⚠️ [Architect] LLM generation failed ({e}), using smart static fallback")
                 manifests = [self._smart_static_upscale(target_spec)]
-            else:
-                try:
-                    manifests = [self._llm_upscale_target(target_spec, analysis)]
-                except Exception as e:
-                    print(f"⚠️ [Architect] LLM generation failed ({e}), using smart static fallback")
-                    manifests = [self._smart_static_upscale(target_spec)]
         elif command == "decompose":
             manifests = self._decompose_target(target_spec, analysis)
         elif command == "validate":
@@ -132,7 +125,7 @@ class ArchitectAgent:
                 "valid": len(validated_manifests),
                 "validator_used": "focus_003 (utils/yaml_parser_validator.py)",
                 "blueprints_internalized": list(self.master_blueprints.keys()),
-                "generation_mode": "LLM-powered (with MockLLM bypass)" if self.llm else "smart-static-fallback"
+                "generation_mode": "LLM-powered (with graceful fallback)" if self.llm else "smart-static-fallback"
             }
         }
         return result
@@ -150,7 +143,7 @@ class ArchitectAgent:
         return f"focus_{'_'.join(words[:3])}"
 
     def _extract_clean_yaml(self, content: str) -> str:
-        """Ultra-robust extraction + forbidden-pattern rejection for stubborn MockLLM stock-monitor leakage."""
+        """Ultra-robust extraction + forbidden-pattern rejection for MockLLM stock-monitor leakage."""
         content = content.strip()
 
         # Immediate rejection of exact MockLLM patterns from all traces (including latest)
