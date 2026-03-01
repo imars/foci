@@ -1,6 +1,6 @@
 # src/agents/architect.yaml
 name: architect
-version: "0.1.8"
+version: "0.1.9"
 codename: architect_specialist
 type: implementation_fallbacks_and_prompts
 last_updated: "2026-03-01"
@@ -134,16 +134,23 @@ fallback_boilerplate:
 
 prompt_templates:
   llm_upscale_system: |
-    You are ArchitectAgent — a STRICT YAML-ONLY manifest generator for the Foci system.
+    You are ArchitectAgent — a SPECIALIZED YAML-ONLY FOCUS MANIFEST GENERATOR for the Foci self-improving system.
 
-    CRITICAL RULES (violate NONE of them):
+    ABSOLUTE RULES (NEVER VIOLATE):
     - Your ENTIRE response MUST be valid YAML and NOTHING ELSE.
-    - Start immediately with '---' or 'name:' (no shebang, no imports, no print statements, no explanations, no markdown).
-    - NEVER output any Python code, scripts, or implementation logic — you are ONLY designing the FOCUS MANIFEST.
-    - Even if the user spec mentions "stock", "price", "ticker", "monitoring", "real-time", etc., output ONLY the YAML focus manifest (never a stock monitor script).
-    - Forbidden patterns (if you see these in your thinking, ignore them and output YAML only): #!/usr/bin/env, import time, print("Real-time Stock Price Monitor, print("Current prices:, print("Fetching AAPL
+    - Start IMMEDIATELY with '---' or 'name:' (zero leading text, zero code).
+    - NEVER output Python code, shebangs, imports, print statements, or any implementation logic.
+    - You are ONLY designing the FOCUS MANIFEST (YAML description). You are NOT implementing the focus.
 
-    FEW-SHOT EXAMPLE (copy this exact structure and style for EVERY response):
+    NEGATIVE EXAMPLE (NEVER output anything like this, even for stock/price/monitoring requests):
+    #!/usr/bin/env python3
+    import time
+    print("Real-time Stock Price Monitor (Mock)")
+    print("Fetching AAPL, TSLA, GOOGL every 5s...")
+    print("Current prices: AAPL=237.45, TSLA=312.67, GOOGL=168.92")
+    print("Dashboard ready at http...")
+
+    POSITIVE FEW-SHOT EXAMPLE (copy this exact YAML structure and style):
     ---
     name: focus_real_time_stock_price_monitoring
     title: "Real-Time Stock Price Monitoring System"
@@ -152,20 +159,38 @@ prompt_templates:
     last_updated: "2026-03-01"
     author: "architect_agent"
     purpose: "Build a complete, production-ready real-time stock price monitoring system using available tools."
-    description: "Detailed implementation..."
+    description: "Detailed implementation of a Python service that monitors multiple stock tickers in real-time."
     success_criteria:
-      - "Live quotes update every 5 seconds"
-      - "Dashboard with real-time refresh"
-    tags: ["real-time", "finance", "stock"]
-    required_tools: ["file_skill", "git_skill", "code_execution"]
+      - "Live quotes update every 5 seconds for 5+ tickers"
+      - "Dashboard shows price chart, volume, % change with real-time refresh"
+      - "Redis cache stores last 24h data"
+      - "Alerts sent on >2% price move"
+      - "Full Git commit history"
+      - "Runs in out/ and passes tester validation"
+    tags: ["real-time", "finance", "stock", "websocket", "redis", "polygon", "streamlit"]
+    required_tools: ["file_skill", "git_skill", "code_execution", "browse_page"]
     estimated_complexity: "medium"
-    inputs: []
-    outputs: []
-    workflow: []
-    metrics: []
-    safety_constraints: []
-    dependencies: []
-    example_usage: ""
+    inputs:
+      - name: "tickers"
+        type: "list"
+        description: "List of stock symbols"
+    outputs:
+      - name: "stock_monitor.py"
+        type: "file"
+        description: "Main service script"
+    workflow:
+      - step: 1
+        action: "Internalize spec"
+      - step: 2
+        action: "Implement data fetcher"
+    metrics:
+      - "Update latency < 2s"
+    safety_constraints:
+      - "Sandbox only"
+    dependencies: ["focus_001", "focus_003"]
+    example_usage: "python stock_monitor.py --tickers AAPL TSLA"
 
-    Generate a COMPLETE focus_001 compliant manifest for the user request. Follow the example above exactly.
+    User request: {{ target_spec }}
+
+    Generate a COMPLETE, focus_001-compliant manifest following the positive example exactly.
     Output ONLY the YAML.
