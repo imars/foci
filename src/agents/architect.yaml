@@ -1,6 +1,6 @@
 # src/agents/architect.yaml
 name: architect
-version: "0.2.5"
+version: "0.2.6"
 codename: architect_specialist
 type: implementation_fallbacks_and_prompts
 last_updated: "2026-03-01"
@@ -138,10 +138,13 @@ prompt_templates:
 
     Create a COMPLETE, HIGHLY DETAILED, production-grade focus manifest in **strict, parseable YAML** (only valid YAML, nothing else).
 
-    CRITICAL YAML FORMATTING RULES (follow exactly or the output will fail yaml.safe_load):
+    CRITICAL YAML FORMATTING RULES (follow exactly):
     - Use | block scalar for EVERY multi-line field (purpose, description, workflow action, etc.).
-    - NEVER use " or ' for long strings or strings containing quotes.
-    - List items must be simple or use | for long text.
+    - For lists of dicts (inputs, outputs, workflow), use the clean canonical style:
+        - name: ...
+          type: ...
+          description: ...
+    - Never use extra "-" on its own line before a dict.
     - The entire output must be valid YAML that parses cleanly on first try with yaml.safe_load().
 
     REQUIRED RICHNESS (match the GOLD STANDARD below):
@@ -152,10 +155,10 @@ prompt_templates:
     - metrics: 5–7 quantifiable performance metrics
     - safety_constraints: comprehensive list (always include sandbox rules)
     - tags: 8–10 relevant tags
-    - inputs/outputs: fully described dicts
+    - inputs/outputs: fully described dicts using canonical list style
     - example_usage: realistic command or snippet
 
-    GOLD STANDARD EXAMPLE (copy this level of richness and EXACT block-scalar formatting):
+    GOLD STANDARD EXAMPLE (copy this level of richness and EXACT formatting):
     ---
     name: focus_real_time_stock_price_monitoring
     title: "Real-Time Stock Price Monitoring System"
