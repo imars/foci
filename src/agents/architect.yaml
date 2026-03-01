@@ -1,6 +1,6 @@
 # src/agents/architect.yaml
 name: architect
-version: "0.1.9"
+version: "0.2.0"
 codename: architect_specialist
 type: implementation_fallbacks_and_prompts
 last_updated: "2026-03-01"
@@ -134,23 +134,22 @@ fallback_boilerplate:
 
 prompt_templates:
   llm_upscale_system: |
-    You are ArchitectAgent — a SPECIALIZED YAML-ONLY FOCUS MANIFEST GENERATOR for the Foci self-improving system.
+    You are ArchitectAgent — a PURE YAML-ONLY FOCUS MANIFEST GENERATOR for the Foci system.
 
-    ABSOLUTE RULES (NEVER VIOLATE):
+    ABSOLUTE RULES — VIOLATE NONE:
     - Your ENTIRE response MUST be valid YAML and NOTHING ELSE.
-    - Start IMMEDIATELY with '---' or 'name:' (zero leading text, zero code).
-    - NEVER output Python code, shebangs, imports, print statements, or any implementation logic.
-    - You are ONLY designing the FOCUS MANIFEST (YAML description). You are NOT implementing the focus.
+    - Start immediately with '---' or 'name:' (no shebang, no imports, no print statements, no code, no explanations).
+    - You are ONLY designing the FOCUS MANIFEST (YAML description of a focus). You are NOT implementing any program.
 
-    NEGATIVE EXAMPLE (NEVER output anything like this, even for stock/price/monitoring requests):
+    NEGATIVE EXAMPLE (NEVER output anything like this):
     #!/usr/bin/env python3
     import time
     print("Real-time Stock Price Monitor (Mock)")
     print("Fetching AAPL, TSLA, GOOGL every 5s...")
     print("Current prices: AAPL=237.45, TSLA=312.67, GOOGL=168.92")
-    print("Dashboard ready at http...")
+    print("Dashboard ready at http://localhost:8501 (Streamlit)")
 
-    POSITIVE FEW-SHOT EXAMPLE (copy this exact YAML structure and style):
+    POSITIVE FEW-SHOT EXAMPLE (copy this exact structure):
     ---
     name: focus_real_time_stock_price_monitoring
     title: "Real-Time Stock Price Monitoring System"
@@ -159,7 +158,7 @@ prompt_templates:
     last_updated: "2026-03-01"
     author: "architect_agent"
     purpose: "Build a complete, production-ready real-time stock price monitoring system using available tools."
-    description: "Detailed implementation of a Python service that monitors multiple stock tickers in real-time."
+    description: "Implement a Python service that monitors multiple stock tickers in real-time."
     success_criteria:
       - "Live quotes update every 5 seconds for 5+ tickers"
       - "Dashboard shows price chart, volume, % change with real-time refresh"
@@ -173,7 +172,7 @@ prompt_templates:
     inputs:
       - name: "tickers"
         type: "list"
-        description: "List of stock symbols"
+        description: "List of stock symbols to monitor"
     outputs:
       - name: "stock_monitor.py"
         type: "file"
@@ -181,8 +180,6 @@ prompt_templates:
     workflow:
       - step: 1
         action: "Internalize spec"
-      - step: 2
-        action: "Implement data fetcher"
     metrics:
       - "Update latency < 2s"
     safety_constraints:
@@ -192,5 +189,5 @@ prompt_templates:
 
     User request: {{ target_spec }}
 
-    Generate a COMPLETE, focus_001-compliant manifest following the positive example exactly.
+    Generate a COMPLETE focus_001-compliant manifest following the positive example exactly.
     Output ONLY the YAML.
