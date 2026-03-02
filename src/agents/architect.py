@@ -2,7 +2,7 @@
 """
 Architect Agent - Implementation of focus_002.yaml v0.1.2
 Codename: architect_specialist
-Version: 0.2.8  # + ResearcherAgent delegation with full tool access
+Version: 0.2.8  # ResearcherAgent delegation with full tool access + research logging
 Author: systems_architect (via team)
 Last updated: 2026-03-02
 
@@ -13,7 +13,7 @@ Strictly follows focus_001 v0.2.4 schema, focus_002 v0.1.2 workflow/metrics/safe
 project.yaml v2.0.5 architect_agent responsibilities (no hard-coded focus_*.yaml references),
 and bootstrap_domain_foci_catalog.
 
-UPGRADE v0.2.8: Full ResearcherAgent integration with real tool access (skill_registry passed). Fixed missing imports. Research delegation now works cleanly with tools.
+UPGRADE v0.2.8: Full ResearcherAgent integration with real tool access (skill_registry passed) + persistent research report saving for auditability. Research reports are now saved to out/research_reports/ so you can verify no hallucination.
 """
 
 from typing import Dict, List, Any, Optional
@@ -47,7 +47,7 @@ except ImportError:
         def parse_and_validate(self, yaml_str: str) -> Dict[str, Any]:
             return self.validate_dict({})
 
-# NEW: ResearcherAgent with full tool support
+# NEW: ResearcherAgent with full tool support + persistent logging
 try:
     from .researcher import ResearcherAgent
 except ImportError:
@@ -172,14 +172,13 @@ class ArchitectAgent:
                 break
         content = "\n".join(lines[yaml_start_idx:]).strip()
 
-        # Repair common LLM YAML mistakes (unclosed quotes, inline long strings)
+        # Repair common LLM YAML mistakes
         lines = content.splitlines()
         repaired = []
         in_block = False
         for line in lines:
             stripped = line.strip()
             if stripped.startswith(('"', "'")) and len(stripped) > 80 and not in_block:
-                # Convert long quoted line to block scalar
                 repaired.append(line.split(":", 1)[0] + ": |")
                 in_block = True
             elif in_block and not stripped:
@@ -194,7 +193,7 @@ class ArchitectAgent:
         return content
 
     def _llm_upscale_target(self, target_spec: str, analysis: Dict) -> Dict:
-        """LLM-powered upscale with ResearcherAgent delegation (with full tool access)."""
+        """LLM-powered upscale with ResearcherAgent delegation (with full tool access + persistent logging)."""
         system_prompt = self.prompts["llm_upscale_system"].replace("{{ target_spec }}", target_spec)
 
         # Researcher delegation with tools for depth

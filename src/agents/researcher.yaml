@@ -1,6 +1,6 @@
 # src/agents/researcher.yaml
 name: researcher
-version: "0.1.1"
+version: "0.1.2"
 codename: researcher_specialist
 type: implementation_fallbacks_and_prompts
 last_updated: "2026-03-02"
