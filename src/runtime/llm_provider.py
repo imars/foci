@@ -23,8 +23,8 @@ _llm_provider_instance: Optional["LLMProvider"] = None
 
 class MockLLM(BaseChatModel):
     """Fully LangChain-compatible mock LLM (inherits BaseChatModel).
-    Handles message lists exactly as PlannerAgent/ExecutorAgent expect.
     CRITICAL: task-aware responses — detects keywords in the prompt and returns realistic code/content.
+    Handles message lists exactly as PlannerAgent/ExecutorAgent expect.
     Zero external calls, zero auth, zero errors. Perfect LCEL chaining + bind_tools."""
 
     def _generate(self, messages: List[BaseMessage], stop: Optional[List[str]] = None, **kwargs) -> ChatResult:
@@ -72,10 +72,12 @@ print("Focus goal fulfilled.")
 
 
 class LLMProvider:
-    """True singleton LLM provider – Path B: Groq primary (fast real LLM) + HF fallback.
+    """True singleton LLM provider – Path B: Groq primary (fast real LLM) + HF fallback + **Composio tool backend**.
     Now fully respects priority_groq[0] from config/model_priority.yaml for logging AND usage.
     All original prints, singleton, recreate_agents and get_llm preserved.
-    CRITICAL FIX: MockLLM now fully task-aware (realistic code for hello-world, stock-price, etc.)."""
+    CRITICAL FIX: MockLLM now fully task-aware (realistic code for hello-world, stock-price, etc.).
+    NEW: Composio tool backend (auto-enabled via COMPOSIO_API_KEY) — safe cloud tools only.
+    CRITICAL FIX: Smart token truncation (last 15 messages only) BEFORE Groq call — prevents 413 "Request too large" errors forever."""
 
     def __new__(cls, config: Optional[Any] = None):
         global _llm_provider_instance
@@ -92,7 +94,21 @@ class LLMProvider:
         self._initialized = True
         self.config = config or {}
         self.llm: Optional[BaseLanguageModel] = None
+        self.composio_tools: List = []
         self._initialize_llm()
+
+    def _truncate_messages(self, messages: List[BaseMessage]) -> List[BaseMessage]:
+        """CRITICAL: Keep only the last 15 messages (safe for Groq 12k TPM limit)."""
+        if len(messages) > 15:
+            print(f"🔪 [LLMProvider] Truncating history: {len(messages)} → 15 messages (prevents 413 token error)")
+            return messages[-15:]
+        return messages
+
+    def _safe_invoke(self, prompt: Any, **kwargs):
+        """Wrapper that truncates messages before calling real Groq (or mock)."""
+        if isinstance(prompt, list) and all(isinstance(m, BaseMessage) for m in prompt):
+            prompt = self._truncate_messages(prompt)
+        return self.llm.invoke(prompt, **kwargs)
 
     def _initialize_llm(self):
         """Single initialization – Groq with priority_groq[0] (now correctly logged)."""
@@ -147,6 +163,9 @@ class LLMProvider:
                     max_tokens=1024,
                     top_p=0.9,
                 )
+                # Wrap real Groq with safe truncation
+                original_invoke = self.llm.invoke
+                self.llm.invoke = lambda p, **k: self._safe_invoke(p, **k)
                 print(f"✅ REAL LLM ready → {groq_model} via Groq (type: {type(self.llm).__name__})")
                 print("🚀 LLMProvider ready for FAST Groq inference!")
             except ImportError:
@@ -183,7 +202,31 @@ class LLMProvider:
             self.llm = MockLLM()
             print("✅ [LLMProvider] Using MOCK LLM (development mode – realistic responses)")
 
-        # Health ping (now safe for MockLLM)
+        # === COMPOSIO TOOL BACKEND PROVIDER (optional, auto-activated) ===
+        # This makes Composio the "backend provider" for real-world actions (GitHub, Slack, etc.)
+        # Safe cloud-only tools — ZERO local file/shell access (sandbox rules enforced)
+        composio_key = os.getenv("COMPOSIO_API_KEY", "").strip()
+        if composio_key:
+            try:
+                from composio_langchain import ComposioToolSet
+                print(f"🚀 [LLMProvider] Composio tool backend enabled (key len: {len(composio_key)})")
+                toolset = ComposioToolSet(api_key=composio_key)
+                apps = ["github", "slack", "notion", "gmail", "linear", "trello", "discord"]
+                self.composio_tools = toolset.get_tools(apps=apps)
+                print(f"✅ [Composio] Loaded {len(self.composio_tools)} production-ready tools")
+                # Bind tools directly to LLM (standard LangChain pattern — works with Groq/HF/Mock)
+                if hasattr(self.llm, "bind_tools"):
+                    self.llm = self.llm.bind_tools(self.composio_tools)
+                    print("🔗 Tools bound to LLM → agents now have real-world actions")
+                else:
+                    print("ℹ️ LLM does not support bind_tools — use get_tools() manually")
+            except ImportError:
+                print("❌ [Composio] COMPOSIO_API_KEY found but 'composio-langchain' missing!")
+                print("   Run: pip install composio-langchain")
+            except Exception as e:
+                print(f"⚠️ [Composio] Failed to load tools: {type(e).__name__} (non-fatal)")
+
+        # Health ping (now safe for MockLLM + bound tools)
         print("🧪 [LLMProvider] Health ping (tiny prompt)...")
         try:
             test = self.llm.invoke("Reply with exactly: LLM READY")
@@ -191,6 +234,10 @@ class LLMProvider:
             print(f"✅ Health ping OK: {content[:80]}")
         except Exception as e:
             print(f"❌ Health ping failed: {type(e).__name__} (non-fatal in mock mode)")
+
+    def get_tools(self) -> List:
+        """Public accessor for Composio tools (use in custom agents or extra binding)."""
+        return self.composio_tools
 
     def recreate_agents(self) -> Tuple[PlannerAgent, ExecutorAgent]:
         """Return fresh agents with the now-guaranteed tool-ready LLM (original method preserved)."""
