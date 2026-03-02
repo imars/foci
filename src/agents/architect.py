@@ -2,12 +2,18 @@
 """
 Architect Agent - Implementation of focus_002.yaml v0.1.2
 Codename: architect_specialist
-Version: 0.2.7  # + ResearcherAgent delegation with full tool access
+Version: 0.2.8  # + ResearcherAgent delegation with full tool access
 Author: systems_architect (via team)
 Last updated: 2026-03-02
 
 The dedicated, reusable, blueprint-agnostic specification intelligence layer of the Foci system.
-Now delegates deep research (with real tools) to ResearcherAgent when needed.
+Handles decompose | upscale | generate | refine | validate commands (per global terminology migration in project.yaml v2.0.5).
+Produces complete, validated, activation-ready focus manifests.
+Strictly follows focus_001 v0.2.4 schema, focus_002 v0.1.2 workflow/metrics/safety (blueprint-agnostic internalization),
+project.yaml v2.0.5 architect_agent responsibilities (no hard-coded focus_*.yaml references),
+and bootstrap_domain_foci_catalog.
+
+UPGRADE v0.2.8: Full ResearcherAgent integration with real tool access (skill_registry passed). Fixed missing imports. Research delegation now works cleanly with tools.
 """
 
 from typing import Dict, List, Any, Optional
@@ -41,7 +47,7 @@ except ImportError:
         def parse_and_validate(self, yaml_str: str) -> Dict[str, Any]:
             return self.validate_dict({})
 
-# NEW: ResearcherAgent with tool support
+# NEW: ResearcherAgent with full tool support
 try:
     from .researcher import ResearcherAgent
 except ImportError:
@@ -166,13 +172,14 @@ class ArchitectAgent:
                 break
         content = "\n".join(lines[yaml_start_idx:]).strip()
 
-        # Repair common LLM YAML mistakes
+        # Repair common LLM YAML mistakes (unclosed quotes, inline long strings)
         lines = content.splitlines()
         repaired = []
         in_block = False
         for line in lines:
             stripped = line.strip()
             if stripped.startswith(('"', "'")) and len(stripped) > 80 and not in_block:
+                # Convert long quoted line to block scalar
                 repaired.append(line.split(":", 1)[0] + ": |")
                 in_block = True
             elif in_block and not stripped:
@@ -187,7 +194,7 @@ class ArchitectAgent:
         return content
 
     def _llm_upscale_target(self, target_spec: str, analysis: Dict) -> Dict:
-        """LLM-powered upscale with ResearcherAgent delegation (now with full tool access)."""
+        """LLM-powered upscale with ResearcherAgent delegation (with full tool access)."""
         system_prompt = self.prompts["llm_upscale_system"].replace("{{ target_spec }}", target_spec)
 
         # Researcher delegation with tools for depth

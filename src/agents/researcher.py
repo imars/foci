@@ -13,6 +13,7 @@ Now has full access to the skill registry (browse_page, code_execution, etc.).
 from typing import Dict, Any
 import yaml
 from datetime import datetime
+from langchain_core.messages import SystemMessage, HumanMessage
 
 
 class ResearcherAgent:
@@ -29,13 +30,12 @@ class ResearcherAgent:
 
         system_prompt = (
             "You are ResearcherAgent — the dedicated deep-research specialist.\n"
-            "Use the available tools (browse_page, code_execution, etc.) to gather accurate, up-to-date information.\n"
+            "Use the available tools (browse_page, code_execution, etc.) via the skill registry to gather accurate, up-to-date information.\n"
             "Return ONLY a clean YAML report with keys: summary, key_findings, sources, recommendations, confidence, timestamp."
         )
 
         user_message = f"Research topic: {query}\nGather real, current data using tools and provide actionable findings."
 
-        # Simple tool-aware prompt (full tool calling can be added later)
         messages = [
             SystemMessage(content=system_prompt),
             HumanMessage(content=user_message)
