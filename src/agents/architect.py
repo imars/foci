@@ -2,19 +2,12 @@
 """
 Architect Agent - Implementation of focus_002.yaml v0.1.2
 Codename: architect_specialist
-Version: 0.2.7  # + ResearcherAgent delegation for real depth
+Version: 0.2.7  # + ResearcherAgent delegation with full tool access
 Author: systems_architect (via team)
 Last updated: 2026-03-02
 
 The dedicated, reusable, blueprint-agnostic specification intelligence layer of the Foci system.
-Handles decompose | upscale | generate | refine | validate commands (per global terminology migration in project.yaml v2.0.5).
-Produces complete, validated, activation-ready focus manifests.
-Strictly follows focus_001 v0.2.4 schema, focus_002 v0.1.2 workflow/metrics/safety (blueprint-agnostic internalization),
-project.yaml v2.0.5 architect_agent responsibilities (no hard-coded focus_*.yaml references),
-and bootstrap_domain_foci_catalog.
-
-UPGRADE v0.2.7: Automatic delegation to ResearcherAgent for complex topics (stock, APIs, real-time, rate limits, etc.). 
-Research report is injected into the prompt before LLM generation — exactly as requested in the new focus "architect requires depth".
+Now delegates deep research (with real tools) to ResearcherAgent when needed.
 """
 
 from typing import Dict, List, Any, Optional
@@ -48,15 +41,15 @@ except ImportError:
         def parse_and_validate(self, yaml_str: str) -> Dict[str, Any]:
             return self.validate_dict({})
 
-# NEW: ResearcherAgent for deep research delegation
+# NEW: ResearcherAgent with tool support
 try:
     from .researcher import ResearcherAgent
 except ImportError:
-    ResearcherAgent = None  # bootstrap safety
+    ResearcherAgent = None
 
 
 class ArchitectAgent:
-    def __init__(self, project_context: Dict[str, Any], llm_provider=None, llm=None):
+    def __init__(self, project_context: Dict[str, Any], llm_provider=None, llm=None, skill_registry=None):
         """Initialize with current project context + optional real LLMProvider / llm (for smart generation).
         Blueprint-agnostic per project.yaml v2.0.5 and focus_002 v0.1.2."""
         self.context = project_context or {}
@@ -65,11 +58,12 @@ class ArchitectAgent:
         self.validator = YamlValidator()
         self.llm_provider = llm_provider
         self.llm = llm or (llm_provider.llm if llm_provider else None)
+        self.skill_registry = skill_registry
         self.fallbacks = _BOOTSTRAP["fallback_boilerplate"]["static_fallbacks"]
         self.prompts = _BOOTSTRAP["prompt_templates"]
         self.is_mock_llm = self.llm and "Mock" in str(type(self.llm).__name__)
-        self.researcher = ResearcherAgent(project_context, llm_provider, llm) if ResearcherAgent else None
-        print(f"✅ [ArchitectAgent] Initialized (LLM-powered: {'YES' if self.llm else 'smart-static'} | MockLLM: {self.is_mock_llm} | Researcher ready: {bool(self.researcher)})")
+        self.researcher = ResearcherAgent(project_context, llm_provider, llm, skill_registry) if ResearcherAgent else None
+        print(f"✅ [ArchitectAgent] Initialized (LLM-powered: {'YES' if self.llm else 'smart-static'} | MockLLM: {self.is_mock_llm} | Researcher+tools ready: {bool(self.researcher)})")
 
     def _internalize_blueprints(self) -> Dict[str, Any]:
         """Blueprint-agnostic internalization: scan context for any master blueprint manifests.
@@ -172,14 +166,13 @@ class ArchitectAgent:
                 break
         content = "\n".join(lines[yaml_start_idx:]).strip()
 
-        # Repair common LLM YAML mistakes (unclosed quotes, inline long strings)
+        # Repair common LLM YAML mistakes
         lines = content.splitlines()
         repaired = []
         in_block = False
         for line in lines:
             stripped = line.strip()
             if stripped.startswith(('"', "'")) and len(stripped) > 80 and not in_block:
-                # Convert long quoted line to block scalar
                 repaired.append(line.split(":", 1)[0] + ": |")
                 in_block = True
             elif in_block and not stripped:
@@ -194,12 +187,12 @@ class ArchitectAgent:
         return content
 
     def _llm_upscale_target(self, target_spec: str, analysis: Dict) -> Dict:
-        """LLM-powered upscale with automatic ResearcherAgent delegation for depth."""
+        """LLM-powered upscale with ResearcherAgent delegation (now with full tool access)."""
         system_prompt = self.prompts["llm_upscale_system"].replace("{{ target_spec }}", target_spec)
 
-        # NEW: Researcher delegation for depth on complex domains
+        # Researcher delegation with tools for depth
         if self.researcher and any(k in target_spec.lower() for k in ["stock", "price", "ticker", "trading", "monitoring", "real-time", "api", "rate limit", "websocket", "redis"]):
-            print(f"🔬 [Architect] Delegating deep research to ResearcherAgent for depth...")
+            print(f"🔬 [Architect] Delegating deep research to ResearcherAgent (with tools)...")
             research_report = self.researcher.research(f"Best current practices, APIs, tools, rate limits and implementation details for: {target_spec}")
             system_prompt += f"\n\n=== RESEARCH REPORT FROM RESEARCHERAGENT ===\n{yaml.dump(research_report, default_flow_style=False)}\n=== END RESEARCH REPORT ===\n"
 
