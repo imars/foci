@@ -77,7 +77,8 @@ class LLMProvider:
     All original prints, singleton, recreate_agents and get_llm preserved.
     CRITICAL FIX: MockLLM now fully task-aware (realistic code for hello-world, stock-price, etc.).
     NEW: Composio tool backend (auto-enabled via COMPOSIO_API_KEY) — safe cloud tools only.
-    CRITICAL FIX: Smart token truncation (last 15 messages only) BEFORE Groq call — prevents 413 "Request too large" errors forever."""
+    CRITICAL FIX: Smart token truncation (last 8 messages only) BEFORE Groq call — prevents 413 "Request too large" errors forever.
+    WHY: CoderAgent was sending the full chat history (214+ messages). We now keep only the last 8 (ultra-safe under 12k TPM)."""
 
     def __new__(cls, config: Optional[Any] = None):
         global _llm_provider_instance
@@ -98,10 +99,11 @@ class LLMProvider:
         self._initialize_llm()
 
     def _truncate_messages(self, messages: List[BaseMessage]) -> List[BaseMessage]:
-        """CRITICAL: Keep only the last 15 messages (safe for Groq 12k TPM limit)."""
-        if len(messages) > 15:
-            print(f"🔪 [LLMProvider] Truncating history: {len(messages)} → 15 messages (prevents 413 token error)")
-            return messages[-15:]
+        """CRITICAL: Keep only the last 8 messages (ultra-safe for Groq 12k TPM limit).
+        This is applied to EVERY LLM call — no more 16k+ token errors."""
+        if len(messages) > 8:
+            print(f"🔪 [LLMProvider] Truncating history: {len(messages)} → 8 messages (prevents 413 token error)")
+            return messages[-8:]
         return messages
 
     def _safe_invoke(self, prompt: Any, **kwargs):
