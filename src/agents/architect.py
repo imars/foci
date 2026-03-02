@@ -2,9 +2,9 @@
 """
 Architect Agent - Implementation of focus_002.yaml v0.1.2
 Codename: architect_specialist
-Version: 0.2.5  # Real Groq LLM now produces rich, perfectly parseable YAML (block-scalar enforcement)
+Version: 0.2.7  # + ResearcherAgent delegation for real depth
 Author: systems_architect (via team)
-Last updated: 2026-03-01
+Last updated: 2026-03-02
 
 The dedicated, reusable, blueprint-agnostic specification intelligence layer of the Foci system.
 Handles decompose | upscale | generate | refine | validate commands (per global terminology migration in project.yaml v2.0.5).
@@ -13,7 +13,8 @@ Strictly follows focus_001 v0.2.4 schema, focus_002 v0.1.2 workflow/metrics/safe
 project.yaml v2.0.5 architect_agent responsibilities (no hard-coded focus_*.yaml references),
 and bootstrap_domain_foci_catalog.
 
-UPGRADE v0.2.5: Stronger prompt with mandatory | block scalars for all multi-line fields + improved extraction/repair logic to handle any remaining Groq quirks. Real LLM now produces rich, perfectly parseable YAML on first try (no more quoted-scalar errors).
+UPGRADE v0.2.7: Automatic delegation to ResearcherAgent for complex topics (stock, APIs, real-time, rate limits, etc.). 
+Research report is injected into the prompt before LLM generation — exactly as requested in the new focus "architect requires depth".
 """
 
 from typing import Dict, List, Any, Optional
@@ -47,6 +48,12 @@ except ImportError:
         def parse_and_validate(self, yaml_str: str) -> Dict[str, Any]:
             return self.validate_dict({})
 
+# NEW: ResearcherAgent for deep research delegation
+try:
+    from .researcher import ResearcherAgent
+except ImportError:
+    ResearcherAgent = None  # bootstrap safety
+
 
 class ArchitectAgent:
     def __init__(self, project_context: Dict[str, Any], llm_provider=None, llm=None):
@@ -61,7 +68,8 @@ class ArchitectAgent:
         self.fallbacks = _BOOTSTRAP["fallback_boilerplate"]["static_fallbacks"]
         self.prompts = _BOOTSTRAP["prompt_templates"]
         self.is_mock_llm = self.llm and "Mock" in str(type(self.llm).__name__)
-        print(f"✅ [ArchitectAgent] Initialized (LLM-powered: {'YES' if self.llm else 'smart-static'} | MockLLM: {self.is_mock_llm})")
+        self.researcher = ResearcherAgent(project_context, llm_provider, llm) if ResearcherAgent else None
+        print(f"✅ [ArchitectAgent] Initialized (LLM-powered: {'YES' if self.llm else 'smart-static'} | MockLLM: {self.is_mock_llm} | Researcher ready: {bool(self.researcher)})")
 
     def _internalize_blueprints(self) -> Dict[str, Any]:
         """Blueprint-agnostic internalization: scan context for any master blueprint manifests.
@@ -186,14 +194,20 @@ class ArchitectAgent:
         return content
 
     def _llm_upscale_target(self, target_spec: str, analysis: Dict) -> Dict:
-        """LLM-powered upscale: now produces rich, perfectly parseable YAML with real Groq."""
+        """LLM-powered upscale with automatic ResearcherAgent delegation for depth."""
         system_prompt = self.prompts["llm_upscale_system"].replace("{{ target_spec }}", target_spec)
+
+        # NEW: Researcher delegation for depth on complex domains
+        if self.researcher and any(k in target_spec.lower() for k in ["stock", "price", "ticker", "trading", "monitoring", "real-time", "api", "rate limit", "websocket", "redis"]):
+            print(f"🔬 [Architect] Delegating deep research to ResearcherAgent for depth...")
+            research_report = self.researcher.research(f"Best current practices, APIs, tools, rate limits and implementation details for: {target_spec}")
+            system_prompt += f"\n\n=== RESEARCH REPORT FROM RESEARCHERAGENT ===\n{yaml.dump(research_report, default_flow_style=False)}\n=== END RESEARCH REPORT ===\n"
 
         try:
             print("🧠 [Architect] Generating rich focus manifest with real LLM...")
             messages = [
                 SystemMessage(content=system_prompt),
-                HumanMessage(content="Respond with ONLY valid YAML following the gold standard example exactly (use | block scalars for all long fields). Never output code or mock messages.")
+                HumanMessage(content="Respond with ONLY valid YAML following the gold standard example exactly (use | block scalars). Never output code or mock messages.")
             ]
             response = self.llm.invoke(messages)
             raw_content = response.content.strip()
