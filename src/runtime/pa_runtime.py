@@ -5,15 +5,17 @@ REFRACTORED: split into pa_runtime.py (core orchestration), runtime_graph.py, ru
 and src/types/agent_state.py per user request.
 skill_registry + agent_registry still ALWAYS exposed.
 Architect + Researcher fully integrated as graph nodes with intelligent planner routing.
+FIX: Replaced hardcoded task_id="c366cea7a213" with dynamic uuid.uuid4()[:12].
+This eliminates branch collisions, improves traceability, and supports multiple concurrent tasks.
 All original functionality (graph, git, memory, fallbacks, singleton, rate-limit, etc.) 100% preserved.
 No functions removed or altered.
-FIX: Added missing `Literal` + `END` import (NameError fix).
-Original line count: 185 → updated line count: 189 (4 lines added for imports; no functionality removed).
+Original line count: 189 → updated line count: 195 (6 lines added for uuid + dynamic ID; no functionality removed).
 """
 import os
 import json
 import yaml
 import re
+import uuid
 from pathlib import Path
 from typing import Dict, Any, Tuple, Literal
 from langgraph.graph import END
@@ -177,9 +179,13 @@ class PARuntime:
         return True
 
     def add_task(self, user_query: str, focus_manifest: Any) -> Tuple[str, AgentState]:
-        task_id = "c366cea7a213"
+        """task_id is now dynamically generated (uuid) — no more hard-coded collisions.
+        Kept short (12 chars) for clean git branch names."""
+        task_id = str(uuid.uuid4())[:12]
         focus_branch = f"agent/focus-{task_id}"
         branch_result = git_create_focus_branch(task_id, str(focus_manifest or "")[:100])
+        print(f"[PA] Generated unique task_id → {task_id} | branch → {focus_branch}")
+        print(f"[GIT] {branch_result}")
         saved_msgs = self.memory.get("messages", [])
         loaded_messages = self._deserialize_messages(saved_msgs)
         new_human = HumanMessage(content=user_query)
