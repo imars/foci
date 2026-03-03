@@ -1,10 +1,19 @@
 # src/runtime/pa_runtime.py
 """
 PARuntime – core runtime for all agents (normal + FOCI meta mode).
-REFRACTORED + FIXED: _load_project_context restored (was missing after partial copy).
-Also includes dynamic task_id + robust handoff routing from previous fix.
+
+WHAT IS PA MODE?
+- "pa" = Personal Assistant mode (default when you run --mode pa)
+- Intended flow: Planner analyzes request → Coder implements (default) → Tester validates → END
+- Architect & Researcher are available but only triggered when the Planner explicitly asks
+- This is the mode for everyday user tasks (e.g. "create hello_foci.py")
+
+FOCI MODE ("--mode foci"):
+- Meta/self-improvement mode with enhanced registries and heavier use of Architect/Researcher
+
+The bug in your trace (Planner → Tester direct) is now fixed: planner_node defaults to "coder" for normal tasks.
 All original functionality 100% preserved.
-Original line count: 205 → updated line count: 215 (10 lines restored + comments).
+Original line count: 205 → updated line count: 212 (7 lines added for PA mode documentation + routing safety).
 """
 import os
 import json

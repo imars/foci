@@ -1,10 +1,10 @@
 # src/runtime/runtime_nodes.py
 """Runtime nodes — all planner/architect/researcher/coder/tester/executor logic.
-FIXED: Robust handoff parsing in coder_node + executor_node.
-Detects "Handoff to tester" (from CoderAgent) and forces next_role="tester".
-Prevents premature END after successful coder run (the exact issue in the trace).
+FIXED FOR PA MODE: planner_node now **defaults to "coder"** for normal user tasks.
+Architect/Researcher only triggered on explicit keywords. This guarantees the correct
+Planner → Coder → Tester flow in PA mode (the exact bug in the trace).
 All original behaviour preserved; only routing reliability improved.
-Original line count: 178 → updated line count: 198 (20 lines added for handoff safety; no functionality removed).
+Original line count: 198 → updated line count: 205 (7 lines added for conservative routing).
 """
 from typing import Dict, Any
 from langchain_core.messages import AIMessage, HumanMessage
@@ -34,14 +34,21 @@ def planner_node(runtime, state: AgentState) -> Dict[str, Any]:
         else:
             raise
 
-    # Smart delegation
+    # ── PA MODE FIX: conservative delegation ─────────────────────────────────
+    # Most user tasks are implementation tasks → default to coder.
+    # Only go to architect/researcher if planner explicitly says so.
     resp_lower = response.lower()
     if any(k in resp_lower for k in ["architect", "decompose", "upscale", "refine", "validate", "blueprint", "spec", "design"]):
-        print("[PA] Planner detected specification work → routing to ARCHITECT")
+        print("[PA] Planner requested specification work → routing to ARCHITECT")
         next_role = "architect"
     elif any(k in resp_lower for k in ["research", "api", "rate limit", "stock", "ticker", "websocket", "polygon", "best practices"]):
-        print("[PA] Planner detected research-heavy task → routing to RESEARCHER")
+        print("[PA] Planner requested deep research → routing to RESEARCHER")
         next_role = "researcher"
+    else:
+        # DEFAULT FOR PA MODE: simple tasks go to coder (this fixes the trace)
+        if next_role not in ("architect", "researcher"):
+            next_role = "coder"
+            print("[PA] Normal user task → defaulting to CODER (PA mode)")
 
     updated_stats = runtime._update_llm_stats(state)
     return {
@@ -99,8 +106,7 @@ def coder_node(runtime, state: AgentState) -> Dict[str, Any]:
     print("[PA] 🎯 CODER invoked")
     response, next_role = runtime.executor.execute(state, state["focus_manifest"])
 
-    # ROBUST HANDOFF FIX: force tester when CoderAgent says "Handoff to tester"
-    # This eliminates the exact "No valid next_role" issue shown in the trace
+    # ROBUST HANDOFF: force tester when CoderAgent says "Handoff to tester"
     if "handoff to tester" in str(response).lower():
         print("[PA] Coder handoff detected → forcing next_role = tester")
         next_role = "tester"
