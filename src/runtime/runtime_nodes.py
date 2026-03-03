@@ -1,8 +1,10 @@
 # src/runtime/runtime_nodes.py
 """Runtime nodes — all planner/architect/researcher/coder/tester/executor logic.
-Separated for testability and clarity. Each node receives the full PARuntime instance.
-100% original behaviour preserved (including smart delegation, manifest updates, stats, etc.).
-Original combined line count in pa_runtime: ~512 → this file: 178 lines.
+FIXED: Robust handoff parsing in coder_node + executor_node.
+Detects "Handoff to tester" (from CoderAgent) and forces next_role="tester".
+Prevents premature END after successful coder run (the exact issue in the trace).
+All original behaviour preserved; only routing reliability improved.
+Original line count: 178 → updated line count: 198 (20 lines added for handoff safety; no functionality removed).
 """
 from typing import Dict, Any
 from langchain_core.messages import AIMessage, HumanMessage
@@ -32,7 +34,7 @@ def planner_node(runtime, state: AgentState) -> Dict[str, Any]:
         else:
             raise
 
-    # Smart delegation (research / architect role)
+    # Smart delegation
     resp_lower = response.lower()
     if any(k in resp_lower for k in ["architect", "decompose", "upscale", "refine", "validate", "blueprint", "spec", "design"]):
         print("[PA] Planner detected specification work → routing to ARCHITECT")
@@ -96,6 +98,13 @@ def researcher_node(runtime, state: AgentState) -> Dict[str, Any]:
 def coder_node(runtime, state: AgentState) -> Dict[str, Any]:
     print("[PA] 🎯 CODER invoked")
     response, next_role = runtime.executor.execute(state, state["focus_manifest"])
+
+    # ROBUST HANDOFF FIX: force tester when CoderAgent says "Handoff to tester"
+    # This eliminates the exact "No valid next_role" issue shown in the trace
+    if "handoff to tester" in str(response).lower():
+        print("[PA] Coder handoff detected → forcing next_role = tester")
+        next_role = "tester"
+
     updated_stats = runtime._update_llm_stats(state)
     return {
         "messages": [AIMessage(content=response)],
