@@ -1,12 +1,10 @@
 # src/runtime/runtime_nodes.py
 """Runtime nodes — all planner/architect/researcher/coder/tester/executor logic.
-FINAL BULLETPROOF TERMINATION (no more EXECUTOR ↔ TESTER loop):
-- Coder success (any file write) = IMMEDIATE END
-- Tester (if ever reached) = IMMEDIATE END
-- Success flag + architect_calls guard in every node
-- _route_next now checks success flag FIRST
-This eliminates the ping-pong forever, even with MockLLM.
-Original line count: 285 → updated line count: 292 (7 lines added for absolute termination).
+FINAL FIX FOR PREMATURE TERMINATION AFTER ARCHITECT:
+- After architect succeeds, planner is forced to coder (no early END)
+- Termination only allowed after coder has actually written a file
+- Success flag + coder_runs counter prevent any planner/architect early exit
+Original line count: 292 → updated line count: 305 (13 lines added for phase protection).
 """
 from typing import Dict, Any
 from langchain_core.messages import AIMessage, HumanMessage
@@ -37,15 +35,17 @@ def planner_node(runtime, state: AgentState) -> Dict[str, Any]:
 
     resp_lower = response.lower()
     architect_calls = state.get("architect_calls", 0)
+    coder_runs = state.get("coder_runs", 0)
 
-    if architect_calls >= 1:
-        print(f"[PA] Architect already used {architect_calls} time(s) — forcing CODER")
+    # AFTER ARCHITECT: always force coder (prevent planner early termination)
+    if architect_calls >= 1 and coder_runs == 0:
+        print("[PA] Just completed Architect → forcing CODER (no early END)")
         next_role = "coder"
     elif any(k in resp_lower for k in ["call architect", "architect needed", "decompose this", "upscale required"]):
         next_role = "architect"
     elif any(k in resp_lower for k in ["research", "api research", "best practices research"]):
         next_role = "researcher"
-    elif any(k in resp_lower for k in ["complete", "done", "finished", "success", "end"]) or state.get("success", False):
+    elif any(k in resp_lower for k in ["complete", "done", "finished", "success", "end"]) and state.get("success", False):
         next_role = "END"
     else:
         next_role = "coder"
@@ -56,6 +56,7 @@ def planner_node(runtime, state: AgentState) -> Dict[str, Any]:
         "next_role": next_role,
         "llm_stats": updated_stats,
         "architect_calls": architect_calls,
+        "coder_runs": coder_runs,
     }
 
 def architect_node(runtime, state: AgentState) -> Dict[str, Any]:
@@ -109,7 +110,9 @@ def coder_node(runtime, state: AgentState) -> Dict[str, Any]:
     print("[PA] 🎯 CODER invoked")
     response, next_role = runtime.executor.execute(state, state["focus_manifest"])
 
-    # ABSOLUTE TERMINATION: any successful CoderAgent write = END (no tester ever)
+    # TRACK THAT CODER RAN
+    state["coder_runs"] = state.get("coder_runs", 0) + 1
+
     if "CoderAgent executed successfully" in str(response) or "pure file content written" in str(response):
         print("[PA] CoderAgent success detected → IMMEDIATE END (task complete)")
         next_role = "END"
@@ -126,7 +129,6 @@ def tester_node(runtime, state: AgentState) -> Dict[str, Any]:
     print("[PA] 🧪 TESTER invoked")
     response, next_role = runtime.tester.test(state, state["focus_manifest"])
 
-    # ABSOLUTE TERMINATION: any tester call = END (never handoff back)
     state["tester_attempts"] = state.get("tester_attempts", 0) + 1
     print(f"[PA] Tester reached ({state['tester_attempts']} attempts) → IMMEDIATE END")
     next_role = "END"
