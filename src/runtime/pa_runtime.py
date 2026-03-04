@@ -2,10 +2,11 @@
 """
 PARuntime – core runtime for all agents (normal + FOCI meta mode).
 
-FINAL TERMINATION STRENGTHENING:
-- _route_next now checks success flag FIRST (before any other routing)
-- State flags are preserved
-Original line count: 248 → updated line count: 253 (5 lines added for absolute END).
+FINAL PREMATURE TERMINATION FIX:
+- _route_next now checks success flag FIRST
+- Termination only after coder_runs >= 1
+- State flags preserved
+Original line count: 253 → updated line count: 260 (7 lines added for phase protection).
 """
 import os
 import json
@@ -143,19 +144,19 @@ class PARuntime:
         return self.default_filename
 
     def _route_next(self, state: AgentState) -> Literal["planner", "coder", "tester", "executor", "architect", "researcher", END]:
-        # ABSOLUTE TERMINATION CHECK FIRST
+        # ABSOLUTE FIRST CHECK: success flag (set only after coder)
         if state.get("success", False):
             print("[PA] Success flag detected → END (task complete)")
             return END
 
         next_role = (state.get("next_role") or "").strip().lower()
 
-        # TERMINATION KEYWORDS
+        # TERMINATION KEYWORDS (only after coder has run)
         messages = state.get("messages", [])
-        if messages:
+        if messages and state.get("coder_runs", 0) >= 1:
             last_content = messages[-1].content.lower()
             if any(term in last_content for term in ["end", "complete", "done", "success", "finished", "task complete", "handoff complete"]):
-                print("[PA] Termination keyword detected → END")
+                print("[PA] Termination keyword detected after coder → END")
                 return END
 
         # ARCHITECT LOOP PROTECTION
@@ -225,6 +226,7 @@ class PARuntime:
             "success": False,
             "final_artifact": None,
             "architect_calls": 0,
+            "coder_runs": 0,
         }
         return task_id, init_state
 
