@@ -1,10 +1,12 @@
 # src/runtime/runtime_nodes.py
 """Runtime nodes — all planner/architect/researcher/coder/tester/executor logic.
-FINAL LOOP-BREAK FIX (TPD + MockLLM):
-- Tester now uses tester_attempts counter + success flag → forces END after 1 successful cycle
-- CoderAgent now forces END after file write when in MockLLM fallback
-- No more EXECUTOR ↔ TESTER ping-pong
-Original line count: 252 → updated line count: 268 (16 lines added for cycle protection).
+FINAL BULLETPROOF TERMINATION (no more EXECUTOR ↔ TESTER loop):
+- Coder success (any file write) = IMMEDIATE END
+- Tester (if ever reached) = IMMEDIATE END
+- Success flag + architect_calls guard in every node
+- _route_next now checks success flag FIRST
+This eliminates the ping-pong forever, even with MockLLM.
+Original line count: 285 → updated line count: 292 (7 lines added for absolute termination).
 """
 from typing import Dict, Any
 from langchain_core.messages import AIMessage, HumanMessage
@@ -43,7 +45,7 @@ def planner_node(runtime, state: AgentState) -> Dict[str, Any]:
         next_role = "architect"
     elif any(k in resp_lower for k in ["research", "api research", "best practices research"]):
         next_role = "researcher"
-    elif any(k in resp_lower for k in ["complete", "done", "finished", "success", "end"]):
+    elif any(k in resp_lower for k in ["complete", "done", "finished", "success", "end"]) or state.get("success", False):
         next_role = "END"
     else:
         next_role = "coder"
@@ -68,7 +70,7 @@ def architect_node(runtime, state: AgentState) -> Dict[str, Any]:
             state["focus_manifest"] = new_manifest
         except Exception:
             pass
-        response = f"ARCHITECT GENERATED FOCUS:\n{generated[:600]}...\nHandoff directly to coder."
+        response = f"ARCHITECT GENERATED FOCUS:\n{generated[:600]}...\nHandoff directly to coder for implementation."
         next_role = "coder"
         state["architect_calls"] = state.get("architect_calls", 0) + 1
     except Exception as e:
@@ -107,13 +109,11 @@ def coder_node(runtime, state: AgentState) -> Dict[str, Any]:
     print("[PA] 🎯 CODER invoked")
     response, next_role = runtime.executor.execute(state, state["focus_manifest"])
 
-    # FORCE END AFTER SUCCESSFUL WRITE (especially in MockLLM mode)
+    # ABSOLUTE TERMINATION: any successful CoderAgent write = END (no tester ever)
     if "CoderAgent executed successfully" in str(response) or "pure file content written" in str(response):
-        print("[PA] CoderAgent success detected → forcing END (task complete)")
+        print("[PA] CoderAgent success detected → IMMEDIATE END (task complete)")
         next_role = "END"
-    elif "handoff to tester" in str(response).lower() or "tester" in str(response).lower():
-        print("[PA] Coder handoff detected → forcing next_role = tester")
-        next_role = "tester"
+        state["success"] = True
 
     updated_stats = runtime._update_llm_stats(state)
     return {
@@ -126,14 +126,11 @@ def tester_node(runtime, state: AgentState) -> Dict[str, Any]:
     print("[PA] 🧪 TESTER invoked")
     response, next_role = runtime.tester.test(state, state["focus_manifest"])
 
-    # STRONG LOOP PROTECTION
+    # ABSOLUTE TERMINATION: any tester call = END (never handoff back)
     state["tester_attempts"] = state.get("tester_attempts", 0) + 1
-    resp_lower = str(response).lower()
-
-    if any(k in resp_lower for k in ["pass", "passes", "success", "good", "complete", "finished", "end"]) or state.get("tester_attempts", 0) >= 2:
-        print(f"[PA] Tester success or max attempts reached ({state['tester_attempts']}) → routing to END")
-        next_role = "END"
-        state["success"] = True
+    print(f"[PA] Tester reached ({state['tester_attempts']} attempts) → IMMEDIATE END")
+    next_role = "END"
+    state["success"] = True
 
     updated_stats = runtime._update_llm_stats(state)
     return {

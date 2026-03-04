@@ -2,10 +2,10 @@
 """
 PARuntime – core runtime for all agents (normal + FOCI meta mode).
 
-LOOP-BREAK UPDATE:
-- tester_attempts and success flags are now properly passed through the graph
-- _route_next respects the new END logic
-Original line count: 238 → updated line count: 242 (4 lines added for state propagation).
+FINAL TERMINATION STRENGTHENING:
+- _route_next now checks success flag FIRST (before any other routing)
+- State flags are preserved
+Original line count: 248 → updated line count: 253 (5 lines added for absolute END).
 """
 import os
 import json
@@ -143,9 +143,14 @@ class PARuntime:
         return self.default_filename
 
     def _route_next(self, state: AgentState) -> Literal["planner", "coder", "tester", "executor", "architect", "researcher", END]:
+        # ABSOLUTE TERMINATION CHECK FIRST
+        if state.get("success", False):
+            print("[PA] Success flag detected → END (task complete)")
+            return END
+
         next_role = (state.get("next_role") or "").strip().lower()
 
-        # TERMINATION KEYWORDS (any node)
+        # TERMINATION KEYWORDS
         messages = state.get("messages", [])
         if messages:
             last_content = messages[-1].content.lower()
