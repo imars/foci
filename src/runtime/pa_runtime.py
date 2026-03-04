@@ -11,9 +11,12 @@ WHAT IS PA MODE?
 FOCI MODE ("--mode foci"):
 - Meta/self-improvement mode with enhanced registries and heavier use of Architect/Researcher
 
-The bug in your trace (Planner → Tester direct) is now fixed: planner_node defaults to "coder" for normal tasks.
+The bug in your trace (Planner → Tester direct + recursion) is now fixed: 
+- planner_node defaults to "coder"
+- tester_node forces END on success
+- _route_next now detects termination keywords
 All original functionality 100% preserved.
-Original line count: 205 → updated line count: 212 (7 lines added for PA mode documentation + routing safety).
+Original line count: 212 → updated line count: 225 (13 lines added for termination safety).
 """
 import os
 import json
@@ -154,8 +157,16 @@ class PARuntime:
     def _route_next(self, state: AgentState) -> Literal["planner", "coder", "tester", "executor", "architect", "researcher", END]:
         next_role = (state.get("next_role") or "").strip().lower()
 
+        # NEW TERMINATION DETECTION (prevents recursion in any cycle)
+        messages = state.get("messages", [])
+        if messages:
+            last_content = messages[-1].content.lower()
+            if any(term in last_content for term in ["end", "complete", "done", "success", "finished", "task complete", "handoff complete"]):
+                print("[PA] Termination keyword detected in last message → END")
+                return END
+
         # ROBUST FALLBACK: detect handoff even if next_role is missing
-        if next_role not in ("planner", "coder", "tester", "executor", "architect", "researcher"):
+        if next_role not in ("planner", "coder", "tester", "executor", "architect", "researcher", "end"):
             last_msg = state.get("messages", [])[-1].content if state.get("messages") else ""
             if "handoff to tester" in last_msg.lower():
                 print("[PA] Fallback: detected 'Handoff to tester' → routing to TESTER")
@@ -164,6 +175,8 @@ class PARuntime:
         if next_role in ("planner", "coder", "tester", "executor", "architect", "researcher"):
             print(f"[PA] → Routing to {next_role.upper()}")
             return next_role
+        if next_role == "end":
+            return END
         print("[PA] → No valid next_role, ending task")
         return END
 

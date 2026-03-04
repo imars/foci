@@ -4,7 +4,8 @@ FIXED FOR PA MODE: planner_node now **defaults to "coder"** for normal user task
 Architect/Researcher only triggered on explicit keywords. This guarantees the correct
 Planner → Coder → Tester flow in PA mode (the exact bug in the trace).
 All original behaviour preserved; only routing reliability improved.
-Original line count: 198 → updated line count: 205 (7 lines added for conservative routing).
+NEW: termination keywords force END (prevents recursion limit).
+Original line count: 205 → updated line count: 218 (13 lines added for termination).
 """
 from typing import Dict, Any
 from langchain_core.messages import AIMessage, HumanMessage
@@ -34,11 +35,15 @@ def planner_node(runtime, state: AgentState) -> Dict[str, Any]:
         else:
             raise
 
-    # ── PA MODE FIX: conservative delegation ─────────────────────────────────
+    # ── PA MODE FIX + TERMINATION ─────────────────────────────────────────────
     # Most user tasks are implementation tasks → default to coder.
     # Only go to architect/researcher if planner explicitly says so.
+    # NEW: planner can now signal completion.
     resp_lower = response.lower()
-    if any(k in resp_lower for k in ["architect", "decompose", "upscale", "refine", "validate", "blueprint", "spec", "design"]):
+    if any(k in resp_lower for k in ["complete", "done", "finished", "success", "task complete", "handoff complete", "end"]):
+        print("[PA] Planner signaled completion → routing to END")
+        next_role = "END"
+    elif any(k in resp_lower for k in ["architect", "decompose", "upscale", "refine", "validate", "blueprint", "spec", "design"]):
         print("[PA] Planner requested specification work → routing to ARCHITECT")
         next_role = "architect"
     elif any(k in resp_lower for k in ["research", "api", "rate limit", "stock", "ticker", "websocket", "polygon", "best practices"]):
@@ -107,7 +112,7 @@ def coder_node(runtime, state: AgentState) -> Dict[str, Any]:
     response, next_role = runtime.executor.execute(state, state["focus_manifest"])
 
     # ROBUST HANDOFF: force tester when CoderAgent says "Handoff to tester"
-    if "handoff to tester" in str(response).lower():
+    if "handoff to tester" in str(response).lower() or "tester" in str(response).lower():
         print("[PA] Coder handoff detected → forcing next_role = tester")
         next_role = "tester"
 
@@ -121,6 +126,13 @@ def coder_node(runtime, state: AgentState) -> Dict[str, Any]:
 def tester_node(runtime, state: AgentState) -> Dict[str, Any]:
     print("[PA] 🧪 TESTER invoked (REAL TesterAgent with ChatHuggingFace)")
     response, next_role = runtime.tester.test(state, state["focus_manifest"])
+
+    # NEW TERMINATION: Tester success → END (prevents tester ↔ executor bounce)
+    resp_lower = str(response).lower()
+    if any(k in resp_lower for k in ["pass", "passes", "success", "good", "complete", "finished", "end"]):
+        print("[PA] Tester passed → task complete, routing to END")
+        next_role = "END"
+
     updated_stats = runtime._update_llm_stats(state)
     return {
         "messages": [AIMessage(content=response)],

@@ -6,6 +6,10 @@ FIX: Removed unsupported 'theme' argument from ChatInterface (compatibility fix 
 Maintains rolling conversation summary + configurable proactivity.
 Automatically delegates to Architect / Researcher when needed.
 Completely non-intrusive to pa_runtime.py.
+
+CRITICAL FIX: Architect path now extracts clean focus_manifest dict from architect_result["generated_focuses"][0],
+uses runtime.add_task() for proper git-branch / initial_state setup, and passes higher max_steps=80.
+This eliminates the malformed focus_manifest that was causing endless planner→coder→tester→executor routing loops.
 """
 import os
 import json
@@ -62,15 +66,32 @@ class Assistant:
         delegate = self._should_delegate(user_input)
         if delegate == "architect":
             self.console.print("[bold cyan]→ Delegating to Architect...[/bold cyan]")
-            focus_manifest = self.runtime.architect.process(user_input, command="upscale")
-            result = self.runtime.run({"messages": [], "focus_manifest": focus_manifest}, max_steps=30)
-            reply = f"Architect created a new focus. {result.get('output_file', 'Done')}"
+            architect_result = self.runtime.architect.process(user_input, command="upscale")
+            
+            # FIXED: extract clean manifest dict (architect returns {"generated_focuses": [yaml_str, ...], ...})
+            if architect_result.get("generated_focuses"):
+                try:
+                    manifest_yaml = architect_result["generated_focuses"][0]
+                    focus_manifest = yaml.safe_load(manifest_yaml)
+                    print(f"✅ [Assistant] Architect generated clean focus: {focus_manifest.get('name', 'unnamed')}")
+                except Exception as e:
+                    print(f"⚠️ [Assistant] YAML parse failed ({e}), falling back to generic")
+                    focus_manifest = {"title": user_input[:80], "name": "generated-focus"}
+            else:
+                focus_manifest = {"title": user_input[:80], "name": "generated-focus"}
+
+            # Use standard add_task path (git branch, message dedup, proper initial_state)
+            task_id, init_state = self.runtime.add_task(user_input, focus_manifest)
+            result = self.runtime.run(init_state, max_steps=80)  # higher limit for architect-generated focuses
+            
+            reply = f"Architect created focus '{focus_manifest.get('name', 'new_focus')}'. {result.get('output_file', 'Done')}"
+            
         elif delegate == "researcher":
             self.console.print("[bold cyan]→ Asking Researcher...[/bold cyan]")
             report = self.runtime.researcher.research(user_input)
             reply = f"Research complete:\n{yaml.dump(report, default_flow_style=False)[:500]}..."
         else:
-            # Normal flow
+            # Normal flow (unchanged)
             task_id, init_state = self.runtime.add_task(user_input, {"title": user_input[:80]})
             result = self.runtime.run(init_state, max_steps=50)
             reply = f"✅ Task complete! Output: {result.get('output_file', 'unknown')}"
