@@ -4,6 +4,7 @@ All file writes go through src.skills.file_skill.py via CoderAgent tools.
 CoderAgent enforces pure code output - fixes previous meta-text bug in hello_foci.py.
 LLM generates FULL file content via Coder; stronger routing preserved.
 Legacy fallback fully restored with missing imports + ultimate safe pure-content fallback (single-line string to prevent any copy-paste syntax issues).
+REMOVED: reviewer mapping (incompatible with new graph; causes routing failure).
 """
 import re
 from typing import Dict, Any, Tuple
@@ -99,9 +100,7 @@ class ExecutorAgent:
             final_message = result.get("messages", [])[-1].content if result.get("messages") else ""
             next_role = result.get("next", "tester")
             
-            # Map Coder's "tester" handoff to old "reviewer" for compatibility with existing graph
-            if next_role == "tester":
-                next_role = "reviewer"
+            # REMOVED reviewer mapping (legacy; new graph uses tester → END)
             
             return final_message, next_role
             
@@ -170,12 +169,12 @@ NEXT_FOCUS_ID: <same>"""),
             response = f"EXECUTED: Failed to create {target_filename}\nRESULT: {e}"
             return response, "planner"
        
-        # Role extraction (unchanged)
-        next_role = "reviewer"
+        # Role extraction (unchanged) - now passes "tester" cleanly
+        next_role = "tester"
         if "NEXT_ROLE:" in response:
             try:
                 role_part = response.split("NEXT_ROLE:")[1].strip().split()[0].lower()
-                if role_part in ("planner", "executor", "reviewer", "memory", "bus"):
+                if role_part in ("planner", "executor", "tester", "end"):
                     next_role = role_part
             except (IndexError, AttributeError):
                 pass
