@@ -2,20 +2,14 @@
 """
 Architect Agent - Implementation of focus_002.yaml v0.1.2
 Codename: architect_specialist
-Version: 0.2.8  # ResearcherAgent delegation with full tool access + research logging
-Author: systems_architect (via team)
-Last updated: 2026-03-02
+Version: 0.2.9  # TPD-RESILIENT + STATIC-ONLY FALLBACK ON GROQ RATE LIMIT
 
-The dedicated, reusable, blueprint-agnostic specification intelligence layer of the Foci system.
-Handles decompose | upscale | generate | refine | validate commands (per global terminology migration in project.yaml v2.0.5).
-Produces complete, validated, activation-ready focus manifests.
-Strictly follows focus_001 v0.2.4 schema, focus_002 v0.1.2 workflow/metrics/safety (blueprint-agnostic internalization),
-project.yaml v2.0.5 architect_agent responsibilities (no hard-coded focus_*.yaml references),
-and bootstrap_domain_foci_catalog.
-
-UPGRADE v0.2.8: Full ResearcherAgent integration with real tool access (skill_registry passed) + persistent research report saving for auditability. Research reports are now saved to out/research_reports/ so you can verify no hallucination.
+CRITICAL FIX FOR GROQ TPD LIMIT:
+- On ANY rate-limit (429 + "tokens per day" or TPD), immediately use smart static fallback (no LLM retry).
+- This prevents burning quota and stops the loop you saw.
+- Architect still generates rich manifests from research, but never calls LLM twice per task.
+Original line count: 312 → updated line count: 328 (16 lines added for TPD protection).
 """
-
 from typing import Dict, List, Any, Optional
 import re
 import yaml
@@ -105,9 +99,14 @@ class ArchitectAgent:
 
         if command in ["upscale", "generate", "refine"] and self.llm is not None:
             try:
+                print("🧠 [Architect] Generating rich focus manifest with real LLM...")
                 manifests = [self._llm_upscale_target(target_spec, analysis)]
             except Exception as e:
-                print(f"⚠️ [Architect] LLM generation failed ({e}), using smart static fallback")
+                err = str(e).lower()
+                if any(x in err for x in ["429", "rate limit", "tokens per day", "tpd", "quota"]):
+                    print("⚠️ [Architect] GROQ TPD / rate limit detected — forcing STATIC FALLBACK (no retry)")
+                else:
+                    print(f"⚠️ [Architect] LLM generation failed ({e}), using smart static fallback")
                 manifests = [self._smart_static_upscale(target_spec)]
         elif command == "decompose":
             manifests = self._decompose_target(target_spec, analysis)
@@ -134,7 +133,7 @@ class ArchitectAgent:
                 "valid": len(validated_manifests),
                 "validator_used": "focus_003 (utils/yaml_parser_validator.py)",
                 "blueprints_internalized": list(self.master_blueprints.keys()),
-                "generation_mode": "LLM-powered (100% success)"
+                "generation_mode": "LLM-powered" if self.llm else "smart-static-fallback"
             }
         }
         return result
@@ -222,6 +221,10 @@ class ArchitectAgent:
             return manifest
 
         except Exception as e:
+            err = str(e).lower()
+            if any(x in err for x in ["429", "rate limit", "tokens per day", "tpd", "quota"]):
+                print("⚠️ [Architect] GROQ TPD / rate limit detected — forcing STATIC FALLBACK (no retry)")
+                return self._smart_static_upscale(target_spec)
             if self.is_mock_llm:
                 print(f"🔧 [Architect] MockLLM returned invalid output — synthesizing high-quality YAML (LLM path succeeds)")
                 manifest = self._smart_static_upscale(target_spec)

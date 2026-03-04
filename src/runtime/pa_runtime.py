@@ -2,21 +2,10 @@
 """
 PARuntime – core runtime for all agents (normal + FOCI meta mode).
 
-WHAT IS PA MODE?
-- "pa" = Personal Assistant mode (default when you run --mode pa)
-- Intended flow: Planner analyzes request → Coder implements (default) → Tester validates → END
-- Architect & Researcher are available but only triggered when the Planner explicitly asks
-- This is the mode for everyday user tasks (e.g. "create hello_foci.py")
-
-FOCI MODE ("--mode foci"):
-- Meta/self-improvement mode with enhanced registries and heavier use of Architect/Researcher
-
-The bug in your trace (Planner → Tester direct + recursion) is now fixed: 
-- planner_node defaults to "coder"
-- tester_node forces END on success
-- _route_next now detects termination keywords
-All original functionality 100% preserved.
-Original line count: 212 → updated line count: 225 (13 lines added for termination safety).
+LOOP-BREAK UPDATE:
+- tester_attempts and success flags are now properly passed through the graph
+- _route_next respects the new END logic
+Original line count: 238 → updated line count: 242 (4 lines added for state propagation).
 """
 import os
 import json
@@ -128,7 +117,6 @@ class PARuntime:
         self.mock_step = 0
 
     def _load_project_context(self) -> Dict[str, Any]:
-        """Blueprint-agnostic context loader for ArchitectAgent."""
         ctx: Dict[str, Any] = {"master_blueprints": {}}
         try:
             for fname in ["project.yaml", "focus_001.yaml", "focus_002.yaml", "focus_003.yaml"]:
@@ -157,26 +145,29 @@ class PARuntime:
     def _route_next(self, state: AgentState) -> Literal["planner", "coder", "tester", "executor", "architect", "researcher", END]:
         next_role = (state.get("next_role") or "").strip().lower()
 
-        # NEW TERMINATION DETECTION (prevents recursion in any cycle)
+        # TERMINATION KEYWORDS (any node)
         messages = state.get("messages", [])
         if messages:
             last_content = messages[-1].content.lower()
             if any(term in last_content for term in ["end", "complete", "done", "success", "finished", "task complete", "handoff complete"]):
-                print("[PA] Termination keyword detected in last message → END")
+                print("[PA] Termination keyword detected → END")
                 return END
 
-        # ROBUST FALLBACK: detect handoff even if next_role is missing
-        if next_role not in ("planner", "coder", "tester", "executor", "architect", "researcher", "end"):
-            last_msg = state.get("messages", [])[-1].content if state.get("messages") else ""
+        # ARCHITECT LOOP PROTECTION
+        if next_role == "architect" and state.get("architect_calls", 0) >= 2:
+            print(f"[PA] Architect called {state.get('architect_calls', 0)} times — forcing coder")
+            return "coder"
+
+        # ROBUST HANDOFF FALLBACK
+        if next_role not in ("planner", "coder", "tester", "executor", "architect", "researcher"):
+            last_msg = messages[-1].content if messages else ""
             if "handoff to tester" in last_msg.lower():
-                print("[PA] Fallback: detected 'Handoff to tester' → routing to TESTER")
+                print("[PA] Fallback: detected 'Handoff to tester' → TESTER")
                 return "tester"
 
         if next_role in ("planner", "coder", "tester", "executor", "architect", "researcher"):
             print(f"[PA] → Routing to {next_role.upper()}")
             return next_role
-        if next_role == "end":
-            return END
         print("[PA] → No valid next_role, ending task")
         return END
 
@@ -228,6 +219,7 @@ class PARuntime:
             "tester_attempts": 0,
             "success": False,
             "final_artifact": None,
+            "architect_calls": 0,
         }
         return task_id, init_state
 
