@@ -1,6 +1,6 @@
 # src/agents/assistant/assistant.yaml
 name: assistant
-version: "0.2.1"
+version: "0.2.2"
 codename: personal_assistant
 type: frontend_personality_and_memory
 last_updated: "2026-03-05"
@@ -43,3 +43,19 @@ routing_keywords:
 fallback_responses:
   unknown: "I'm not sure about that one. Would you like me to research it or break it down with the Architect?"
   success_prompt: "Great! I've created and committed the artifact. Shall I run it, test it, or start the next focus?"
+
+# ── NEW: Dual-LLM + hybrid router configuration (per user spec) ─────────────────────
+llm:
+  remote_priority_model: "groq/llama-3.3-70b-versatile"   # priority remote for personality/chat
+  local_model: "ollama/llama3.2:latest"                   # local Ollama for tools + summary + memory
+  hybrid_approach: true                                   # resource-scarce mode: remote for chat, local only for summary/memory/tools
+  safe_remote_tools:                                      # safe read-only subset exposed to remote via bind_tools
+    - git_status
+    - list_files
+    - read_file
+    - browse_page
+  local_handles:                                          # local Ollama owns these (per spec)
+    - rolling_summary
+    - memory_updates
+    - system_tasks
+  router_node_enabled: true                               # LangGraph router node active
