@@ -1,101 +1,87 @@
 # src/memory/vector_memory.py
 """
-VectorMemory — Chroma-style high-quality semantic memory for Foci
-Uses Ollama embeddings (nomic-embed-text or mxbai-embed-large) for top-tier quality.
-Persistent numpy + JSON backend under data/vector_memory/ (zero extra deps).
-Chroma-compatible API (.add, .query, .similarity_search) so we can drop in real Chroma later.
-Fully compliant with project.yaml + sandbox rules (all writes inside data/).
+VectorMemory — Real ChromaDB (persistent) with high-quality mxbai-embed-large via Ollama
+Chroma-style API (.add, .query) for semantic heuristic routing and long-term memory.
+Persistent under data/vector_memory/. Zero fallback — uses the exact model you pulled.
+Fully compliant with project.yaml (all writes inside data/, sandbox-safe).
 """
+import chromadb
+from chromadb.utils.embedding_functions import OllamaEmbeddingFunction
 from pathlib import Path
-import json
-import numpy as np
-import requests
-from typing import List, Dict, Any, Tuple, Optional
+from typing import List, Dict, Any, Optional
 from datetime import datetime
 
 class VectorMemory:
-    def __init__(self, collection_name: str = "heuristic_routing", embedding_model: str = "nomic-embed-text"):
+    def __init__(self, collection_name: str = "heuristic_routing", embedding_model: str = "mxbai-embed-large"):
         self.data_dir = Path("data/vector_memory")
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.collection_name = collection_name
         self.embedding_model = embedding_model
-        self.embeddings_path = self.data_dir / f"{collection_name}_embeddings.npy"
-        self.metadata_path = self.data_dir / f"{collection_name}_metadata.json"
-        self._load_or_init()
-        print(f"✅ [VectorMemory] Chroma-style store ready — {len(self.metadata)} entries | model: {embedding_model}")
 
-    def _load_or_init(self):
-        if self.embeddings_path.exists():
-            self.embeddings = np.load(self.embeddings_path)
-        else:
-            self.embeddings = np.empty((0, 384), dtype=np.float32)  # nomic-embed-text dim
-        if self.metadata_path.exists():
-            with open(self.metadata_path) as f:
-                self.metadata = json.load(f)
-        else:
-            self.metadata = []
-
-    def _save(self):
-        np.save(self.embeddings_path, self.embeddings)
-        with open(self.metadata_path, "w") as f:
-            json.dump(self.metadata, f, indent=2)
-
-    def _get_embedding(self, text: str) -> List[float]:
-        try:
-            resp = requests.post(
-                "http://localhost:11434/api/embeddings",
-                json={"model": self.embedding_model, "prompt": text},
-                timeout=10
-            )
-            resp.raise_for_status()
-            return resp.json()["embedding"]
-        except Exception as e:
-            print(f"⚠️ [VectorMemory] Ollama embedding fallback: {e}")
-            return [0.0] * 384  # safe zero vector
+        # Real ChromaDB persistent client
+        self.client = chromadb.PersistentClient(path=str(self.data_dir))
+        
+        # Official Ollama embedding function (high-quality mxbai-embed-large)
+        self.embedding_function = OllamaEmbeddingFunction(
+            model_name=embedding_model,
+            url="http://localhost:11434/api/embeddings"
+        )
+        
+        # Get or create collection
+        self.collection = self.client.get_or_create_collection(
+            name=collection_name,
+            embedding_function=self.embedding_function,
+            metadata={"hnsw:space": "cosine"}
+        )
+        
+        print(f"✅ [VectorMemory] Real ChromaDB ready — collection '{collection_name}' with {self.collection.count()} entries | model: {embedding_model}")
 
     def add(self, documents: List[str], metadatas: Optional[List[Dict]] = None):
-        """Chroma-style add — perfect for past focuses/queries."""
+        """ChromaDB .add — stores documents + metadata for future semantic lookup."""
         if not documents:
             return
         if metadatas is None:
             metadatas = [{} for _ in documents]
-        for doc, meta in zip(documents, metadatas):
-            emb = self._get_embedding(doc)
-            self.embeddings = np.vstack([self.embeddings, emb]) if self.embeddings.size else np.array([emb])
+        
+        # Auto-generate unique IDs
+        ids = [f"doc_{len(self.collection.get()['ids']) + i}" for i in range(len(documents))]
+        
+        for meta, doc in zip(metadatas, documents):
             meta["text"] = doc
             meta["timestamp"] = datetime.now().isoformat()
-            self.metadata.append(meta)
-        self._save()
-        print(f"💾 [VectorMemory] Added {len(documents)} entries (total: {len(self.metadata)})")
+        
+        self.collection.add(
+            documents=documents,
+            metadatas=metadatas,
+            ids=ids
+        )
+        print(f"💾 [VectorMemory] Added {len(documents)} document(s) — total now {self.collection.count()}")
 
     def query(self, query_text: str, n_results: int = 3, threshold: float = 0.75) -> List[Dict]:
-        """Chroma-style query — returns top similar past focuses with score."""
-        if len(self.embeddings) == 0:
+        """ChromaDB .query — returns top semantically similar entries with score."""
+        if self.collection.count() == 0:
             return []
-        q_emb = np.array(self._get_embedding(query_text))
-        # Cosine similarity (fast numpy)
-        norms = np.linalg.norm(self.embeddings, axis=1)
-        q_norm = np.linalg.norm(q_emb)
-        if q_norm == 0 or np.any(norms == 0):
-            return []
-        sims = np.dot(self.embeddings, q_emb) / (norms * q_norm)
-        top_idx = np.argsort(sims)[::-1][:n_results]
-        results = []
-        for i in top_idx:
-            if sims[i] >= threshold:
-                results.append({
-                    "metadata": self.metadata[i],
-                    "distance": float(1 - sims[i]),  # Chroma-style distance
-                    "score": float(sims[i])
+        
+        results = self.collection.query(
+            query_texts=[query_text],
+            n_results=n_results,
+            include=["metadatas", "distances"]
+        )
+        
+        response = []
+        for i in range(len(results["ids"][0])):
+            distance = results["distances"][0][i]
+            score = 1 - distance  # convert distance to similarity
+            if score >= threshold:
+                response.append({
+                    "metadata": results["metadatas"][0][i],
+                    "score": float(score),
+                    "distance": float(distance)
                 })
-        return results
+        return response
 
-    def similarity_search(self, query_text: str, k: int = 3) -> List[Dict]:
-        """Alias for easy integration — returns full metadata + score."""
-        return self.query(query_text, n_results=k)
-
-# Global singleton
-_vector_memory_instance: Optional[VectorMemory] = None
+# Singleton
+_vector_memory_instance: Optional["VectorMemory"] = None
 def get_vector_memory() -> VectorMemory:
     global _vector_memory_instance
     if _vector_memory_instance is None:
