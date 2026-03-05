@@ -127,6 +127,14 @@ class Assistant:
 
     def launch_web(self):
         def gradio_chat(message, history):
+            def chat(self, message: str):
+                print(f"→ User: {message}")
+                # NO MORE manual Architect call — graph now handles heuristic routing
+                task_id, init_state = self.runtime.add_task(message)  # ← raw message only
+                result = self.runtime.run(init_state)
+                response = result.get("output_file", "Task completed (see out/)")
+                print(f"✅ Response ready: {response}")
+                return response            
             response = self.chat(message)
             return response
 
