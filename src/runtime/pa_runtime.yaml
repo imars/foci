@@ -1,6 +1,6 @@
 # src/runtime/pa_runtime.yaml
 name: pa_runtime
-version: "0.3.3"
+version: "0.3.4"
 codename: personal_assistant_runtime
 type: implementation_fallbacks_and_prompts
 last_updated: "2026-03-05"
@@ -35,8 +35,8 @@ heuristic_routing:
 vector_db:
   enabled: true
   collection: "heuristic_routing"
-  embedding_model: "nomic-embed-text"
-  fallback_to_keywords: true
+  embedding_model: "mxbai-embed-large"   # ← your pulled high-quality model
+  fallback_to_keywords: false
 
 safety:
   guaranteed_write: true
