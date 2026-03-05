@@ -1,6 +1,6 @@
 # src/agents/assistant/assistant.yaml
 name: assistant
-version: "0.2.0"
+version: "0.2.1"
 codename: personal_assistant
 type: frontend_personality_and_memory
 last_updated: "2026-03-05"
