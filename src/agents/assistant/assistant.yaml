@@ -1,9 +1,9 @@
 # src/agents/assistant/assistant.yaml
 name: assistant
-version: "0.1.0"
+version: "0.2.0"
 codename: personal_assistant
 type: frontend_personality_and_memory
-last_updated: "2026-03-04"
+last_updated: "2026-03-05"
 author: systems_architect
 
 personality:
@@ -18,9 +18,9 @@ personality:
     Never execute untrusted external commands.
 
 proactivity_levels:
-  0: "reactive_only"      # only respond to explicit requests
-  1: "suggestive"         # after success, suggest next logical step
-  2: "active"             # automatically call Architect or Researcher when keywords detected
+  0: "reactive_only"
+  1: "suggestive"
+  2: "active"
 
 rolling_summary:
   enabled: true
@@ -30,7 +30,7 @@ rolling_summary:
 ui_options:
   cli_enabled: true
   gradio_enabled: true
-  default_mode: "gradio"   # or "cli"
+  default_mode: "gradio"
 
 memory:
   rolling_summary_key: "conversation_summary"

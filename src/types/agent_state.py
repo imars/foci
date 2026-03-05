@@ -24,3 +24,5 @@ class AgentState(TypedDict):
     next_role: str
     llm_stats: Dict[str, Any]
     task_id: str
+    current_focus_id: str
+    cycles: int
