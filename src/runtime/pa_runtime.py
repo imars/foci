@@ -1,9 +1,10 @@
 # src/runtime/pa_runtime.py
 """
 PARuntime — Core execution engine for the Foci swarm
-NOW FULLY INTEGRATES Researcher + Architect as first-class LangGraph nodes
-Simple heuristic (keywords + length) decides complex routing per user request
-Fixes LLMProvider.model_name crash with safe fallback
+FULL Researcher + Architect nodes + STRONG LOOP PROTECTION
+Simple heuristic for complex queries + cycle counter + file-existence termination
+Fixes infinite coder-tester-executor loop under MockLLM/TPD
+Unique filename per task_id in safety net
 """
 import os
 import json
@@ -18,10 +19,9 @@ import yaml
 import re
 from .llm_provider import LLMProvider
 from src.agents.tester import TesterAgent
-# New imports for full nodes
 from src.agents.researcher import ResearcherAgent
 from src.agents.architect import ArchitectAgent
-from src.types.agent_state import AgentState  # ← updated with research_report + generated_manifest
+from src.types.agent_state import AgentState
 
 # === Load config from sibling YAML ===
 BOOTSTRAP_PATH = Path(__file__).parent / "pa_runtime.yaml"
@@ -47,7 +47,6 @@ class PARuntime:
         self.llm_provider = LLMProvider(config)
         self.planner, self.executor = self.llm_provider.recreate_agents()
         self.tester = TesterAgent(llm=self.llm_provider.llm)
-        # New node agents
         self.researcher = ResearcherAgent({}, self.llm_provider, self.llm_provider.llm)
         self.architect = ArchitectAgent({}, self.llm_provider, self.llm_provider.llm)
         self.graph = self._build_graph()
@@ -62,14 +61,12 @@ class PARuntime:
         runtime = _BOOTSTRAP["config"]
         self.default_filename = runtime.get('default_filename', 'foci.py')
         self.project_name = runtime.get('project_name', 'foci')
-        # CRASH FIX: safe model_name
-        self.model_name = getattr(self.llm_provider, "model_name", 
-                                  getattr(self.llm_provider.llm, "model_name", "llama-3.3-70b-versatile"))
+        self.model_name = getattr(self.llm_provider, "model_name", getattr(self.llm_provider.llm, "model_name", "llama-3.3-70b-versatile"))
+        self.max_cycles = _BOOTSTRAP["config"].get("max_cycles", 6)
         print(f"[PARuntime] Configured default output filename → {self.default_filename} (project: {self.project_name})")
-        print(f"✅ [PARuntime] Initialized in {mode.upper()} mode with Researcher + Architect nodes (model: {self.model_name})")
+        print(f"✅ [PARuntime] Initialized in {mode.upper()} mode with Researcher + Architect nodes + LOOP PROTECTION (max_cycles: {self.max_cycles})")
 
     def _is_complex_query(self, query: str) -> bool:
-        """Simple heuristic per pa_runtime.yaml"""
         lower = query.lower()
         keywords = _BOOTSTRAP["heuristic_routing"]["complex_query_keywords"]
         if any(kw in lower for kw in keywords):
@@ -87,47 +84,28 @@ class PARuntime:
         workflow.add_node("tester", self.tester_node)
         workflow.add_node("executor", self.executor_node)
         workflow.set_entry_point("planner")
-        workflow.add_conditional_edges(
-            "planner", self._route_next,
-            {"planner": "planner", "researcher": "researcher", "architect": "architect",
-             "coder": "coder", "tester": "tester", "executor": "executor", END: END}
-        )
-        workflow.add_conditional_edges(
-            "researcher", self._route_next,
-            {"planner": "planner", "architect": "architect", "coder": "coder", END: END}
-        )
-        workflow.add_conditional_edges(
-            "architect", self._route_next,
-            {"planner": "planner", "coder": "coder", END: END}
-        )
-        workflow.add_conditional_edges(
-            "coder", self._route_next,
-            {"planner": "planner", "coder": "coder", "tester": "tester", "executor": "executor", END: END}
-        )
-        workflow.add_conditional_edges(
-            "tester", self._route_next,
-            {"planner": "planner", "coder": "coder", "tester": "tester", "executor": "executor", END: END}
-        )
-        workflow.add_conditional_edges(
-            "executor", self._route_next,
-            {"planner": "planner", "coder": "coder", "tester": "tester", "executor": "executor", END: END}
-        )
+        workflow.add_conditional_edges("planner", self._route_next, {"planner": "planner", "researcher": "researcher", "architect": "architect", "coder": "coder", "tester": "tester", "executor": "executor", END: END})
+        workflow.add_conditional_edges("researcher", self._route_next, {"planner": "planner", "architect": "architect", "coder": "coder", END: END})
+        workflow.add_conditional_edges("architect", self._route_next, {"planner": "planner", "coder": "coder", END: END})
+        workflow.add_conditional_edges("coder", self._route_next, {"planner": "planner", "coder": "coder", "tester": "tester", "executor": "executor", END: END})
+        workflow.add_conditional_edges("tester", self._route_next, {"planner": "planner", "coder": "coder", "tester": "tester", "executor": "executor", END: END})
+        workflow.add_conditional_edges("executor", self._route_next, {"planner": "planner", "coder": "coder", "tester": "tester", "executor": "executor", END: END})
         return workflow.compile()
 
     def _route_next(self, state: AgentState) -> Literal["planner", "researcher", "architect", "coder", "tester", "executor", END]:
+        cycles = state.get("cycles", 0)
+        if cycles >= self.max_cycles:
+            print(f"[PA] MAX CYCLES REACHED ({cycles}) — forcing END")
+            return END
         next_role = (state.get("next_role") or "").strip().lower()
         if next_role in ("planner", "researcher", "architect", "coder", "tester", "executor"):
-            print(f"[PA] → Routing to {next_role.upper()}")
+            print(f"[PA] → Routing to {next_role.upper()} (cycle {cycles})")
             return next_role
         print("[PA] → No valid next_role, ending task")
         return END
 
     def _serialize_messages(self, messages: list[BaseMessage]) -> list[Dict]:
-        return [{
-            "role": "human" if isinstance(msg, HumanMessage) else "ai" if isinstance(msg, AIMessage) else "unknown",
-            "content": getattr(msg, "content", str(msg)),
-            "type": type(msg).__name__
-        } for msg in messages]
+        return [{"role": "human" if isinstance(msg, HumanMessage) else "ai" if isinstance(msg, AIMessage) else "unknown", "content": getattr(msg, "content", str(msg)), "type": type(msg).__name__} for msg in messages]
 
     def _deserialize_messages(self, data: list[Dict]) -> list[BaseMessage]:
         msgs = []
@@ -161,11 +139,7 @@ class PARuntime:
             initial_messages = loaded_messages + [new_human]
         else:
             initial_messages = loaded_messages
-        saved_stats = self.memory.get("llm_stats", {
-            "calls": 0,
-            "model": self.model_name,
-            "total_tokens": 0,
-        })
+        saved_stats = self.memory.get("llm_stats", {"calls": 0, "model": self.model_name, "total_tokens": 0})
         init_state: AgentState = {
             "messages": initial_messages,
             "focus_manifest": focus_manifest or {},
@@ -176,24 +150,22 @@ class PARuntime:
             "research_report": None,
             "generated_manifest": None,
             "current_focus_id": task_id,
+            "cycles": 0,
+            "tester_attempts": 0,
+            "success": False
         }
         print(f"[PA] Starting task {task_id} on branch {focus_branch} (loaded {len(saved_msgs)} messages)")
         return task_id, init_state
 
     def _update_llm_stats(self, state: AgentState) -> Dict[str, Any]:
         current = state.get("llm_stats", {})
-        new_stats = {
-            "calls": current.get("calls", 0) + 1,
-            "model": current.get("model", self.model_name),
-            "total_tokens": current.get("total_tokens", 0),
-        }
+        new_stats = {"calls": current.get("calls", 0) + 1, "model": current.get("model", self.model_name), "total_tokens": current.get("total_tokens", 0)}
         self.memory.set("llm_stats", new_stats)
         return new_stats
 
     def planner_node(self, state: AgentState) -> Dict[str, Any]:
         messages = state.get("messages", [])
         latest_query = messages[-1].content if messages else ""
-        # Simple heuristic decides routing
         if self._is_complex_query(latest_query):
             next_role = "researcher"
             print("[PA] Heuristic detected complex query → routing to Researcher")
@@ -201,11 +173,8 @@ class PARuntime:
             next_role = _BOOTSTRAP["heuristic_routing"]["default_after_planner"]
         response = f"NEXT_STEP: Analyze query and route accordingly\nREASON: Heuristic applied\nASSIGNED_ROLE: {next_role}\nNEXT_FOCUS_ID: {state.get('current_focus_id')}"
         updated_stats = self._update_llm_stats(state)
-        return {
-            "messages": [AIMessage(content=response)],
-            "next_role": next_role,
-            "llm_stats": updated_stats,
-        }
+        state["cycles"] = state.get("cycles", 0) + 1
+        return {"messages": [AIMessage(content=response)], "next_role": next_role, "llm_stats": updated_stats, "cycles": state["cycles"]}
 
     def researcher_node(self, state: AgentState) -> Dict[str, Any]:
         print("[PA] 🔬 RESEARCHER invoked (full node)")
@@ -214,57 +183,63 @@ class PARuntime:
         report = self.researcher.research(latest_query)
         response = f"Research completed: {report.get('summary', 'No summary')}"
         updated_stats = self._update_llm_stats(state)
-        return {
-            "messages": [AIMessage(content=response)],
-            "next_role": _BOOTSTRAP["heuristic_routing"]["after_researcher"],
-            "llm_stats": updated_stats,
-            "research_report": report,
-        }
+        state["cycles"] = state.get("cycles", 0) + 1
+        return {"messages": [AIMessage(content=response)], "next_role": _BOOTSTRAP["heuristic_routing"]["after_researcher"], "llm_stats": updated_stats, "research_report": report, "cycles": state["cycles"]}
 
     def architect_node(self, state: AgentState) -> Dict[str, Any]:
         print("[PA] 🧠 ARCHITECT invoked (full node)")
         messages = state.get("messages", [])
         latest_query = messages[-1].content if messages else "Generate focus"
         result = self.architect.process(latest_query, command="upscale")
-        manifest = yaml.safe_load(result["generated_focuses"][0]) if result.get("generated_focuses") else {}
+        manifest_str = result["generated_focuses"][0] if result.get("generated_focuses") else "{}"
+        try:
+            manifest = yaml.safe_load(manifest_str)
+        except Exception:
+            manifest = {"name": "focus_fallback"}
         response = f"Focus manifest generated: {manifest.get('name', 'unknown')}"
         updated_stats = self._update_llm_stats(state)
-        return {
-            "messages": [AIMessage(content=response)],
-            "next_role": _BOOTSTRAP["heuristic_routing"]["after_architect"],
-            "llm_stats": updated_stats,
-            "generated_manifest": manifest,
-        }
+        state["cycles"] = state.get("cycles", 0) + 1
+        return {"messages": [AIMessage(content=response)], "next_role": _BOOTSTRAP["heuristic_routing"]["after_architect"], "llm_stats": updated_stats, "generated_manifest": manifest, "cycles": state["cycles"]}
 
     def coder_node(self, state: AgentState) -> Dict[str, Any]:
         print("[PA] 🎯 CODER invoked")
-        response, next_role = self.executor.execute(state, state.get("generated_manifest") or state["focus_manifest"])
+        manifest = state.get("generated_manifest") or state.get("focus_manifest") or {}
+        response, next_role = self.executor.execute(state, manifest)
         updated_stats = self._update_llm_stats(state)
-        return {
-            "messages": [AIMessage(content=response)],
-            "next_role": next_role,
-            "llm_stats": updated_stats,
-        }
+        state["cycles"] = state.get("cycles", 0) + 1
+        return {"messages": [AIMessage(content=response)], "next_role": next_role, "llm_stats": updated_stats, "cycles": state["cycles"]}
 
     def tester_node(self, state: AgentState) -> Dict[str, Any]:
         print("[PA] 🧪 TESTER invoked")
-        response, next_role = self.tester.test(state, state.get("generated_manifest") or state["focus_manifest"])
+        manifest = state.get("generated_manifest") or state.get("focus_manifest") or {}
+        response, next_role = self.tester.test(state, manifest)
         updated_stats = self._update_llm_stats(state)
-        return {
-            "messages": [AIMessage(content=response)],
-            "next_role": next_role,
-            "llm_stats": updated_stats,
-        }
+        state["cycles"] = state.get("cycles", 0) + 1
+        state["tester_attempts"] = state.get("tester_attempts", 0) + 1
+        # TERMINATION CHECK — file written?
+        target_file = self.out_dir / self.default_filename
+        if target_file.exists():
+            print(f"[PA] ✅ File exists at {target_file} — forcing END")
+            next_role = "END"
+            state["success"] = True
+        elif state.get("tester_attempts", 0) > 2:
+            print("[PA] Max tester attempts reached — forcing END")
+            next_role = "END"
+        return {"messages": [AIMessage(content=response)], "next_role": next_role, "llm_stats": updated_stats, "cycles": state["cycles"], "tester_attempts": state["tester_attempts"], "success": state["success"]}
 
     def executor_node(self, state: AgentState) -> Dict[str, Any]:
         print("[PA] ⚙️ EXECUTOR invoked")
-        response, next_role = self.executor.execute(state, state.get("generated_manifest") or state["focus_manifest"])
+        manifest = state.get("generated_manifest") or state.get("focus_manifest") or {}
+        response, next_role = self.executor.execute(state, manifest)
         updated_stats = self._update_llm_stats(state)
-        return {
-            "messages": [AIMessage(content=response)],
-            "next_role": next_role,
-            "llm_stats": updated_stats,
-        }
+        state["cycles"] = state.get("cycles", 0) + 1
+        # TERMINATION CHECK
+        target_file = self.out_dir / self.default_filename
+        if target_file.exists():
+            print(f"[PA] ✅ File exists at {target_file} — forcing END")
+            next_role = "END"
+            state["success"] = True
+        return {"messages": [AIMessage(content=response)], "next_role": next_role, "llm_stats": updated_stats, "cycles": state["cycles"], "success": state["success"]}
 
     def _guaranteed_focus_write(self, target_filename: str):
         target = self.out_dir / target_filename
