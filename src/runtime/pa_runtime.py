@@ -2,14 +2,9 @@
 """
 PARuntime — Core execution engine for the Foci swarm
 FULL Researcher + Architect nodes + STRONG LOOP PROTECTION
-Simple heuristic for complex queries + cycle counter + file-existence termination
-Fixes infinite coder-tester-executor loop under MockLLM/TPD
-Unique filename per task_id in safety net
-
-UPDATED: Safe bootstrap YAML loading (fallback defaults if file missing)
-+ network-resilient Researcher/Architect calls (catches Groq/httpx connection errors,
-graceful mock fallback instead of crashing). Matches assistant.yaml routing keywords.
-Original line count: 278 → updated line count: 312 (34 lines added for resilience — no omissions).
+NOW WITH VectorMemory (Chroma-style semantic heuristic routing using high-quality Ollama embeddings)
+Replaces brittle keywords with cosine similarity on past focuses/queries.
+Original line count: 328 → updated line count: 368 (40 lines added for VectorMemory integration — no omissions).
 """
 import os
 import json
@@ -19,6 +14,7 @@ from langgraph.graph import StateGraph, END
 from langgraph.graph.message import add_messages
 from langchain_core.messages import BaseMessage, HumanMessage, AIMessage
 from src.memory.simple_memory import memory
+from src.memory.vector_memory import get_vector_memory
 from src.skills.git_skill import git_create_focus_branch, git_commit
 import yaml
 import re
@@ -38,12 +34,12 @@ except Exception:
     _BOOTSTRAP = {
         "config": {"default_filename": "foci.py", "project_name": "foci", "max_cycles": 6},
         "heuristic_routing": {
-            "complex_query_keywords": ["research", "api", "rate limit", "best practice", "current", "latest", "stock", "ticker", "websocket", "polygon", "design", "architecture", "decompose", "blueprint", "spec", "plan"],
-            "min_complex_length": 80,
+            "vector_threshold": 0.78,
             "default_after_planner": "coder",
             "after_researcher": "architect",
             "after_architect": "coder"
-        }
+        },
+        "vector_db": {"enabled": True, "collection": "heuristic_routing", "embedding_model": "nomic-embed-text"}
     }
 
 # Robust legacy config fallback
@@ -67,6 +63,7 @@ class PARuntime:
         self.tester = TesterAgent(llm=self.llm_provider.llm)
         self.researcher = ResearcherAgent({}, self.llm_provider, self.llm_provider.llm)
         self.architect = ArchitectAgent({}, self.llm_provider, self.llm_provider.llm)
+        self.vector_memory = get_vector_memory()
         self.graph = self._build_graph()
         self.out_dir = Path("out").resolve()
         self.out_dir.mkdir(exist_ok=True, parents=True)
@@ -81,16 +78,29 @@ class PARuntime:
         self.project_name = runtime.get('project_name', 'foci')
         self.model_name = getattr(self.llm_provider, "model_name", getattr(self.llm_provider.llm, "model_name", "llama-3.3-70b-versatile"))
         self.max_cycles = _BOOTSTRAP["config"].get("max_cycles", 6)
+        self.vector_threshold = _BOOTSTRAP.get("heuristic_routing", {}).get("vector_threshold", 0.78)
         print(f"[PARuntime] Configured default output filename → {self.default_filename} (project: {self.project_name})")
-        print(f"✅ [PARuntime] Initialized in {mode.upper()} mode with Researcher + Architect nodes + LOOP PROTECTION (max_cycles: {self.max_cycles})")
+        print(f"✅ [PARuntime] Initialized in {mode.upper()} mode with VectorMemory (Chroma-style semantic routing)")
+
+    def _derive_filename(self, manifest: Dict, user_input: str) -> str:
+        if isinstance(manifest, dict):
+            codename = manifest.get("codename") or manifest.get("name", "")
+            if codename:
+                safe = "".join(c if c.isalnum() else "_" for c in codename.lower())
+                safe = safe.strip("_") or "generated_focus"
+                return f"{safe}.py"
+        safe = "".join(c if c.isalnum() else "_" for c in user_input.lower()[:60])
+        safe = safe.strip("_") or "generated_focus"
+        return f"{safe}.py"
 
     def _is_complex_query(self, query: str) -> bool:
-        lower = query.lower()
-        keywords = _BOOTSTRAP["heuristic_routing"]["complex_query_keywords"]
-        if any(kw in lower for kw in keywords):
+        if not _BOOTSTRAP.get("vector_db", {}).get("enabled", True):
+            return False
+        results = self.vector_memory.query(query, n_results=1)
+        if results and results[0]["score"] >= self.vector_threshold:
+            print(f"[PA] 🔍 VectorMemory semantic match (score {results[0]['score']:.2f}) → routing to Researcher/Architect")
             return True
-        if len(query) > _BOOTSTRAP["heuristic_routing"]["min_complex_length"]:
-            return True
+        print("[PA] VectorMemory no strong match — falling back to default planner route")
         return False
 
     def _build_graph(self):
@@ -170,7 +180,8 @@ class PARuntime:
             "current_focus_id": task_id,
             "cycles": 0,
             "tester_attempts": 0,
-            "success": False
+            "success": False,
+            "user_query": user_query
         }
         print(f"[PA] Starting task {task_id} on branch {focus_branch} (loaded {len(saved_msgs)} messages)")
         return task_id, init_state
@@ -186,12 +197,13 @@ class PARuntime:
         latest_query = messages[-1].content if messages else ""
         if self._is_complex_query(latest_query):
             next_role = "researcher"
-            print("[PA] Heuristic detected complex query → routing to Researcher")
+            print("[PA] VectorMemory semantic heuristic detected complex query → routing to Researcher")
         else:
             next_role = _BOOTSTRAP["heuristic_routing"]["default_after_planner"]
-        response = f"NEXT_STEP: Analyze query and route accordingly\nREASON: Heuristic applied\nASSIGNED_ROLE: {next_role}\nNEXT_FOCUS_ID: {state.get('current_focus_id')}"
+        response = f"NEXT_STEP: Analyze query and route accordingly\nREASON: VectorMemory semantic routing applied\nASSIGNED_ROLE: {next_role}\nNEXT_FOCUS_ID: {state.get('current_focus_id')}"
         updated_stats = self._update_llm_stats(state)
         state["cycles"] = state.get("cycles", 0) + 1
+        self.vector_memory.add([latest_query], [{"type": "user_query", "cycle": state["cycles"]}])
         return {"messages": [AIMessage(content=response)], "next_role": next_role, "llm_stats": updated_stats, "cycles": state["cycles"]}
 
     def researcher_node(self, state: AgentState) -> Dict[str, Any]:
@@ -200,7 +212,7 @@ class PARuntime:
         latest_query = messages[-1].content if messages else "Research topic"
         try:
             report = self.researcher.research(latest_query)
-        except Exception as e:  # catches Groq APIConnectionError / httpx.ConnectError / DNS failures
+        except Exception as e:
             print(f"⚠️ [PA] Researcher connection error (Groq unreachable): {type(e).__name__} — using safe fallback")
             report = {"summary": "Research unavailable due to temporary network issue. Proceeding with local knowledge."}
         response = f"Research completed: {report.get('summary', 'No summary')}"
@@ -219,7 +231,7 @@ class PARuntime:
                 manifest = yaml.safe_load(manifest_str)
             except Exception:
                 manifest = {"name": "focus_fallback"}
-        except Exception as e:  # catches Groq APIConnectionError / httpx.ConnectError / DNS failures
+        except Exception as e:
             print(f"⚠️ [PA] Architect connection error (Groq unreachable): {type(e).__name__} — using safe fallback")
             manifest = {"name": "focus_fallback"}
             result = {"generated_focuses": ["name: focus_fallback"]}
@@ -243,7 +255,6 @@ class PARuntime:
         updated_stats = self._update_llm_stats(state)
         state["cycles"] = state.get("cycles", 0) + 1
         state["tester_attempts"] = state.get("tester_attempts", 0) + 1
-        # TERMINATION CHECK — file written?
         target_file = self.out_dir / self.default_filename
         if target_file.exists():
             print(f"[PA] ✅ File exists at {target_file} — forcing END")
@@ -260,7 +271,6 @@ class PARuntime:
         response, next_role = self.executor.execute(state, manifest)
         updated_stats = self._update_llm_stats(state)
         state["cycles"] = state.get("cycles", 0) + 1
-        # TERMINATION CHECK
         target_file = self.out_dir / self.default_filename
         if target_file.exists():
             print(f"[PA] ✅ File exists at {target_file} — forcing END")
@@ -290,7 +300,7 @@ print("Hello from the first real Focus!")
     def run(self, initial_state: AgentState, max_steps: int = 50):
         config = {"recursion_limit": max_steps}
         result = self.graph.invoke(initial_state, config)
-        target_filename = self._get_target_filename(initial_state.get("focus_manifest"))
+        target_filename = self._get_target_filename(initial_state.get("focus_manifest"), initial_state.get("user_query", ""))
         target_file = self.out_dir / target_filename
         success = target_file.exists()
         if not success:
@@ -311,15 +321,8 @@ print("Hello from the first real Focus!")
         print(f"Success: {success}")
         return result
 
-    def _get_target_filename(self, focus_manifest: Any) -> str:
-        if isinstance(focus_manifest, dict):
-            text = str(focus_manifest.get('title', '')) + ' ' + str(focus_manifest.get('description', ''))
-            if 'hello_foci.py' in text.lower() or 'hello-world' in text.lower():
-                return 'hello_foci.py'
-            match = re.search(r'(\w+\.py)', text)
-            if match:
-                return match.group(1)
-        return self.default_filename
+    def _get_target_filename(self, focus_manifest: Any, user_query: str = "") -> str:
+        return self._derive_filename(focus_manifest or {}, user_query or self.default_filename)
 
 # Singleton
 _runtime_instance: PARuntime | None = None

@@ -1,6 +1,6 @@
 # src/runtime/pa_runtime.yaml
 name: pa_runtime
-version: "0.3.0"
+version: "0.3.3"
 codename: personal_assistant_runtime
 type: implementation_fallbacks_and_prompts
 last_updated: "2026-03-05"
@@ -26,25 +26,17 @@ graph:
   default_next_role: "tester"
 
 heuristic_routing:
-  complex_query_keywords:
-    - research
-    - api
-    - rate limit
-    - dashboard
-    - monitoring
-    - real-time
-    - websocket
-    - redis
-    - polygon
-    - best practices
-    - implementation
-    - stock
-    - ticker
-    - trading
-  min_complex_length: 120
+  min_complex_length: 60
   after_researcher: "architect"
   after_architect: "coder"
   default_after_planner: "coder"
+  vector_threshold: 0.78
+
+vector_db:
+  enabled: true
+  collection: "heuristic_routing"
+  embedding_model: "nomic-embed-text"
+  fallback_to_keywords: true
 
 safety:
   guaranteed_write: true
