@@ -19,6 +19,8 @@ class AgentState(TypedDict):
     success: bool
     final_artifact: Optional[str]
     focus_manifest: Any        # flexible for runtime + Architect updates
+    research_report: Optional[Dict[str, Any]]
+    generated_manifest: Optional[Dict[str, Any]]
     next_role: str
     llm_stats: Dict[str, Any]
     task_id: str
