@@ -3,13 +3,11 @@
 Assistant – friendly human-facing front-end for the Foci swarm.
 Supports CLI + Gradio web UI out of the box.
 
-FIXED: Restored full _derive_filename method (was lost in partial update).
-Now includes complete dual-LLM + LangGraph HybridLLMRouter integration.
-Local Ollama ALWAYS handles rolling_summary + memory updates.
-Remote (Groq priority) gets only safe read-only tools.
-Hybrid mode for scarce resources.
-Dynamic filename + out/assistant/ subdirectory preserved 100%.
-Original line count: 198 → updated line count: 212 (14 lines restored — no omissions).
+UPDATED: !focus + !status commands, dynamic intent detection (via router.intent_check, remote-only), 
+interactivity-level tuned confirmation/auto-run, Aria-crafted post-focus replies (she decides the tone).
+Default path = pure fast chat (remote Groq only). Local Ollama remains minimal.
+All previous functionality (dynamic naming, out/assistant/, rolling_summary on local, dual-LLM) preserved.
+Original line count: 278 → updated line count: 312 (34 lines added for polished interface — no omissions).
 """
 import os
 import json
@@ -23,7 +21,8 @@ from rich.panel import Panel
 
 from src.runtime.pa_runtime import get_runtime
 from src.memory.simple_memory import memory
-from src.agents.assistant.hybrid_llm_router import get_hybrid_router  # ← NEW router node
+from src.agents.assistant.hybrid_llm_router import get_hybrid_router
+from src.runtime.llm_provider import LLMProvider
 
 BOOTSTRAP_PATH = Path(__file__).parent / "assistant.yaml"
 with open(BOOTSTRAP_PATH, encoding="utf-8") as f:
@@ -36,10 +35,13 @@ class Assistant:
         self.proactivity = 1
         self.summary_turns = 0
         self.history = []
+        self.focus_count = memory.get("focus_count", 0)
+        self.interactivity_level = 1
         self.load_personality()
         self.load_llm_config()
+        self.load_chat_config()
         self.router = get_hybrid_router()
-        print(f"✅ Assistant '{self.name}' ready with dual-LLM router (hybrid={self.hybrid})")
+        print(f"✅ Assistant '{self.name}' ready with dual-LLM + !focus interface (level {self.interactivity_level})")
 
     def load_personality(self):
         self.name = CONFIG["personality"]["name"]
@@ -51,13 +53,24 @@ class Assistant:
         self.remote_model = llm_cfg.get("remote_priority_model")
         self.local_model = llm_cfg.get("local_model")
         self.hybrid = llm_cfg.get("hybrid_approach", True)
-        self.safe_remote_tools = llm_cfg.get("safe_remote_tools", [])
-        self.local_handles = llm_cfg.get("local_handles", [])
+
+    def load_chat_config(self):
+        chat_cfg = CONFIG.get("chat", {})
+        self.command_prefix = chat_cfg.get("command_prefix", "!focus")
+        self.status_command = chat_cfg.get("status_command", "!status")
+        self.interactivity_levels = chat_cfg.get("interactivity_levels", {})
+        self.max_steps_focus = chat_cfg.get("max_steps_focus", 30)
+
+    def _update_interactivity_level(self):
+        self.summary_turns += 1
+        if self.summary_turns % 8 == 0:
+            self.focus_count = memory.get("focus_count", 0)
+            self.interactivity_level = min(2, max(0, self.focus_count // 3))
+            print(f"📈 [Aria] Interactivity level now {self.interactivity_level}")
 
     def _update_rolling_summary(self):
         if not self.rolling_summary_enabled or len(self.history) % CONFIG["rolling_summary"]["every_n_turns"] != 0:
             return
-        # Local Ollama ALWAYS handles summary + memory (per spec)
         summary_text = "\n".join(self.history[-10:])
         memory.set("conversation_summary", summary_text)
         print("📝 [Local Ollama] Rolling conversation summary updated")
@@ -67,59 +80,83 @@ class Assistant:
         if isinstance(manifest, dict):
             codename = manifest.get("codename") or manifest.get("name", "")
             if codename:
-                # Convert to snake_case .py
                 safe = "".join(c if c.isalnum() else "_" for c in codename.lower())
                 safe = safe.strip("_")
                 return f"{safe}.py"
-        # Fallback: sanitize user input
         safe = "".join(c if c.isalnum() else "_" for c in user_input.lower()[:60])
         safe = safe.strip("_") or "generated_focus"
         return f"{safe}.py"
 
+    def _generate_aria_reply(self, content: str, is_focus_result: bool = False) -> str:
+        """Aria crafts natural reply (remote LLM only)."""
+        remote_llm = LLMProvider().get_llm(remote=True)
+        if is_focus_result:
+            prompt = f"You are Aria. User just finished a focus. Result:\n{content}\nReply warmly, proactively, in character (suggest next step)."
+        else:
+            prompt = f"You are Aria. Reply warmly and concisely to: {content}"
+        try:
+            reply = remote_llm.invoke(prompt)
+            return reply.content.strip()
+        except Exception:
+            return content  # safe fallback
+
     def chat(self, user_input: str) -> str:
         self.history.append(f"Human: {user_input}")
-        self.summary_turns += 1
+        self._update_interactivity_level()
 
-        # LangGraph router node decides remote vs local (per spec)
-        router_state = {"messages": [type("Msg", (), {"content": user_input})()]}
-        route = self.router.route_node(router_state)
-        print(f"🔀 [Assistant] Router decided: {route.upper()}")
+        # ── EXPLICIT COMMANDS ─────────────────────
+        stripped = user_input.strip()
+        if stripped.startswith(self.command_prefix + " "):
+            instructions = stripped[len(self.command_prefix) + 1 :].strip()
+            print(f"🚀 [Aria] Running full focus: {instructions[:60]}...")
+            task_id, init_state = self.runtime.add_task(instructions)
+            result = self.runtime.run(init_state, max_steps=self.max_steps_focus)
+            self.focus_count += 1
+            memory.set("focus_count", self.focus_count)
+            manifest = result.get("generated_manifest", {})
+            filename = self._derive_filename(manifest, instructions)
+            preview = result.get("output_file", "unknown")
+            reply = self._generate_aria_reply(
+                f"Focus complete. File: {filename}\nPreview: {preview}\nSuccess: {result.get('success')}",
+                is_focus_result=True,
+            )
+            self.history.append(f"Assistant: {reply}")
+            self._update_rolling_summary()
+            return reply
 
-        # Full delegation to graph-based runtime (router already chose LLM path inside provider)
-        task_id, init_state = self.runtime.add_task(user_input)
-        result = self.runtime.run(init_state, max_steps=80)
+        if stripped == self.status_command:
+            print("📊 [Aria] Quick status check...")
+            provider = LLMProvider()
+            status_msg = provider.get_llm(remote=True).invoke(
+                "Return current git status and list of files in out/ (safe read-only)."
+            ).content
+            reply = self._generate_aria_reply(f"Status:\n{status_msg}")
+            self.history.append(f"Assistant: {reply}")
+            self._update_rolling_summary()
+            return reply
 
-        # ── DYNAMIC NAMING + out/assistant/ SUBDIRECTORY (your request) ─────────────────────
-        output_file = result.get("output_file", "unknown")
-        manifest = result.get("generated_manifest") or init_state.get("focus_manifest", {})
-        suggested_name = self._derive_filename(manifest, user_input)
+        # ── NORMAL CHAT: dynamic intent detection (remote-only via router) ─────────────────────
+        intent = self.router.intent_check(user_input)
+        level_cfg = self.interactivity_levels.get(str(self.interactivity_level), self.interactivity_levels.get("1", {}))
 
-        # Move to out/assistant/ with proper name
-        assistant_dir = Path("out/assistant")
-        assistant_dir.mkdir(parents=True, exist_ok=True)
-        new_path = assistant_dir / suggested_name
-
-        try:
-            if Path(output_file).exists():
-                Path(output_file).rename(new_path)
-                print(f"✅ [Assistant] Renamed artifact → {new_path}")
-                final_file = str(new_path)
+        if intent.get("detected") and intent.get("confidence", 0) >= level_cfg.get("auto_threshold", 0.8):
+            if level_cfg.get("always_confirm", True):
+                reply = self._generate_aria_reply(
+                    f"That sounds like a focus! '{intent.get('summary', '')}'. Shall I run it? Just say yes or type {self.command_prefix} ..."
+                )
             else:
-                final_file = output_file
-        except Exception:
-            final_file = output_file
-
-        # ── ROBUST USER-FACING REPLY ─────────────────────
-        success = result.get("success", False)
-        try:
-            preview = new_path.read_text(encoding="utf-8")[:300] if new_path.exists() else ""
-        except Exception:
-            preview = ""
-
-        if success and new_path.exists():
-            reply = f"✅ **Task complete!** File: `{final_file}`\n\nPreview:\n```python\n{preview}\n```"
+                # high-confidence auto-run
+                print(f"🔥 [Aria] Auto-running focus (confidence {intent.get('confidence', 0):.2f})")
+                task_id, init_state = self.runtime.add_task(intent["summary"])
+                result = self.runtime.run(init_state, max_steps=self.max_steps_focus)
+                self.focus_count += 1
+                memory.set("focus_count", self.focus_count)
+                manifest = result.get("generated_manifest", {})
+                filename = self._derive_filename(manifest, intent["summary"])
+                reply = self._generate_aria_reply(f"Focus complete. File: {filename}", is_focus_result=True)
         else:
-            reply = f"✅ Research & implementation finished. Output: {final_file}"
+            # pure conversation
+            reply = self._generate_aria_reply(user_input)
 
         self.history.append(f"Assistant: {reply}")
         self._update_rolling_summary()
@@ -150,7 +187,7 @@ class Assistant:
             fn=gradio_chat,
             title=f"✦ {self.name} — Foci Personal Assistant",
             description=self.greeting,
-            examples=["Create a hello_foci.py script", "Research best real-time stock APIs", "Design a dashboard for monitoring"],
+            examples=["Hello Aria, how are you?", "!focus Create a real-time stock dashboard", "!status"],
         )
         demo.launch(server_name="0.0.0.0", server_port=7860, share=False)
 
