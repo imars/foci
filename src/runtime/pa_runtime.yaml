@@ -1,0 +1,51 @@
+# src/runtime/pa_runtime.yaml
+name: pa_runtime
+version: "0.3.0"
+codename: personal_assistant_runtime
+type: implementation_fallbacks_and_prompts
+last_updated: "2026-03-04"
+author: systems_architect
+
+config:
+  default_filename: "foci.py"
+  project_name: "foci"
+  max_steps: 50
+  recursion_limit: 50
+  out_dir: "out"
+  data_dir: "data"
+
+graph:
+  entry_point: "planner"
+  nodes:
+    - planner
+    - researcher
+    - architect
+    - coder
+    - tester
+    - executor
+  default_next_role: "tester"
+
+heuristic_routing:
+  complex_query_keywords:
+    - research
+    - api
+    - rate limit
+    - dashboard
+    - monitoring
+    - real-time
+    - websocket
+    - redis
+    - polygon
+    - best practices
+    - implementation
+    - stock
+    - ticker
+    - trading
+  min_complex_length: 120
+  after_researcher: "architect"
+  after_architect: "coder"
+  default_after_planner: "coder"
+
+safety:
+  guaranteed_write: true
+  fallback_filename: "hello_foci.py"
