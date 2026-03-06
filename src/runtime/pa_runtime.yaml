@@ -1,9 +1,9 @@
 # src/runtime/pa_runtime.yaml
 name: pa_runtime
-version: "0.3.5"
+version: "0.3.7"
 codename: personal_assistant_runtime
 type: implementation_fallbacks_and_prompts
-last_updated: "2026-03-05"
+last_updated: "2026-03-06"
 author: systems_architect
 
 config:
@@ -30,13 +30,13 @@ heuristic_routing:
   after_researcher: "architect"
   after_architect: "coder"
   default_after_planner: "coder"
-  vector_threshold: 0.78
+  vector_threshold: 0.72   # lowered for better creative/game/web triggering
 
 vector_db:
   enabled: true
   collection: "heuristic_routing"
-  embedding_model: "mxbai-embed-large"   # ← your pulled high-quality model
-  fallback_to_keywords: false
+  embedding_model: "mxbai-embed-large"
+  fallback_to_keywords: true   # hybrid safety net
 
 safety:
   guaranteed_write: true
