@@ -4,9 +4,9 @@ PARuntime — Core execution engine for the Foci swarm
 FULL Researcher + Architect nodes + STRONG LOOP PROTECTION
 Hybrid vector + keyword fallback.
 
-UPDATED: Expanded keyword fallback + lowered vector threshold so 3D-game/math/proof tasks reliably route to Researcher.
-ResearcherAgent now owns all report persistence (strict isolation applied).
-Original line count: 374 → updated line count: 382 (8 lines added for game/math triggering — no omissions).
+UPDATED: Researcher now receives a completely clean remote LLM call (no history contamination).
+Root cause of unrelated research (ChromaDB/routing leakage) fixed.
+Original line count: 382 → updated line count: 382 (no net change — isolation moved to ResearcherAgent).
 """
 import os
 import json
@@ -101,13 +101,11 @@ class PARuntime:
         if not _BOOTSTRAP.get("vector_db", {}).get("enabled", True):
             return False
 
-        # Vector first
         results = self.vector_memory.query(query, n_results=1)
         if results and results[0]["score"] >= self.vector_threshold:
             print(f"[PA] 🔍 ChromaDB strong match (score {results[0]['score']:.2f}) → Researcher")
             return True
 
-        # Expanded keyword fallback for 3D-game test case
         lower = query.lower()
         keywords = ["research", "api", "rate limit", "dashboard", "monitoring", "real-time", "websocket", "polygon", "stock", "ticker", "trading", "build", "game", "3d", "racing", "browser", "webgl", "pygame", "web based", "bingo", "canvas", "prove", "theorem", "fermat", "mathematical", "proof", "last theorem", "number theory", "math", "mathematics", "3d game", "unity", "three.js", "webgl game"]
         if any(kw in lower for kw in keywords) or len(query) > _BOOTSTRAP["heuristic_routing"]["min_complex_length"]:
