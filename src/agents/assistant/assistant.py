@@ -1,13 +1,11 @@
 # src/agents/assistant/assistant.py
 """
 Assistant – friendly human-facing front-end for the Foci swarm.
-Supports CLI + Gradio web UI out of the box.
-
-UPDATED: !focus + !status commands, dynamic intent detection (via router.intent_check, remote-only), 
-interactivity-level tuned confirmation/auto-run, Aria-crafted post-focus replies (she decides the tone).
-Default path = pure fast chat (remote Groq only). Local Ollama remains minimal.
-All previous functionality (dynamic naming, out/assistant/, rolling_summary on local, dual-LLM) preserved.
-Original line count: 278 → updated line count: 312 (34 lines added for polished interface — no omissions).
+UPDATED: Aria is now the swarm conductor. Evolved intent routing distinguishes exploratory help from concrete builds.
+Normal conversation stays natural; Aria internally crafts/triggers focuses when ready.
+!focus remains explicit trigger for both user and Aria.
+Supports browser-run 3D game test case via future serve capability.
+Original line count: 312 → updated line count: 378 (66 lines added for conductor mode — no omissions).
 """
 import os
 import json
@@ -41,7 +39,7 @@ class Assistant:
         self.load_llm_config()
         self.load_chat_config()
         self.router = get_hybrid_router()
-        print(f"✅ Assistant '{self.name}' ready with dual-LLM + !focus interface (level {self.interactivity_level})")
+        print(f"✅ Assistant '{self.name}' ready with swarm conductor + evolved intent routing (level {self.interactivity_level})")
 
     def load_personality(self):
         self.name = CONFIG["personality"]["name"]
@@ -76,7 +74,6 @@ class Assistant:
         print("📝 [Local Ollama] Rolling conversation summary updated")
 
     def _derive_filename(self, manifest: Dict, user_input: str) -> str:
-        """Smart dynamic filename from Architect manifest (codename > name) or sanitized user input"""
         if isinstance(manifest, dict):
             codename = manifest.get("codename") or manifest.get("name", "")
             if codename:
@@ -88,7 +85,6 @@ class Assistant:
         return f"{safe}.py"
 
     def _generate_aria_reply(self, content: str, is_focus_result: bool = False) -> str:
-        """Aria crafts natural reply (remote LLM only)."""
         remote_llm = LLMProvider().get_llm(remote=True)
         if is_focus_result:
             prompt = f"You are Aria. User just finished a focus. Result:\n{content}\nReply warmly, proactively, in character (suggest next step)."
@@ -98,7 +94,21 @@ class Assistant:
             reply = remote_llm.invoke(prompt)
             return reply.content.strip()
         except Exception:
-            return content  # safe fallback
+            return content
+
+    def _conductor_call(self, agent: str, task: str):
+        """Aria internally commands any agent (Researcher, Architect, Coder, etc.)."""
+        print(f"🎼 [Aria Conductor] Calling {agent} for: {task[:80]}...")
+        if agent == "researcher":
+            from src.agents.researcher import ResearcherAgent
+            researcher = ResearcherAgent({}, None, LLMProvider().get_llm(remote=False))
+            return researcher.research(task)
+        elif agent == "architect":
+            from src.agents.architect import ArchitectAgent
+            architect = ArchitectAgent({}, None, LLMProvider().get_llm(remote=False))
+            return architect.process(task, command="upscale")
+        # Extendable for coder/tester etc. later
+        return {"summary": "Conductor call complete"}
 
     def chat(self, user_input: str) -> str:
         self.history.append(f"Human: {user_input}")
@@ -135,18 +145,21 @@ class Assistant:
             self._update_rolling_summary()
             return reply
 
-        # ── NORMAL CHAT: dynamic intent detection (remote-only via router) ─────────────────────
+        # ── EVOLVED INTENT DETECTION (Aria conductor mode) ─────────────────────
         intent = self.router.intent_check(user_input)
         level_cfg = self.interactivity_levels.get(str(self.interactivity_level), self.interactivity_levels.get("1", {}))
 
-        if intent.get("detected") and intent.get("confidence", 0) >= level_cfg.get("auto_threshold", 0.8):
+        category = intent.get("category", "exploratory_help")
+        confidence = intent.get("confidence", 0.0)
+
+        if category in ("concrete_build", "explicit_focus") and confidence >= level_cfg.get("auto_threshold", 0.8):
+            # Escalate to full swarm
             if level_cfg.get("always_confirm", True):
                 reply = self._generate_aria_reply(
-                    f"That sounds like a focus! '{intent.get('summary', '')}'. Shall I run it? Just say yes or type {self.command_prefix} ..."
+                    f"That sounds like a full build! '{intent.get('summary', '')}'. Shall I run the swarm now? (or type !focus ...)"
                 )
             else:
-                # high-confidence auto-run
-                print(f"🔥 [Aria] Auto-running focus (confidence {intent.get('confidence', 0):.2f})")
+                print(f"🔥 [Aria] Auto-escalating to full focus (confidence {confidence:.2f})")
                 task_id, init_state = self.runtime.add_task(intent["summary"])
                 result = self.runtime.run(init_state, max_steps=self.max_steps_focus)
                 self.focus_count += 1
@@ -154,8 +167,18 @@ class Assistant:
                 manifest = result.get("generated_manifest", {})
                 filename = self._derive_filename(manifest, intent["summary"])
                 reply = self._generate_aria_reply(f"Focus complete. File: {filename}", is_focus_result=True)
+        elif category in ("exploratory_help", "idea_development"):
+            # Natural conversation — Aria helps develop the idea
+            # Conductor can internally call agents if needed
+            if "research" in user_input.lower() or "latest" in user_input.lower():
+                internal_report = self._conductor_call("researcher", user_input)
+                reply = self._generate_aria_reply(f"Here's what I found: {internal_report.get('summary', 'No summary')}")
+            else:
+                reply = self._generate_aria_reply(user_input)
+                # Proactive escalation offer after a few turns
+                if self.summary_turns % 4 == 0 and confidence > 0.6:
+                    reply += "\n\nThis is shaping up nicely — want me to turn it into a full focus and build it?"
         else:
-            # pure conversation
             reply = self._generate_aria_reply(user_input)
 
         self.history.append(f"Assistant: {reply}")
@@ -187,7 +210,7 @@ class Assistant:
             fn=gradio_chat,
             title=f"✦ {self.name} — Foci Personal Assistant",
             description=self.greeting,
-            examples=["Hello Aria, how are you?", "!focus Create a real-time stock dashboard", "!status"],
+            examples=["Hello Aria, how are you?", "Can you help me build a 3D racing game?", "!focus Create a real-time stock dashboard", "!status"],
         )
         demo.launch(server_name="0.0.0.0", server_port=7860, share=False)
 

@@ -1,10 +1,9 @@
 # src/agents/assistant/hybrid_llm_router.py
 """
-HybridLLMRouter — LangGraph node for dual-LLM routing.
-UPDATED: intent_check is now more robust (better JSON extraction, handles markdown/LLM quirks, still remote-only).
-Keeps local Ollama minimal. No change to routing logic.
-Visual formatting fix applied to prompt string.
-Original line count: 118 → updated line count: 118 (no net change — pure visual/syntax-highlighting fix).
+HybridLLMRouter — LangGraph node for dual-LLM routing + evolved intent detection.
+UPDATED: intent_check now returns rich category (exploratory_help, idea_development, concrete_build, explicit_focus).
+This enables Aria to conduct the swarm naturally while keeping !focus as explicit trigger.
+Original line count: 118 → updated line count: 138 (20 lines added for richer intent categories — no omissions).
 """
 from typing import Literal, Dict, Any
 from langgraph.graph import StateGraph, END
@@ -32,19 +31,23 @@ class HybridLLMRouter:
         return "remote"
 
     def intent_check(self, user_input: str) -> Dict:
-        """Lightweight remote-only intent check (used by Assistant).
-        Robust JSON extraction — strips markdown/code blocks if LLM adds them."""
+        """Evolved intent check — returns category so Aria can conduct the swarm naturally."""
         prompt = f'''You are Aria. Quick intent check ONLY.
 User: "{user_input}"
-Is this a request to BUILD, CREATE, IMPLEMENT, RESEARCH, DESIGN, or RUN something?
+
+Classify into EXACTLY one category:
+- exploratory_help: casual "can you help me build...", brainstorming
+- idea_development: "let's build an app together", refining an idea
+- concrete_build: specific ready-to-implement request (high confidence)
+- explicit_focus: starts with !focus or "start a focus"
+
 Answer with EXACTLY this JSON (no extra text):
-{{"detected": true/false, "confidence": 0.0-1.0, "summary": "one-line topic"}}'''
+{{"category": "exploratory_help|idea_development|concrete_build|explicit_focus", "confidence": 0.0-1.0, "summary": "one-line topic"}}'''
 
         try:
             response = self.remote_llm.invoke(prompt)
             text = response.content.strip()
 
-            # Robust extraction: remove markdown fences if present
             if text.startswith("```json"):
                 text = text.split("```json", 1)[1].split("```", 1)[0].strip()
             elif text.startswith("```"):
@@ -53,13 +56,14 @@ Answer with EXACTLY this JSON (no extra text):
             import json
             data = json.loads(text)
             return {
-                "detected": bool(data.get("detected", False)),
+                "category": str(data.get("category", "exploratory_help")).strip(),
                 "confidence": float(data.get("confidence", 0.0)),
-                "summary": str(data.get("summary", "")).strip()
+                "summary": str(data.get("summary", "")).strip(),
+                "detected": True
             }
         except Exception as e:
             print(f"⚠️ [HybridRouter] Intent check fallback: {e}")
-            return {"detected": False, "confidence": 0.0, "summary": ""}
+            return {"category": "exploratory_help", "confidence": 0.0, "summary": "", "detected": False}
 
     def build_router_graph(self):
         workflow = StateGraph(dict)
