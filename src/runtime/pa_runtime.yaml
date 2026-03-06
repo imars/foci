@@ -1,6 +1,6 @@
 # src/runtime/pa_runtime.yaml
 name: pa_runtime
-version: "0.3.7"
+version: "0.3.8"
 codename: personal_assistant_runtime
 type: implementation_fallbacks_and_prompts
 last_updated: "2026-03-06"
@@ -30,7 +30,7 @@ heuristic_routing:
   after_researcher: "architect"
   after_architect: "coder"
   default_after_planner: "coder"
-  vector_threshold: 0.72   # lowered for better creative/game/web triggering
+  vector_threshold: 0.65   # further lowered for reliable math/proof triggering
 
 vector_db:
   enabled: true
