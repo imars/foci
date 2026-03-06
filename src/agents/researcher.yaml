@@ -1,9 +1,9 @@
 # src/agents/researcher.yaml
 name: researcher
-version: "0.1.2"
+version: "0.1.3"
 codename: researcher_specialist
 type: implementation_fallbacks_and_prompts
-last_updated: "2026-03-02"
+last_updated: "2026-03-06"
 author: systems_architect
 
 prompt_templates:
