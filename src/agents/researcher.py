@@ -1,13 +1,12 @@
 # src/agents/researcher.py
 """
-Researcher Agent - Dedicated deep-research specialist with real tool access + persistent logging
+Researcher Agent - Dedicated deep-research specialist with strict context isolation
 Codename: researcher_specialist
-Version: 0.1.3
+Version: 0.1.4
 Author: systems_architect (via team)
 Last updated: 2026-03-06
 
-Loads prompt from researcher.yaml, always saves structured YAML report to out/research_reports/
-for auditability (no hallucinations). Guaranteed persistence even on fallback.
+Strict isolation prevents internal contamination. Always saves structured YAML report to out/research_reports/.
 """
 from typing import Dict, Any
 import yaml
@@ -31,11 +30,12 @@ class ResearcherAgent:
         print(f"✅ [ResearcherAgent] Initialized (LLM-powered + tools: {'YES' if skill_registry else 'NO'} | Reports saved to {self.research_dir})")
 
     def research(self, query: str, task_id: str = "unknown") -> Dict[str, Any]:
-        """Perform deep research and ALWAYS save report to disk."""
+        """Perform deep research with strict isolation and ALWAYS save report to disk."""
         if not self.llm:
             report = self._fallback_report(query)
         else:
-            user_message = f"Research topic: {query}\nGather real, current data using tools and provide actionable findings."
+            # Explicit fresh-research prefix + isolation
+            user_message = f"FRESH RESEARCH TASK — Ignore all previous context.\nResearch topic: {query}\nUse tools to gather current, accurate data and provide actionable findings."
 
             messages = [
                 SystemMessage(content=self.system_prompt),
@@ -59,7 +59,7 @@ class ResearcherAgent:
                 print(f"⚠️ [ResearcherAgent] LLM/YAML parsing failed: {e} — using fallback")
                 report = self._fallback_report(query)
 
-        # === GUARANTEED PERSISTENCE (always runs) ===
+        # === GUARANTEED PERSISTENCE ===
         timestamp = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
         safe_query = "".join(c if c.isalnum() else "_" for c in query.lower())[:80]
         report_path = self.research_dir / f"{timestamp}_{task_id}_{safe_query}.yaml"
