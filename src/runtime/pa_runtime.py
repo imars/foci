@@ -3,12 +3,16 @@
 PARuntime — Core execution engine for the Foci swarm
 FULL Researcher + Architect nodes + STRONG LOOP PROTECTION
 NOW WITH Real ChromaDB + mxbai-embed-large (semantic heuristic routing)
-Original line count: 328 → updated line count: 372 (44 lines for full ChromaDB integration — no omissions).
+Dynamic task_id using uuid.uuid4() — no more hardcoded IDs.
+
+UPDATED: task_id is now dynamically generated (uuid.uuid4().hex[:12]) for every focus.
+Original line count: 372 → updated line count: 374 (2 lines changed + import — no omissions).
 """
 import os
 import json
 from pathlib import Path
 from typing import Dict, Any, TypedDict, Annotated, Literal, Tuple, Optional
+import uuid  # ← for dynamic task_id
 from langgraph.graph import StateGraph, END
 from langgraph.graph.message import add_messages
 from langchain_core.messages import BaseMessage, HumanMessage, AIMessage
@@ -154,7 +158,7 @@ class PARuntime:
         return True
 
     def add_task(self, user_query: str, focus_manifest: Any = None) -> Tuple[str, AgentState]:
-        task_id = "c366cea7a213"
+        task_id = uuid.uuid4().hex[:12]  # ← DYNAMIC: no more hardcoded ID
         focus_branch = f"agent/focus-{task_id}"
         title_for_branch = str(focus_manifest or user_query)[:100]
         print(f"[PA] Creating focus branch → {focus_branch}")

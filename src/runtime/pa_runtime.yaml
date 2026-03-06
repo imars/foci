@@ -1,6 +1,6 @@
 # src/runtime/pa_runtime.yaml
 name: pa_runtime
-version: "0.3.4"
+version: "0.3.5"
 codename: personal_assistant_runtime
 type: implementation_fallbacks_and_prompts
 last_updated: "2026-03-05"
