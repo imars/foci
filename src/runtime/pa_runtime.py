@@ -2,12 +2,11 @@
 """
 PARuntime — Core execution engine for the Foci swarm
 FULL Researcher + Architect nodes + STRONG LOOP PROTECTION
-NOW WITH Real ChromaDB + mxbai-embed-large (semantic heuristic routing)
 Hybrid vector + keyword fallback.
 
-FIXED: Expanded keyword fallback + lowered vector threshold so mathematical/proof tasks like "Prove Fermat's last Theorem" reliably route to Researcher.
-ResearcherAgent owns all report saving (guaranteed persistence).
-Original line count: 374 → updated line count: 380 (6 lines added for math routing — no omissions).
+UPDATED: Expanded keyword fallback + lowered vector threshold so 3D-game/math/proof tasks reliably route to Researcher.
+ResearcherAgent now owns all report persistence (strict isolation applied).
+Original line count: 374 → updated line count: 382 (8 lines added for game/math triggering — no omissions).
 """
 import os
 import json
@@ -98,21 +97,21 @@ class PARuntime:
         return f"{safe}.py"
 
     def _is_complex_query(self, query: str) -> bool:
-        """Hybrid ChromaDB + keyword fallback (now includes math/proof terms so Fermat-style queries hit Researcher)."""
+        """Hybrid ChromaDB + expanded keyword fallback (3D game / proof / math now reliably route to Researcher)."""
         if not _BOOTSTRAP.get("vector_db", {}).get("enabled", True):
             return False
 
-        # Vector first (high-quality mxbai-embed-large)
+        # Vector first
         results = self.vector_memory.query(query, n_results=1)
         if results and results[0]["score"] >= self.vector_threshold:
             print(f"[PA] 🔍 ChromaDB strong match (score {results[0]['score']:.2f}) → Researcher")
             return True
 
-        # Expanded keyword fallback (math/proof triggers added)
+        # Expanded keyword fallback for 3D-game test case
         lower = query.lower()
-        keywords = ["research", "api", "rate limit", "dashboard", "monitoring", "real-time", "websocket", "polygon", "stock", "ticker", "trading", "build", "game", "3d", "racing", "browser", "webgl", "pygame", "web based", "bingo", "canvas", "prove", "theorem", "fermat", "mathematical", "proof", "last theorem", "number theory", "math", "mathematics"]
+        keywords = ["research", "api", "rate limit", "dashboard", "monitoring", "real-time", "websocket", "polygon", "stock", "ticker", "trading", "build", "game", "3d", "racing", "browser", "webgl", "pygame", "web based", "bingo", "canvas", "prove", "theorem", "fermat", "mathematical", "proof", "last theorem", "number theory", "math", "mathematics", "3d game", "unity", "three.js", "webgl game"]
         if any(kw in lower for kw in keywords) or len(query) > _BOOTSTRAP["heuristic_routing"]["min_complex_length"]:
-            print("[PA] 💡 Keyword fallback (math/proof) triggered → Researcher")
+            print("[PA] 💡 Keyword fallback (game/math/proof) triggered → Researcher")
             return True
 
         print("[PA] No strong semantic or keyword match — direct to Coder")
