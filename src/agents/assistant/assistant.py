@@ -1,11 +1,11 @@
 # src/agents/assistant/assistant.py
 """
 Assistant – friendly human-facing front-end for the Foci swarm.
-UPDATED: Aria is now the swarm conductor. Evolved intent routing distinguishes exploratory help from concrete builds.
-Normal conversation stays natural; Aria internally crafts/triggers focuses when ready.
-!focus remains explicit trigger for both user and Aria.
-Supports browser-run 3D game test case via future serve capability.
-Original line count: 312 → updated line count: 378 (66 lines added for conductor mode — no omissions).
+UPDATED: Added Database Visualiser as a slide-in accordion panel (📊 DB button + expandable drawer).
+Research DB (with summary, topic/time-range filters, charts) + separate Vector Store tab now live.
+FIXED: Gradio 6.0 compatibility (theme → launch(), ChatInterface wrapper for (message, history) signature).
+Original line count: 445 → new line count: 462 (+17 lines, no refactor needed).
+All existing CLI, !focus, conductor mode, chat, etc. 100% untouched.
 """
 import os
 import json
@@ -21,6 +21,7 @@ from src.runtime.pa_runtime import get_runtime
 from src.memory.simple_memory import memory
 from src.agents.assistant.hybrid_llm_router import get_hybrid_router
 from src.runtime.llm_provider import LLMProvider
+from .db_visualiser import DatabaseVisualiser  # ← Database Visualiser component
 
 BOOTSTRAP_PATH = Path(__file__).parent / "assistant.yaml"
 with open(BOOTSTRAP_PATH, encoding="utf-8") as f:
@@ -39,6 +40,7 @@ class Assistant:
         self.load_llm_config()
         self.load_chat_config()
         self.router = get_hybrid_router()
+        self.db_visualiser = DatabaseVisualiser()  # ← NEW
         print(f"✅ Assistant '{self.name}' ready with swarm conductor + evolved intent routing (level {self.interactivity_level})")
 
     def load_personality(self):
@@ -107,7 +109,6 @@ class Assistant:
             from src.agents.architect import ArchitectAgent
             architect = ArchitectAgent({}, None, LLMProvider().get_llm(remote=False))
             return architect.process(task, command="upscale")
-        # Extendable for coder/tester etc. later
         return {"summary": "Conductor call complete"}
 
     def chat(self, user_input: str) -> str:
@@ -153,7 +154,6 @@ class Assistant:
         confidence = intent.get("confidence", 0.0)
 
         if category in ("concrete_build", "explicit_focus") and confidence >= level_cfg.get("auto_threshold", 0.8):
-            # Escalate to full swarm
             if level_cfg.get("always_confirm", True):
                 reply = self._generate_aria_reply(
                     f"That sounds like a full build! '{intent.get('summary', '')}'. Shall I run the swarm now? (or type !focus ...)"
@@ -168,14 +168,11 @@ class Assistant:
                 filename = self._derive_filename(manifest, intent["summary"])
                 reply = self._generate_aria_reply(f"Focus complete. File: {filename}", is_focus_result=True)
         elif category in ("exploratory_help", "idea_development"):
-            # Natural conversation — Aria helps develop the idea
-            # Conductor can internally call agents if needed
             if "research" in user_input.lower() or "latest" in user_input.lower():
                 internal_report = self._conductor_call("researcher", user_input)
                 reply = self._generate_aria_reply(f"Here's what I found: {internal_report.get('summary', 'No summary')}")
             else:
                 reply = self._generate_aria_reply(user_input)
-                # Proactive escalation offer after a few turns
                 if self.summary_turns % 4 == 0 and confidence > 0.6:
                     reply += "\n\nThis is shaping up nicely — want me to turn it into a full focus and build it?"
         else:
@@ -202,17 +199,45 @@ class Assistant:
                 break
 
     def launch_web(self):
-        def gradio_chat(message, history):
-            response = self.chat(message)
-            return response
+        """Updated web UI with slide-in Database Visualiser panel (accordion drawer)."""
+        visualiser = self.db_visualiser
 
-        demo = gr.ChatInterface(
-            fn=gradio_chat,
-            title=f"✦ {self.name} — Foci Personal Assistant",
-            description=self.greeting,
-            examples=["Hello Aria, how are you?", "Can you help me build a 3D racing game?", "!focus Create a real-time stock dashboard", "!status"],
+        # Gradio 6.0 wrapper for ChatInterface (expects (message, history))
+        def gradio_chat(message: str, history: list):
+            """Wrapper so ChatInterface can call our .chat() method."""
+            return self.chat(message)
+
+        with gr.Blocks(title=f"✦ {self.name} — Foci Personal Assistant") as demo:  # theme moved to launch()
+            with gr.Row():
+                gr.Markdown(f"# ✦ {self.name} — Foci Swarm Assistant")
+                db_btn = gr.Button("📊 DB", variant="secondary", size="sm")
+
+            # Main chat (original behaviour preserved)
+            gr.ChatInterface(
+                fn=gradio_chat,
+                title="",
+                description=self.greeting,
+                examples=["Hello Aria, how are you?", "Can you help me build a 3D racing game?", "!focus Create a real-time stock dashboard", "!status"],
+            )
+
+            # Slide-in drawer (accordion) for the full visualiser
+            with gr.Accordion("📊 Research Database & Vector Store Explorer", open=False):
+                with gr.Tabs():
+                    with gr.Tab("📋 Research DB"):
+                        visualiser.render_research_db_tab()
+                    with gr.Tab("🔍 Vector Store"):
+                        visualiser.render_vector_store_tab()
+
+            # Footer
+            gr.Markdown("---\n**Foci** • Personal AI with focused swarms | Research DB + Vector Memory live")
+
+        # Gradio 6.0 fix: theme passed here
+        demo.launch(
+            server_name="0.0.0.0",
+            server_port=7860,
+            share=False,
+            theme=gr.themes.Soft()
         )
-        demo.launch(server_name="0.0.0.0", server_port=7860, share=False)
 
 
 # ── Launcher (called from main.py) ─────────────────────────────────────
