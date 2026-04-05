@@ -238,6 +238,18 @@ class PARuntime:
         response = f"Research completed: {report.get('summary', 'No summary')}"
         updated_stats = self._update_llm_stats(state)
         state["cycles"] = state.get("cycles", 0) + 1
+
+        # Persist research to vector memory for future semantic retrieval
+        summary = report.get("summary", "")
+        if summary and self.vector_memory:
+            self.vector_memory.add(
+                [f"Research on '{latest_query}': {summary}"],
+                [{"type": "research_report", "query": latest_query, "task_id": state.get("task_id", ""), "confidence": report.get("confidence", 0)}]
+            )
+            print(f"💾 [VectorMemory] Indexed research report for: {latest_query[:60]}")
+        self.memory.set("last_research_query", latest_query)
+        self.memory.set("last_research_summary", summary[:500] if summary else "")
+
         return {"messages": [AIMessage(content=response)], "next_role": _BOOTSTRAP["heuristic_routing"]["after_researcher"], "llm_stats": updated_stats, "research_report": report, "cycles": state["cycles"]}
 
     def architect_node(self, state: AgentState) -> Dict[str, Any]:
@@ -259,6 +271,16 @@ class PARuntime:
         response = f"Focus manifest generated: {manifest.get('name', 'unknown')}"
         updated_stats = self._update_llm_stats(state)
         state["cycles"] = state.get("cycles", 0) + 1
+
+        # Persist manifest to vector memory
+        manifest_name = manifest.get("name", "unknown")
+        if self.vector_memory:
+            self.vector_memory.add(
+                [f"Focus manifest '{manifest_name}' for: {latest_query}"],
+                [{"type": "focus_manifest", "name": manifest_name, "query": latest_query, "task_id": state.get("task_id", "")}]
+            )
+            print(f"💾 [VectorMemory] Indexed focus manifest: {manifest_name}")
+
         return {"messages": [AIMessage(content=response)], "next_role": _BOOTSTRAP["heuristic_routing"]["after_architect"], "llm_stats": updated_stats, "generated_manifest": manifest, "cycles": state["cycles"]}
 
     def coder_node(self, state: AgentState) -> Dict[str, Any]:
@@ -267,6 +289,15 @@ class PARuntime:
         response, next_role = self.executor.execute(state, manifest)
         updated_stats = self._update_llm_stats(state)
         state["cycles"] = state.get("cycles", 0) + 1
+
+        # Persist code output to vector memory
+        user_query = state.get("user_query", "")
+        if self.vector_memory and user_query:
+            self.vector_memory.add(
+                [f"Code generated for: {user_query}. Output: {response[:200]}"],
+                [{"type": "code_output", "query": user_query, "task_id": state.get("task_id", "")}]
+            )
+            print(f"💾 [VectorMemory] Indexed code output for: {user_query[:60]}")
         return {"messages": [AIMessage(content=response)], "next_role": next_role, "llm_stats": updated_stats, "cycles": state["cycles"]}
 
     def tester_node(self, state: AgentState) -> Dict[str, Any]:
