@@ -83,7 +83,8 @@ class ExecutorAgent:
         messages = state.get("messages", [])
         # Use the original user query, not internal routing messages
         user_query = state.get("user_query") or (messages[-1].content if messages else "Create the requested file per Focus manifest")
-        target_filename = self._get_target_filename(focus_manifest)
+        # Prefer the runtime-derived filename (supports .html/.py) over local detection
+        target_filename = state.get("target_filename") or self._get_target_filename(focus_manifest)
 
         # Prepare AgentState for Coder (inject manifest context + clear user intent)
         coder_state: AgentState = {
@@ -113,7 +114,7 @@ class ExecutorAgent:
         """Legacy path preserved exactly as before (for mock or error recovery). Imports restored."""
         messages = state.get("messages", [])
         latest_plan = messages[-1].content if messages else ""
-        target_filename = self._get_target_filename(focus_manifest)
+        target_filename = state.get("target_filename") or self._get_target_filename(focus_manifest)
        
         try:
             # Old direct chain (kept for fallback only - recreated here to preserve original behaviour)
