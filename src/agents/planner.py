@@ -3,6 +3,7 @@
 PlannerAgent — Now the true intelligent coordinator
 Decides researcher/architect/coder/tester/executor/END
 Loads full prompt + success criteria from planner.yaml
+NEW: Emergency loop-breaker for repeating "Hybrid ChromaDB" routing pattern.
 """
 from typing import Tuple, Dict, Any
 from langchain_core.prompts import ChatPromptTemplate
@@ -29,7 +30,8 @@ class PlannerAgent:
         ])
         if not self.use_mock and self.llm is not None:
             self.chain = self.prompt | self.llm | StrOutputParser()
-        print(f"✅ [Planner] Loaded v{_BOOTSTRAP['version']} — coordinator routing + success criteria active")
+        self.consecutive_routing = 0  # Emergency loop-breaker counter
+        print(f"✅ [Planner] Loaded v{_BOOTSTRAP['version']} — coordinator routing + success criteria active + loop-breaker")
 
     def plan(self, state: Dict[str, Any], focus_manifest: Any) -> Tuple[str, str]:
         messages = state.get("messages", [])
@@ -49,7 +51,20 @@ class PlannerAgent:
             print(f"⚠️ Planner error: {e} — fallback to architect")
             response = f"NEXT_STEP: Create rich manifest\nREASON: Safe coordinator fallback\nASSIGNED_ROLE: architect\nNEXT_FOCUS_ID: c366cea7a213"
 
-        next_role = "coder"
+        # === EMERGENCY LOOP-BREAKER ===
+        if "Hybrid ChromaDB routing applied" in response or "route accordingly" in response.lower():
+            self.consecutive_routing += 1
+            if self.consecutive_routing >= 3:
+                print("🚨 [Planner] LOOP-BREAKER ACTIVATED — forcing executor to break routing cycle")
+                response += "\nLOOP-BREAKER ACTIVATED: Forcing executor to prevent infinite routing loop."
+                next_role = "executor"
+                self.consecutive_routing = 0
+            else:
+                next_role = "researcher"
+        else:
+            self.consecutive_routing = 0
+            next_role = "coder"
+
         if "ASSIGNED_ROLE:" in response:
             try:
                 role_part = response.split("ASSIGNED_ROLE:")[1].strip().split()[0].lower()

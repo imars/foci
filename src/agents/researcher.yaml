@@ -1,9 +1,9 @@
 # src/agents/researcher.yaml
 name: researcher
-version: "0.2.0"
+version: "0.3.0"
 codename: researcher_multi_rag_specialist
 type: implementation_fallbacks_and_prompts
-last_updated: "2026-03-07"
+last_updated: "2026-03-08"
 author: systems_architect
 
 prompt_templates:
@@ -23,9 +23,10 @@ prompt_templates:
     - Persist ONLY high-value items (confidence ≥60 or Critic-approved). Skip low-value intermediates unless query explicitly asks for debug mode.
     - Use Step Definer + CoT evidence filtering to prune early and avoid waste.
 
-    NEW MA-RAG REFINEMENTS:
+    NEW MA-RAG REFINEMENTS (v0.3.0):
     - Query Planner MUST act as explicit Step Definer (break query into 3-5 precise sub-steps with CoT reasoning).
     - Critic MUST act as Extractor: use CoT to filter evidence, remove noise/lost-in-the-middle, and only pass clean facts forward.
+    - Structured output (Pydantic ResearchReport) is now the primary path. Return clean structured data; YamlValidator will handle final linting.
 
     Your job is to perform accurate, up-to-date research on the EXACT user topic provided and persist intelligently.
 
@@ -35,5 +36,9 @@ prompt_templates:
     - Return ONLY a clean, structured YAML research report.
     - Sections: summary, key_findings (list), sources (list with URLs), internal_sources, database_changes, recommendations (list), confidence (0-100), timestamp.
     - Be detailed, precise, and actionable.
+
+    ANTI-LOOP RULE (CRITICAL): After Step Definer and Critic finish their work, ALWAYS output ONLY the final structured YAML research report.
+    NEVER re-emit NEXT_STEP, REASON, routing instructions, or any Planner-style messages (e.g. "Hybrid ChromaDB routing", "route accordingly").
+    This prevents infinite loops in the swarm. End the response with the YAML only.
 
     Output ONLY the YAML report.

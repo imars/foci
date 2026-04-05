@@ -1,12 +1,11 @@
 # src/memory/simple_memory.py
-"""SimpleMemory — Foci persistent memory (now 100% delegated to FileSkill)
+"""SimpleMemory — Foci persistent memory (now with auto-prune)
 ALL file I/O (mkdir, read, write, JSON, migration) goes through src.skills.file_skill.py.
-Preserves exact original singleton, migration, set/get, print banners, and behavior.
-NEW: add_message for full CoderAgent compatibility (appends to messages list with safe LangChain serialization).
+NEW: prune_duplicates() for automatic hygiene after research runs.
 """
 from pathlib import Path
 from typing import Any, Optional
-from src.skills.file_skill import get_file_skill  # ← ALL file ops delegated here (src.skills per your note)
+from src.skills.file_skill import get_file_skill
 
 class SimpleMemory:
     _instance: Optional["SimpleMemory"] = None
@@ -20,8 +19,8 @@ class SimpleMemory:
         if getattr(self, "_initialized", False):
             return
         self._initialized = True
-        self.path = Path(path)  # still keep for legacy compatibility
-        self.file_skill = get_file_skill()  # ← centralised skill
+        self.path = Path(path)
+        self.file_skill = get_file_skill()
         self._migrate_if_needed()
         
         if not self.file_skill.read_json("memory.json", "data"):
@@ -30,7 +29,7 @@ class SimpleMemory:
 
     def _migrate_if_needed(self):
         data = self.file_skill.read_json("memory.json", "data")
-        if isinstance(data, list):  # legacy list format
+        if isinstance(data, list):
             print(f"🔄 [SimpleMemory] Migrating legacy list → KV structure")
             new_data = {
                 "messages": data,
@@ -66,14 +65,10 @@ class SimpleMemory:
             return default
 
     def add_message(self, message: Any):
-        """Add a single message (AIMessage / HumanMessage / ToolMessage etc.) to the 'messages' list.
-        Converts LangChain objects to JSON-serializable dict (content + type) so FileSkill write_json succeeds.
-        Called by CoderAgent after final handoff. Preserves all existing set/get behaviour."""
         try:
             messages = self.get("messages", [])
             if not isinstance(messages, list):
                 messages = []
-            # Safe serialization for any LangChain message object
             if hasattr(message, "content"):
                 msg_dict = {
                     "type": type(message).__name__.replace("Message", "").lower(),
@@ -87,6 +82,30 @@ class SimpleMemory:
             print(f"💾 [SimpleMemory] Added 1 message (total now: {len(messages)})")
         except Exception as e:
             print(f"❌ [SimpleMemory] add_message failed: {e}")
+
+    def prune_duplicates(self):
+        """Remove exact duplicate messages (keep newest copy). Called automatically after every research run."""
+        try:
+            messages = self.get("messages", [])
+            if not messages:
+                return
+            original_count = len(messages)
+            unique = []
+            seen = set()
+            for m in reversed(messages):
+                key = str(m.get("content", m))[:300]  # fuzzy-safe key
+                if key not in seen:
+                    seen.add(key)
+                    unique.append(m)
+            cleaned = list(reversed(unique))
+            self.set("messages", cleaned)
+            new_count = len(cleaned)
+            if new_count < original_count:
+                print(f"🧹 [SimpleMemory] Auto-pruned {original_count - new_count} duplicates → {new_count} messages kept")
+            return new_count
+        except Exception as e:
+            print(f"⚠️ Auto-prune failed: {e}")
+            return None
 
     store = set
     retrieve = get

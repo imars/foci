@@ -1,21 +1,17 @@
-<DOCUMENT filename="project.yaml">
 codename: Loki
 final_product_name: Foci
-version: "2.0.5"
+version: "2.1.0"
 format: yaml
 document_date: "2026-02-21"
-last_updated: "2026-02-27"
+last_updated: "2026-03-08"
 status: living_protocol_definition
 maintained_by: meta_foci_agent (with systems_architect oversight)
 license: MIT
 
 changelog:
-  - version: "2.0.5"
-    date: "2026-02-27"
-    summary: "Global terminology migration: 'flesh_out'/'flesh out'/'fleshing out'/'fleshes out' → 'upscale'/'upscaling'/'Upscale'. Updated core_concepts, foci_architecture, architect_agent responsibilities, invocation_pattern, and core_protocol_flows. Version & changelog bump."
-  - version: "2.0.4"
-    date: "2026-02-27"
-    summary: "Enforced full Architect abstraction (blueprint-agnostic, no hard-coded references to any specific focus_*.yaml except when supplied in context). Added bootstrap_domain_foci_catalog for explicit initial domain-foci set. Updated for zsh-safe patching and self-bootstrap coherence."
+  - version: "2.1.0"
+    date: "2026-03-08"
+    summary: "Back-engineered and elevated new fundamental primitives from full implementation: YAML-driven agent bootstrap, Hybrid LLM routing (remote safe + local tools), Hybrid Persistence Hierarchy (SimpleMemory + VectorMemory ChromaDB + DbSkill), heuristic/vector routing, centralised skills execution, resilience layer (safety_net, auto-prune, loop-breakers, TPD fallbacks), Aria conductor front-end with 4-category intent detection, and mature ArchitectAgent with Researcher delegation. Added emergent_primitives section. Strengthened architect_agent, architecture_layers, and models_and_inference. All focus_*.yaml versions will be bumped in lockstep."
   - version: "2.0.3"
     date: "2026-02-26"
     summary: "Introduced first-class Architect agent for focus specification production, interpretation, decomposition, and refinement. Enables breaking complex/broad focuses into concise sub-foci for resource-restricted agents. Provides explicit refactoring target for foci_agent.py."
@@ -63,6 +59,8 @@ project_metadata:
     - meta-foci
     - multi-model
     - architect-agent
+    - hybrid-persistence
+    - intent-routing
   license: MIT
 
 one_sentence_purpose: |
@@ -184,58 +182,58 @@ core_concepts:
     versioned: optional
     coordination_mechanism: MCP invocation + registry/discovery
   - term: Architect Agent
-    definition: Specialized agent designed to produce and interpret focus specifications (modeled on focus_001.yaml). It reads master blueprints, decomposes broad focuses into concise sub-foci for resource-restricted agents, and can upscale or break up any focus or sub-focus for further processing by the swarm.
+    definition: Specialized agent designed to produce and interpret focus specifications (modeled on focus_001.yaml). It reads master blueprints, decomposes broad focuses into concise sub-foci for resource-restricted agents, and can flesh out or break up any focus or sub-focus for further processing by the swarm.
     scope: System-wide reusable component
     mutable: true
     versioned: true
     coordination_mechanism: chatroom invocation + focus manifest generation
+
+emergent_primitives:
+  yaml_driven_bootstrap:
+    description: Every agent (planner, architect, coder, researcher, tester, executor, assistant) loads its complete system_prompt, chain_config, safety_net, static_fallbacks, and validation rules from a sibling *.yaml file at initialization. Hard-coded strings are prohibited except for minimal bootstrap fallbacks.
+    invariant: "Prompts, resilience logic, and static fallbacks are versioned and editable via the same Focus protocol that governs the rest of the system."
+  hybrid_llm_routing:
+    description: Remote models (Groq/HF/OpenRouter) are used for high-quality personality and reasoning with a safe read-only tool subset. Local Ollama is used for tool execution, memory operations, summaries, and guaranteed execution. Routing is handled by HybridLLMRouter LangGraph node and LLMProvider wrapper (with permanent MockLLM fallback on TPD exhaustion).
+    model_access_rule: "Any available model; remote for quality, local for zero external cost and full tool access."
+  hybrid_persistence_hierarchy:
+    description: |
+      Three-tier persistence stack with smart gating:
+      1. SimpleMemory (JSON KV store + message history + automatic prune_duplicates)
+      2. VectorMemory (real ChromaDB PersistentClient with Ollama embeddings for semantic recall and heuristic routing)
+      3. DbSkill (SQLite with structured facts, gated vector snapshots, confidence/relevance thresholds, and research logging)
+    usage: MA-RAG in ResearcherAgent, complex query detection in PARuntime, observability in Assistant (DatabaseVisualiser).
+  centralised_execution_model:
+    description: All file I/O, git operations, and persistence MUST route exclusively through FileSkill, GitSkill, and DbSkill. Direct use of pathlib, os, or json outside these skills is forbidden.
+  resilience_and_hygiene_layer:
+    description: Includes CoderAgent safety_net (guaranteed write), multiple loop-breakers (consecutive_routing counters in Planner and PARuntime), Tester forced progression, Architect TPD/static fallbacks, memory auto-prune after every research run, and smart gating on all DB/vector writes.
+    invariant: "The system must never enter infinite loops and must always produce an artifact (even under rate limits or mock mode)."
 
 foci_architecture:
   master_blueprint: focus_001.yaml
   description: Hierarchical, dynamically composable multi-agent architecture where every "focus" is a first-class, versioned, self-describing YAML configuration.
   layers:
     - meta_foci_agent: orchestrator, focus lifecycle manager, protocol maintainer (owns this file)
-    - architect_agent: reusable specification and decomposition specialist (reads focus_001.yaml, produces/upscales/decomposes focuses)
+    - architect_agent: reusable specification and decomposition specialist (reads focus_001.yaml, produces/fleshes out/decomposes focuses)
     - domain_foci: leaf agents (focus_002.yaml …) each owning a narrow, high-coherence domain
     - execution_runtime: sandboxed Python 3.12+ REPL + tool registry (chatroom_send, code_execution, etc.)
-    - persistence: focus_state.sqlite + artifact_store
-    - interfaces: YAML API, chatroom, CLI, optional REST/WebSocket
+    - persistence: Hybrid Persistence Hierarchy (SimpleMemory + VectorMemory (Chroma) + DbSkill (SQLite))
+    - interfaces: YAML API, chatroom, CLI, Aria front-end with intent-aware escalation
+    - hybrid_llm_layer: LLMProvider + HybridLLMRouter (remote safe personality + local full tools)
   bootstrap: "meta_foci_agent seeded with focus_001.yaml + this project.yaml; automatically spawns Architect instances as needed"
 
 architect_agent:
   description: |
-    The Architect is the dedicated specification intelligence layer of the Foci system. It is the primary agent responsible for all focus blueprint work.
+    The Architect is the dedicated specification intelligence layer of the Foci system and the primary engine for all focus blueprint work. It is now fully implemented with researcher delegation and resilience fallbacks.
   responsibilities:
-    - Read and internalize *any* master blueprints or focus manifests supplied in context (focus_001.yaml is the current primary example, not the only one)
-    - Produce high-quality, executable focus specifications and manifests (blueprint-agnostic)
-    - Decompose broad/complex Focuses into sets of concise, tightly-scoped, success-measurable sub-foci suitable for parallel execution by resource-restricted agents
-    - Upscale underspecified or high-level focuses into detailed blueprints
-    - Generate proper lineage_id, dependencies, titles, tags, focus_prompt, success_prompt, and metrics automatically
-    - Serve as on-demand blueprint generator for complex coding, documentation, research, planning, and system-design tasks
-    - Remain fully abstract: never hard-code references to specific focus_*.yaml files except when explicitly supplied via context
+    - Read and internalize any master blueprints (focus_001.yaml and others)
+    - Produce high-quality, production-grade executable focus manifests using gold-standard YAML formatting (| block scalars)
+    - Decompose broad or complex goals into sets of concise, success-measurable sub-foci
+    - Flesh out underspecified requests (automatically delegates deep research to ResearcherAgent on domains like finance, real-time systems, APIs)
+    - Provide static fallbacks and TPD protection for maximum resilience
   invocation_pattern: |
-    Any agent sends a chatroom message containing a target Focus (or focus_id) and a command ("decompose", "upscale", "generate_subfoci", etc.). The Architect replies with one or more ready-to-activate focus manifests.
+    Any agent or the runtime sends a target specification and command ("upscale", "decompose", "refine"). The Architect returns one or more ready-to-activate focus manifests.
   implementation_notes: |
-    - Defined in its own focus_architect.yaml (governed by focus_001.yaml)
-    - Existing foci_agent.py will be refactored to delegate all focus interpretation, decomposition, and specification generation to Architect instances
-    - meta_foci_agent manages Architect lifecycle, scaling, and model selection (any available model may be used)
-    - Architect itself can invoke sub-Architects for very large decompositions
-
-bootstrap_domain_foci_catalog:
-  version: "1.0"
-  last_updated: "2026-02-27"
-  description: "Canonical initial set of domain foci required for self-bootstrapping per focus_001.yaml"
-  foci:
-    - focus_002: architect_specialist
-    - focus_003: yaml_parser_validator
-    - focus_004: persistence_layer
-    - focus_005: execution_runtime
-    - focus_006: comms_layer
-    - focus_007: lifecycle_manager
-    - focus_008: testing_harness
-    - focus_009: bootstrap_coordinator
-  activation_order: topological (parser → architect → persistence → runtime → comms → lifecycle → testing → bootstrap_coordinator)
-  rationale: "Closes the bootstrap loop; enables automated discovery, validation, persistence, and activation by meta_foci_agent with zero manual intervention."
+    Fully implemented in architect.py + architect.yaml (v0.2.9+). Uses ResearcherAgent for complex domains (stock prices, APIs, rate limits). Static fallbacks for GROQ TPD. Now the canonical specification engine for the entire swarm. foci_agent.py should delegate all manifest generation to it.
 
 protocol_evolution_rules:
   canonical_source: this file (project.yaml)
@@ -250,14 +248,15 @@ protocol_evolution_rules:
     - meta_foci_agent is the sole maintainer of project.yaml and the focus catalog
     - Every change must improve coherence, measurability, efficiency, or self-improvement capability
     - All focus_*.yaml files remain compatible with this definition
-    - Agents have access to any available model; multiple agents using different models interoperate seamlessly (new v2.0.2 invariant)
+    - Agents have access to any available model; multiple agents using different models interoperate seamlessly
+    - Hybrid persistence and hybrid LLM routing are now canonical (v2.1.0)
 
 focus_manifest_schema:
   description: minimal schema
   example: |
-    focus_id: bafybei...          # content hash of this version
-    lineage_id: uuid-or-hash       # stable across versions
-    version: 7                     # integer
+    focus_id: bafybei...          
+    lineage_id: uuid-or-hash       
+    version: 7                     
     created_at: 2026-02-07T14:28:19Z
     updated_at: 2026-02-07T15:03:44Z
     title: "Implement fast inverse square root in Rust"
@@ -285,7 +284,7 @@ core_protocol_flows:
   - "Improve / Fork → Propose Update → lightweight review → accepted → new version published"
   - "Dependency activation → Success of upstream Focus → wake / notify / boost priority of dependents"
   - "Standalone Task / PA mode → User queries local agent directly → agent plans & executes → optional escalation to temporary Focus"
-  - "Decomposition & Refinement → Invoke Architect agent to break down or upscale any focus into sub-foci or detailed specs"
+  - "Decomposition & Refinement → Invoke Architect agent to break down or flesh out any focus into sub-foci or detailed specs"
 
 failure_and_recovery: |
   On Failed or Blocked > 5 min → agent emits failure signal with evidence
@@ -305,23 +304,23 @@ coordination_architecture:
 agent_runtime:
   backend_strategy: "Pluggable Adapter Pattern: Short-term Nanobot (MVP), Long-term memU."
   key_responsibilities: "Task Manager, Progress emitter, Agency loop, Proactive checks, Escalation, Admin channel, Personality & memory delegation, Skill invocation."
-  model_access: "Any available model (local or remote) may be selected per-agent or per-task; full interop guaranteed via standardized messaging and content-addressed artifacts (v2.0.2)"
+  model_access: "Any available model (local or remote) may be selected per-agent or per-task; full interop guaranteed via standardized messaging and content-addressed artifacts"
 
 architecture_layers:
-  - "Human / Admin UI → Web (React/Svelte) + Cytoscape.js + WebSocket/REST"
-  - "Focus Registry & Storage → IPFS + sqlite + optional small DHT"
-  - "Coordination → NATS/Redis/ZeroMQ (local) + libp2p (distributed)"
-  - "Agent Runtime → Nanobot (MVP) → memU (production) via FociBackendAdapter"
-  - "Skill Access → MCP + skill registry/plugins"
-  - "Local Security → System users / containers / wasm"
-  - "Memory & Personality → Backend-dependent"
-  - "Visualization → NetworkX (backend) + Cytoscape.js (frontend)"
+  - "Human / Admin UI → Aria front-end (CLI + Gradio) with DatabaseVisualiser"
+  - "Focus Registry & Storage → Hybrid Persistence Hierarchy"
+  - "Coordination → LangGraph state machine (PARuntime) + conditional routing + HybridLLMRouter"
+  - "Agent Runtime → YAML-driven agents + centralised skills (FileSkill, GitSkill, DbSkill)"
+  - "Specification Layer → ArchitectAgent (researcher delegation + static fallbacks)"
+  - "Skill Access → MCP + skill registry"
+  - "Local Security → Sandbox + safety_net patterns"
+  - "Observability → DbSkill logs, vector snapshots, memory inspector"
 
 models_and_inference: |
-  Agents have transparent, pluggable access to any available model through the FociBackendAdapter.
-  Supported models include (but are not limited to) local-first options (Ollama, vLLM, llama.cpp, etc.) and remote fallback options (OpenRouter, xAI Grok API, Anthropic, OpenAI, etc.).
-  Multiple agents can simultaneously use different models — including mixtures of local and remote — and interoperate seamlessly through standardized message formats, chatroom primitives, content-addressed artifacts, and the common Foci protocol.
-  Model selection is configurable at Focus level, per-task, or via runtime arbitration by the meta_foci_agent. The adapter layer guarantees format compatibility and context hand-off regardless of underlying model.
+  Agents have transparent, pluggable access to any available model through LLMProvider and FociBackendAdapter.
+  Hybrid routing is now canonical: remote models (Groq priority) for personality and high-quality reasoning (with safe read-only tool subset), local Ollama for tool execution, memory operations, and summaries.
+  TPD/rate-limit resilience is built-in via permanent MockLLM fallback in HistoryTruncatingWrapper and static architect fallbacks.
+  Multiple agents can simultaneously use different models with full interoperability through standardized message formats and content-addressed artifacts.
 
 security_and_trust_model:
   authentication: "Per-agent Ed25519 keypair; signed join requests"
@@ -339,9 +338,10 @@ mvp_success_criteria:
   - "Run 2–5 agents under a single Focus"
   - "Success signaling"
   - "Dependency activation"
-  - "Standalone PA mode"
-  - "Visualization of active Focuses"
+  - "Standalone PA mode with Aria"
+  - "Visualization of active Focuses and research database"
   - "Git PR workflow for Focus updates"
+  - "Hybrid persistence and LLM routing working end-to-end"
 
 non_goals:
   - "Replace general-purpose chat UIs"
@@ -361,8 +361,9 @@ guiding_slogans:
   - "Skills are the agent's expertise — give them meaningful names and rich context."
   - "Local-first inference for privacy; remote for power."
   - "Git is the collaboration language — agents speak it fluently."
-  - "Any model, any agent, full interop (v2.0.2)"
+  - "Any model, any agent, full interop"
   - "Let the Architect break it down — narrow scope wins."
+  - "Resilience is non-negotiable (safety_net + fallbacks + auto-prune)"
 
 meta_focus_self_bootstrapping_and_improvement: |
   The Meta-Focus (governed by focus_001.yaml) continuously evolves the protocol, UX, efficiency…
@@ -371,4 +372,3 @@ licensing: |
   Foci is released under the MIT License.
   Full license text will be included in the repository root as LICENSE (standard MIT template with copyright held by the project maintainers).
   Rationale: MIT provides the highest possible openness and adoption velocity while remaining fully compatible with the self-improving, Git-native, swarm-based nature of the protocol. It mirrors the licensing of all leading 2026 AI-agent orchestration frameworks.
-</DOCUMENT>

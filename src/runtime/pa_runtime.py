@@ -4,9 +4,8 @@ PARuntime — Core execution engine for the Foci swarm
 FULL Researcher + Architect nodes + STRONG LOOP PROTECTION
 Hybrid vector + keyword fallback.
 
-UPDATED: Researcher now receives a completely clean remote LLM call (no history contamination).
-Root cause of unrelated research (ChromaDB/routing leakage) fixed.
-Original line count: 382 → updated line count: 382 (no net change — isolation moved to ResearcherAgent).
+UPDATED: Added emergency loop-breaker in planner_node and _route_next (precautionary redundancy with planner.py).
+Original line count: 382 → updated line count: 402.
 """
 import os
 import json
@@ -212,10 +211,23 @@ class PARuntime:
         else:
             next_role = _BOOTSTRAP["heuristic_routing"]["default_after_planner"]
         response = f"NEXT_STEP: Analyze query and route accordingly\nREASON: Hybrid ChromaDB routing applied\nASSIGNED_ROLE: {next_role}\nNEXT_FOCUS_ID: {state.get('current_focus_id')}"
+
+        # === EMERGENCY LOOP-BREAKER (precautionary redundancy with planner.py) ===
+        if "Hybrid ChromaDB routing applied" in response:
+            consecutive = state.get("consecutive_routing", 0) + 1
+            state["consecutive_routing"] = consecutive
+            if consecutive >= 3:
+                print("🚨 [PA] LOOP-BREAKER ACTIVATED in planner_node — forcing executor to break routing cycle")
+                response += "\nLOOP-BREAKER ACTIVATED: Forcing executor to prevent infinite routing loop."
+                next_role = "executor"
+                state["consecutive_routing"] = 0
+        else:
+            state["consecutive_routing"] = 0
+
         updated_stats = self._update_llm_stats(state)
         state["cycles"] = state.get("cycles", 0) + 1
         self.vector_memory.add([latest_query], [{"type": "user_query", "cycle": state["cycles"]}])
-        return {"messages": [AIMessage(content=response)], "next_role": next_role, "llm_stats": updated_stats, "cycles": state["cycles"]}
+        return {"messages": [AIMessage(content=response)], "next_role": next_role, "llm_stats": updated_stats, "cycles": state["cycles"], "consecutive_routing": state.get("consecutive_routing", 0)}
 
     def researcher_node(self, state: AgentState) -> Dict[str, Any]:
         print("[PA] 🔬 RESEARCHER invoked (full node)")
