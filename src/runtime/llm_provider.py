@@ -139,7 +139,13 @@ class HistoryTruncatingWrapper(BaseChatModel):
         except Exception as e:
             err = str(e).lower()
             if any(x in err for x in ["429", "rate limit", "tokens per day", "tpd", "quota"]):
-                print("⚠️ [LLMWrapper] GROQ TPD / rate limit detected — switching to MockLLM PERMANENTLY")
+                rate_limit_retries = getattr(self, "_rate_limit_retries", 0)
+                if rate_limit_retries < 2:
+                    object.__setattr__(self, "_rate_limit_retries", rate_limit_retries + 1)
+                    print(f"⚠️ [LLMWrapper] Rate limit hit (attempt {rate_limit_retries + 1}/3) — retrying after delay...")
+                    time.sleep(3)
+                    return self._generate(messages, stop, **kwargs)
+                print("⚠️ [LLMWrapper] Rate limit persists after 3 attempts — switching to MockLLM")
                 self._tpd_exhausted = True
                 mock = MockLLM()
                 object.__setattr__(self, "llm", mock)
@@ -191,13 +197,17 @@ class LLMProvider:
 
         print("=" * 80)
         print("🚀 LLM STARTUP SANITY CHECK")
-        print(" Engine : GROQ (primary) / HUGGINGFACE (fallback) / OLLAMA (local)")
+        print(" Fallback chain: GROQ → ANTHROPIC → OPENROUTER → HF → MOCK | OLLAMA (local)")
 
         groq_key = os.getenv("GROQ_API_KEY", "").strip()
-        hf_token = os.getenv("HF_TOKEN", "").strip()
+        hf_token = os.getenv("HF_TOKEN", "").strip() or os.getenv("HUGGINGFACEHUB_API_TOKEN", "").strip()
+        openrouter_key = os.getenv("OPENROUTER_API_KEY", "").strip()
         ollama_host = os.getenv("OLLAMA_HOST", "http://localhost:11434")
 
+        anthropic_key_check = os.getenv("ANTHROPIC_API_KEY", "").strip()
+        print(f" ANTHROPIC_API_KEY length : {len(anthropic_key_check)} chars")
         print(f" GROQ_API_KEY length : {len(groq_key)} chars")
+        print(f" OPENROUTER_API_KEY length : {len(openrouter_key)} chars")
         print(f" HF Token length : {len(hf_token)} chars")
         print(f" Ollama host : {ollama_host}")
         print("=" * 80)
@@ -210,6 +220,37 @@ class LLMProvider:
                 print("✅ REMOTE LLM ready → Groq")
             except Exception as e:
                 print(f"❌ Groq failed: {e}")
+
+        # === ANTHROPIC FALLBACK ===
+        anthropic_key = os.getenv("ANTHROPIC_API_KEY", "").strip()
+        if not self.llm and anthropic_key:
+            try:
+                from langchain_anthropic import ChatAnthropic
+                self.llm = ChatAnthropic(
+                    model="claude-sonnet-4-20250514",
+                    api_key=anthropic_key,
+                    temperature=0.7,
+                    max_tokens=4096,
+                )
+                print("✅ REMOTE LLM ready → Anthropic/Claude")
+            except Exception as e:
+                print(f"❌ Anthropic failed: {e}")
+
+        # === OPENROUTER FALLBACK ===
+        openrouter_key = os.getenv("OPENROUTER_API_KEY", "").strip()
+        if not self.llm and openrouter_key:
+            try:
+                from langchain_openai import ChatOpenAI
+                self.llm = ChatOpenAI(
+                    model="qwen/qwen3.6-plus:free",
+                    openai_api_base="https://openrouter.ai/api/v1",
+                    openai_api_key=openrouter_key,
+                    temperature=0.7,
+                    max_tokens=1024,
+                )
+                print("✅ REMOTE LLM ready → OpenRouter")
+            except Exception as e:
+                print(f"❌ OpenRouter failed: {e}")
 
         # === HF FALLBACK ===
         if not self.llm and hf_token:

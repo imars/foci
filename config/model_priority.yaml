@@ -4,6 +4,11 @@
 # and higher-quality ResearcherAgent reports (no more fallback on HF 8B).
 # Groq free tier is extremely generous for our usage.
 
+priority_anthropic:
+  - claude-sonnet-4-20250514           # Primary: fast, strong reasoning + tool-calling
+  - claude-3-5-sonnet-20241022         # Previous generation fallback
+  - claude-3-haiku-20250307            # Speed-optimized
+
 priority_groq:
   - llama-3.3-70b-versatile          # ← NEW PRIMARY: 70B, fastest reasoning, perfect structured output + tool-calling
   - llama-3.1-70b-versatile          # Strong long-context fallback
