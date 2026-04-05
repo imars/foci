@@ -234,6 +234,13 @@ class Assistant:
 
         self.history.append(f"Assistant: {reply}")
         self._update_rolling_summary()
+
+        # Persist conversation turn to memory
+        memory.set("messages", memory.get("messages", []) + [
+            {"role": "human", "content": user_input},
+            {"role": "assistant", "content": reply},
+        ])
+
         return reply
 
     def cli_loop(self):
