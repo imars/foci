@@ -146,37 +146,76 @@ class Assistant:
             self._update_rolling_summary()
             return reply
 
-        # ── EVOLVED INTENT DETECTION (Aria conductor mode) ─────────────────────
-        intent = self.router.intent_check(user_input)
-        level_cfg = self.interactivity_levels.get(str(self.interactivity_level), self.interactivity_levels.get("1", {}))
+        # ── INTENT DETECTION: keyword heuristics + LLM classification ─────────
+        lower = stripped.lower()
 
-        category = intent.get("category", "exploratory_help")
-        confidence = intent.get("confidence", 0.0)
+        # Hard keyword triggers — bypass flaky LLM intent detection
+        build_keywords = ["make", "build", "create", "write", "generate", "implement", "develop", "code"]
+        confirm_keywords = ["yes", "yeah", "yep", "sure", "do it", "go ahead", "let's go", "please", "ok", "okay", "go for it"]
+        is_build_request = any(k in lower for k in build_keywords) and len(stripped) > 8
+        is_confirmation = lower in confirm_keywords or any(lower.startswith(k) for k in confirm_keywords)
 
-        if category in ("concrete_build", "explicit_focus") and confidence >= level_cfg.get("auto_threshold", 0.8):
-            if level_cfg.get("always_confirm", True):
-                reply = self._generate_aria_reply(
-                    f"That sounds like a full build! '{intent.get('summary', '')}'. Shall I run the swarm now? (or type !focus ...)"
-                )
-            else:
-                print(f"🔥 [Aria] Auto-escalating to full focus (confidence {confidence:.2f})")
-                task_id, init_state = self.runtime.add_task(intent["summary"])
+        # Track the pending topic across turns for context
+        pending_topic = getattr(self, "_pending_topic", None)
+
+        if is_confirmation and pending_topic:
+            # User confirmed a previous suggestion — execute the pending topic
+            print(f"🚀 [Aria] User confirmed — running focus on: {pending_topic[:60]}...")
+            self._pending_topic = None
+            task_id, init_state = self.runtime.add_task(pending_topic)
+            result = self.runtime.run(init_state, max_steps=self.max_steps_focus)
+            self.focus_count += 1
+            memory.set("focus_count", self.focus_count)
+            manifest = result.get("generated_manifest", {})
+            filename = self._derive_filename(manifest, pending_topic)
+            preview = result.get("output_file", "unknown")
+            reply = self._generate_aria_reply(
+                f"Focus complete. File: {filename}\nPreview: {preview}\nSuccess: {result.get('success')}",
+                is_focus_result=True,
+            )
+        elif is_build_request:
+            # Build context from recent conversation history
+            context = stripped
+            if len(self.history) > 1:
+                recent = [h for h in self.history[-6:] if h.startswith("Human:")]
+                context_parts = [h.replace("Human: ", "") for h in recent]
+                context_parts.append(stripped)
+                context = " | ".join(context_parts)
+
+            # Try LLM intent detection for summary, but don't rely on it for the decision
+            intent = self.router.intent_check(context)
+            summary = intent.get("summary", "").strip() or stripped
+
+            # Ask for confirmation on first build request, execute on direct imperative
+            imperative_words = ["make the", "build the", "create the", "write the", "just do it", "generate the"]
+            is_imperative = any(k in lower for k in imperative_words)
+
+            if is_imperative or self.focus_count > 0:
+                print(f"🔥 [Aria] Executing focus: {summary[:60]}...")
+                task_id, init_state = self.runtime.add_task(summary)
                 result = self.runtime.run(init_state, max_steps=self.max_steps_focus)
                 self.focus_count += 1
                 memory.set("focus_count", self.focus_count)
                 manifest = result.get("generated_manifest", {})
-                filename = self._derive_filename(manifest, intent["summary"])
-                reply = self._generate_aria_reply(f"Focus complete. File: {filename}", is_focus_result=True)
-        elif category in ("exploratory_help", "idea_development"):
-            if "research" in user_input.lower() or "latest" in user_input.lower():
+                filename = self._derive_filename(manifest, summary)
+                preview = result.get("output_file", "unknown")
+                reply = self._generate_aria_reply(
+                    f"Focus complete. File: {filename}\nPreview: {preview}\nSuccess: {result.get('success')}",
+                    is_focus_result=True,
+                )
+            else:
+                self._pending_topic = summary
+                reply = self._generate_aria_reply(
+                    f"I can build that for you — '{summary}'. Want me to spin up the swarm and get it done?"
+                )
+        else:
+            # Conversational path — research or general chat
+            self._pending_topic = None
+            if "research" in lower or "latest" in lower:
                 internal_report = self._conductor_call("researcher", user_input)
                 reply = self._generate_aria_reply(f"Here's what I found: {internal_report.get('summary', 'No summary')}")
             else:
                 reply = self._generate_aria_reply(user_input)
-                if self.summary_turns % 4 == 0 and confidence > 0.6:
-                    reply += "\n\nThis is shaping up nicely — want me to turn it into a full focus and build it?"
-        else:
-            reply = self._generate_aria_reply(user_input)
 
         self.history.append(f"Assistant: {reply}")
         self._update_rolling_summary()
