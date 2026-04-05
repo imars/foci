@@ -13,8 +13,14 @@ __pycache__/
 
 # macOS
 .DS_Store
+**/.DS_Store
+.DS_Store?
+._*
 .AppleDouble
 .LSOverride
+.Spotlight-V100
+.Trashes
+__MACOSX/
 
 # Logs
 *.log
@@ -24,14 +30,12 @@ logs/
 *.tmp
 *.temp
 
+# Jupyter copy files (e.g. file-Copy1.py)
+**/*-Copy*
+
+# Virtual environment
+.venv/
+venv/
+
 # Ignore Claude AI's internal worktrees
 Claude/.claude/worktrees/
-
-# macOS
-.DS_Store
-**/.DS_Store
-.DS_Store?
-._*
-.Spotlight-V100
-.Trashes
-__MACOSX/

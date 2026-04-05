@@ -135,11 +135,72 @@ class HistoryTruncatingWrapper(BaseChatModel):
             if hasattr(self.llm, "_generate"):
                 return self.llm._generate(messages, stop=stop, **kwargs)
             result = self.llm.invoke(messages, **kwargs)
+            object.__setattr__(self, "_rate_limit_retries", 0)
             return ChatResult(generations=[ChatGeneration(message=result)])
         except Exception as e:
             err = str(e).lower()
             if any(x in err for x in ["429", "rate limit", "tokens per day", "tpd", "quota"]):
-                print("⚠️ [LLMWrapper] GROQ TPD / rate limit detected — switching to MockLLM PERMANENTLY")
+                rate_limit_retries = getattr(self, "_rate_limit_retries", 0)
+                if rate_limit_retries < 1:
+                    object.__setattr__(self, "_rate_limit_retries", rate_limit_retries + 1)
+                    print(f"⚠️ [LLMWrapper] Rate limit hit — retrying after 5s...")
+                    time.sleep(5)
+                    return self._generate(messages, stop, **kwargs)
+                # Try alternative free OpenRouter models
+                openrouter_key = os.getenv("OPENROUTER_API_KEY", "").strip()
+                if openrouter_key:
+                    from langchain_openai import ChatOpenAI
+                    for alt in ["minimax/minimax-m2.5:free", "arcee-ai/trinity-mini:free", "nvidia/nemotron-3-nano-30b-a3b:free"]:
+                        try:
+                            print(f"🔄 [LLMWrapper] Trying alternative model: {alt}")
+                            alt_llm = ChatOpenAI(model=alt, openai_api_base="https://openrouter.ai/api/v1", openai_api_key=openrouter_key, temperature=0.7, max_tokens=1024)
+                            result = alt_llm.invoke(messages, **kwargs)
+                            object.__setattr__(self, "llm", alt_llm)
+                            object.__setattr__(self, "_rate_limit_retries", 0)
+                            print(f"✅ [LLMWrapper] Switched to {alt}")
+                            return ChatResult(generations=[ChatGeneration(message=result)])
+                        except Exception:
+                            continue
+                # Try HuggingFace as last resort
+                hf_token = os.getenv("HUGGINGFACEHUB_API_TOKEN", "").strip() or os.getenv("HF_TOKEN", "").strip()
+                if hf_token:
+                    try:
+                        print("🔄 [LLMWrapper] Trying HuggingFace fallback...")
+                        from langchain_huggingface import HuggingFaceEndpoint, ChatHuggingFace
+                        endpoint = HuggingFaceEndpoint(repo_id="Qwen/Qwen2.5-7B-Instruct", task="text-generation", huggingfacehub_api_token=hf_token, temperature=0.7, max_new_tokens=1024)
+                        hf_llm = ChatHuggingFace(llm=endpoint)
+                        result = hf_llm.invoke(messages, **kwargs)
+                        object.__setattr__(self, "llm", hf_llm)
+                        object.__setattr__(self, "_rate_limit_retries", 0)
+                        print("✅ [LLMWrapper] Switched to HuggingFace")
+                        return ChatResult(generations=[ChatGeneration(message=result)])
+                    except Exception as hf_e:
+                        print(f"⚠️ [LLMWrapper] HuggingFace also failed: {hf_e}")
+                # Try local Ollama before giving up
+                ollama_host = os.getenv("OLLAMA_HOST", "http://localhost:11434")
+                local_models = ["llama3.2:latest", "qwen3:4b", "qwen2:0.5b", "tinyllama", "gemma3:1b"]
+                try:
+                    import yaml as _yaml
+                    _mp = Path("config/model_priority.yaml")
+                    if _mp.exists():
+                        with open(_mp) as _f:
+                            _pd = _yaml.safe_load(_f)
+                        local_models = _pd.get("fallback_local", local_models)
+                except Exception:
+                    pass
+                for local_model in local_models:
+                    try:
+                        print(f"🔄 [LLMWrapper] Trying local Ollama: {local_model}")
+                        from langchain_ollama import ChatOllama
+                        local_llm = ChatOllama(model=local_model, base_url=ollama_host, temperature=0.3)
+                        result = local_llm.invoke(messages, **kwargs)
+                        object.__setattr__(self, "llm", local_llm)
+                        object.__setattr__(self, "_rate_limit_retries", 0)
+                        print(f"✅ [LLMWrapper] Switched to local Ollama ({local_model})")
+                        return ChatResult(generations=[ChatGeneration(message=result)])
+                    except Exception:
+                        continue
+                print("⚠️ [LLMWrapper] All providers exhausted — switching to MockLLM")
                 self._tpd_exhausted = True
                 mock = MockLLM()
                 object.__setattr__(self, "llm", mock)
@@ -191,13 +252,17 @@ class LLMProvider:
 
         print("=" * 80)
         print("🚀 LLM STARTUP SANITY CHECK")
-        print(" Engine : GROQ (primary) / HUGGINGFACE (fallback) / OLLAMA (local)")
+        print(" Fallback chain: GROQ → ANTHROPIC → OPENROUTER → HF → MOCK | OLLAMA (local)")
 
         groq_key = os.getenv("GROQ_API_KEY", "").strip()
-        hf_token = os.getenv("HF_TOKEN", "").strip()
+        hf_token = os.getenv("HF_TOKEN", "").strip() or os.getenv("HUGGINGFACEHUB_API_TOKEN", "").strip()
+        openrouter_key = os.getenv("OPENROUTER_API_KEY", "").strip()
         ollama_host = os.getenv("OLLAMA_HOST", "http://localhost:11434")
 
+        anthropic_key_check = os.getenv("ANTHROPIC_API_KEY", "").strip()
+        print(f" ANTHROPIC_API_KEY length : {len(anthropic_key_check)} chars")
         print(f" GROQ_API_KEY length : {len(groq_key)} chars")
+        print(f" OPENROUTER_API_KEY length : {len(openrouter_key)} chars")
         print(f" HF Token length : {len(hf_token)} chars")
         print(f" Ollama host : {ollama_host}")
         print("=" * 80)
@@ -210,6 +275,37 @@ class LLMProvider:
                 print("✅ REMOTE LLM ready → Groq")
             except Exception as e:
                 print(f"❌ Groq failed: {e}")
+
+        # === ANTHROPIC FALLBACK ===
+        anthropic_key = os.getenv("ANTHROPIC_API_KEY", "").strip()
+        if not self.llm and anthropic_key:
+            try:
+                from langchain_anthropic import ChatAnthropic
+                self.llm = ChatAnthropic(
+                    model="claude-sonnet-4-20250514",
+                    api_key=anthropic_key,
+                    temperature=0.7,
+                    max_tokens=4096,
+                )
+                print("✅ REMOTE LLM ready → Anthropic/Claude")
+            except Exception as e:
+                print(f"❌ Anthropic failed: {e}")
+
+        # === OPENROUTER FALLBACK ===
+        openrouter_key = os.getenv("OPENROUTER_API_KEY", "").strip()
+        if not self.llm and openrouter_key:
+            try:
+                from langchain_openai import ChatOpenAI
+                self.llm = ChatOpenAI(
+                    model="nvidia/nemotron-nano-9b-v2:free",
+                    openai_api_base="https://openrouter.ai/api/v1",
+                    openai_api_key=openrouter_key,
+                    temperature=0.7,
+                    max_tokens=1024,
+                )
+                print("✅ REMOTE LLM ready → OpenRouter")
+            except Exception as e:
+                print(f"❌ OpenRouter failed: {e}")
 
         # === HF FALLBACK ===
         if not self.llm and hf_token:
@@ -224,12 +320,33 @@ class LLMProvider:
             print("✅ Using MOCK for remote (dev mode)")
 
         # === LOCAL OLLAMA (full tools + summary/memory) ===
+        # Try models in priority order: capable → lofi fallback
+        local_models = ["llama3.2:latest", "qwen3:4b", "qwen2:0.5b", "tinyllama", "gemma3:1b", "llama3.2:1b"]
         try:
-            self.local_llm = ChatOllama(model="llama3.2:latest", base_url=ollama_host, temperature=0.3)
-            print("✅ LOCAL LLM ready → Ollama (full tools + summary/memory)")
-        except Exception as e:
-            print(f"⚠️ Ollama not available: {e}")
-            self.local_llm = None
+            import yaml as _yaml
+            _mp = Path("config/model_priority.yaml")
+            if _mp.exists():
+                with open(_mp) as _f:
+                    _pd = _yaml.safe_load(_f)
+                local_models = _pd.get("fallback_local", local_models)
+        except Exception:
+            pass
+
+        self.local_llm = None
+        for local_model in local_models:
+            try:
+                candidate = ChatOllama(model=local_model, base_url=ollama_host, temperature=0.3)
+                # Verify the model is actually available with a quick ping
+                candidate.invoke("hi")
+                self.local_llm = candidate
+                print(f"✅ LOCAL LLM ready → Ollama ({local_model})")
+                break
+            except Exception as e:
+                print(f"   ↳ Ollama model '{local_model}' unavailable: {type(e).__name__}")
+                continue
+
+        if not self.local_llm:
+            print("⚠️ No local Ollama models available — local LLM disabled")
 
         # === SAFE SUBSET TOOLS FOR REMOTE LLM (real @tool objects) ===
         safe_tools = []

@@ -1,0 +1,17 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "foci-assistant-web",
+      "runtimeExecutable": ".venv/bin/python3",
+      "runtimeArgs": ["src/main.py", "--mode", "web"],
+      "port": 7860
+    },
+    {
+      "name": "static-server",
+      "runtimeExecutable": ".venv/bin/python3",
+      "runtimeArgs": ["-m", "http.server", "8000"],
+      "port": 8000
+    }
+  ]
+}

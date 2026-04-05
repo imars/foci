@@ -81,7 +81,8 @@ def git_create_focus_branch(focus_id: str, title: str = "") -> str:
     branch_name = f"agent/focus-{focus_id}"
     if short_title:
         branch_name += f"-{short_title}"
-    return git_branch(branch_name, checkout=True)
+    # Don't checkout — stay on current branch to avoid switching running code
+    return git_branch(branch_name, checkout=False)
 
 
 # === NEW WRAPPER CLASS FOR MinimalSkillRegistry (preserves 100% original API) ===

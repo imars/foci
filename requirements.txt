@@ -1,0 +1,44 @@
+# Core runtime
+pyyaml
+python-dotenv
+pydantic
+
+# LLM / Agent framework
+langchain-core
+langchain-openai
+langchain-ollama
+langchain-huggingface
+langgraph
+openai
+
+# Groq
+langchain-groq
+
+# Anthropic
+langchain-anthropic
+
+# Vector memory
+chromadb
+
+# Local inference
+ollama
+
+# Gradio web UI
+gradio>=4.0
+
+# Swarm (requires Python 3.10+)
+swarm @ git+https://github.com/openai/swarm.git
+
+# Data & visualization
+pandas
+plotly
+numpy
+
+# CLI formatting
+rich
+
+# Git integration
+gitpython
+
+# Pub/sub
+pyzmq
