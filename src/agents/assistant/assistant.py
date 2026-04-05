@@ -150,7 +150,7 @@ class Assistant:
         lower = stripped.lower()
 
         # Hard keyword triggers — bypass flaky LLM intent detection
-        build_keywords = ["make", "build", "create", "write", "generate", "implement", "develop", "code"]
+        build_keywords = ["make", "build", "create", "write", "generate", "implement", "develop", "code", "produce", "design", "set up", "spin up", "put together", "whip up", "craft"]
         confirm_keywords = ["yes", "yeah", "yep", "sure", "do it", "go ahead", "let's go", "please", "ok", "okay", "go for it"]
         is_build_request = any(k in lower for k in build_keywords) and len(stripped) > 8
         is_confirmation = lower in confirm_keywords or any(lower.startswith(k) for k in confirm_keywords)
@@ -187,7 +187,7 @@ class Assistant:
             summary = intent.get("summary", "").strip() or stripped
 
             # Ask for confirmation on first build request, execute on direct imperative
-            imperative_words = ["make the", "build the", "create the", "write the", "just do it", "generate the"]
+            imperative_words = ["make the", "make me", "make a", "build the", "build me", "build a", "create the", "create me", "create a", "write the", "write me", "write a", "produce the", "produce me", "produce a", "generate the", "generate a", "just do it", "please produce", "please make", "please build", "please create", "please write"]
             is_imperative = any(k in lower for k in imperative_words)
 
             if is_imperative or self.focus_count > 0:
