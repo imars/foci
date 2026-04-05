@@ -242,7 +242,7 @@ class LLMProvider:
             try:
                 from langchain_openai import ChatOpenAI
                 self.llm = ChatOpenAI(
-                    model="qwen/qwen3.6-plus:free",
+                    model="nvidia/nemotron-nano-9b-v2:free",
                     openai_api_base="https://openrouter.ai/api/v1",
                     openai_api_key=openrouter_key,
                     temperature=0.7,
