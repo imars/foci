@@ -158,16 +158,21 @@ class Assistant:
         # Track the pending topic across turns for context
         pending_topic = getattr(self, "_pending_topic", None)
 
-        if is_confirmation and pending_topic:
-            # User confirmed a previous suggestion — execute the pending topic
-            print(f"🚀 [Aria] User confirmed — running focus on: {pending_topic[:60]}...")
+        if pending_topic and (is_confirmation or not is_build_request):
+            # User confirmed OR provided refinements to a pending build topic
+            # Merge refinements into the topic if they're not just "yes"
+            if is_confirmation:
+                task_description = pending_topic
+            else:
+                task_description = f"{pending_topic}. Requirements: {stripped}"
+            print(f"🚀 [Aria] Running focus: {task_description[:80]}...")
             self._pending_topic = None
-            task_id, init_state = self.runtime.add_task(pending_topic)
+            task_id, init_state = self.runtime.add_task(task_description)
             result = self.runtime.run(init_state, max_steps=self.max_steps_focus)
             self.focus_count += 1
             memory.set("focus_count", self.focus_count)
             manifest = result.get("generated_manifest", {})
-            filename = self._derive_filename(manifest, pending_topic)
+            filename = self._derive_filename(manifest, task_description)
             preview = result.get("output_file", "unknown")
             reply = self._generate_aria_reply(
                 f"Focus complete. File: {filename}\nPreview: {preview}\nSuccess: {result.get('success')}",
@@ -210,7 +215,6 @@ class Assistant:
                 )
         else:
             # Conversational path — research or general chat
-            self._pending_topic = None
             if "research" in lower or "latest" in lower:
                 internal_report = self._conductor_call("researcher", user_input)
                 reply = self._generate_aria_reply(f"Here's what I found: {internal_report.get('summary', 'No summary')}")
