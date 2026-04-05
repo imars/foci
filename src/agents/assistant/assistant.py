@@ -40,6 +40,7 @@ class Assistant:
         self.load_llm_config()
         self.load_chat_config()
         self.router = get_hybrid_router()
+        self._llm_provider = self.router.provider  # Share the router's LLMProvider
         self.db_visualiser = DatabaseVisualiser()  # ← NEW
         print(f"✅ Assistant '{self.name}' ready with swarm conductor + evolved intent routing (level {self.interactivity_level})")
 
@@ -87,7 +88,7 @@ class Assistant:
         return f"{safe}.py"
 
     def _generate_aria_reply(self, content: str, is_focus_result: bool = False) -> str:
-        remote_llm = LLMProvider().get_llm(remote=True)
+        remote_llm = self._llm_provider.get_llm(remote=True)
         if is_focus_result:
             prompt = f"You are Aria. User just finished a focus. Result:\n{content}\nReply warmly, proactively, in character (suggest next step)."
         else:
@@ -95,7 +96,8 @@ class Assistant:
         try:
             reply = remote_llm.invoke(prompt)
             return reply.content.strip()
-        except Exception:
+        except Exception as e:
+            print(f"⚠️ [Aria] Reply generation failed: {type(e).__name__} — returning raw content")
             return content
 
     def _conductor_call(self, agent: str, task: str):
@@ -103,11 +105,11 @@ class Assistant:
         print(f"🎼 [Aria Conductor] Calling {agent} for: {task[:80]}...")
         if agent == "researcher":
             from src.agents.researcher import ResearcherAgent
-            researcher = ResearcherAgent({}, None, LLMProvider().get_llm(remote=False))
+            researcher = ResearcherAgent({}, None, self._llm_provider.get_llm(remote=False))
             return researcher.research(task)
         elif agent == "architect":
             from src.agents.architect import ArchitectAgent
-            architect = ArchitectAgent({}, None, LLMProvider().get_llm(remote=False))
+            architect = ArchitectAgent({}, None, self._llm_provider.get_llm(remote=False))
             return architect.process(task, command="upscale")
         return {"summary": "Conductor call complete"}
 
@@ -137,8 +139,7 @@ class Assistant:
 
         if stripped == self.status_command:
             print("📊 [Aria] Quick status check...")
-            provider = LLMProvider()
-            status_msg = provider.get_llm(remote=True).invoke(
+            status_msg = self._llm_provider.get_llm(remote=True).invoke(
                 "Return current git status and list of files in out/ (safe read-only)."
             ).content
             reply = self._generate_aria_reply(f"Status:\n{status_msg}")
