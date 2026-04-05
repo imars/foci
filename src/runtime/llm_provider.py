@@ -176,6 +176,30 @@ class HistoryTruncatingWrapper(BaseChatModel):
                         return ChatResult(generations=[ChatGeneration(message=result)])
                     except Exception as hf_e:
                         print(f"⚠️ [LLMWrapper] HuggingFace also failed: {hf_e}")
+                # Try local Ollama before giving up
+                ollama_host = os.getenv("OLLAMA_HOST", "http://localhost:11434")
+                local_models = ["llama3.2:latest", "qwen3:4b", "qwen2:0.5b", "tinyllama", "gemma3:1b"]
+                try:
+                    import yaml as _yaml
+                    _mp = Path("config/model_priority.yaml")
+                    if _mp.exists():
+                        with open(_mp) as _f:
+                            _pd = _yaml.safe_load(_f)
+                        local_models = _pd.get("fallback_local", local_models)
+                except Exception:
+                    pass
+                for local_model in local_models:
+                    try:
+                        print(f"🔄 [LLMWrapper] Trying local Ollama: {local_model}")
+                        from langchain_ollama import ChatOllama
+                        local_llm = ChatOllama(model=local_model, base_url=ollama_host, temperature=0.3)
+                        result = local_llm.invoke(messages, **kwargs)
+                        object.__setattr__(self, "llm", local_llm)
+                        object.__setattr__(self, "_rate_limit_retries", 0)
+                        print(f"✅ [LLMWrapper] Switched to local Ollama ({local_model})")
+                        return ChatResult(generations=[ChatGeneration(message=result)])
+                    except Exception:
+                        continue
                 print("⚠️ [LLMWrapper] All providers exhausted — switching to MockLLM")
                 self._tpd_exhausted = True
                 mock = MockLLM()
