@@ -1,0 +1,344 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Foci - Focused AI Agent Swarms</title>
+  <style>
+    :root {
+      --bg: #0d1117;
+      --surface: #161b22;
+      --border: #30363d;
+      --text: #e6edf3;
+      --text-muted: #8b949e;
+      --accent: #58a6ff;
+      --accent-glow: rgba(88, 166, 255, 0.15);
+      --green: #3fb950;
+      --purple: #bc8cff;
+      --orange: #d29922;
+    }
+
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.6;
+      min-height: 100vh;
+    }
+
+    .container {
+      max-width: 960px;
+      margin: 0 auto;
+      padding: 0 24px;
+    }
+
+    /* Header */
+    header {
+      padding: 24px 0;
+      border-bottom: 1px solid var(--border);
+    }
+
+    header .container {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .logo {
+      font-size: 1.5rem;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      color: var(--accent);
+    }
+
+    nav a {
+      color: var(--text-muted);
+      text-decoration: none;
+      margin-left: 24px;
+      font-size: 0.9rem;
+      transition: color 0.2s;
+    }
+
+    nav a:hover { color: var(--text); }
+
+    /* Hero */
+    .hero {
+      padding: 96px 0 64px;
+      text-align: center;
+    }
+
+    .hero h1 {
+      font-size: 3.2rem;
+      font-weight: 800;
+      letter-spacing: -0.03em;
+      margin-bottom: 16px;
+      background: linear-gradient(135deg, var(--accent), var(--purple));
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+      background-clip: text;
+    }
+
+    .hero .tagline {
+      font-size: 1.25rem;
+      color: var(--text-muted);
+      max-width: 600px;
+      margin: 0 auto 40px;
+    }
+
+    .cta-group {
+      display: flex;
+      gap: 12px;
+      justify-content: center;
+      flex-wrap: wrap;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 12px 24px;
+      border-radius: 8px;
+      font-size: 0.95rem;
+      font-weight: 600;
+      text-decoration: none;
+      transition: all 0.2s;
+    }
+
+    .btn-primary {
+      background: var(--accent);
+      color: var(--bg);
+    }
+
+    .btn-primary:hover {
+      background: #79c0ff;
+      box-shadow: 0 0 24px var(--accent-glow);
+    }
+
+    .btn-secondary {
+      background: var(--surface);
+      color: var(--text);
+      border: 1px solid var(--border);
+    }
+
+    .btn-secondary:hover {
+      border-color: var(--text-muted);
+    }
+
+    /* Features */
+    .features {
+      padding: 64px 0;
+    }
+
+    .features-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 24px;
+    }
+
+    .feature-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 28px;
+      transition: border-color 0.2s;
+    }
+
+    .feature-card:hover {
+      border-color: var(--accent);
+    }
+
+    .feature-icon {
+      font-size: 1.5rem;
+      margin-bottom: 12px;
+    }
+
+    .feature-card h3 {
+      font-size: 1.05rem;
+      font-weight: 600;
+      margin-bottom: 8px;
+    }
+
+    .feature-card p {
+      color: var(--text-muted);
+      font-size: 0.9rem;
+      line-height: 1.5;
+    }
+
+    /* Architecture */
+    .architecture {
+      padding: 48px 0 64px;
+      text-align: center;
+    }
+
+    .architecture h2 {
+      font-size: 1.8rem;
+      font-weight: 700;
+      margin-bottom: 12px;
+    }
+
+    .architecture .subtitle {
+      color: var(--text-muted);
+      margin-bottom: 32px;
+    }
+
+    .arch-flow {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      font-size: 0.85rem;
+      font-family: 'SF Mono', 'Fira Code', monospace;
+    }
+
+    .arch-node {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 16px;
+    }
+
+    .arch-arrow { color: var(--text-muted); }
+
+    .arch-node.planner { border-color: var(--accent); color: var(--accent); }
+    .arch-node.executor { border-color: var(--green); color: var(--green); }
+    .arch-node.tester { border-color: var(--orange); color: var(--orange); }
+    .arch-node.researcher { border-color: var(--purple); color: var(--purple); }
+
+    /* Status */
+    .status {
+      padding: 32px 0 64px;
+      text-align: center;
+    }
+
+    .status-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 8px 20px;
+      font-size: 0.85rem;
+    }
+
+    .status-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--green);
+    }
+
+    /* Footer */
+    footer {
+      padding: 24px 0;
+      border-top: 1px solid var(--border);
+      text-align: center;
+      color: var(--text-muted);
+      font-size: 0.8rem;
+    }
+  </style>
+</head>
+<body>
+
+  <header>
+    <div class="container">
+      <div class="logo">Foci</div>
+      <nav>
+        <a href="http://localhost:7860">Assistant</a>
+        <a href="https://github.com">GitHub</a>
+        <a href="docs/project.yaml">Spec</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div class="container">
+        <h1>Focused AI Agent Swarms</h1>
+        <p class="tagline">
+          Groups of AI agents form temporary swarms to achieve versioned,
+          measurable goals. Every action is auditable through Git.
+        </p>
+        <div class="cta-group">
+          <a href="http://localhost:7860" class="btn btn-primary">Open Assistant</a>
+          <a href="docs/project.yaml" class="btn btn-secondary">Read the Spec</a>
+        </div>
+      </div>
+    </section>
+
+    <section class="features">
+      <div class="container">
+        <div class="features-grid">
+          <div class="feature-card">
+            <div class="feature-icon">&#127919;</div>
+            <h3>Focus-Driven Goals</h3>
+            <p>Every task has explicit success criteria, version history, and measurable outcomes. No compute wasted on open-ended loops.</p>
+          </div>
+          <div class="feature-card">
+            <div class="feature-icon">&#128704;</div>
+            <h3>Git-Native Collaboration</h3>
+            <p>Agents work in branches, commit with conventional messages, and submit PRs. Every decision is auditable by humans.</p>
+          </div>
+          <div class="feature-card">
+            <div class="feature-icon">&#129704;</div>
+            <h3>Swarm Coordination</h3>
+            <p>Multiple agents collaborate on shared Focuses via pub/sub messaging and dependency graphs. Local-first, distributed-ready.</p>
+          </div>
+          <div class="feature-card">
+            <div class="feature-icon">&#129302;</div>
+            <h3>Multi-Model Backend</h3>
+            <p>Seamlessly switch between Groq, OpenRouter, Ollama, and OpenAI. Remote priority with local fallback for resilience.</p>
+          </div>
+          <div class="feature-card">
+            <div class="feature-icon">&#128202;</div>
+            <h3>Research + Memory</h3>
+            <p>Persistent memory with SimpleMemory, ChromaDB vector store, and SQLite research logs. Agents learn and recall across sessions.</p>
+          </div>
+          <div class="feature-card">
+            <div class="feature-icon">&#128736;</div>
+            <h3>Self-Improving</h3>
+            <p>Meta-Focus loop lets Foci improve its own codebase. The framework bootstraps itself through its own agent pipeline.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="architecture">
+      <div class="container">
+        <h2>Agent Pipeline</h2>
+        <p class="subtitle">LangGraph state machine with conditional routing</p>
+        <div class="arch-flow">
+          <span class="arch-node planner">Planner</span>
+          <span class="arch-arrow">&#8594;</span>
+          <span class="arch-node researcher">Researcher</span>
+          <span class="arch-arrow">&#8594;</span>
+          <span class="arch-node executor">Executor</span>
+          <span class="arch-arrow">&#8594;</span>
+          <span class="arch-node tester">Tester</span>
+          <span class="arch-arrow">&#8594;</span>
+          <span class="arch-node">Git Commit</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="status">
+      <div class="container">
+        <div class="status-badge">
+          <span class="status-dot"></span>
+          v2.1.0 &mdash; MVP Stabilized
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="container">
+      Foci &mdash; MIT License &mdash; Codename Loki
+    </div>
+  </footer>
+
+</body>
+</html>

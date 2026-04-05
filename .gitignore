@@ -33,5 +33,9 @@ logs/
 # Jupyter copy files (e.g. file-Copy1.py)
 **/*-Copy*
 
+# Virtual environment
+.venv/
+venv/
+
 # Ignore Claude AI's internal worktrees
 Claude/.claude/worktrees/
