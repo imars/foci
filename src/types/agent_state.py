@@ -26,3 +26,5 @@ class AgentState(TypedDict):
     task_id: str
     current_focus_id: str
     cycles: int
+    user_query: Optional[str]
+    target_filename: Optional[str]
