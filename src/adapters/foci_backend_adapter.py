@@ -152,7 +152,7 @@ def _try_ollama(m, temperature, url=None):
 _FALLBACK_CHAIN = [
     ("anthropic", _try_anthropic, "claude-sonnet-4-20250514"),
     ("groq",      _try_groq,      "llama-3.3-70b-versatile"),
-    ("openrouter", _try_openrouter, "qwen/qwen3.6-plus:free"),
+    ("openrouter", _try_openrouter, "nvidia/nemotron-nano-9b-v2:free"),
     ("huggingface", _try_huggingface, "meta-llama/Llama-3.3-70B-Instruct"),
     ("ollama",    _try_ollama,     "llama3.2:latest"),
 ]
