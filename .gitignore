@@ -31,7 +31,7 @@ logs/
 *.temp
 
 # Jupyter copy files (e.g. file-Copy1.py)
-*-Copy[0-9]*
+**/*-Copy*
 
 # Ignore Claude AI's internal worktrees
 Claude/.claude/worktrees/
