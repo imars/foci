@@ -1,0 +1,45 @@
+# src/runtime/pa_runtime.yaml
+name: pa_runtime
+version: "0.3.9"
+codename: personal_assistant_runtime
+type: implementation_fallbacks_and_prompts
+last_updated: "2026-03-06"
+author: systems_architect
+
+config:
+  default_filename: "foci.py"
+  project_name: "foci"
+  max_steps: 50
+  recursion_limit: 50
+  out_dir: "out"
+  data_dir: "data"
+
+graph:
+  entry_point: "planner"
+  nodes:
+    - planner
+    - researcher
+    - architect
+    - coder
+    - tester
+    - executor
+  default_next_role: "tester"
+
+heuristic_routing:
+  min_complex_length: 60
+  after_researcher: "architect"
+  after_architect: "coder"
+  default_after_planner: "coder"
+  vector_threshold: 0.65
+  intent_confidence_threshold: 0.82   # new: only escalate on concrete intent
+  proactive_escalation: true          # Aria can suggest starting a focus
+
+vector_db:
+  enabled: true
+  collection: "heuristic_routing"
+  embedding_model: "mxbai-embed-large"
+  fallback_to_keywords: true
+
+safety:
+  guaranteed_write: true
+  fallback_filename: "hello_foci.py"

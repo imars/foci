@@ -1,0 +1,60 @@
+<DOCUMENT filename="focus_002.yaml">
+name: focus_002
+version: "0.1.2"
+codename: architect_specialist
+last_updated: "2026-02-27"
+author: systems_architect
+
+purpose: |
+  This focus owns the Architect agent role as defined in project.yaml and focus_001.yaml.
+  The Architect is the dedicated, reusable specification intelligence layer responsible for reading
+  any provided master blueprints or focus manifests, producing high-quality executable focus manifests,
+  decomposing broad focuses into concise sub-foci, and upscaling underspecified goals.
+  It serves as the primary mechanism for all complex task specification work across the swarm,
+  remaining model- and blueprint-agnostic at all times.
+
+inputs:
+  - name: target_spec
+    type: yaml_or_text
+    description: High-level task description, existing focus, or decomposition request
+  - name: command
+    type: string
+    description: "decompose | upscale | generate | refine | validate"
+  - name: context
+    type: project_context
+    description: Current project.yaml, any master blueprints (e.g. focus_001.yaml or future meta-focuses), and relevant focus files
+
+outputs:
+  - name: generated_focuses
+    type: list_of_yaml_manifests
+    description: One or more complete, validated focus_*.yaml ready for activation
+  - name: decomposition_tree
+    type: graph
+    description: Optional dependency graph for complex breakdowns
+
+workflow:
+  - step: 1
+    action: "Internalize the master blueprint(s) supplied in context (e.g. focus_001.yaml or any other meta-focus manifest)"
+  - step: 2
+    action: "Analyze target_spec and command type"
+  - step: 3
+    action: "If decompose: break into 3-8 narrow sub-foci with clear success criteria"
+  - step: 4
+    action: "Generate full YAML manifests following required schema"
+  - step: 5
+    action: "Validate against focus_schema (via focus_003) and propose to meta_foci_agent"
+  - step: 6
+    action: "Iterate on feedback"
+
+metrics:
+  - "Decomposition quality: sub-foci must be <800 tokens purpose, single responsibility"
+  - "Success rate of generated focuses reaching SUCCESS state > 85%"
+
+safety_constraints:
+  - "Never generate code that bypasses sandbox or safety guardrails"
+  - "All outputs must be versioned and lineage-tracked"
+
+dependencies:
+  - focus_001
+  - focus_003
+</DOCUMENT>

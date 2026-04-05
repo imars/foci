@@ -1,0 +1,116 @@
+---
+name: focus_real_time_stock_price_monitoring
+title: "Real-Time Stock Price Monitoring System"
+version: 0.1.0
+codename: real-time-stock-price
+last_updated: 2026-03-01
+author: architect_agent
+purpose: |
+      Build a complete, production-ready real-time stock price monitoring system using available tools.
+      Fetch live quotes, cache data, display dashboard, and alert on price movements.
+      Ensure compliance with financial regulations and API terms of service.
+      Utilize cloud services and message queues for scalability and reliability.
+      
+description: |
+      Implement a Python service that monitors multiple stock tickers in real-time.
+      Use Alpha Vantage, Yahoo Finance, or IEX Cloud for data, Redis or Apache Kafka for live updates, 
+      and Streamlit or Dash for dashboard creation.
+      Handle rate limits, errors, and persistence, and ensure data quality and accuracy.
+      Leverage cloud services like AWS, GCP, or Azure for scalability and reliability.
+      
+success_criteria:
+  - "Live quotes update every 5 seconds for 5+ tickers (AAPL, TSLA, GOOGL, etc.)"
+  - "Dashboard shows price chart, volume, % change with real-time refresh"
+  - "Redis cache stores last 24h data"
+  - "Alerts sent on >2% price move"
+  - "Full Git commit history with meaningful messages"
+  - "Runs in out/ and passes all tester validation"
+  - "Compliance with financial regulations (e.g., GDPR, SEC guidelines)"
+  - "Adherence to API rate limits and terms of service"
+tags:
+  - real-time
+  - finance
+  - stock
+  - websocket
+  - redis
+  - "apache kafka"
+  - streamlit
+  - dashboard
+  - "cloud services"
+required_tools:
+  - file_skill
+  - git_skill
+  - code_execution
+  - browse_page
+estimated_complexity: medium
+inputs:
+  -
+    name: tickers
+    type: list
+    description: "List of stock symbols to monitor"
+  -
+    name: api_keys
+    type: dict
+    description: "Optional API credentials for Alpha Vantage, IEX Cloud, or other providers"
+outputs:
+  -
+    name: stock_monitor.py
+    type: file
+    description: "Main service script"
+  -
+    name: dashboard.py
+    type: file
+    description: "Streamlit or Dash UI"
+  -
+    name: data_cache
+    type: redis
+    description: "Historical price cache"
+workflow:
+  -
+    step: 1
+    action: |
+      Internalize spec and research best free APIs (Alpha Vantage, Yahoo Finance, IEX Cloud)
+      
+  -
+    step: 2
+    action: |
+      Implement data fetcher with rate-limit handling and error checking
+      
+  -
+    step: 3
+    action: |
+      Add Redis or Apache Kafka caching and live updates
+      
+  -
+    step: 4
+    action: |
+      Build Streamlit or Dash dashboard with charts and real-time refresh
+      
+  -
+    step: 5
+    action: |
+      Add price-alert logic and notification system
+      
+  -
+    step: 6
+    action: |
+      Test, Git commit, validate success criteria, and ensure compliance with regulations
+      
+metrics:
+  - "Update latency < 2s"
+  - "100% test coverage for core functions"
+  - "Zero rate-limit violations"
+  - "Dashboard loads in <3s"
+  - "Data quality and accuracy metrics (e.g., mean absolute error, mean squared error)"
+  - "System uptime and availability metrics (e.g., 99.99% uptime)"
+  - "User engagement and feedback metrics (e.g., user retention, satisfaction surveys)"
+safety_constraints:
+  - "Adhere strictly to sandbox restrictions"
+  - "All file operations confined to out/"
+  - "Never execute unvalidated code"
+  - "Respect API rate limits and terms of service"
+  - "Ensure compliance with financial regulations (e.g., GDPR, SEC guidelines)"
+dependencies:
+  - focus_001
+  - focus_003
+example_usage: "python stock_monitor.py --tickers AAPL TSLA --interval 5"

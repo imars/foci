@@ -1,0 +1,52 @@
+---
+name: focus_real_time_stock_price_monitoring
+title: "Real-Time Stock Price Monitoring System"
+version: 0.1.0
+codename: real-time-stock-price
+last_updated: 2026-03-01
+author: architect_agent
+purpose: "Build a complete, production-ready real-time stock price monitoring system using available tools."
+description: "Implement a Python service that monitors multiple stock tickers in real-time."
+success_criteria:
+  - "Live quotes update every 5 seconds for 5+ tickers"
+  - "Dashboard shows price chart, volume, % change with real-time refresh"
+  - "Redis cache stores last 24h data"
+  - "Alerts sent on >2% price move"
+  - "Full Git commit history"
+  - "Runs in out/ and passes tester validation"
+tags:
+  - real-time
+  - finance
+  - stock
+  - websocket
+  - redis
+  - polygon
+  - streamlit
+required_tools:
+  - file_skill
+  - git_skill
+  - code_execution
+  - browse_page
+estimated_complexity: medium
+inputs:
+  -
+    name: tickers
+    type: list
+    description: "List of stock symbols to monitor"
+outputs:
+  -
+    name: stock_monitor.py
+    type: file
+    description: "Main service script"
+workflow:
+  -
+    step: 1
+    action: "Internalize spec"
+metrics:
+  - "Update latency < 2s"
+safety_constraints:
+  - "Sandbox only"
+dependencies:
+  - focus_001
+  - focus_003
+example_usage: "python stock_monitor.py --tickers AAPL TSLA"

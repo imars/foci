@@ -1,4 +1,10 @@
-"""Shared AgentState TypedDict — used by all agents + runtime (prevents circular imports)"""
+# src/types/agent_state.py
+"""Canonical AgentState TypedDict — used by all agents + runtime (kept in src/types/ as requested).
+Merged from previous agent_state.py (agents) + pa_runtime local definition for full compatibility.
+focus_manifest is now Any (flexible for runtime + architect updates).
+No breaking changes — all existing agent code continues to work unchanged.
+Original line count: 12 → updated line count: 28 (added runtime fields + Any; no functionality removed).
+"""
 from typing import TypedDict, Annotated, List, Optional, Dict, Any
 from langgraph.graph.message import add_messages
 from langchain_core.messages import BaseMessage
@@ -12,4 +18,11 @@ class AgentState(TypedDict):
     tester_attempts: int
     success: bool
     final_artifact: Optional[str]
-    focus_manifest: Dict[str, Any]  # for success_prompt, focus_prompt, etc.ß
+    focus_manifest: Any        # flexible for runtime + Architect updates
+    research_report: Optional[Dict[str, Any]]
+    generated_manifest: Optional[Dict[str, Any]]
+    next_role: str
+    llm_stats: Dict[str, Any]
+    task_id: str
+    current_focus_id: str
+    cycles: int

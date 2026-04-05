@@ -1,0 +1,41 @@
+# src/runtime/llm_provider.py
+"""LLM Provider — SINGLE SOURCE OF TRUTH DELEGATION LAYER
+Delegates ALL LLM creation to src.adapters.foci_backend_adapter.get_llm()
+This enforces the dynamic config.yaml engine (huggingface → ChatHuggingFace for Llama-3.2)
+No hard-coded ChatOpenAI anywhere. Maintains recreate_agents(), singleton, prints, etc.
+"""
+from src.adapters.foci_backend_adapter import get_llm
+
+class LLMProvider:
+    def __init__(self):
+        print("🔌 [LLMProvider] Initializing - delegating to foci_backend_adapter.get_llm()")
+        # SINGLE SOURCE OF TRUTH — this is the only place LLM is created
+        self.llm = get_llm(temperature=0.0)
+        
+        if self.llm is None:
+            print("⚠️ LLMProvider: get_llm() returned None — falling back to mock")
+        else:
+            llm_type = type(self.llm).__name__
+            print(f"✅ [LLMProvider] Real LLM created: {llm_type}")
+            if "ChatHuggingFace" in llm_type or "HuggingFaceEndpoint" in llm_type:
+                print("🚀 LLMProvider ready for FREE Hugging Face inference (ChatHuggingFace wrapper)!")
+            elif "ChatOpenAI" in llm_type:
+                print("⚠️ LLMProvider: ChatOpenAI loaded — check config.yaml engine=huggingface?")
+
+    def recreate_agents(self):
+        """Recreates Planner and Executor with the shared LLM (keeps original API)"""
+        from src.agents.planner import PlannerAgent
+        from src.agents.executor import ExecutorAgent
+        
+        print("🔄 [LLMProvider] Recreating agents with shared LLM")
+        planner = PlannerAgent(llm=self.llm)
+        executor = ExecutorAgent(llm=self.llm)
+        return planner, executor
+
+# Global singleton (keeps your original pattern)
+_llm_provider_instance = None
+def get_llm_provider():
+    global _llm_provider_instance
+    if _llm_provider_instance is None:
+        _llm_provider_instance = LLMProvider()
+    return _llm_provider_instance

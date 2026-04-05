@@ -1,80 +1,85 @@
 # src/agents/planner.py
 """
-PlannerAgent — Foci MVP (stabilized on agent/focus-mvp-stabilization)
-Exact match for pa_runtime.py expectations (accepts llm= injection)
-BUT forces a clean synchronous ChatOpenAI with string API key.
-This bypasses the bad async-key llm coming from PARuntime.__init__.
+PlannerAgent — Now the true intelligent coordinator
+Decides researcher/architect/coder/tester/executor/END
+Loads full prompt + success criteria from planner.yaml
+NEW: Emergency loop-breaker for repeating "Hybrid ChromaDB" routing pattern.
 """
-
-import os
-from typing import Dict, Any, Tuple
-
-from langchain_openai import ChatOpenAI
-from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
+from typing import Tuple, Dict, Any
+from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.output_parsers import StrOutputParser
+from src.adapters.foci_backend_adapter import get_llm
+import yaml
+from pathlib import Path
 
+# === Load config & prompt from sibling YAML ===
+BOOTSTRAP_PATH = Path(__file__).parent / "planner.yaml"
+with open(BOOTSTRAP_PATH, encoding="utf-8") as f:
+    _BOOTSTRAP = yaml.safe_load(f)
 
 class PlannerAgent:
-    """Planner role. Accepts llm from runtime but ALWAYS uses a guaranteed sync version."""
-
     def __init__(self, llm=None):
-        # ── FORCE SYNCHRONOUS LLM (critical for LangGraph .invoke) ──
-        # Ignore whatever async-key llm PARuntime injected — recreate clean
-        api_key = os.getenv("OPENAI_API_KEY")
-        if not api_key or not api_key.startswith("sk-"):
-            raise ValueError(
-                "❌ OPENAI_API_KEY is missing or invalid.\n"
-                "   Run in your terminal:\n"
-                "       export OPENAI_API_KEY=sk-...\n"
-                "   or create a .env file in the project root and restart."
-            )
-
-        self.llm = ChatOpenAI(
-            model="gpt-4o-mini",
-            api_key=api_key,          # ← plain string = sync client guaranteed
-            temperature=0.2,
-            max_tokens=2048,
-            request_timeout=60.0,
-        )
-
-        # Prompt & chain exactly as expected by your uploaded focus manifest + runtime
+        print("🧠 [Planner] Initializing as COORDINATOR...")
+        if llm is None:
+            self.llm = get_llm(temperature=0.0)
+        else:
+            self.llm = llm
+        self.use_mock = self.llm is None
         self.prompt = ChatPromptTemplate.from_messages([
-            ("system", """You are the Planner inside the Foci agent system.
-
-Focus Manifest:
-{focus_manifest}
-
-Current conversation / state:
-{messages}
-
-Output EXACTLY in this format (nothing else):
-
-NEXT_STEP: <one clear actionable step>
-REASON: <why this step now>
-ASSIGNED_ROLE: <planner|executor|reviewer|memory|bus>
-NEXT_FOCUS_ID: <keep same or new UUID if branching>
-
-Respect the loaded manifest. Be concise and actionable."""),
-            MessagesPlaceholder(variable_name="messages"),
+            ("system", _BOOTSTRAP["system_prompt"]),
         ])
+        if not self.use_mock and self.llm is not None:
+            self.chain = self.prompt | self.llm | StrOutputParser()
+        self.consecutive_routing = 0  # Emergency loop-breaker counter
+        print(f"✅ [Planner] Loaded v{_BOOTSTRAP['version']} — coordinator routing + success criteria active + loop-breaker")
 
-        self.chain = self.prompt | self.llm | StrOutputParser()
+    def plan(self, state: Dict[str, Any], focus_manifest: Any) -> Tuple[str, str]:
+        messages = state.get("messages", [])
+        conversation = "\n".join([f"{m.type}: {m.content}" for m in messages[-10:]])
 
-    def plan(self, state: Dict[str, Any], focus_manifest: str) -> Tuple[str, str]:
-        """Called by pa_runtime.planner_node — matches your uploaded codebase exactly."""
-        response = self.chain.invoke({
-            "messages": state.get("messages", []),
-            "focus_manifest": focus_manifest,
-        })
+        if self.use_mock or self.llm is None:
+            response = f"NEXT_STEP: Route based on manifest\nREASON: Coordinator fallback\nASSIGNED_ROLE: architect\nNEXT_FOCUS_ID: c366cea7a213"
+            return response, "architect"
 
-        # Role extraction (preserves original logic from project files)
-        next_role = "executor"
+        try:
+            response = self.chain.invoke({
+                "focus_manifest": str(focus_manifest),
+                "conversation": conversation,
+            })
+            print("✅ [Planner] Coordinator decision made")
+        except Exception as e:
+            print(f"⚠️ Planner error: {e} — fallback to architect")
+            response = f"NEXT_STEP: Create rich manifest\nREASON: Safe coordinator fallback\nASSIGNED_ROLE: architect\nNEXT_FOCUS_ID: c366cea7a213"
+
+        # === EMERGENCY LOOP-BREAKER ===
+        if "Hybrid ChromaDB routing applied" in response or "route accordingly" in response.lower():
+            self.consecutive_routing += 1
+            if self.consecutive_routing >= 3:
+                print("🚨 [Planner] LOOP-BREAKER ACTIVATED — forcing executor to break routing cycle")
+                response += "\nLOOP-BREAKER ACTIVATED: Forcing executor to prevent infinite routing loop."
+                next_role = "executor"
+                self.consecutive_routing = 0
+            else:
+                next_role = "researcher"
+        else:
+            self.consecutive_routing = 0
+            next_role = "coder"
+
         if "ASSIGNED_ROLE:" in response:
             try:
                 role_part = response.split("ASSIGNED_ROLE:")[1].strip().split()[0].lower()
-                if role_part in ("planner", "executor", "reviewer", "memory", "bus"):
+                if role_part in ("planner", "coder", "tester", "executor", "researcher", "architect", "end"):
                     next_role = role_part
-            except (IndexError, AttributeError):
+            except Exception:
                 pass
 
+        print(f"✅ [Planner] Routing to {next_role.upper()} (coordinator decision)")
         return response, next_role
+
+# Singleton
+_planner_instance = None
+def get_planner() -> PlannerAgent:
+    global _planner_instance
+    if _planner_instance is None:
+        _planner_instance = PlannerAgent()
+    return _planner_instance

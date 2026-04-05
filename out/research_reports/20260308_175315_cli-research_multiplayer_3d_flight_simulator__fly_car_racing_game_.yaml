@@ -1,0 +1,12 @@
+summary: 'Research on: Multiplayer 3D flight simulator, fly car racing game.'
+key_findings:
+- Smart fallback mode
+sources: []
+internal_sources:
+- Tier-1 memory only
+database_changes:
+- High-value items only (fallback)
+recommendations:
+- Retry for full smart RAG
+confidence: 60
+timestamp: '2026-03-08T17:53:15.888385'
