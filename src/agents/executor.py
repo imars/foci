@@ -81,13 +81,14 @@ class ExecutorAgent:
             return self._fallback_execute(state, focus_manifest)
 
         messages = state.get("messages", [])
-        latest_plan = messages[-1].content if messages else "Create the requested file per Focus manifest"
+        # Use the original user query, not internal routing messages
+        user_query = state.get("user_query") or (messages[-1].content if messages else "Create the requested file per Focus manifest")
         target_filename = self._get_target_filename(focus_manifest)
 
-        # Prepare AgentState for Coder (inject manifest context)
+        # Prepare AgentState for Coder (inject manifest context + clear user intent)
         coder_state: AgentState = {
             "messages": messages + [HumanMessage(
-                content=f"Focus Manifest: {focus_manifest}\nTarget filename: {target_filename}\nTask: {latest_plan}"
+                content=f"USER REQUEST: {user_query}\nFocus Manifest: {focus_manifest}\nTarget filename: {target_filename}\nWrite the complete code for this request."
             )]
         }
 

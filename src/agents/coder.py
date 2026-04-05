@@ -101,29 +101,55 @@ class CoderAgent:
                             user_task = task_match.group(1).strip()
                     break
 
-            # Try to extract code from the LLM response (it may have generated
-            # code in its text response even without invoking tools)
+            # Step 1: Try to generate real content via a direct LLM call
             content = None
-            if final_content:
-                # Try HTML block first (for web tasks)
+            user_request = user_task
+            if not user_request:
+                for msg in reversed(messages):
+                    if isinstance(msg, HumanMessage) and "USER REQUEST:" in msg.content:
+                        user_request = msg.content.split("USER REQUEST:")[1].split("\n")[0].strip()
+                        break
+                    elif isinstance(msg, HumanMessage):
+                        user_request = msg.content[:200]
+                        break
+
+            if user_request and self.llm:
+                try:
+                    print(f"🔧 [CoderAgent] Safety net generating code for: {user_request[:60]}...")
+                    code_prompt = f"Write the complete code for: {user_request}\n\nOutput ONLY the code, no explanations. Include all necessary imports and a complete working implementation."
+                    result = self.llm.invoke(code_prompt)
+                    raw = result.content.strip()
+                    if "```" in raw:
+                        code_blocks = re.findall(r"```(?:\w+)?\n(.*?)```", raw, re.DOTALL)
+                        content = code_blocks[0].strip() if code_blocks else raw
+                    else:
+                        content = raw
+                    if len(content) > 50:
+                        print(f"✅ [CoderAgent] Safety net generated {len(content)} chars of real code")
+                    else:
+                        content = None
+                except Exception as e:
+                    print(f"⚠️ [CoderAgent] LLM code generation failed: {e}")
+
+            # Step 2: Try to extract code blocks from the original LLM response
+            if not content and final_content:
                 html_match = re.search(r'```html\s*(.*?)```', final_content, re.DOTALL | re.IGNORECASE)
                 if html_match:
                     content = html_match.group(1).strip()
                 else:
-                    # Try Python block
                     code_match = re.search(r'```python\s*(.*?)```', final_content, re.DOTALL | re.IGNORECASE)
                     if code_match:
                         content = code_match.group(1).strip()
                     else:
-                        # Try generic code block
                         generic_match = re.search(r'```\w*\s*(.*?)```', final_content, re.DOTALL)
                         if generic_match:
                             content = generic_match.group(1).strip()
 
-            # If no code extracted, generate a task-aware skeleton
-            if not content:
+            # Step 3: Generate a task-aware skeleton as last resort
+            if not content or len(content) < 50:
+                task_desc = user_request or user_task or target_filename
                 if target_filename.endswith(".html"):
-                    task_desc = user_task or target_filename.replace("_", " ").replace(".html", "")
+                    task_desc = user_request or user_task or target_filename.replace("_", " ").replace(".html", "")
                     content = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -155,7 +181,6 @@ class CoderAgent:
 </body>
 </html>"""
                 else:
-                    task_desc = user_task or target_filename
                     content = f"""#!/usr/bin/env python3
 \"\"\"
 Foci-generated artifact ({target_filename})
