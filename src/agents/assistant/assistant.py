@@ -214,8 +214,19 @@ class Assistant:
                     f"I can build that for you — '{summary}'. Want me to spin up the swarm and get it done?"
                 )
         else:
-            # Conversational path — research or general chat
-            if "research" in lower or "latest" in lower:
+            # No keyword match — fall back to LLM intent detection
+            intent = self.router.intent_check(user_input)
+            category = intent.get("category", "exploratory_help")
+            confidence = intent.get("confidence", 0.0)
+            summary = intent.get("summary", "").strip() or stripped
+
+            if category in ("concrete_build", "explicit_focus") and confidence >= 0.7:
+                print(f"🤖 [Aria] LLM fallback detected build intent: '{summary}' (confidence {confidence:.2f})")
+                self._pending_topic = summary
+                reply = self._generate_aria_reply(
+                    f"I can build that for you — '{summary}'. Want me to spin up the swarm and get it done?"
+                )
+            elif "research" in lower or "latest" in lower:
                 internal_report = self._conductor_call("researcher", user_input)
                 reply = self._generate_aria_reply(f"Here's what I found: {internal_report.get('summary', 'No summary')}")
             else:
