@@ -135,17 +135,48 @@ class HistoryTruncatingWrapper(BaseChatModel):
             if hasattr(self.llm, "_generate"):
                 return self.llm._generate(messages, stop=stop, **kwargs)
             result = self.llm.invoke(messages, **kwargs)
+            object.__setattr__(self, "_rate_limit_retries", 0)
             return ChatResult(generations=[ChatGeneration(message=result)])
         except Exception as e:
             err = str(e).lower()
             if any(x in err for x in ["429", "rate limit", "tokens per day", "tpd", "quota"]):
                 rate_limit_retries = getattr(self, "_rate_limit_retries", 0)
-                if rate_limit_retries < 2:
+                if rate_limit_retries < 1:
                     object.__setattr__(self, "_rate_limit_retries", rate_limit_retries + 1)
-                    print(f"⚠️ [LLMWrapper] Rate limit hit (attempt {rate_limit_retries + 1}/3) — retrying after delay...")
-                    time.sleep(3)
+                    print(f"⚠️ [LLMWrapper] Rate limit hit — retrying after 5s...")
+                    time.sleep(5)
                     return self._generate(messages, stop, **kwargs)
-                print("⚠️ [LLMWrapper] Rate limit persists after 3 attempts — switching to MockLLM")
+                # Try alternative free OpenRouter models
+                openrouter_key = os.getenv("OPENROUTER_API_KEY", "").strip()
+                if openrouter_key:
+                    from langchain_openai import ChatOpenAI
+                    for alt in ["minimax/minimax-m2.5:free", "arcee-ai/trinity-mini:free", "nvidia/nemotron-3-nano-30b-a3b:free"]:
+                        try:
+                            print(f"🔄 [LLMWrapper] Trying alternative model: {alt}")
+                            alt_llm = ChatOpenAI(model=alt, openai_api_base="https://openrouter.ai/api/v1", openai_api_key=openrouter_key, temperature=0.7, max_tokens=1024)
+                            result = alt_llm.invoke(messages, **kwargs)
+                            object.__setattr__(self, "llm", alt_llm)
+                            object.__setattr__(self, "_rate_limit_retries", 0)
+                            print(f"✅ [LLMWrapper] Switched to {alt}")
+                            return ChatResult(generations=[ChatGeneration(message=result)])
+                        except Exception:
+                            continue
+                # Try HuggingFace as last resort
+                hf_token = os.getenv("HUGGINGFACEHUB_API_TOKEN", "").strip() or os.getenv("HF_TOKEN", "").strip()
+                if hf_token:
+                    try:
+                        print("🔄 [LLMWrapper] Trying HuggingFace fallback...")
+                        from langchain_huggingface import HuggingFaceEndpoint, ChatHuggingFace
+                        endpoint = HuggingFaceEndpoint(repo_id="Qwen/Qwen2.5-7B-Instruct", task="text-generation", huggingfacehub_api_token=hf_token, temperature=0.7, max_new_tokens=1024)
+                        hf_llm = ChatHuggingFace(llm=endpoint)
+                        result = hf_llm.invoke(messages, **kwargs)
+                        object.__setattr__(self, "llm", hf_llm)
+                        object.__setattr__(self, "_rate_limit_retries", 0)
+                        print("✅ [LLMWrapper] Switched to HuggingFace")
+                        return ChatResult(generations=[ChatGeneration(message=result)])
+                    except Exception as hf_e:
+                        print(f"⚠️ [LLMWrapper] HuggingFace also failed: {hf_e}")
+                print("⚠️ [LLMWrapper] All providers exhausted — switching to MockLLM")
                 self._tpd_exhausted = True
                 mock = MockLLM()
                 object.__setattr__(self, "llm", mock)
