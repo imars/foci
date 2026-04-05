@@ -231,8 +231,9 @@ class PARuntime:
 
     def researcher_node(self, state: AgentState) -> Dict[str, Any]:
         print("[PA] 🔬 RESEARCHER invoked (full node)")
-        messages = state.get("messages", [])
-        latest_query = messages[-1].content if messages else "Research topic"
+        # Use original user_query, not the last AI routing message
+        latest_query = state.get("user_query") or (state.get("messages", [])[-1].content if state.get("messages") else "Research topic")
+        print(f"[PA] 🔬 Researching: {latest_query[:80]}...")
         report = self.researcher.research(latest_query, task_id=state.get("task_id", "unknown"))
         response = f"Research completed: {report.get('summary', 'No summary')}"
         updated_stats = self._update_llm_stats(state)
@@ -241,8 +242,9 @@ class PARuntime:
 
     def architect_node(self, state: AgentState) -> Dict[str, Any]:
         print("[PA] 🧠 ARCHITECT invoked (full node)")
-        messages = state.get("messages", [])
-        latest_query = messages[-1].content if messages else "Generate focus"
+        # Use original user_query so architect generates the right manifest
+        latest_query = state.get("user_query") or (state.get("messages", [])[-1].content if state.get("messages") else "Generate focus")
+        print(f"[PA] 🧠 Architecting: {latest_query[:80]}...")
         try:
             result = self.architect.process(latest_query, command="upscale")
             manifest_str = result["generated_focuses"][0] if result.get("generated_focuses") else "{}"
