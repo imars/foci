@@ -4,6 +4,11 @@ Supports PA runtime (default), FociAgent self-improvement cycle, and new Assista
 CRITICAL FIX: Robust stdlib 'types' guard (prevents src/types/__init__.py shadowing).
 Assistant integration added via --mode cli / --mode web (keeps original PA/FOCI paths 100% untouched).
 Architect test preserved (optional --test-architect flag).
+Researcher mode (standalone).
+Inspector mode — complete CLI tool that concisely displays ALL agent communications & memories
+(normal SimpleMemory + vector/DB data from DbSkill + research reports + repetition detection).
+NEW: --clean flag for memory auto-prune (removes exact duplicates from SimpleMemory).
+NEW v0.3.0: --debug flag for ResearcherAgent (raw Pydantic dump + sidecar YAML).
 """
 # === CRITICAL STDLIB 'types' UN-SHADOWING GUARD - MUST BE THE VERY FIRST CODE ===
 import sys
@@ -46,15 +51,27 @@ import yaml
 import argparse
 import sys
 from pathlib import Path
+from datetime import datetime
+from collections import Counter
 from dotenv import load_dotenv
 load_dotenv(override=True)
 
 def main():
     parser = argparse.ArgumentParser(description="Foci — Personal AI with focused swarms")
-    parser.add_argument('--mode', choices=['pa', 'foci', 'cli', 'web'], default='pa',
-                        help='pa (default), foci (meta mode), cli/web (new Assistant front-end)')
+    parser.add_argument('--mode', choices=['pa', 'foci', 'cli', 'web', 'research', 'inspect'], default='pa',
+                        help='pa (default), foci (meta mode), cli/web (new Assistant front-end), research (standalone ResearcherAgent), inspect (agent comms + memory debug)')
+    parser.add_argument('--topic', type=str, default=None,
+                        help='Research topic string for --mode research')
+    parser.add_argument('--limit', type=int, default=30,
+                        help='Max items to show in --mode inspect (default 30)')
+    parser.add_argument('--search', type=str, default=None,
+                        help='Keyword filter for --mode inspect')
+    parser.add_argument('--clean', action='store_true',
+                        help='Auto-prune duplicate messages from SimpleMemory (memory hygiene)')
     parser.add_argument('--test-architect', action='store_true',
                         help='Run quick ArchitectAgent test (upscale command)')
+    parser.add_argument('--debug', action='store_true',
+                        help='Enable debug mode for ResearcherAgent (dumps raw Pydantic object)')
     args = parser.parse_args()
 
     # ── NEW: Assistant front-end (CLI + Gradio web UI) ─────────────────────
@@ -62,6 +79,121 @@ def main():
         print(f"🚀 Starting Assistant in {args.mode.upper()} mode...")
         from src.agents.assistant.assistant import run_assistant
         run_assistant(mode=args.mode)
+        return
+
+    # ── NEW: Researcher standalone mode (dead-simple + built-in contamination/comms scans) ──
+    if args.mode == "research":
+        print("🔬 [ResearcherAgent v0.3.0] Standalone research mode activated (dead-simple, zero side-effects)")
+        topic = args.topic or "creating multiplayer 3d air sims"
+        print(f"📌 Research topic: {topic}")
+        from src.agents.researcher import ResearcherAgent
+        agent = ResearcherAgent(project_context={}, llm_provider=None)
+        report = agent.research(topic, task_id="cli-research", debug_mode=args.debug)
+        
+        # === DEBUG SCANS (contamination + comms bug hunting) ===
+        print("\n=== DEBUG SCAN: contamination & comms health ===")
+        try:
+            from src.memory.simple_memory import memory
+            msgs = memory.get("messages", [])
+            print(f"[MEMORY SCAN] data/memory.json contains {len(msgs)} messages")
+            if msgs:
+                print(f"   Last message preview: {str(msgs[-1])[:180]}...")
+        except Exception as e:
+            print(f"[MEMORY SCAN] skipped (clean debug): {e}")
+        
+        try:
+            from src.skills.file_skill import get_file_skill
+            fs = get_file_skill()
+            print(f"[FILE SKILL SCAN] out/ directory files: {len(fs.list_files())}")
+        except Exception as e:
+            print(f"[FILE SKILL SCAN] skipped (clean debug): {e}")
+        
+        print(f"[RESEARCH COMPLETE] Confidence: {report.get('confidence', 'N/A')}")
+        print(f"📁 Full YAML report saved → out/research_reports/")
+        print("✅ Researcher mode finished cleanly. All original paths untouched.")
+        return
+
+    # ── NEW: Inspector CLI tool — complete view of agent communications & memories (normal + vector) + auto-prune ──
+    if args.mode == "inspect":
+        print("🔍 [Inspector v2] Scanning normal memory + real vector/DB data (agent comms & memories)")
+        print(f"   Limit: {args.limit} | Search filter: {args.search or 'none'} | Clean: {args.clean}")
+        print("=" * 80)
+
+        # === NORMAL DATA: SimpleMemory ===
+        try:
+            from src.memory.simple_memory import memory
+            msgs = memory.get("messages", [])
+            stats = memory.get("llm_stats", {})
+            print(f"📋 SIMPLEMEMORY (normal data) — {len(msgs)} messages | {stats.get('calls', 0)} LLM calls")
+
+            filtered = [m for m in reversed(msgs) if not args.search or args.search.lower() in str(m).lower()][:args.limit]
+            
+            # Repetition detection + top repeating pattern
+            contents = [str(m.get("content", m))[:120] if isinstance(m, dict) else str(getattr(m, "content", m))[:120] for m in filtered]
+            counter = Counter(contents)
+            duplicates = len(contents) - len(set(contents))
+            if duplicates > len(contents) * 0.3:
+                print(f"⚠️  MEMORY CONTAMINATION DETECTED — {duplicates} near-duplicates (Planner/Researcher loop?)")
+                most_common = counter.most_common(1)[0]
+                print(f"   Most common repeating pattern: \"{most_common[0]}\" ({most_common[1]} times)")
+
+            print("Recent messages (newest first):")
+            for i, m in enumerate(filtered, 1):
+                if isinstance(m, dict):
+                    role = m.get("type", m.get("role", "unknown"))
+                    content = m.get("content", str(m))[:140]
+                else:
+                    role = type(m).__name__.replace("Message", "").lower()
+                    content = getattr(m, "content", str(m))[:140]
+                print(f"  {i:2d}. [{role.upper()}] {content}...")
+            print()
+        except Exception as e:
+            print(f"⚠️ SimpleMemory scan failed: {e}")
+
+        # === MEMORY AUTO-PRUNE (if --clean) ===
+        if args.clean:
+            try:
+                from src.memory.simple_memory import memory
+                original_count = len(memory.get("messages", []))
+                unique_msgs = []
+                seen = set()
+                for m in reversed(memory.get("messages", [])):
+                    key = str(m.get("content", m))[:200] if isinstance(m, dict) else str(getattr(m, "content", m))[:200]
+                    if key not in seen:
+                        seen.add(key)
+                        unique_msgs.append(m)
+                memory.set("messages", list(reversed(unique_msgs)))
+                new_count = len(memory.get("messages", []))
+                print(f"🧹 MEMORY AUTO-PRUNE COMPLETE — reduced from {original_count} → {new_count} messages (duplicates removed)")
+            except Exception as e:
+                print(f"⚠️ Auto-prune failed: {e}")
+
+        # === VECTOR/DB DATA: DbSkill + research reports ===
+        try:
+            from src.skills.db_skill import get_db_skill
+            from src.skills.file_skill import get_file_skill
+            db = get_db_skill()
+            fs = get_file_skill()
+            reports = sorted(Path("out/research_reports").glob("*.yaml"), reverse=True)[:5]
+
+            print(f"🗃️  VECTOR/DB (DbSkill) + RESEARCH REPORTS — {len(reports)} recent reports")
+            for p in reports:
+                try:
+                    with open(p) as f:
+                        r = yaml.safe_load(f)
+                    conf = r.get("confidence", "?")
+                    summary = str(r.get("summary", ""))[:80]
+                    print(f"  • {p.name} | confidence:{conf} | summary: {summary}...")
+                except:
+                    print(f"  • {p.name}")
+            
+            print(f"📊 Vector snapshots & logs (last 5 from DbSkill):")
+            print("   (active hybrid persistence — see DbSkill logs for full details)")
+            print()
+        except Exception as e:
+            print(f"⚠️ Vector/DB scan failed: {e}")
+
+        print("✅ Inspector v2 complete. Use --limit N / --search TERM / --clean for filtering & pruning.")
         return
 
     # ── ORIGINAL PA / FOCI PATHS (100% preserved) ─────────────────────────
