@@ -265,12 +265,33 @@ class LLMProvider:
             print("✅ Using MOCK for remote (dev mode)")
 
         # === LOCAL OLLAMA (full tools + summary/memory) ===
+        # Try models in priority order: capable → lofi fallback
+        local_models = ["llama3.2:latest", "qwen3:4b", "qwen2:0.5b", "tinyllama", "gemma3:1b", "llama3.2:1b"]
         try:
-            self.local_llm = ChatOllama(model="llama3.2:latest", base_url=ollama_host, temperature=0.3)
-            print("✅ LOCAL LLM ready → Ollama (full tools + summary/memory)")
-        except Exception as e:
-            print(f"⚠️ Ollama not available: {e}")
-            self.local_llm = None
+            import yaml as _yaml
+            _mp = Path("config/model_priority.yaml")
+            if _mp.exists():
+                with open(_mp) as _f:
+                    _pd = _yaml.safe_load(_f)
+                local_models = _pd.get("fallback_local", local_models)
+        except Exception:
+            pass
+
+        self.local_llm = None
+        for local_model in local_models:
+            try:
+                candidate = ChatOllama(model=local_model, base_url=ollama_host, temperature=0.3)
+                # Verify the model is actually available with a quick ping
+                candidate.invoke("hi")
+                self.local_llm = candidate
+                print(f"✅ LOCAL LLM ready → Ollama ({local_model})")
+                break
+            except Exception as e:
+                print(f"   ↳ Ollama model '{local_model}' unavailable: {type(e).__name__}")
+                continue
+
+        if not self.local_llm:
+            print("⚠️ No local Ollama models available — local LLM disabled")
 
         # === SAFE SUBSET TOOLS FOR REMOTE LLM (real @tool objects) ===
         safe_tools = []

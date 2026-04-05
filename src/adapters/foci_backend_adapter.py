@@ -142,11 +142,35 @@ def _try_huggingface(m, temperature):
     return llm
 
 def _try_ollama(m, temperature, url=None):
-    """Try local Ollama backend."""
+    """Try local Ollama backend. Cycles through fallback_local models if the requested model isn't available."""
     from langchain_ollama import ChatOllama
     url = url or os.getenv("OLLAMA_HOST", "http://localhost:11434")
-    print(f"✅ REAL LLM: ChatOllama ({m})")
-    return ChatOllama(model=m, base_url=url, temperature=temperature)
+
+    # Build model list: requested model first, then fallback_local from config
+    models_to_try = [m]
+    try:
+        _mp = Path("config/model_priority.yaml")
+        if _mp.exists():
+            with open(_mp) as _f:
+                _pd = yaml.safe_load(_f)
+            for fallback in _pd.get("fallback_local", []):
+                if fallback not in models_to_try:
+                    models_to_try.append(fallback)
+    except Exception:
+        pass
+
+    for candidate_model in models_to_try:
+        try:
+            llm = ChatOllama(model=candidate_model, base_url=url, temperature=temperature)
+            llm.invoke("hi")  # verify model is actually available
+            print(f"✅ REAL LLM: ChatOllama ({candidate_model})")
+            return llm
+        except Exception:
+            print(f"   ↳ Ollama model '{candidate_model}' not available")
+            continue
+
+    print("⚠️ No local Ollama models available")
+    return None
 
 # ── Fallback chain: maps engine name → (try_fn, default_model) ──
 _FALLBACK_CHAIN = [
