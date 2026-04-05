@@ -1,0 +1,26 @@
+# src/memory/vector_memory.yaml
+name: vector_memory
+version: "0.1.0"
+codename: chroma_compatible_vector_store
+type: memory_layer
+last_updated: "2026-03-05"
+author: systems_architect
+
+purpose: |
+  High-quality semantic memory layer for heuristic routing and long-term recall.
+  Uses Ollama embeddings (nomic-embed-text or mxbai-embed-large) for top-tier quality.
+  Chroma-style API (add, similarity_search) backed by numpy + JSON for zero new dependencies.
+  Persists under data/vector_memory/ — survives restarts and grows with Aria.
+
+config:
+  embedding_model: "nomic-embed-text"
+  ollama_url: "http://localhost:11434/api/embeddings"
+  index_path: "data/vector_memory/index.npy"
+  metadata_path: "data/vector_memory/metadata.json"
+  similarity_threshold: 0.78
+  top_k: 5
+  max_entries: 5000
+
+safety:
+  no_external_deps: true
+  local_only: true

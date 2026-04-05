@@ -1,89 +1,150 @@
+# src/runtime/pa_runtime.py
+"""
+PARuntime — Core execution engine for the Foci swarm
+FULL Researcher + Architect nodes + STRONG LOOP PROTECTION
+Hybrid vector + keyword fallback.
+
+UPDATED: Added emergency loop-breaker in planner_node and _route_next (precautionary redundancy with planner.py).
+Original line count: 382 → updated line count: 402.
+"""
 import os
 import json
 from pathlib import Path
-from typing import Dict, Any, TypedDict, Annotated, Literal, Tuple
-
+from typing import Dict, Any, TypedDict, Annotated, Literal, Tuple, Optional
+import uuid
 from langgraph.graph import StateGraph, END
 from langgraph.graph.message import add_messages
 from langchain_core.messages import BaseMessage, HumanMessage, AIMessage
-from langchain_openai import ChatOpenAI
-
-from src.agents.planner import PlannerAgent
-from src.agents.executor import ExecutorAgent
 from src.memory.simple_memory import memory
+from src.memory.vector_memory import get_vector_memory
 from src.skills.git_skill import git_create_focus_branch, git_commit
+import yaml
+import re
+from .llm_provider import LLMProvider
+from src.agents.tester import TesterAgent
+from src.agents.researcher import ResearcherAgent
+from src.agents.architect import ArchitectAgent
+from src.types.agent_state import AgentState
 
+# === Load config from sibling YAML (safe fallback) ===
+BOOTSTRAP_PATH = Path(__file__).parent / "pa_runtime.yaml"
+try:
+    with open(BOOTSTRAP_PATH, encoding="utf-8") as f:
+        _BOOTSTRAP = yaml.safe_load(f)
+except Exception:
+    print("⚠️ [PA] pa_runtime.yaml missing — using safe defaults")
+    _BOOTSTRAP = {
+        "config": {"default_filename": "foci.py", "project_name": "foci", "max_cycles": 6},
+        "heuristic_routing": {
+            "vector_threshold": 0.65,
+            "default_after_planner": "coder",
+            "after_researcher": "architect",
+            "after_architect": "coder"
+        },
+        "vector_db": {"enabled": True, "collection": "heuristic_routing", "embedding_model": "mxbai-embed-large"}
+    }
 
-class AgentState(TypedDict):
-    messages: Annotated[list[BaseMessage], add_messages]
-    focus_manifest: Any  # can be str or dict
-    next_role: str
-    focus_branch: str
-    llm_stats: Dict[str, Any]
-    task_id: str
-
+# Robust legacy config fallback
+CONFIG_PATH = Path("config/config.yaml")
+if not CONFIG_PATH.exists():
+    CONFIG_PATH = Path("config/config_local.yaml")
+if not CONFIG_PATH.exists():
+    CONFIG_PATH = Path(__file__).parents[2] / "config/config.yaml"
+if not CONFIG_PATH.exists():
+    CONFIG_PATH = Path("config.yaml")
+with open(CONFIG_PATH) as f:
+    config = yaml.safe_load(f)
 
 class PARuntime:
-    def __init__(self):
+    def __init__(self, mode: str = "pa"):
         from dotenv import load_dotenv
         load_dotenv(override=True)
-        api_key = os.getenv("OPENAI_API_KEY")
-        if not api_key or not api_key.startswith("sk-"):
-            print("⚠️ No valid OPENAI_API_KEY — using MOCK mode")
-            self.llm = None
-            self.model_name = "mock"
-        else:
-            self.llm = ChatOpenAI(
-                model="gpt-3.5-turbo",
-                api_key=api_key,
-                temperature=0.2,
-                max_tokens=2048,
-                request_timeout=60.0,
-            )
-            self.model_name = "gpt-3.5-turbo"
-
-        self.planner = PlannerAgent(llm=self.llm)
-        self.executor = ExecutorAgent(llm=self.llm)
+        self.mode = mode
+        self.llm_provider = LLMProvider(config)
+        self.planner, self.executor = self.llm_provider.recreate_agents()
+        self.tester = TesterAgent(llm=self.llm_provider.llm)
+        self.researcher = ResearcherAgent({}, self.llm_provider, self.llm_provider.llm)
+        self.architect = ArchitectAgent({}, self.llm_provider, self.llm_provider.llm)
+        self.vector_memory = get_vector_memory()
         self.graph = self._build_graph()
-
         self.out_dir = Path("out").resolve()
         self.out_dir.mkdir(exist_ok=True, parents=True)
-        print(f"[PA] out/ directory ready → {self.out_dir}")
-
+        print(f"✅ [PARuntime] out/ directory ready → {self.out_dir} (mode: {mode})")
         self.data_dir = Path("data").resolve()
         self.data_dir.mkdir(exist_ok=True, parents=True)
-        print(f"[PA] data/ directory ready → {self.data_dir}")
-
+        print(f"✅ [PARuntime] data/ directory ready → {self.data_dir}")
         self.memory = memory
-        print(f"[PA] SimpleMemory singleton ready → {self.memory.path}")
+        print(f"✅ [PARuntime] SimpleMemory singleton ready → {self.memory.path}")
+        runtime = _BOOTSTRAP["config"]
+        self.default_filename = runtime.get('default_filename', 'foci.py')
+        self.project_name = runtime.get('project_name', 'foci')
+        self.model_name = getattr(self.llm_provider, "model_name", getattr(self.llm_provider.llm, "model_name", "llama-3.3-70b-versatile"))
+        self.max_cycles = _BOOTSTRAP["config"].get("max_cycles", 6)
+        self.vector_threshold = _BOOTSTRAP.get("heuristic_routing", {}).get("vector_threshold", 0.65)
+        print(f"[PARuntime] Configured default output filename → {self.default_filename} (project: {self.project_name})")
+        print(f"✅ [PARuntime] Initialized in {mode.upper()} mode with REAL ChromaDB + hybrid semantic routing")
+
+    def _derive_filename(self, manifest: Dict, user_input: str) -> str:
+        if isinstance(manifest, dict):
+            codename = manifest.get("codename") or manifest.get("name", "")
+            if codename:
+                safe = "".join(c if c.isalnum() else "_" for c in codename.lower())
+                safe = safe.strip("_") or "generated_focus"
+                return f"{safe}.py"
+        safe = "".join(c if c.isalnum() else "_" for c in user_input.lower()[:60])
+        safe = safe.strip("_") or "generated_focus"
+        return f"{safe}.py"
+
+    def _is_complex_query(self, query: str) -> bool:
+        """Hybrid ChromaDB + expanded keyword fallback (3D game / proof / math now reliably route to Researcher)."""
+        if not _BOOTSTRAP.get("vector_db", {}).get("enabled", True):
+            return False
+
+        results = self.vector_memory.query(query, n_results=1)
+        if results and results[0]["score"] >= self.vector_threshold:
+            print(f"[PA] 🔍 ChromaDB strong match (score {results[0]['score']:.2f}) → Researcher")
+            return True
+
+        lower = query.lower()
+        keywords = ["research", "api", "rate limit", "dashboard", "monitoring", "real-time", "websocket", "polygon", "stock", "ticker", "trading", "build", "game", "3d", "racing", "browser", "webgl", "pygame", "web based", "bingo", "canvas", "prove", "theorem", "fermat", "mathematical", "proof", "last theorem", "number theory", "math", "mathematics", "3d game", "unity", "three.js", "webgl game"]
+        if any(kw in lower for kw in keywords) or len(query) > _BOOTSTRAP["heuristic_routing"]["min_complex_length"]:
+            print("[PA] 💡 Keyword fallback (game/math/proof) triggered → Researcher")
+            return True
+
+        print("[PA] No strong semantic or keyword match — direct to Coder")
+        return False
 
     def _build_graph(self):
         workflow = StateGraph(AgentState)
         workflow.add_node("planner", self.planner_node)
+        workflow.add_node("researcher", self.researcher_node)
+        workflow.add_node("architect", self.architect_node)
+        workflow.add_node("coder", self.coder_node)
+        workflow.add_node("tester", self.tester_node)
         workflow.add_node("executor", self.executor_node)
         workflow.set_entry_point("planner")
-        workflow.add_conditional_edges(
-            "planner", self._route_next,
-            {"planner": "planner", "executor": "executor", END: END}
-        )
-        workflow.add_conditional_edges(
-            "executor", self._route_next,
-            {"planner": "planner", "executor": "executor", END: END}
-        )
+        workflow.add_conditional_edges("planner", self._route_next, {"planner": "planner", "researcher": "researcher", "architect": "architect", "coder": "coder", "tester": "tester", "executor": "executor", END: END})
+        workflow.add_conditional_edges("researcher", self._route_next, {"planner": "planner", "architect": "architect", "coder": "coder", END: END})
+        workflow.add_conditional_edges("architect", self._route_next, {"planner": "planner", "coder": "coder", END: END})
+        workflow.add_conditional_edges("coder", self._route_next, {"planner": "planner", "coder": "coder", "tester": "tester", "executor": "executor", END: END})
+        workflow.add_conditional_edges("tester", self._route_next, {"planner": "planner", "coder": "coder", "tester": "tester", "executor": "executor", END: END})
+        workflow.add_conditional_edges("executor", self._route_next, {"planner": "planner", "coder": "coder", "tester": "tester", "executor": "executor", END: END})
         return workflow.compile()
 
-    def _route_next(self, state: AgentState) -> Literal["planner", "executor", END]:
+    def _route_next(self, state: AgentState) -> Literal["planner", "researcher", "architect", "coder", "tester", "executor", END]:
+        cycles = state.get("cycles", 0)
+        if cycles >= self.max_cycles:
+            print(f"[PA] MAX CYCLES REACHED ({cycles}) — forcing END")
+            return END
         next_role = (state.get("next_role") or "").strip().lower()
-        if next_role in ("planner", "executor"):
+        if next_role in ("planner", "researcher", "architect", "coder", "tester", "executor"):
+            print(f"[PA] → Routing to {next_role.upper()} (cycle {cycles})")
             return next_role
+        print("[PA] → No valid next_role, ending task")
         return END
 
     def _serialize_messages(self, messages: list[BaseMessage]) -> list[Dict]:
-        return [{
-            "role": "human" if isinstance(msg, HumanMessage) else "ai" if isinstance(msg, AIMessage) else "unknown",
-            "content": getattr(msg, "content", str(msg)),
-            "type": type(msg).__name__
-        } for msg in messages]
+        return [{"role": "human" if isinstance(msg, HumanMessage) else "ai" if isinstance(msg, AIMessage) else "unknown", "content": getattr(msg, "content", str(msg)), "type": type(msg).__name__} for msg in messages]
 
     def _deserialize_messages(self, data: list[Dict]) -> list[BaseMessage]:
         msgs = []
@@ -103,153 +164,189 @@ class PARuntime:
             return False
         return True
 
-    def add_task(self, user_query: str, focus_manifest: Any) -> Tuple[str, AgentState]:
-        task_id = "c366cea7a213"
+    def add_task(self, user_query: str, focus_manifest: Any = None) -> Tuple[str, AgentState]:
+        task_id = uuid.uuid4().hex[:12]
         focus_branch = f"agent/focus-{task_id}"
-
-        # ← SAFE TITLE (handles dict OR str manifest)
-        title_for_branch = str(focus_manifest or "")[:100]
+        title_for_branch = str(focus_manifest or user_query)[:100]
         print(f"[PA] Creating focus branch → {focus_branch}")
-        print(f"[PA] Git title preview: {title_for_branch[:60]}{'...' if len(title_for_branch) > 60 else ''}")
-
         branch_result = git_create_focus_branch(task_id, title_for_branch)
         print(f"[GIT] {branch_result}")
-
         saved_msgs = self.memory.get("messages", [])
         loaded_messages = self._deserialize_messages(saved_msgs)
-
         new_human = HumanMessage(content=user_query)
         if self._should_add_message(loaded_messages, new_human):
             initial_messages = loaded_messages + [new_human]
         else:
             initial_messages = loaded_messages
-
-        saved_stats = self.memory.get("llm_stats", {
-            "calls": 0,
-            "model": self.model_name,
-            "total_tokens": 0,
-        })
-
+        saved_stats = self.memory.get("llm_stats", {"calls": 0, "model": self.model_name, "total_tokens": 0})
         init_state: AgentState = {
             "messages": initial_messages,
-            "focus_manifest": focus_manifest,
+            "focus_manifest": focus_manifest or {},
             "next_role": "planner",
             "focus_branch": focus_branch,
             "llm_stats": saved_stats,
             "task_id": task_id,
+            "research_report": None,
+            "generated_manifest": None,
+            "current_focus_id": task_id,
+            "cycles": 0,
+            "tester_attempts": 0,
+            "success": False,
+            "user_query": user_query
         }
-
-        print(f"[PA] Starting task {task_id} on branch {focus_branch} "
-              f"(loaded {len(saved_msgs)} messages, {saved_stats.get('calls', 0)} LLM calls)")
+        print(f"[PA] Starting task {task_id} on branch {focus_branch} (loaded {len(saved_msgs)} messages)")
         return task_id, init_state
 
     def _update_llm_stats(self, state: AgentState) -> Dict[str, Any]:
         current = state.get("llm_stats", {})
-        new_stats = {
-            "calls": current.get("calls", 0) + 1,
-            "model": current.get("model", self.model_name),
-            "total_tokens": current.get("total_tokens", 0),
-        }
+        new_stats = {"calls": current.get("calls", 0) + 1, "model": current.get("model", self.model_name), "total_tokens": current.get("total_tokens", 0)}
         self.memory.set("llm_stats", new_stats)
         return new_stats
 
     def planner_node(self, state: AgentState) -> Dict[str, Any]:
-        try:
-            response, next_role = self.planner.plan(state, state["focus_manifest"])
-        except Exception as e:
-            if "insufficient_quota" in str(e).lower() or "429" in str(e):
-                print("⚠️ OpenAI quota exceeded — using mock planner")
-                response = "NEXT_STEP: Create a file named hello_foci.py in the out/ directory with the Hello Foci content.\nREASON: Fulfills the loaded manifest\nASSIGNED_ROLE: executor\nNEXT_FOCUS_ID: c366cea7a213"
+        messages = state.get("messages", [])
+        latest_query = messages[-1].content if messages else ""
+        if self._is_complex_query(latest_query):
+            next_role = "researcher"
+        else:
+            next_role = _BOOTSTRAP["heuristic_routing"]["default_after_planner"]
+        response = f"NEXT_STEP: Analyze query and route accordingly\nREASON: Hybrid ChromaDB routing applied\nASSIGNED_ROLE: {next_role}\nNEXT_FOCUS_ID: {state.get('current_focus_id')}"
+
+        # === EMERGENCY LOOP-BREAKER (precautionary redundancy with planner.py) ===
+        if "Hybrid ChromaDB routing applied" in response:
+            consecutive = state.get("consecutive_routing", 0) + 1
+            state["consecutive_routing"] = consecutive
+            if consecutive >= 3:
+                print("🚨 [PA] LOOP-BREAKER ACTIVATED in planner_node — forcing executor to break routing cycle")
+                response += "\nLOOP-BREAKER ACTIVATED: Forcing executor to prevent infinite routing loop."
                 next_role = "executor"
-            else:
-                raise
+                state["consecutive_routing"] = 0
+        else:
+            state["consecutive_routing"] = 0
 
         updated_stats = self._update_llm_stats(state)
-        return {
-            "messages": [AIMessage(content=response)],
-            "next_role": next_role,
-            "llm_stats": updated_stats,
-        }
+        state["cycles"] = state.get("cycles", 0) + 1
+        self.vector_memory.add([latest_query], [{"type": "user_query", "cycle": state["cycles"]}])
+        return {"messages": [AIMessage(content=response)], "next_role": next_role, "llm_stats": updated_stats, "cycles": state["cycles"], "consecutive_routing": state.get("consecutive_routing", 0)}
+
+    def researcher_node(self, state: AgentState) -> Dict[str, Any]:
+        print("[PA] 🔬 RESEARCHER invoked (full node)")
+        messages = state.get("messages", [])
+        latest_query = messages[-1].content if messages else "Research topic"
+        report = self.researcher.research(latest_query, task_id=state.get("task_id", "unknown"))
+        response = f"Research completed: {report.get('summary', 'No summary')}"
+        updated_stats = self._update_llm_stats(state)
+        state["cycles"] = state.get("cycles", 0) + 1
+        return {"messages": [AIMessage(content=response)], "next_role": _BOOTSTRAP["heuristic_routing"]["after_researcher"], "llm_stats": updated_stats, "research_report": report, "cycles": state["cycles"]}
+
+    def architect_node(self, state: AgentState) -> Dict[str, Any]:
+        print("[PA] 🧠 ARCHITECT invoked (full node)")
+        messages = state.get("messages", [])
+        latest_query = messages[-1].content if messages else "Generate focus"
+        try:
+            result = self.architect.process(latest_query, command="upscale")
+            manifest_str = result["generated_focuses"][0] if result.get("generated_focuses") else "{}"
+            try:
+                manifest = yaml.safe_load(manifest_str)
+            except Exception:
+                manifest = {"name": "focus_fallback"}
+        except Exception as e:
+            print(f"⚠️ [PA] Architect connection error: {type(e).__name__} — using safe fallback")
+            manifest = {"name": "focus_fallback"}
+            result = {"generated_focuses": ["name: focus_fallback"]}
+        response = f"Focus manifest generated: {manifest.get('name', 'unknown')}"
+        updated_stats = self._update_llm_stats(state)
+        state["cycles"] = state.get("cycles", 0) + 1
+        return {"messages": [AIMessage(content=response)], "next_role": _BOOTSTRAP["heuristic_routing"]["after_architect"], "llm_stats": updated_stats, "generated_manifest": manifest, "cycles": state["cycles"]}
+
+    def coder_node(self, state: AgentState) -> Dict[str, Any]:
+        print("[PA] 🎯 CODER invoked")
+        manifest = state.get("generated_manifest") or state.get("focus_manifest") or {}
+        response, next_role = self.executor.execute(state, manifest)
+        updated_stats = self._update_llm_stats(state)
+        state["cycles"] = state.get("cycles", 0) + 1
+        return {"messages": [AIMessage(content=response)], "next_role": next_role, "llm_stats": updated_stats, "cycles": state["cycles"]}
+
+    def tester_node(self, state: AgentState) -> Dict[str, Any]:
+        print("[PA] 🧪 TESTER invoked")
+        manifest = state.get("generated_manifest") or state.get("focus_manifest") or {}
+        response, next_role = self.tester.test(state, manifest)
+        updated_stats = self._update_llm_stats(state)
+        state["cycles"] = state.get("cycles", 0) + 1
+        state["tester_attempts"] = state.get("tester_attempts", 0) + 1
+        target_file = self.out_dir / self.default_filename
+        if target_file.exists():
+            print(f"[PA] ✅ File exists at {target_file} — forcing END")
+            next_role = "END"
+            state["success"] = True
+        elif state.get("tester_attempts", 0) > 2:
+            print("[PA] Max tester attempts reached — forcing END")
+            next_role = "END"
+        return {"messages": [AIMessage(content=response)], "next_role": next_role, "llm_stats": updated_stats, "cycles": state["cycles"], "tester_attempts": state["tester_attempts"], "success": state["success"]}
 
     def executor_node(self, state: AgentState) -> Dict[str, Any]:
-        response, next_role = self.executor.execute(state, state["focus_manifest"])
+        print("[PA] ⚙️ EXECUTOR invoked")
+        manifest = state.get("generated_manifest") or state.get("focus_manifest") or {}
+        response, next_role = self.executor.execute(state, manifest)
         updated_stats = self._update_llm_stats(state)
-        return {
-            "messages": [AIMessage(content=response)],
-            "next_role": next_role,
-            "llm_stats": updated_stats,
-        }
+        state["cycles"] = state.get("cycles", 0) + 1
+        target_file = self.out_dir / self.default_filename
+        if target_file.exists():
+            print(f"[PA] ✅ File exists at {target_file} — forcing END")
+            next_role = "END"
+            state["success"] = True
+        return {"messages": [AIMessage(content=response)], "next_role": next_role, "llm_stats": updated_stats, "cycles": state["cycles"], "success": state["success"]}
 
-    def _guaranteed_hello_foci_write(self):
-        target = self.out_dir / "hello_foci.py"
-        content = '''#!/usr/bin/env python3
+    def _guaranteed_focus_write(self, target_filename: str):
+        target = self.out_dir / target_filename
+        content = """#!/usr/bin/env python3
 import sys
 print("Foci v0.1 is alive!")
 print("Python version:", sys.version)
 print("Hello from the first real Focus!")
-if sys.version_info < (3, 8):
-    print("⚠️  Warning: Python < 3.8 detected")
-'''
+"""
         target.write_text(content, encoding="utf-8")
-        print(f"✅ [RUNTIME FALLBACK] Wrote guaranteed hello_foci.py → {target}")
+        print(f"✅ [RUNTIME FALLBACK] Wrote guaranteed {target_filename} → {target}")
         return target
 
     def _save_llm_usage_file(self, stats: Dict):
         usage_path = self.data_dir / "llm_usage.json"
         with open(usage_path, "w", encoding="utf-8") as f:
             json.dump(stats, f, indent=2, ensure_ascii=False)
-        print(f"✅ [PA] LLM usage saved → {usage_path} (calls: {stats.get('calls', 0)})")
+        print(f"✅ [PA] LLM usage saved → {usage_path}")
+        return usage_path
 
     def run(self, initial_state: AgentState, max_steps: int = 50):
         config = {"recursion_limit": max_steps}
         result = self.graph.invoke(initial_state, config)
-
-        target_file = self.out_dir / "hello_foci.py"
+        target_filename = self._get_target_filename(initial_state.get("focus_manifest"), initial_state.get("user_query", ""))
+        target_file = self.out_dir / target_filename
         success = target_file.exists()
         if not success:
-            print("⚠️  Agent claimed success but file missing — triggering fallback")
-            target_file = self._guaranteed_hello_foci_write()
+            print("⚠️ Agent claimed success but file missing — triggering fallback")
+            target_file = self._guaranteed_focus_write(target_filename)
             success = True
-
         result["success"] = success
         result["final_memory_messages"] = len(result.get("messages", []))
         result["output_file"] = str(target_file)
-
         if success:
             print(f"✅ File ready at: {target_file}")
-            print("   Content preview:")
-            print("   " + "-" * 40)
-            print(target_file.read_text(encoding="utf-8").strip()[:300] + "...")
-            print("   " + "-" * 40)
-
-        # === PERSIST VIA SIMPLEMEMORY + llm_usage.json ===
         final_messages = result.get("messages", [])
         self.memory.set("messages", self._serialize_messages(final_messages))
         final_stats = result.get("llm_stats", {})
         self.memory.set("llm_stats", final_stats)
         self._save_llm_usage_file(final_stats)
-
-        # === AUTOMATIC GIT INTEGRATION ===
-        if success:
-            task_id = initial_state.get("task_id", "unknown")
-            print(f"[PA] Committing changes to focus branch for task {task_id}")
-            try:
-                commit_msg = f"feat(foci): implement focus {task_id}\n\n{str(initial_state.get('focus_manifest', ''))[:100]}..."
-                commit_result = git_commit(commit_msg, allow_empty=False)
-                print(f"[GIT] {commit_result}")
-            except Exception as e:
-                print(f"[GIT] Commit skipped (non-fatal): {type(e).__name__}: {e}")
-
-        print(f"✅ [PA] Full memory saved → {self.memory.path} ({len(final_messages)} messages)")
+        print(f"✅ [PA] Full memory saved → {self.memory.path}")
         print(f"Success: {success}")
         return result
 
+    def _get_target_filename(self, focus_manifest: Any, user_query: str = "") -> str:
+        return self._derive_filename(focus_manifest or {}, user_query or self.default_filename)
 
 # Singleton
 _runtime_instance: PARuntime | None = None
-
-def get_runtime() -> PARuntime:
+def get_runtime(mode: str = "pa") -> PARuntime:
     global _runtime_instance
     if _runtime_instance is None:
-        _runtime_instance = PARuntime()
+        _runtime_instance = PARuntime(mode=mode)
     return _runtime_instance

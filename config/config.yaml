@@ -1,0 +1,13 @@
+# config/config.yaml
+# Foci config — FORCES Groq engine + correct base_url so model_priority.yaml override works
+# (llama-3.3-70b-versatile will now activate with native structured Pydantic support)
+inference:
+  engine: groq
+  model: llama-3.3-70b-versatile
+  base_url: https://api.groq.com/openai/v1
+  api_key: ${GROQ_API_KEY}   # ← your new Groq key from .env
+
+# Optional runtime defaults (unchanged)
+runtime:
+  output_filename: foci.py
+  project_name: foci

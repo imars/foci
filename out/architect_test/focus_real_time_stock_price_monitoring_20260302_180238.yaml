@@ -1,0 +1,114 @@
+---
+name: focus_real_time_stock_price_monitoring
+title: "Real-Time Stock Price Monitoring System"
+version: 0.1.0
+codename: real-time-stock-price
+last_updated: 2026-03-01
+author: architect_agent
+purpose: |
+      Build a complete, production-ready real-time stock price monitoring system using available tools.
+      Fetch live quotes, cache data, display dashboard, and alert on price movements.
+      Utilize a combination of APIs such as Alpha Vantage and Intrinio for redundancy and to maximize the free tier limits.
+      Implement caching to reduce the number of API requests and improve performance.
+      
+description: |
+      Implement a Python service that monitors multiple stock tickers in real-time.
+      Use a combination of Alpha Vantage and Intrinio APIs for data, Redis/WebSocket for live updates, Streamlit for dashboard,
+      and Git for version control. Must handle rate limits, errors, and persistence.
+      The system should be able to update live quotes every 5 seconds for 5+ tickers and display price chart, volume, % change with real-time refresh.
+      
+success_criteria:
+  - "Live quotes update every 5 seconds for 5+ tickers (AAPL, TSLA, GOOGL, etc.)"
+  - "Dashboard shows price chart, volume, % change with real-time refresh"
+  - "Redis cache stores last 24h data"
+  - "Alerts sent on >2% price move"
+  - "Full Git commit history with meaningful messages"
+  - "Runs in out/ and passes all tester validation"
+  - "Handles rate limits and API errors"
+  - "Maintains a high level of test coverage"
+tags:
+  - real-time
+  - finance
+  - stock
+  - websocket
+  - redis
+  - alpha_vantage
+  - intrinio
+  - streamlit
+  - dashboard
+required_tools:
+  - file_skill
+  - git_skill
+  - code_execution
+  - browse_page
+estimated_complexity: medium
+inputs:
+  -
+    name: tickers
+    type: list
+    description: "List of stock symbols to monitor"
+  -
+    name: api_keys
+    type: dict
+    description: "Optional Alpha Vantage and Intrinio API credentials"
+outputs:
+  -
+    name: stock_monitor.py
+    type: file
+    description: "Main service script"
+  -
+    name: dashboard.py
+    type: file
+    description: "Streamlit UI"
+  -
+    name: data_cache
+    type: redis
+    description: "Historical price cache"
+workflow:
+  -
+    step: 1
+    action: |
+      Internalize spec and research best free APIs (Alpha Vantage, Intrinio)
+      
+  -
+    step: 2
+    action: |
+      Implement data fetcher with rate-limit handling
+      
+  -
+    step: 3
+    action: |
+      Add Redis caching and WebSocket live updates
+      
+  -
+    step: 4
+    action: |
+      Build Streamlit dashboard with charts
+      
+  -
+    step: 5
+    action: |
+      Add price-alert logic
+      
+  -
+    step: 6
+    action: |
+      Test, Git commit, validate success criteria
+      
+metrics:
+  - "Update latency < 2s"
+  - "100% test coverage for core functions"
+  - "Zero rate-limit violations"
+  - "Dashboard loads in <3s"
+  - "Average response time < 1s"
+  - "99.9% uptime"
+safety_constraints:
+  - "Adhere strictly to sandbox restrictions"
+  - "All file operations confined to out/"
+  - "Never execute unvalidated code"
+  - "Respect API rate limits"
+  - "Use secure connections for API requests"
+dependencies:
+  - focus_001
+  - focus_003
+example_usage: "python stock_monitor.py --tickers AAPL TSLA --interval 5"

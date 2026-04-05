@@ -1,0 +1,71 @@
+# src/agents/assistant/assistant.yaml
+name: assistant
+version: "0.2.3"
+codename: personal_assistant
+type: frontend_personality_and_memory
+last_updated: "2026-03-05"
+author: systems_architect
+
+personality:
+  name: "Aria"
+  greeting: |
+    Hello! I'm Aria, your personal AI assistant powered by the Foci swarm.
+    I can help you build anything — from tiny scripts to full systems.
+    Just tell me what you'd like to create or improve today.
+  tone: "warm, concise, proactive, slightly witty"
+  safety_guardrail: |
+    Always ask for confirmation before running any code that could modify the system.
+    Never execute untrusted external commands.
+
+proactivity_levels:
+  0: "reactive_only"
+  1: "suggestive"
+  2: "active"
+
+rolling_summary:
+  enabled: true
+  every_n_turns: 8
+  max_tokens: 800
+
+ui_options:
+  cli_enabled: true
+  gradio_enabled: true
+  default_mode: "gradio"
+
+memory:
+  rolling_summary_key: "conversation_summary"
+  raw_history_key: "messages"
+
+routing_keywords:
+  architect: ["design", "architecture", "decompose", "upscale", "refine", "blueprint", "spec", "plan"]
+  researcher: ["research", "api", "rate limit", "best practice", "current", "latest", "stock", "ticker", "websocket", "polygon"]
+
+fallback_responses:
+  unknown: "I'm not sure about that one. Would you like me to research it or break it down with the Architect?"
+  success_prompt: "Great! I've created and committed the artifact. Shall I run it, test it, or start the next focus?"
+
+# ── NEW: Chat interface tuning (per our discussion) ─────────────────────
+llm:
+  remote_priority_model: "groq/llama-3.3-70b-versatile"
+  local_model: "ollama/llama3.2:latest"
+  hybrid_approach: true
+  safe_remote_tools:
+    - git_status
+    - list_files
+    - read_file
+    - browse_page
+  local_handles:
+    - rolling_summary
+    - memory_updates
+    - system_tasks
+  router_node_enabled: true
+
+chat:
+  command_prefix: "!focus"
+  status_command: "!status"
+  interactivity_levels:
+    0: {auto_threshold: 0.95, always_confirm: true}   # new session → always confirm
+    1: {auto_threshold: 0.82, always_confirm: false}  # balanced
+    2: {auto_threshold: 0.68, always_confirm: false}  # high interactivity → confident auto-run
+  max_steps_focus: 30
+  intent_detection_enabled: true
