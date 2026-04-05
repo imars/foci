@@ -4,6 +4,11 @@
 # and higher-quality ResearcherAgent reports (no more fallback on HF 8B).
 # Groq free tier is extremely generous for our usage.
 
+priority_anthropic:
+  - claude-sonnet-4-20250514           # Primary: fast, strong reasoning + tool-calling
+  - claude-3-5-sonnet-20241022         # Previous generation fallback
+  - claude-3-haiku-20250307            # Speed-optimized
+
 priority_groq:
   - llama-3.3-70b-versatile          # ← NEW PRIMARY: 70B, fastest reasoning, perfect structured output + tool-calling
   - llama-3.1-70b-versatile          # Strong long-context fallback
@@ -27,8 +32,12 @@ priority_ollama:
   - z-ai/glm-4.5-air:free
 
 fallback_local:
-  - qwen3:4b
-  - llama3.2:latest
+  - llama3.2:latest               # Default capable local model
+  - qwen3:4b                      # Strong reasoning, 4B params
+  - qwen2:0.5b                    # Ultra-lofi: 0.3GB, ~150 tok/s
+  - tinyllama                     # Lofi: 1.1B params, ~1GB
+  - gemma3:1b                     # Lofi: 1B params, ~0.5GB
+  - llama3.2:1b                   # Lofi: 1B params, ~0.7GB
 
 notes: |
   2026-03-08 UPDATE: Switched primary to Groq llama-3.3-70b-versatile (larger 70B model).

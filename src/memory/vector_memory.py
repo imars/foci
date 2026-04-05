@@ -50,12 +50,15 @@ class VectorMemory:
             meta["text"] = doc
             meta["timestamp"] = datetime.now().isoformat()
         
-        self.collection.add(
-            documents=documents,
-            metadatas=metadatas,
-            ids=ids
-        )
-        print(f"💾 [VectorMemory] Added {len(documents)} document(s) — total now {self.collection.count()}")
+        try:
+            self.collection.add(
+                documents=documents,
+                metadatas=metadatas,
+                ids=ids
+            )
+            print(f"💾 [VectorMemory] Added {len(documents)} document(s) — total now {self.collection.count()}")
+        except Exception as e:
+            print(f"⚠️ [VectorMemory] Write failed (non-fatal): {type(e).__name__}: {e}")
 
     def query(self, query_text: str, n_results: int = 3, threshold: float = 0.75) -> List[Dict]:
         """ChromaDB .query — returns top semantically similar entries with score."""
