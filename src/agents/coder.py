@@ -95,11 +95,38 @@ class CoderAgent:
                         target_filename = match.group(1).strip()
                     break
 
-            # Render template from YAML
-            content = self.config["safety_net"]["guaranteed_content_template"]
-            content = content.replace("{{focus_name}}", target_filename)
-            content = content.replace("{{focus_title}}", "Foci Real-Time Monitoring Dashboard")
-            content = content.replace("{{focus_id}}", "dashboard-monitor")
+            # Try to generate real content from the LLM before falling back to template
+            content = None
+            user_request = ""
+            for msg in reversed(messages):
+                if isinstance(msg, HumanMessage) and "USER REQUEST:" in msg.content:
+                    user_request = msg.content.split("USER REQUEST:")[1].split("\n")[0].strip()
+                    break
+                elif isinstance(msg, HumanMessage):
+                    user_request = msg.content[:200]
+                    break
+
+            if user_request and self.llm:
+                try:
+                    print(f"🔧 [CoderAgent] Safety net generating code for: {user_request[:60]}...")
+                    code_prompt = f"Write the complete code for: {user_request}\n\nOutput ONLY the code, no explanations. Include all necessary imports and a complete working implementation."
+                    result = self.llm.invoke(code_prompt)
+                    raw = result.content.strip()
+                    if "```" in raw:
+                        code_blocks = re.findall(r"```(?:\w+)?\n(.*?)```", raw, re.DOTALL)
+                        content = code_blocks[0].strip() if code_blocks else raw
+                    else:
+                        content = raw
+                    if len(content) > 50:
+                        print(f"✅ [CoderAgent] Safety net generated {len(content)} chars of real code")
+                except Exception as e:
+                    print(f"⚠️ [CoderAgent] LLM code generation failed: {e}")
+
+            if not content or len(content) < 50:
+                content = self.config["safety_net"]["guaranteed_content_template"]
+                content = content.replace("{{focus_name}}", target_filename)
+                content = content.replace("{{focus_title}}", user_request or "Foci Generated App")
+                content = content.replace("{{focus_id}}", "generated-app")
 
             try:
                 output_path = self.file_skill.write_file(
