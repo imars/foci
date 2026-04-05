@@ -26,3 +26,12 @@ logs/
 
 # Ignore Claude AI's internal worktrees
 Claude/.claude/worktrees/
+
+# macOS
+.DS_Store
+**/.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+__MACOSX/
