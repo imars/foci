@@ -88,23 +88,30 @@ class CoderAgent:
         if not tool_executed and self.config["safety_net"]["enabled"]:
             print("🔧 [CoderAgent] SAFETY NET ACTIVATED (no tool_calls) — writing via FileSkill")
             target_filename = self.config["safety_net"]["default_filename"]
+            user_task = ""
             for msg in reversed(messages):
-                if isinstance(msg, HumanMessage) and "Target filename:" in msg.content:
-                    match = re.search(r"Target filename:\s*([^\n]+)", msg.content)
-                    if match:
-                        target_filename = match.group(1).strip()
+                if isinstance(msg, HumanMessage):
+                    if "Target filename:" in msg.content:
+                        match = re.search(r"Target filename:\s*([^\n]+)", msg.content)
+                        if match:
+                            target_filename = match.group(1).strip()
+                    if "Task:" in msg.content:
+                        task_match = re.search(r"Task:\s*(.+)", msg.content)
+                        if task_match:
+                            user_task = task_match.group(1).strip()
                     break
 
-            # Try to generate real content from the LLM before falling back to template
+            # Step 1: Try to generate real content via a direct LLM call
             content = None
-            user_request = ""
-            for msg in reversed(messages):
-                if isinstance(msg, HumanMessage) and "USER REQUEST:" in msg.content:
-                    user_request = msg.content.split("USER REQUEST:")[1].split("\n")[0].strip()
-                    break
-                elif isinstance(msg, HumanMessage):
-                    user_request = msg.content[:200]
-                    break
+            user_request = user_task
+            if not user_request:
+                for msg in reversed(messages):
+                    if isinstance(msg, HumanMessage) and "USER REQUEST:" in msg.content:
+                        user_request = msg.content.split("USER REQUEST:")[1].split("\n")[0].strip()
+                        break
+                    elif isinstance(msg, HumanMessage):
+                        user_request = msg.content[:200]
+                        break
 
             if user_request and self.llm:
                 try:
@@ -119,14 +126,72 @@ class CoderAgent:
                         content = raw
                     if len(content) > 50:
                         print(f"✅ [CoderAgent] Safety net generated {len(content)} chars of real code")
+                    else:
+                        content = None
                 except Exception as e:
                     print(f"⚠️ [CoderAgent] LLM code generation failed: {e}")
 
+            # Step 2: Try to extract code blocks from the original LLM response
+            if not content and final_content:
+                html_match = re.search(r'```html\s*(.*?)```', final_content, re.DOTALL | re.IGNORECASE)
+                if html_match:
+                    content = html_match.group(1).strip()
+                else:
+                    code_match = re.search(r'```python\s*(.*?)```', final_content, re.DOTALL | re.IGNORECASE)
+                    if code_match:
+                        content = code_match.group(1).strip()
+                    else:
+                        generic_match = re.search(r'```\w*\s*(.*?)```', final_content, re.DOTALL)
+                        if generic_match:
+                            content = generic_match.group(1).strip()
+
+            # Step 3: Generate a task-aware skeleton as last resort
             if not content or len(content) < 50:
-                content = self.config["safety_net"]["guaranteed_content_template"]
-                content = content.replace("{{focus_name}}", target_filename)
-                content = content.replace("{{focus_title}}", user_request or "Foci Generated App")
-                content = content.replace("{{focus_id}}", "generated-app")
+                task_desc = user_request or user_task or target_filename
+                if target_filename.endswith(".html"):
+                    task_desc = user_request or user_task or target_filename.replace("_", " ").replace(".html", "")
+                    content = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{task_desc}</title>
+    <style>
+        body {{ margin: 0; display: flex; justify-content: center; align-items: center; min-height: 100vh; background: #1a1a2e; color: #eee; font-family: sans-serif; }}
+        canvas {{ border: 2px solid #e94560; background: #16213e; }}
+        .container {{ text-align: center; }}
+        h1 {{ color: #e94560; }}
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>{task_desc}</h1>
+        <canvas id="gameCanvas" width="400" height="600"></canvas>
+        <p>Generated by Foci CoderAgent (safety net) &mdash; replace with full implementation</p>
+    </div>
+    <script>
+        const canvas = document.getElementById('gameCanvas');
+        const ctx = canvas.getContext('2d');
+        ctx.fillStyle = '#e94560';
+        ctx.font = '20px sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText('Task: {task_desc}', canvas.width/2, canvas.height/2);
+        ctx.fillText('Skeleton ready for implementation', canvas.width/2, canvas.height/2 + 30);
+    </script>
+</body>
+</html>"""
+                else:
+                    content = f"""#!/usr/bin/env python3
+\"\"\"
+Foci-generated artifact ({target_filename})
+Task: {task_desc}
+Written via CoderAgent safety net when LLM returned no tool_calls.
+\"\"\"
+import sys
+print("Foci v0.1 — {task_desc}")
+print("Python version:", sys.version)
+# TODO: Implement {task_desc}
+"""
 
             try:
                 output_path = self.file_skill.write_file(
