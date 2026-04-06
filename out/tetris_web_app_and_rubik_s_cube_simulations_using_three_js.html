@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Tetris Web App and Rubik's Cube Simulations using Three.js</title>
+    <style>
+        body { margin: 0; }
+        canvas { display: block; }
+    </style>
+</head>
+<body>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@jmeas/three-cube@latest/dist/three-cube.min.js"></script>
+    <script>
+        const scene = new THREE.Scene();
+        const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+        const renderer = new THREE.WebGLRenderer();
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        document.body.appendChild(renderer.domElement);
+
+        // Tetris Block
+        const tetrisGeometry = new THREE.BoxGeometry(1, 1, 1);
+        const tetrisMaterial = new THREE.MeshBasicMaterial({ color: 0x00ff00 });
+        const tetrisBlock = new THREE.Mesh(tetrisGeometry, tetrisMaterial);
+        tetrisBlock.position.set(-2, 0, 0);
+        scene.add(tetrisBlock);
+
+        // Rubik's Cube
+        const cube = new ThreeCube({
+            size: 2,
+            color: 0x00ff00,
+            backgroundColor: 0x0000ff,
+            animation: { duration: 1000 }
+        });
+        cube.position.set(2, 0, 0);
+        scene.add(cube);
+
+        camera.position.z = 5;
+
+        function animate() {
+            requestAnimationFrame(animate);
+            tetrisBlock.rotation.y += 0.01;
+            cube.rotation.x += 0.01;
+            cube.rotation.y += 0.01;
+            renderer.render(scene, camera);
+        }
+
+        animate();
+    </script>
+</body>
+</html>
