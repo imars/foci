@@ -376,6 +376,8 @@ class PARuntime:
             "success": state.get("success", False),
         }
         # Pass through build step state
+        if state.get("build_steps"):
+            result["build_steps"] = state["build_steps"]
         if state.get("current_step_index") is not None:
             result["current_step_index"] = state["current_step_index"]
             result["current_step"] = state.get("current_step")
