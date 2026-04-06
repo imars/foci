@@ -36,6 +36,7 @@ class ModelSelector:
     def __init__(self):
         self.ollama_host = _CONFIG.get("ollama_host", os.getenv("OLLAMA_HOST", "http://localhost:11434"))
         self.embedding_families = set(_CONFIG.get("embedding_families", ["bert", "nomic-bert"]))
+        self.slow_reasoning_prefixes = _CONFIG.get("slow_reasoning_models", ["deepseek-r1"])
         self.complexity_keywords = _CONFIG.get("complexity", {})
         self.tier_config = _CONFIG.get("tiers", {})
         self.escalation_threshold = _CONFIG.get("escalation_threshold", 2)
@@ -56,11 +57,13 @@ class ModelSelector:
                     continue
                 param_str = m["details"].get("parameter_size", "0")
                 params_b = _parse_param_size(param_str)
+                is_slow = any(m["name"].startswith(prefix) for prefix in self.slow_reasoning_prefixes)
                 models.append({
                     "name": m["name"],
                     "params_b": params_b,
                     "family": family,
                     "quantization": m["details"].get("quantization_level", ""),
+                    "slow_reasoning": is_slow,
                 })
             models.sort(key=lambda x: x["params_b"])
         except Exception as e:
@@ -87,9 +90,13 @@ class ModelSelector:
         cfg = self.tier_config.get(tier, {})
         return cfg.get("min_params_b", 0.0)
 
+    def _usable_models(self) -> list[dict]:
+        """Return models suitable for code generation (excludes slow reasoning models)."""
+        return [m for m in self.discover_models() if not m.get("slow_reasoning", False)]
+
     def select_model(self, query: str) -> str:
         """Select the best available model for a task."""
-        models = self.discover_models()
+        models = self._usable_models()
         if not models:
             return "qwen3:4b"  # hardcoded fallback
 
@@ -97,42 +104,53 @@ class ModelSelector:
         tier = self._tier_for_complexity(complexity)
         min_params = self._min_params_for_tier(tier)
 
-        # Find smallest model that meets the tier requirement
+        # Find smallest usable model that meets the tier requirement
         for m in models:
             if m["params_b"] >= min_params:
                 print(f"🎯 [ModelSelector] Task '{query[:40]}...' → complexity={complexity}, selected={m['name']} ({m['params_b']}B)")
                 return m["name"]
 
-        # No model large enough — use the largest available
-        best = models[-1]
-        print(f"🎯 [ModelSelector] No model meets tier={tier} ({min_params}B+), using largest: {best['name']}")
-        return best["name"]
+        # No usable model large enough — check remote APIs for complex tasks
+        if complexity == "complex":
+            openrouter_key = os.getenv("OPENROUTER_API_KEY", "").strip()
+            if openrouter_key:
+                print(f"🎯 [ModelSelector] Complex task, no local model big enough → OpenRouter")
+                return "__openrouter__"
+
+        # Fall back to the largest usable local model
+        best = models[-1] if models else None
+        if best:
+            print(f"🎯 [ModelSelector] No model meets tier={tier} ({min_params}B+), using largest usable: {best['name']}")
+            return best["name"]
+        return "qwen3:4b"
 
     def escalate(self, current_model: str) -> Optional[str]:
         """Find the next larger model after current_model. Returns None if at the top."""
-        models = self.discover_models()
+        models = self._usable_models()
         current_params = 0.0
         for m in models:
             if m["name"] == current_model:
                 current_params = m["params_b"]
                 break
 
-        # Find the next model that's strictly larger
+        # Find the next usable model that's strictly larger
         for m in models:
             if m["params_b"] > current_params:
                 print(f"⬆️ [ModelSelector] Escalating: {current_model} → {m['name']} ({m['params_b']}B)")
                 return m["name"]
 
-        # Check for remote API keys as ultimate escalation
-        openrouter_key = os.getenv("OPENROUTER_API_KEY", "").strip()
-        if openrouter_key:
-            print(f"⬆️ [ModelSelector] Escalating to OpenRouter (remote)")
-            return "__openrouter__"
+        # All local models exhausted — try cloud/remote
+        if current_model != "__openrouter__":
+            openrouter_key = os.getenv("OPENROUTER_API_KEY", "").strip()
+            if openrouter_key:
+                print(f"⬆️ [ModelSelector] Escalating to OpenRouter (remote)")
+                return "__openrouter__"
 
-        groq_key = os.getenv("GROQ_API_KEY", "").strip()
-        if groq_key:
-            print(f"⬆️ [ModelSelector] Escalating to Groq (remote)")
-            return "__groq__"
+        if current_model != "__groq__":
+            groq_key = os.getenv("GROQ_API_KEY", "").strip()
+            if groq_key:
+                print(f"⬆️ [ModelSelector] Escalating to Groq (remote)")
+                return "__groq__"
 
         print(f"⚠️ [ModelSelector] No larger model available — {current_model} is the best we have")
         return None
