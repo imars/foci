@@ -97,16 +97,19 @@
         }
 
         function createCube() {
-            const materials = [];
-            for (let i = 0; i < 6; i++) {
-                materials.push(new THREE.MeshLambertMaterial({ color: colors[i] }));
-            }
-
             for (let x = -1; x <= 1; x++) {
                 for (let y = -1; y <= 1; y++) {
                     for (let z = -1; z <= 1; z++) {
+                        // Skip the center cube (not visible in a Rubik's Cube)
                         if (x === 0 && y === 0 && z === 0) continue;
 
+                        // Create materials for each face
+                        const materials = [];
+                        for (let i = 0; i < 6; i++) {
+                            materials.push(new THREE.MeshLambertMaterial({ color: colors[i] }));
+                        }
+
+                        // Create individual cube
                         const cube = new THREE.Mesh(new THREE.BoxGeometry(cubeSize, cubeSize, cubeSize), materials);
                         cube.position.set(x * (cubeSize + gap), y * (cubeSize + gap), z * (cubeSize + gap));
                         cube.userData = { originalPosition: cube.position.clone(), x, y, z };
