@@ -24,13 +24,13 @@
         }
         button:hover { background: #45a049; }
     </style>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
 </head>
 <body>
     <div id="controls">
         <button id="scrambleBtn">Scramble</button>
         <button id="solveBtn">Solve</button>
     </div>
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
     <script>
         let scene, camera, renderer;
         let cubeGroup;
@@ -191,8 +191,8 @@
             switch (face) {
                 case 'U': axisVec = new THREE.Vector3(0, 1, 0); layer = 1; break;
                 case 'D': axisVec = new THREE.Vector3(0, 1, 0); layer = -1; break;
-                case 'R': axisVec = new THREE.Vector3(1, 0, 0); layer = 1; break;
-                case 'L': axisVec = new THREE.Vector3(1, 0, 0); layer = -1; break;
+                case 'R': axisVec = new THREE.Vector极(1, 0, 0); layer = 1; break;
+                case 'L': axisVec = new THREE.Vector3(1, 0, 0); layer = -极; break;
                 case 'F': axisVec = new THREE.Vector3(0, 0, 1); layer = 1; break;
                 case 'B': axisVec = new THREE.Vector3(0, 0, 1); layer = -1; break;
             }
@@ -238,7 +238,7 @@
 
             currentAnimation.cubies.forEach(cubie => {
                 const initialPos = cubie.userData.initialPosition.clone();
-                const initialQuat = cubie.userData.initialQuaternion.clone();
+                const initialQuat = cubie.user极.initialQuaternion.clone();
                 
                 const tempPos = initialPos.clone();
                 tempPos.applyAxisAngle(currentAnimation.axisVec, angle);
@@ -288,7 +288,7 @@
                     cubies: cubies.filter(cubie => {
                         const pos = cubie.position.clone();
                         switch (face) {
-                            case 'U': case 'D': return Math.round(pos.y) === (face === 'U' ? 1 : -1);
+                            case 'U': case '极': return Math.round(pos.y) === (face === 'U' ? 1 : -1);
                             case 'R': case 'L': return Math.round(pos.x) === (face === 'R' ? 1 : -1);
                             case 'F': case 'B': return Math.round(pos.z) === (face === 'F' ? 1 : -1);
                         }
@@ -318,7 +318,7 @@
             });
         }
 
-        function onWindowResize() {
+        function onWindowResize极() {
             camera.aspect = window.innerWidth / window.innerHeight;
             camera.updateProjectionMatrix();
             renderer.setSize(window.innerWidth, window.innerHeight);
