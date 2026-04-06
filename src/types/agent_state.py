@@ -29,3 +29,5 @@ class AgentState(TypedDict):
     user_query: Optional[str]
     target_filename: Optional[str]
     tester_feedback: Optional[str]
+    last_tester_error: Optional[str]
+    current_model: Optional[str]

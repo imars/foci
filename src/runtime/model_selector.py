@@ -1,0 +1,164 @@
+# src/runtime/model_selector.py
+"""ModelSelector — dynamic model discovery, task-based selection, and escalation."""
+import os
+import json
+import urllib.request
+from pathlib import Path
+from typing import Optional
+import yaml
+from langchain_ollama import ChatOllama
+
+_CONFIG_PATH = Path("config/model_selector.yaml")
+try:
+    with open(_CONFIG_PATH, encoding="utf-8") as f:
+        _CONFIG = yaml.safe_load(f)
+except Exception:
+    _CONFIG = {}
+
+
+def _parse_param_size(size_str: str) -> float:
+    """Parse '8.2B' or '494.03M' into billions."""
+    s = size_str.strip().upper()
+    if s.endswith("B"):
+        return float(s[:-1])
+    if s.endswith("M"):
+        return float(s[:-1]) / 1000.0
+    try:
+        return float(s)
+    except ValueError:
+        return 0.0
+
+
+class ModelSelector:
+    """Discovers available models, selects the best one for a task,
+    and escalates to larger models when the coder is stuck."""
+
+    def __init__(self):
+        self.ollama_host = _CONFIG.get("ollama_host", os.getenv("OLLAMA_HOST", "http://localhost:11434"))
+        self.embedding_families = set(_CONFIG.get("embedding_families", ["bert", "nomic-bert"]))
+        self.complexity_keywords = _CONFIG.get("complexity", {})
+        self.tier_config = _CONFIG.get("tiers", {})
+        self.escalation_threshold = _CONFIG.get("escalation_threshold", 2)
+        self._models_cache: list[dict] | None = None
+        print(f"✅ [ModelSelector] Initialized (ollama: {self.ollama_host})")
+
+    def discover_models(self) -> list[dict]:
+        """Query Ollama API for installed models, sorted by parameter size ascending."""
+        if self._models_cache is not None:
+            return self._models_cache
+        models = []
+        try:
+            req = urllib.request.urlopen(f"{self.ollama_host}/api/tags", timeout=5)
+            data = json.loads(req.read())
+            for m in data.get("models", []):
+                family = m["details"].get("family", "")
+                if family in self.embedding_families:
+                    continue
+                param_str = m["details"].get("parameter_size", "0")
+                params_b = _parse_param_size(param_str)
+                models.append({
+                    "name": m["name"],
+                    "params_b": params_b,
+                    "family": family,
+                    "quantization": m["details"].get("quantization_level", ""),
+                })
+            models.sort(key=lambda x: x["params_b"])
+        except Exception as e:
+            print(f"⚠️ [ModelSelector] Ollama discovery failed: {e}")
+        self._models_cache = models
+        print(f"✅ [ModelSelector] Discovered {len(models)} models: {[m['name'] for m in models]}")
+        return models
+
+    def classify_complexity(self, query: str) -> str:
+        """Classify task complexity based on keywords."""
+        lower = query.lower()
+        for level in ("complex", "moderate", "simple"):
+            keywords = self.complexity_keywords.get(level, [])
+            if any(kw in lower for kw in keywords):
+                return level
+        return "moderate"  # default
+
+    def _tier_for_complexity(self, complexity: str) -> str:
+        """Map complexity to minimum tier."""
+        return {"simple": "simple", "moderate": "moderate", "complex": "complex"}.get(complexity, "moderate")
+
+    def _min_params_for_tier(self, tier: str) -> float:
+        """Get minimum parameter size for a tier."""
+        cfg = self.tier_config.get(tier, {})
+        return cfg.get("min_params_b", 0.0)
+
+    def select_model(self, query: str) -> str:
+        """Select the best available model for a task."""
+        models = self.discover_models()
+        if not models:
+            return "qwen3:4b"  # hardcoded fallback
+
+        complexity = self.classify_complexity(query)
+        tier = self._tier_for_complexity(complexity)
+        min_params = self._min_params_for_tier(tier)
+
+        # Find smallest model that meets the tier requirement
+        for m in models:
+            if m["params_b"] >= min_params:
+                print(f"🎯 [ModelSelector] Task '{query[:40]}...' → complexity={complexity}, selected={m['name']} ({m['params_b']}B)")
+                return m["name"]
+
+        # No model large enough — use the largest available
+        best = models[-1]
+        print(f"🎯 [ModelSelector] No model meets tier={tier} ({min_params}B+), using largest: {best['name']}")
+        return best["name"]
+
+    def escalate(self, current_model: str) -> Optional[str]:
+        """Find the next larger model after current_model. Returns None if at the top."""
+        models = self.discover_models()
+        current_params = 0.0
+        for m in models:
+            if m["name"] == current_model:
+                current_params = m["params_b"]
+                break
+
+        # Find the next model that's strictly larger
+        for m in models:
+            if m["params_b"] > current_params:
+                print(f"⬆️ [ModelSelector] Escalating: {current_model} → {m['name']} ({m['params_b']}B)")
+                return m["name"]
+
+        # Check for remote API keys as ultimate escalation
+        openrouter_key = os.getenv("OPENROUTER_API_KEY", "").strip()
+        if openrouter_key:
+            print(f"⬆️ [ModelSelector] Escalating to OpenRouter (remote)")
+            return "__openrouter__"
+
+        groq_key = os.getenv("GROQ_API_KEY", "").strip()
+        if groq_key:
+            print(f"⬆️ [ModelSelector] Escalating to Groq (remote)")
+            return "__groq__"
+
+        print(f"⚠️ [ModelSelector] No larger model available — {current_model} is the best we have")
+        return None
+
+    def get_llm(self, model_name: str, temperature: float = 0.3):
+        """Create an LLM instance for the given model name."""
+        if model_name == "__openrouter__":
+            from langchain_openai import ChatOpenAI
+            return ChatOpenAI(
+                model="nvidia/nemotron-nano-9b-v2:free",
+                openai_api_base="https://openrouter.ai/api/v1",
+                openai_api_key=os.getenv("OPENROUTER_API_KEY"),
+                temperature=temperature,
+                max_tokens=4096,
+            )
+        if model_name == "__groq__":
+            from langchain_groq import ChatGroq
+            return ChatGroq(model="llama-3.3-70b-versatile", temperature=temperature, max_tokens=4096)
+
+        return ChatOllama(model=model_name, base_url=self.ollama_host, temperature=temperature, timeout=120)
+
+
+# Singleton
+_instance: ModelSelector | None = None
+def get_model_selector() -> ModelSelector:
+    global _instance
+    if _instance is None:
+        _instance = ModelSelector()
+    return _instance
