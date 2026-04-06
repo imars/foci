@@ -16,6 +16,30 @@ priority_groq:
   - gemma2-27b-it                    # Very fast, great for planning/coding
   - mixtral-8x7b-32768               # Reliable fallback
 
+priority_cerebras:
+  - gpt-oss-120b                     # 120B, strong reasoning (reduced rate limits due to demand)
+  - llama3.1-8b                      # Fast 8B, 30 RPM, 1M tokens/day free
+
+priority_google:
+  - gemini-2.5-flash                 # Free tier: 15 RPM, 1000 RPD
+
+priority_openrouter:
+  # Tier 1: Best code quality (large models, strong instruction following)
+  - qwen/qwen3-coder:free                         # 262K ctx, purpose-built for code
+  - nousresearch/hermes-3-llama-3.1-405b:free      # 405B, strongest reasoning
+  - openai/gpt-oss-120b:free                       # 120B open GPT
+  - nvidia/nemotron-3-super-120b-a12b:free         # 120B MoE, 262K ctx
+  - qwen/qwen3-next-80b-a3b-instruct:free         # 80B MoE
+  - meta-llama/llama-3.3-70b-instruct:free         # Solid 70B baseline
+  # Tier 2: Good quality, reliable
+  - nvidia/nemotron-nano-9b-v2:free                # Fast 9B
+  - minimax/minimax-m2.5:free                      # 196K ctx
+  - arcee-ai/trinity-mini:free                     # 131K ctx
+  - nvidia/nemotron-3-nano-30b-a3b:free            # 30B MoE
+  # Tier 3: Lightweight fallbacks
+  - google/gemma-3-27b-it:free                     # Google 27B
+  - google/gemma-3-12b-it:free                     # Google 12B
+
 priority_huggingface:
   - meta-llama/Llama-3.3-70B-Instruct  # 70B HF fallback (when Groq unavailable)
   - NousResearch/Hermes-3-Llama-3.1-8B     # Kept for speed (old default)
