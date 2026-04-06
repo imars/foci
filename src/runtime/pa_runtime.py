@@ -87,8 +87,10 @@ class PARuntime:
     def _infer_extension(self, text: str) -> str:
         """Infer output file extension from task description keywords."""
         lower = text.lower()
-        web_keywords = ["web", "html", "website", "page", "browser", "canvas", "dom"]
-        game_web_keywords = ["game", "tetris", "bingo", "racing", "3d"]
+        web_keywords = ["web", "html", "website", "page", "browser", "canvas", "dom",
+                        "three.js", "threejs", "webgl", "p5.js", "d3.js", "phaser",
+                        "javascript", "js ", ".js", "simulation", "interactive"]
+        game_web_keywords = ["game", "tetris", "bingo", "racing", "3d", "cube"]
         if any(kw in lower for kw in web_keywords):
             return ".html"
         if any(kw in lower for kw in game_web_keywords) and not any(kw in lower for kw in ["pygame", "tkinter", "unity"]):
