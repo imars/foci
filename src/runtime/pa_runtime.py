@@ -245,6 +245,7 @@ class PARuntime:
             "user_query": user_query,
             "target_filename": target_filename,
             "task_slug": task_slug,
+            "output_version": 0,
         }
         print(f"[PA] Starting task {task_id} → {task_slug}/ on branch {focus_branch} (loaded {len(saved_msgs)} messages)")
         return task_id, init_state
@@ -360,7 +361,9 @@ class PARuntime:
                 [{"type": "code_output", "query": user_query, "task_id": state.get("task_id", "")}]
             )
             print(f"💾 [VectorMemory] Indexed code output for: {user_query[:60]}")
-        coder_result = {"messages": [AIMessage(content=response)], "next_role": next_role, "llm_stats": updated_stats, "cycles": state["cycles"]}
+        # Increment output version (each coder pass = new version)
+        new_version = (state.get("output_version") or 0) + 1
+        coder_result = {"messages": [AIMessage(content=response)], "next_role": next_role, "llm_stats": updated_stats, "cycles": state["cycles"], "output_version": new_version}
         # Pass through build step state
         if state.get("build_steps"):
             coder_result["build_steps"] = state["build_steps"]
@@ -412,7 +415,9 @@ class PARuntime:
             "tester_attempts": state["tester_attempts"],
             "success": state.get("success", False),
         }
-        # Pass through build step state
+        # Pass through build step + version state
+        if state.get("output_version") is not None:
+            result["output_version"] = state["output_version"]
         if state.get("build_steps"):
             result["build_steps"] = state["build_steps"]
         if state.get("current_step_index") is not None:
@@ -432,7 +437,13 @@ class PARuntime:
         state["cycles"] = state.get("cycles", 0) + 1
         derived_name = state.get("target_filename", self.default_filename)
         task_slug = state.get("task_slug", "")
-        target_file = self.out_dir / task_slug / derived_name if task_slug else self.out_dir / derived_name
+        version = state.get("output_version", 0)
+        if task_slug and version > 0:
+            target_file = self.out_dir / task_slug / f"v{version}" / derived_name
+        elif task_slug:
+            target_file = self.out_dir / task_slug / derived_name
+        else:
+            target_file = self.out_dir / derived_name
         if target_file.exists():
             print(f"[PA] ✅ File exists at {target_file} — forcing END")
             next_role = "END"
@@ -491,7 +502,13 @@ print("Python version:", sys.version)
         result = self.graph.invoke(initial_state, config)
         target_filename = result.get("target_filename") or self._get_target_filename(initial_state.get("focus_manifest"), initial_state.get("user_query", ""))
         task_slug = result.get("task_slug") or initial_state.get("task_slug", "")
-        target_file = self.out_dir / task_slug / target_filename if task_slug else self.out_dir / target_filename
+        version = result.get("output_version") or initial_state.get("output_version", 0)
+        if task_slug and version > 0:
+            target_file = self.out_dir / task_slug / f"v{version}" / target_filename
+        elif task_slug:
+            target_file = self.out_dir / task_slug / target_filename
+        else:
+            target_file = self.out_dir / target_filename
         success = target_file.exists()
         if not success:
             print("⚠️ Agent claimed success but file missing — triggering fallback")
