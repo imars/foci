@@ -302,7 +302,17 @@ class PARuntime:
             )
             print(f"💾 [VectorMemory] Indexed focus manifest: {manifest_name}")
 
-        return {"messages": [AIMessage(content=response)], "next_role": _BOOTSTRAP["heuristic_routing"]["after_architect"], "llm_stats": updated_stats, "generated_manifest": manifest, "cycles": state["cycles"]}
+        # Check knowledge for build_steps (test-based incremental coding)
+        from src.runtime.knowledge import get_build_steps
+        build_steps = get_build_steps(latest_query)
+        step_state = {}
+        if build_steps:
+            step_state["build_steps"] = build_steps
+            step_state["current_step_index"] = 0
+            step_state["current_step"] = build_steps[0]
+            print(f"📋 [PA] Test-based build: {len(build_steps)} steps for this task")
+
+        return {"messages": [AIMessage(content=response)], "next_role": _BOOTSTRAP["heuristic_routing"]["after_architect"], "llm_stats": updated_stats, "generated_manifest": manifest, "cycles": state["cycles"], **step_state}
 
     def coder_node(self, state: AgentState) -> Dict[str, Any]:
         print("[PA] 🎯 CODER invoked")
@@ -336,8 +346,23 @@ class PARuntime:
             tester_feedback = response
             print(f"[PA] 🔄 Tester routing back to CODER (attempt {state['tester_attempts']})")
         elif next_role == "END":
-            state["success"] = True
-            print(f"[PA] ✅ Tester approved — ending pipeline")
+            # Check if there are more build_steps to complete
+            build_steps = state.get("build_steps") or []
+            step_idx = state.get("current_step_index", 0)
+            if build_steps and step_idx < len(build_steps) - 1:
+                # Advance to next build step, route back to coder
+                next_step_idx = step_idx + 1
+                state["current_step_index"] = next_step_idx
+                state["current_step"] = build_steps[next_step_idx]
+                state["tester_attempts"] = 0  # reset for new step
+                next_role = "coder"
+                print(f"[PA] 📋 Step {step_idx + 1}/{len(build_steps)} passed → advancing to step {next_step_idx + 1}: {build_steps[next_step_idx]['step'][:60]}...")
+            else:
+                state["success"] = True
+                if build_steps:
+                    print(f"[PA] ✅ All {len(build_steps)} build steps passed — ending pipeline")
+                else:
+                    print(f"[PA] ✅ Tester approved — ending pipeline")
 
         # Track the previous tester error for escalation detection
         previous_error = state.get("last_tester_error", "")
@@ -350,10 +375,12 @@ class PARuntime:
             "tester_attempts": state["tester_attempts"],
             "success": state.get("success", False),
         }
+        # Pass through build step state
+        if state.get("current_step_index") is not None:
+            result["current_step_index"] = state["current_step_index"]
+            result["current_step"] = state.get("current_step")
         if tester_feedback:
             result["tester_feedback"] = tester_feedback
-            # Extract the priority error for escalation comparison
-            # The feedback format is "TESTER FEEDBACK: <error>\n(...)"
             error_line = tester_feedback.split("\n")[0].replace("TESTER FEEDBACK:", "").strip()
             result["last_tester_error"] = error_line
         return result

@@ -55,6 +55,31 @@ def get_tester_checks(query: str) -> list[dict]:
     return checks
 
 
+def get_build_steps(query: str) -> list[dict]:
+    """Return build_steps for matching domains/tasks. Empty list = use one-shot."""
+    query_lower = query.lower()
+    for domain in match_domains(query):
+        steps_by_task = domain.get("build_steps", {})
+        for task_key, steps in steps_by_task.items():
+            if task_key in query_lower:
+                print(f"📋 [Knowledge] Found {len(steps)} build steps for '{task_key}' domain")
+                return steps
+    return []
+
+
+def validate_step_test(content: str, test_string: str) -> list[str]:
+    """Validate file content against a step's test string.
+    Test string is comma-separated list of required patterns/keywords."""
+    issues = []
+    for pattern in test_string.split(","):
+        pattern = pattern.strip()
+        if not pattern:
+            continue
+        if pattern not in content:
+            issues.append(f"Missing: {pattern}")
+    return issues
+
+
 def apply_tester_checks(content: str, query: str) -> list[str]:
     """Run knowledge-driven tester checks against file content.
     Returns list of issue strings (empty = all passed)."""

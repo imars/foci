@@ -27,6 +27,19 @@ coder_rules:
   - "CRITICAL Rubik's Cube camera vs rotation: Do NOT rotate the cubeGroup for camera orbit. Instead, keep cubeGroup at identity rotation and orbit the CAMERA around the cube (e.g. using spherical coordinates: camera.position.x = radius*sin(phi)*cos(theta), etc., with camera.lookAt(0,0,0)). If you rotate cubeGroup for the view, then face rotations (which use world-axis vectors) will be wrong when the cube is tilted — layers will rotate on the wrong axis and cubies will disappear."
   - "Rubik's Cube camera orbit: track theta (horizontal) and phi (vertical) angles. On mouse drag, update theta/phi and recompute camera.position using spherical-to-cartesian conversion. Always call camera.lookAt(cubeGroup.position) after updating."
 
+build_steps:
+  rubik:
+    - step: "Create HTML boilerplate with three.js r128 CDN, scene, camera (spherical orbit with theta/phi), renderer, AmbientLight + DirectionalLight"
+      test: "DOCTYPE, three.js script tag, THREE.Scene, THREE.PerspectiveCamera, AmbientLight, DirectionalLight, theta, phi, camera.lookAt"
+    - step: "Create 26 cubies in a 3x3x3 grid (-1 to 1, skip center) with BoxGeometry, 6 MeshLambertMaterial per mesh, colored faces (+x red, -x orange, +y white, -y yellow, +z green, -z blue, internal black). Store initialPosition and initialQuaternion in userData."
+      test: "nested for loop, MeshLambertMaterial, initialPosition, initialQuaternion"
+    - step: "Add mouse drag camera orbit using mousedown/mousemove/mouseup that updates theta/phi and repositions camera via spherical coordinates conversion. Do NOT rotate cubeGroup."
+      test: "mousedown, mousemove, mouseup, theta, phi, Math.sin, Math.cos, camera.lookAt"
+    - step: "Add rotateFace() function: select cubies where Math.round(pos.axis)===layer, apply rotation directly with pos.applyAxisAngle + quaternion.premultiply (no temporary group reparenting), snap positions with Math.round after. Add keydown listener for U/R/F/D/L/B keys."
+      test: "rotateFace, applyAxisAngle, premultiply, Math.round, keydown"
+    - step: "Add Scramble button (queues 20 random face rotations) and Solve button (resets all cubies to initialPosition/initialQuaternion). Add visible controls div with instructions."
+      test: "scramble, Scramble, solve, Solve, button, initialPosition"
+
 tester_checks:
   - pattern: "OrbitControls"
     must_not_exist: true
