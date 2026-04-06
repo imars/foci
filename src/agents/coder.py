@@ -16,6 +16,7 @@ from pathlib import Path
 from src.memory.simple_memory import SimpleMemory
 from src.skills.file_skill import get_file_skill
 from src.skills.git_skill import git_status, git_commit
+from src.runtime.knowledge import get_coder_rules
 
 # === Load config & prompt from sibling YAML ===
 BOOTSTRAP_PATH = Path(__file__).parent / "coder.yaml"
@@ -137,6 +138,9 @@ class CoderAgent:
                                    existing_code: str, tester_feedback: str) -> str:
         """Build a prompt that asks the LLM to extend/fix existing code."""
         prompt_parts = [INCREMENTAL_PROMPT or TEXT_EXTRACTION_PROMPT]
+        domain_rules = get_coder_rules(user_request)
+        if domain_rules:
+            prompt_parts.append(f"\n{domain_rules}")
         prompt_parts.append(f"\nTask: {user_request}")
         prompt_parts.append(f"Target file: {target_filename}")
         prompt_parts.append(f"\nHere is the CURRENT code that needs improvement:")
@@ -147,8 +151,10 @@ class CoderAgent:
 
     def _build_initial_prompt(self, user_request: str, target_filename: str) -> str:
         """Build a prompt for the first iteration (no existing code)."""
+        domain_rules = get_coder_rules(user_request)
+        domain_block = f"\n{domain_rules}\n" if domain_rules else ""
         return (
-            f"{TEXT_EXTRACTION_PROMPT}\n\n"
+            f"{TEXT_EXTRACTION_PROMPT}\n{domain_block}\n"
             f"Task: {user_request}\n"
             f"Target file: {target_filename}\n"
         )

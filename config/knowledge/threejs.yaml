@@ -1,0 +1,48 @@
+# config/knowledge/threejs.yaml
+# Domain knowledge for three.js / WebGL / 3D web applications
+# Loaded automatically by the knowledge loader when query matches detect_keywords.
+
+name: threejs
+
+detect_keywords:
+  - "three.js"
+  - "threejs"
+  - "3d"
+  - "rubik"
+  - "webgl"
+
+coder_rules:
+  - "Use ONLY the base three.js library (r128 CDN). Do NOT use OrbitControls, TrackballControls, or other addons — they are NOT included in the CDN build."
+  - "Implement mouse drag rotation manually using mousedown/mousemove/mouseup events."
+  - "Use MeshLambertMaterial or MeshPhongMaterial (NOT MeshBasicMaterial) with AmbientLight + DirectionalLight for proper 3D shading."
+  - "For a Rubik's Cube: create 26 cubies in a 3x3x3 grid with BoxGeometry and exactly 6 materials per mesh (one per face)."
+  - "Rubik's Cube face colors: +x red, -x orange, +y white, -y yellow, +z green, -z blue. Internal faces black."
+  - "For a playable Rubik's Cube: implement rotateFace() using Quaternion.setFromAxisAngle(). Add keydown listener for U/R/F/D/L/B keys (shift for counter-clockwise)."
+
+tester_checks:
+  - pattern: "OrbitControls"
+    must_not_exist: true
+    exclude_pattern: "OrbitControls.js"
+    error: "OrbitControls is NOT in the base three.js CDN. Remove it and implement manual mouse drag rotation using mousedown/mousemove/mouseup."
+
+  - pattern: "MeshBasicMaterial"
+    must_not_exist: true
+    unless_also_has:
+      - "MeshLambertMaterial"
+      - "MeshPhongMaterial"
+      - "MeshStandardMaterial"
+    error: "MeshBasicMaterial has no lighting/shading. Use MeshLambertMaterial or MeshPhongMaterial with AmbientLight + DirectionalLight."
+
+  - pattern: "rotateFace|rotate_face|rotateLayer|setFromAxisAngle"
+    must_exist: true
+    only_when_query_has:
+      - "rubik"
+      - "playable"
+    error: "A playable Rubik's cube needs face rotation logic. Add rotateFace function using Quaternion.setFromAxisAngle."
+
+  - pattern: "keydown|keypress"
+    must_exist: true
+    only_when_query_has:
+      - "rubik"
+      - "playable"
+    error: "No keyboard controls found. Add keydown event listener for face rotations (U/R/F/D/L/B keys, shift for counter-clockwise)."
