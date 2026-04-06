@@ -3,14 +3,38 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>3x3x3 Rubik's Cube Simulation</title>
-    <link rel="stylesheet" href="styles.css">
+    <title>Rubik's Cube Simulation</title>
     <style>
-        body { margin: 0; overflow: hidden; }
-        canvas { display: block; }
+        body {
+            margin: 0;
+            overflow: hidden;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            height: 100vh;
+            background-color: #f0f0f0;
+        }
+        #controls {
+            position: absolute;
+            top: 10px;
+            left: 10px;
+            z-index: 100;
+            background: white;
+            padding: 10px;
+            border-radius: 5px;
+            box-shadow: 0 0 10px rgba(0,0,0,0.1);
+        }
+        #controls button {
+            margin: 5px;
+        }
     </style>
 </head>
 <body>
+    <div id="controls">
+        <button onclick="scramble()">Scramble</button>
+        <button onclick="solve()">Solve</button>
+    </div>
+    <div id="cube-container"></div>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
     <script src="cube_script.js"></script>
 </body>
