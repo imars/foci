@@ -17,9 +17,8 @@ priority_groq:
   - mixtral-8x7b-32768               # Reliable fallback
 
 priority_cerebras:
-  - llama-3.3-70b                    # Best quality, 30 RPM, 1M tokens/day free
-  - llama-3.1-70b                    # Fallback
-  - llama-3.1-8b                     # Fast small model
+  - gpt-oss-120b                     # 120B, strong reasoning (reduced rate limits due to demand)
+  - llama3.1-8b                      # Fast 8B, 30 RPM, 1M tokens/day free
 
 priority_google:
   - gemini-2.5-flash                 # Free tier: 15 RPM, 1000 RPD
