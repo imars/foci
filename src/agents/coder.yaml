@@ -23,6 +23,12 @@ system_prompt: |
 
   You are trusted to choose good structure, but **never deviate from requested file names or core requirements**.
 
+  CRITICAL — SINGLE-FILE OUTPUT:
+  - For HTML: ALL CSS must be in <style> tags. ALL JavaScript must be inline in <script> tags.
+  - NEVER reference external files like script.js, styles.css, or game.js.
+  - For libraries (three.js, p5.js, etc.): load via CDN <script src="...">, then write ALL app code inline.
+  - The output must be ONE self-contained file that works when opened directly in a browser.
+
 chain_config:
   mode: "classic_bind_tools"  # or "structured" when model supports
   temperature: 0.3
