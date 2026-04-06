@@ -134,13 +134,28 @@ class CoderAgent:
             return content
         return None
 
+    def _step_context(self, current_step: dict = None) -> str:
+        """Format current build step for prompt injection."""
+        if not current_step:
+            return ""
+        return (
+            f"\n\nCURRENT BUILD STEP (implement ONLY this step, keep all existing code):\n"
+            f"  {current_step.get('step', '')}\n"
+            f"ACCEPTANCE TEST (your code must contain these):\n"
+            f"  {current_step.get('test', '')}\n"
+        )
+
     def _build_incremental_prompt(self, user_request: str, target_filename: str,
-                                   existing_code: str, tester_feedback: str) -> str:
+                                   existing_code: str, tester_feedback: str,
+                                   current_step: dict = None) -> str:
         """Build a prompt that asks the LLM to extend/fix existing code."""
         prompt_parts = [INCREMENTAL_PROMPT or TEXT_EXTRACTION_PROMPT]
         domain_rules = get_coder_rules(user_request)
         if domain_rules:
             prompt_parts.append(f"\n{domain_rules}")
+        step_ctx = self._step_context(current_step)
+        if step_ctx:
+            prompt_parts.append(step_ctx)
         prompt_parts.append(f"\nTask: {user_request}")
         prompt_parts.append(f"Target file: {target_filename}")
         prompt_parts.append(f"\nHere is the CURRENT code that needs improvement:")
@@ -149,12 +164,14 @@ class CoderAgent:
         prompt_parts.append(f"\nOutput the COMPLETE updated file. Include ALL existing code plus your fixes/additions.")
         return "\n".join(prompt_parts)
 
-    def _build_initial_prompt(self, user_request: str, target_filename: str) -> str:
+    def _build_initial_prompt(self, user_request: str, target_filename: str,
+                               current_step: dict = None) -> str:
         """Build a prompt for the first iteration (no existing code)."""
         domain_rules = get_coder_rules(user_request)
         domain_block = f"\n{domain_rules}\n" if domain_rules else ""
+        step_ctx = self._step_context(current_step)
         return (
-            f"{TEXT_EXTRACTION_PROMPT}\n{domain_block}\n"
+            f"{TEXT_EXTRACTION_PROMPT}\n{domain_block}{step_ctx}\n"
             f"Task: {user_request}\n"
             f"Target file: {target_filename}\n"
         )
@@ -239,9 +256,16 @@ class CoderAgent:
         existing_code = self._read_existing_file(target_filename)
         is_incremental = bool(tester_feedback and existing_code)
 
+        # Get current build step (if using test-based decomposition)
+        current_step = state.get("current_step")
+        if current_step:
+            step_idx = state.get("current_step_index", 0)
+            total = len(state.get("build_steps", []))
+            print(f"📋 [CoderAgent] Build step {step_idx + 1}/{total}: {current_step.get('step', '')[:60]}...")
+
         if is_incremental:
             print(f"🔧 [CoderAgent] INCREMENTAL BUILD: extending {target_filename} based on tester feedback")
-            prompt = self._build_incremental_prompt(user_request, target_filename, existing_code, tester_feedback)
+            prompt = self._build_incremental_prompt(user_request, target_filename, existing_code, tester_feedback, current_step)
         else:
             print(f"🔧 [CoderAgent] INITIAL BUILD for: {user_request[:60]}...")
             # Try the chain response first
@@ -253,7 +277,7 @@ class CoderAgent:
                     return self._write_and_return(state, target_filename, content, current_model)
                 print(f"⚠️ [CoderAgent] Initial response invalid: {feedback}")
             # Fall back to focused prompt
-            prompt = self._build_initial_prompt(user_request, target_filename)
+            prompt = self._build_initial_prompt(user_request, target_filename, current_step)
 
         # Invoke LLM with the constructed prompt (using potentially escalated model)
         try:
