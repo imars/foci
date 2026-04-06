@@ -4,75 +4,19 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Rubik's Cube Simulation</title>
-    <style>
-        body { margin: 0; }
-        canvas { display: block; }
-    </style>
+    <link rel="stylesheet" href="styles.css">
 </head>
 <body>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
-<script>
-    class RubiksCube {
-        constructor() {
-            this.scene = new THREE.Scene();
-            this.camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
-            this.renderer = new THREE.WebGLRenderer({ antialias: true });
-            this.renderer.setSize(window.innerWidth, window.innerHeight);
-            document.body.appendChild(this.renderer.domElement);
-
-            this.camera.position.z = 5;
-
-            this.cube = this.createCube();
-            this.scene.add(this.cube);
-
-            window.addEventListener('resize', this.onWindowResize.bind(this));
-
-            this.render();
-        }
-
-        createCube() {
-            const geometry = new THREE.BoxGeometry(1, 1, 1);
-            const material = new THREE.MeshBasicMaterial({ color: 0x00ff00 });
-
-            const cube = new THREE.Mesh(geometry, material);
-
-            const colors = [
-                0xff0000, 0x00ff00, 0x0000ff,
-                0xffff00, 0xff00ff, 0x00ffff
-            ];
-
-            const faces = [
-                [new THREE.MeshFaceMaterial([new THREE.MeshBasicMaterial({ color: colors[0] })]), new THREE.MeshFaceMaterial([new THREE.MeshBasicMaterial({ color: colors[1] })]), new THREE.MeshFaceMaterial([new THREE.MeshBasicMaterial({ color: colors[2] })]),
-                new THREE.MeshFaceMaterial([new THREE.MeshBasicMaterial({ color: colors[3] })]), new THREE.MeshFaceMaterial([new THREE.MeshBasicMaterial({ color: colors[4] })]), new THREE.MeshFaceMaterial([new THREE.MeshBasicMaterial({ color: colors[5] })])]
-            ];
-
-            for (let i = 0; i < 6; i++) {
-                const face = faces[i];
-                for (let j = 0; j < 9; j++) {
-                    const x = (j % 3) - 1;
-                    const y = Math.floor(j / 3) - 1;
-                    const z = i - 2;
-                    face[j].position.set(x, y, z);
-                    this.scene.add(face[j]);
-                }
-            }
-
-            return cube;
-        }
-
-        onWindowResize() {
-            this.camera.aspect = window.innerWidth / window.innerHeight;
-            this.camera.updateProjectionMatrix();
-            this.renderer.setSize(window.innerWidth, window.innerHeight);
-        }
-
-        render() {
-            requestAnimationFrame(this.render.bind(this));
-            this.renderer.render(this.scene, this.camera);
-        }
-    }
-
-    new RubiksCube();
-</script>
+    <div id="controls">
+        <button id="rotateU">Rotate U</button>
+        <button id="rotateD">Rotate D</button>
+        <button id="rotateL">Rotate L</button>
+        <button id="rotateR">Rotate R</button>
+        <button id="rotateF">Rotate F</button>
+        <button id="rotateB">Rotate B</button>
+    </div>
+    <div id="cube"></div>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <script src="rubiks_cube_simulation.js"></script>
 </body>
 </html>

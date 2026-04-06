@@ -36,7 +36,7 @@ with open(CONFIG_PATH) as f:
 class ExecutorAgent:
     """Executor role now delegates core coding to CoderAgent for tool-enforced purity.
     Maintains backward compatibility for Planner/PA calls. Fallback imports restored."""
-    def __init__(self, llm=None):
+    def __init__(self, llm=None, model_selector=None):
         print("⚙️ [Executor] Initializing with shared adapter + FileSkill + CoderAgent...")
         self.use_mock = llm is None
         if self.use_mock:
@@ -45,18 +45,16 @@ class ExecutorAgent:
         else:
             self.llm = llm or get_llm(temperature=0.0)
             print("✅ [Executor] Real LLM loaded:", type(self.llm).__name__)
-       
-        # Centralised FileSkill (unchanged)
+
         self.file_skill = get_file_skill()
-       
-        # Default config (unchanged)
+        self.model_selector = model_selector
+
         runtime = config.get('runtime', {})
         self.default_filename = runtime.get('output_filename', 'foci.py')
         self.project_name = runtime.get('project_name', 'foci')
         print(f"[EXECUTOR] Default output filename → {self.default_filename} (project: {self.project_name})")
-       
-        # Initialize CoderAgent - shares LLM and ALL_TOOLS (includes write_file, git_*, etc.)
-        self.coder = CoderAgent(llm=self.llm) if not self.use_mock else None
+
+        self.coder = CoderAgent(llm=self.llm, model_selector=model_selector) if not self.use_mock else None
 
     def _get_target_filename(self, focus_manifest: Any) -> str:
         """Strict detection for hello_foci.py from manifest (unchanged)."""

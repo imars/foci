@@ -462,17 +462,15 @@ class LLMProvider:
         """remote=True (default: personality/chat) | remote=False (local: tools/summary/memory)."""
         return self.llm if remote else (self.local_llm or self.llm)
 
-    def recreate_agents(self) -> Tuple["PlannerAgent", "ExecutorAgent"]:
-        """Return fresh agents with the now-guaranteed tool-ready LLM (original method preserved).
+    def recreate_agents(self, model_selector=None) -> Tuple["PlannerAgent", "ExecutorAgent"]:
+        """Return fresh agents with the now-guaranteed tool-ready LLM.
         Uses REMOTE LLM (safe tools) for planner/executor — full backward compatibility with PARuntime."""
         print("🔄 [LLMProvider] Recreating agents with shared LLM (remote/safe version)")
         from src.agents.planner import PlannerAgent
         from src.agents.executor import ExecutorAgent
-        planner = PlannerAgent(llm=self.llm)      # remote LLM with safe tools
-        executor = ExecutorAgent(llm=self.llm)    # remote LLM with safe tools
-        print("✅ [Planner] Received pre-loaded LLM from llm_provider.py")
-        print("✅ [Planner] Real LLM loaded successfully")
-        print("✅ [Executor] Real LLM loaded successfully")
+        planner = PlannerAgent(llm=self.llm)
+        executor = ExecutorAgent(llm=self.llm, model_selector=model_selector)
+        print("✅ [Planner + Executor] Real LLM loaded successfully")
         return planner, executor
 
     def get_tools(self) -> List:

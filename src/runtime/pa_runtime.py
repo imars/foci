@@ -21,6 +21,7 @@ from src.skills.git_skill import git_create_focus_branch, git_commit
 import yaml
 import re
 from .llm_provider import LLMProvider
+from .model_selector import get_model_selector
 from src.agents.tester import TesterAgent
 from src.agents.researcher import ResearcherAgent
 from src.agents.architect import ArchitectAgent
@@ -61,7 +62,8 @@ class PARuntime:
         load_dotenv(override=True)
         self.mode = mode
         self.llm_provider = LLMProvider(config)
-        self.planner, self.executor = self.llm_provider.recreate_agents()
+        self.model_selector = get_model_selector()
+        self.planner, self.executor = self.llm_provider.recreate_agents(model_selector=self.model_selector)
         self.tester = TesterAgent(llm=self.llm_provider.llm)
         self.researcher = ResearcherAgent({}, self.llm_provider, self.llm_provider.llm)
         self.architect = ArchitectAgent({}, self.llm_provider, self.llm_provider.llm)
@@ -337,6 +339,9 @@ class PARuntime:
             state["success"] = True
             print(f"[PA] ✅ Tester approved — ending pipeline")
 
+        # Track the previous tester error for escalation detection
+        previous_error = state.get("last_tester_error", "")
+
         result = {
             "messages": [AIMessage(content=response)],
             "next_role": next_role,
@@ -347,6 +352,10 @@ class PARuntime:
         }
         if tester_feedback:
             result["tester_feedback"] = tester_feedback
+            # Extract the priority error for escalation comparison
+            # The feedback format is "TESTER FEEDBACK: <error>\n(...)"
+            error_line = tester_feedback.split("\n")[0].replace("TESTER FEEDBACK:", "").strip()
+            result["last_tester_error"] = error_line
         return result
 
     def executor_node(self, state: AgentState) -> Dict[str, Any]:

@@ -80,17 +80,19 @@ def _validate_content(content: str, filename: str, config: dict) -> tuple[bool, 
 
 
 class CoderAgent:
-    """Dual-mode CoderAgent with incremental builds. Tries tool-calling (remote LLMs),
-    falls back to text extraction (local models). Reads existing file and extends it
-    when tester provides feedback."""
+    """Dual-mode CoderAgent with incremental builds and model escalation.
+    Tries tool-calling (remote LLMs), falls back to text extraction (local models).
+    Reads existing file and extends it when tester provides feedback.
+    Escalates to larger models when stuck on repeated errors."""
 
-    def __init__(self, llm=None, tools=None):
+    def __init__(self, llm=None, tools=None, model_selector=None):
         self.llm = llm or get_llm()
         self.tools = tools or ALL_TOOLS
         self.memory = SimpleMemory()
         self.chain = create_coder_chain(self.llm, self.tools)
         self.file_skill = get_file_skill()
         self.config = _BOOTSTRAP
+        self.model_selector = model_selector
         self.max_attempts = self.config.get("iteration", {}).get("max_attempts", 5)
         print(f"✅ [CoderAgent] v{self.config['version']} (tools: {len(self.tools)}, max_iter: {self.max_attempts})")
 
@@ -193,6 +195,36 @@ class CoderAgent:
                     "next": "tester"
                 }
 
+        # === MODEL ESCALATION: switch to a larger model if stuck ===
+        last_error = state.get("last_tester_error", "")
+        current_model = state.get("current_model", "")
+        llm_for_generation = self.llm  # default to current LLM
+
+        if tester_feedback and last_error and self.model_selector:
+            # Check if the tester is reporting the same error as last time
+            # Normalize for comparison (strip whitespace, first 100 chars)
+            current_error_sig = tester_feedback.strip()[:100]
+            last_error_sig = last_error.strip()[:100]
+            if current_error_sig == last_error_sig:
+                print(f"⚠️ [CoderAgent] Same error repeated — attempting model escalation")
+                next_model = self.model_selector.escalate(current_model)
+                if next_model:
+                    try:
+                        llm_for_generation = self.model_selector.get_llm(next_model)
+                        current_model = next_model
+                        print(f"⬆️ [CoderAgent] Escalated to {next_model}")
+                    except Exception as e:
+                        print(f"⚠️ [CoderAgent] Escalation to {next_model} failed: {e}")
+        elif not current_model and self.model_selector and user_request:
+            # First iteration — select model based on task complexity
+            selected = self.model_selector.select_model(user_request)
+            if selected:
+                try:
+                    llm_for_generation = self.model_selector.get_llm(selected)
+                    current_model = selected
+                except Exception as e:
+                    print(f"⚠️ [ModelSelector] Could not load {selected}: {e}")
+
         # === MODE 2: Text extraction with incremental builds ===
         existing_code = self._read_existing_file(target_filename)
         is_incremental = bool(tester_feedback and existing_code)
@@ -208,29 +240,28 @@ class CoderAgent:
             if content:
                 is_valid, feedback = _validate_content(content, target_filename, self.config)
                 if is_valid:
-                    return self._write_and_return(state, target_filename, content)
+                    return self._write_and_return(state, target_filename, content, current_model)
                 print(f"⚠️ [CoderAgent] Initial response invalid: {feedback}")
             # Fall back to focused prompt
             prompt = self._build_initial_prompt(user_request, target_filename)
 
-        # Invoke LLM with the constructed prompt
+        # Invoke LLM with the constructed prompt (using potentially escalated model)
         try:
-            retry_response = self.llm.invoke(prompt)
+            retry_response = llm_for_generation.invoke(prompt)
             raw = retry_response.content.strip()
             content = _extract_code(raw)
             if content:
                 is_valid, feedback = _validate_content(content, target_filename, self.config)
                 if is_valid:
-                    return self._write_and_return(state, target_filename, content)
+                    return self._write_and_return(state, target_filename, content, current_model)
                 print(f"⚠️ [CoderAgent] Generated code invalid: {feedback}")
-                # For incremental builds where validation fails, keep the existing code
-                # rather than losing progress
                 if is_incremental and existing_code:
                     print(f"⚠️ [CoderAgent] Keeping existing file (incremental update failed validation)")
                     summary = f"Handoff to tester: attempted to fix {target_filename} but new version failed validation ({feedback}). Existing file preserved."
                     return {
                         "messages": state.get("messages", []) + [AIMessage(content=summary)],
-                        "next": "tester"
+                        "next": "tester",
+                        "current_model": current_model,
                     }
         except Exception as e:
             print(f"⚠️ [CoderAgent] LLM invocation failed: {e}")
@@ -240,10 +271,11 @@ class CoderAgent:
         print(f"❌ [CoderAgent] No valid content generated for {target_filename}")
         return {
             "messages": state.get("messages", []) + [AIMessage(content=summary)],
-            "next": "tester"
+            "next": "tester",
+            "current_model": current_model,
         }
 
-    def _write_and_return(self, state: AgentState, target_filename: str, content: str) -> dict:
+    def _write_and_return(self, state: AgentState, target_filename: str, content: str, current_model: str = "") -> dict:
         """Write content to file, commit, and return success."""
         try:
             output_path = self.file_skill.write_file(filename=target_filename, content=content, directory="out")
@@ -254,10 +286,13 @@ class CoderAgent:
             print(f"❌ [CoderAgent] Write failed: {e}")
             summary = f"Handoff to tester: FAILED to write {target_filename}: {e}"
         self.memory.add_message(AIMessage(content=summary))
-        return {
+        result = {
             "messages": state.get("messages", []) + [AIMessage(content=summary)],
-            "next": "tester"
+            "next": "tester",
         }
+        if current_model:
+            result["current_model"] = current_model
+        return result
 
 
 # Project-specific imports (kept for fallback)
