@@ -121,11 +121,14 @@ class CoderAgent:
                     code_prompt = f"Write the complete code for: {user_request}\n\nOutput ONLY the code, no explanations. Include all necessary imports and a complete working implementation."
                     result = self.llm.invoke(code_prompt)
                     raw = result.content.strip()
-                    if "```" in raw:
-                        code_blocks = re.findall(r"```(?:\w+)?\n(.*?)```", raw, re.DOTALL)
-                        content = code_blocks[0].strip() if code_blocks else raw
+                    # Strip code fence markers (```html, ```python, ``` etc.)
+                    code_blocks = re.findall(r"```\w*\s*\n?(.*?)```", raw, re.DOTALL)
+                    if code_blocks:
+                        content = code_blocks[0].strip()
                     else:
-                        content = raw
+                        # No fences found — use raw but strip any leading/trailing fence lines
+                        content = re.sub(r"^```\w*\s*\n?", "", raw)
+                        content = re.sub(r"\n?```\s*$", "", content).strip()
                     if len(content) > 50:
                         print(f"✅ [CoderAgent] Safety net generated {len(content)} chars of real code")
                     else:
