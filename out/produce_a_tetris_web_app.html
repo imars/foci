@@ -17,6 +17,205 @@
         </div>
         <div id="score">Score: <span id="score-value">0</span></div>
     </div>
-    <script src="tetris.js"></script>
+    <script>
+        document.addEventListener('DOMContentLoaded', () => {
+            const canvas = document.getElementById('game-board');
+            const ctx = canvas.getContext('2d');
+            const scoreElement = document.getElementById('score-value');
+            
+            const ROWS = 20;
+            const COLS = 10;
+            const BLOCK_SIZE = 30;
+            let score = 0;
+            
+            let board = Array(ROWS).fill().map(() => Array(COLS).fill(0));
+            
+            const SHAPES = [
+                [[1, 1, 1, 1]], // I
+                [[1, 1], [1, 1]], // O
+                [[1, 1, 1], [0, 1, 0]], // T
+                [[1, 1, 1], [1, 0, 0]], // L
+                [[1, 1, 1], [0, 0, 1]], // J
+                [[0, 1, 1], [1, 1, 0]], // S
+                [[1, 1, 0], [0, 1, 1]]  // Z
+            ];
+            
+            const COLORS = [
+                '#000000',
+                '#00FFFF',
+                '#FFFF00',
+                '#800080',
+                '#FFA500',
+                '#0000FF',
+                '#00FF00',
+                '#FF0000'
+            ];
+            
+            let currentPiece = null;
+            let currentX = 0;
+            let currentY = 0;
+            
+            function createPiece() {
+                const type = Math.floor(Math.random() * SHAPES.length);
+                return {
+                    shape: SHAPES[type],
+                    color: COLORS[type + 1]
+                };
+            }
+            
+            function drawBoard() {
+                ctx.clearRect(0, 0, canvas.width, canvas.height);
+                
+                for (let r = 0; r < ROWS; r++) {
+                    for (let c = 0; c < COLS; c++) {
+                        if (board[r][c]) {
+                            ctx.fillStyle = COLORS[board[r][c]];
+                            ctx.fillRect(c * BLOCK_SIZE, r * BLOCK_SIZE, BLOCK_SIZE, BLOCK_SIZE);
+                            ctx.strokeRect(c * BLOCK_SIZE, r * BLOCK_SIZE, BLOCK_SIZE, BLOCK_SIZE);
+                        }
+                    }
+                }
+                
+                if (currentPiece) {
+                    ctx.fillStyle = currentPiece.color;
+                    for (let r = 0; r < currentPiece.shape.length; r++) {
+                        for (let c = 0; c < currentPiece.shape[r].length; c++) {
+                            if (currentPiece.shape[r][c]) {
+                                ctx.fillRect((currentX + c) * BLOCK_SIZE, (currentY + r) * BLOCK_SIZE, BLOCK_SIZE, BLOCK_SIZE);
+                                ctx.strokeRect((currentX + c) * BLOCK_SIZE, (currentY + r) * BLOCK_SIZE, BLOCK_SIZE, BLOCK_SIZE);
+                            }
+                        }
+                    }
+                }
+            }
+            
+            function movePiece(dx, dy) {
+                if (!currentPiece) return;
+                
+                if (isValidMove(currentPiece.shape, currentX + dx, currentY + dy)) {
+                    currentX += dx;
+                    currentY += dy;
+                    drawBoard();
+                    return true;
+                }
+                return false;
+            }
+            
+            function rotatePiece() {
+                if (!currentPiece) return;
+                
+                const rotated = [];
+                const shape = currentPiece.shape;
+                for (let i = 0; i < shape[0].length; i++) {
+                    rotated.push([]);
+                    for (let j = shape.length - 1; j >= 0; j--) {
+                        rotated[i].push(shape[j][i]);
+                    }
+                }
+                
+                if (isValidMove(rotated, currentX, currentY)) {
+                    currentPiece.shape = rotated;
+                    drawBoard();
+                }
+            }
+            
+            function isValidMove(shape, x, y) {
+                for (let r = 0; r < shape.length; r++) {
+                    for (let c = 0; c < shape[r].length; c++) {
+                        if (shape[r][c]) {
+                            const newX = x + c;
+                            const newY = y + r;
+                            
+                            if (newX < 0 || newX >= COLS || newY >= ROWS || (newY >= 0 && board[newY][newX])) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                return true;
+            }
+            
+            function mergePiece() {
+                if (!currentPiece) return;
+                
+                for (let r = 0; r < currentPiece.shape.length; r++) {
+                    for (let c = 0; c < currentPiece.shape[r].length; c++) {
+                        if (currentPiece.shape[r][c]) {
+                            const boardY = currentY + r;
+                            if (boardY >= 0) {
+                                board[boardY][currentX + c] = COLORS.indexOf(currentPiece.color);
+                            }
+                        }
+                    }
+                }
+            }
+            
+            function clearLines() {
+                let linesCleared = 0;
+                
+                for (let r = ROWS - 1; r >= 0; r--) {
+                    if (board[r].every(cell => cell !== 0)) {
+                        board.splice(r, 1);
+                        board.unshift(Array(COLS).fill(0));
+                        linesCleared++;
+                        r++;
+                    }
+                }
+                
+                if (linesCleared > 0) {
+                    score += linesCleared * 100;
+                    scoreElement.textContent = score;
+                }
+            }
+            
+            function dropPiece() {
+                if (!movePiece(0, 1)) {
+                    mergePiece();
+                    clearLines();
+                    spawnPiece();
+                }
+            }
+            
+            function spawnPiece() {
+                currentPiece = createPiece();
+                currentX = Math.floor(COLS / 2) - Math.floor(currentPiece.shape[0].length / 2);
+                currentY = 0;
+                
+                if (!isValidMove(currentPiece.shape, currentX, currentY)) {
+                    alert('Game Over! Score: ' + score);
+                    board = Array(ROWS).fill().map(() => Array(COLS).fill(0));
+                    score = 0;
+                    scoreElement.textContent = score;
+                }
+                
+                drawBoard();
+            }
+            
+            document.getElementById('left').addEventListener('click', () => movePiece(-1, 0));
+            document.getElementById('right').addEventListener('click', () => movePiece(1, 0));
+            document.getElementById('fall').addEventListener('click', () => dropPiece());
+            document.getElementById('rotate').addEventListener('click', () => rotatePiece());
+            
+            document.addEventListener('keydown', (e) => {
+                switch (e.key) {
+                    case 'ArrowLeft':
+                        movePiece(-1, 0);
+                        break;
+                    case 'ArrowRight':
+                        movePiece(1, 0);
+                        break;
+                    case 'ArrowDown':
+                        dropPiece();
+                        break;
+                    case 'ArrowUp':
+                        rotatePiece();
+                        break;
+                }
+            });
+            
+            let gameInterval = setInterval(dropPiece, 1000);
+            spawnPiece();
+        });
+    </script>
 </body>
 </html>
