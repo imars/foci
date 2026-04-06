@@ -21,9 +21,11 @@ coder_rules:
   - "CRITICAL Rubik's Cube rotation: when selecting cubies for a face rotation, use Math.round(pos.x) === layer (not Math.sign). Math.sign(0) === 0 will miss center-layer cubies, causing the cube to fall apart."
   - "CRITICAL Rubik's Cube rotation: use quaternion.premultiply() to accumulate rotations on cubies, NOT euler rotation (cube.rotation[axis] += angle). Euler angles break after multiple rotations."
   - "CRITICAL Rubik's Cube solve: store each cubie's INITIAL solved position/quaternion at creation time (never overwrite it). The solve function must reset every cubie to its initial state."
-  - "Rubik's Cube rotation pattern: create a temporary THREE.Group, reparent the layer's cubies into it, animate the group rotation, then on completion: apply the rotation to each cubie's position via applyAxisAngle and quaternion via premultiply, reparent back to cubeGroup, and ROUND positions to snap to grid (Math.round to nearest integer). Without rounding, floating point drift causes cubies to separate after multiple rotations."
-  - "CRITICAL: After each face rotation finishes, snap every rotated cubie's position with: pos.x = Math.round(pos.x); pos.y = Math.round(pos.y); pos.z = Math.round(pos.z). This prevents floating-point drift."
+  - "Rubik's Cube rotation — EXACT PATTERN for finishRotation: Do NOT use a temporary THREE.Group for rotation. Instead, on each cubie directly: (1) compute new position with pos.applyAxisAngle(axisVec, angle), (2) snap with pos.x=Math.round(pos.x), pos.y=Math.round(pos.y), pos.z=Math.round(pos.z), (3) apply rotation to cubie quaternion with: var q=new THREE.Quaternion(); q.setFromAxisAngle(axisVec,angle); cubie.quaternion.premultiply(q). Do NOT reparent cubies between groups — it introduces position drift."
+  - "Rubik's Cube animation: to animate a face rotation smoothly, do NOT use a temporary group. Instead, track animation progress (0 to 1), and each frame apply a partial rotation visually: compute the interpolated quaternion and position for each cubie in the layer. On completion, snap to the final state using the exact pattern above."
   - "Rubik's Cube must have Scramble and Solve buttons in a visible HTML controls div, not just keyboard shortcuts."
+  - "CRITICAL Rubik's Cube camera vs rotation: Do NOT rotate the cubeGroup for camera orbit. Instead, keep cubeGroup at identity rotation and orbit the CAMERA around the cube (e.g. using spherical coordinates: camera.position.x = radius*sin(phi)*cos(theta), etc., with camera.lookAt(0,0,0)). If you rotate cubeGroup for the view, then face rotations (which use world-axis vectors) will be wrong when the cube is tilted — layers will rotate on the wrong axis and cubies will disappear."
+  - "Rubik's Cube camera orbit: track theta (horizontal) and phi (vertical) angles. On mouse drag, update theta/phi and recompute camera.position using spherical-to-cartesian conversion. Always call camera.lookAt(cubeGroup.position) after updating."
 
 tester_checks:
   - pattern: "OrbitControls"
@@ -77,6 +79,12 @@ tester_checks:
     only_when_query_has:
       - "rubik"
     error: "After each face rotation, ROUND cubie positions to prevent floating-point drift: pos.x = Math.round(pos.x). Without this, cubies separate after multiple moves."
+
+  - pattern: "cubeGroup\\.rotation\\.|group\\.rotation\\.x.*mouse|group\\.rotation\\.y.*delta"
+    must_not_exist: true
+    only_when_query_has:
+      - "rubik"
+    error: "Do NOT rotate the cubeGroup for camera orbit — it breaks face rotations when the view is tilted. Instead, orbit the CAMERA around the cube using spherical coordinates (theta/phi → camera.position) with camera.lookAt(0,0,0)."
 
   - pattern: "scramble|Scramble"
     must_exist: true
