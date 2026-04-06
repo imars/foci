@@ -1,6 +1,13 @@
-print(" M data/memory.json")
-print(" M data/vector_memory/4b8bcc16-060f-4142-a559-ea389587d321/data_level0.bin")
-print(" M data/vector_memory/chroma.sqlite3")
-print(" M out/data/research.db")
-print("?? .venv")
-print("?? out/research")
+import git
+from pathlib import Path
+
+repo = git.Repo(Path.cwd())
+
+modified_files = ['data/memory.json', 'data/vector_memory/chroma.sqlite3']
+
+for file_path in modified_files:
+    path = Path(file_path)
+    if path.exists() and repo.index.status(path) == 'M':
+        repo.index.add([path])
+
+repo.index.commit('Update modified files')
