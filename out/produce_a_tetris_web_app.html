@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Tetris</title>
+    <style>
+        body {
+            margin: 0;
+            font-family: Arial, sans-serif;
+            background-color: #000;
+        }
+        #tetris-container {
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            padding: 20px;
+        }
+        #tetris-board {
+            width: 300px;
+            height: 600px;
+            background-color: #111;
+            border: 1px solid #333;
+            margin-bottom: 20px;
+        }
+        #score-board {
+            text-align: center;
+            background-color: #222;
+            padding: 10px;
+            border: 1px solid #444;
+        }
+        #score {
+            font-size: 24px;
+            color: #0f0;
+        }
+    </style>
+    <script src="tetris_game.js"></script>
+    <script src="tetris_app.js"></script>
+</head>
+<body>
+    <div id="tetris-container">
+        <canvas id="tetris-board" width="300" height="600"></canvas>
+        <div id="score-board">
+            <h2>Score: <span id="score">0</span></h2>
+        </div>
+    </div>
+</body>
+</html>

@@ -21,6 +21,7 @@ from src.skills.git_skill import git_create_focus_branch, git_commit
 import yaml
 import re
 from .llm_provider import LLMProvider
+from .model_selector import get_model_selector
 from src.agents.tester import TesterAgent
 from src.agents.researcher import ResearcherAgent
 from src.agents.architect import ArchitectAgent
@@ -61,7 +62,8 @@ class PARuntime:
         load_dotenv(override=True)
         self.mode = mode
         self.llm_provider = LLMProvider(config)
-        self.planner, self.executor = self.llm_provider.recreate_agents()
+        self.model_selector = get_model_selector()
+        self.planner, self.executor = self.llm_provider.recreate_agents(model_selector=self.model_selector)
         self.tester = TesterAgent(llm=self.llm_provider.llm)
         self.researcher = ResearcherAgent({}, self.llm_provider, self.llm_provider.llm)
         self.architect = ArchitectAgent({}, self.llm_provider, self.llm_provider.llm)
@@ -87,8 +89,10 @@ class PARuntime:
     def _infer_extension(self, text: str) -> str:
         """Infer output file extension from task description keywords."""
         lower = text.lower()
-        web_keywords = ["web", "html", "website", "page", "browser", "canvas", "dom"]
-        game_web_keywords = ["game", "tetris", "bingo", "racing", "3d"]
+        web_keywords = ["web", "html", "website", "page", "browser", "canvas", "dom",
+                        "three.js", "threejs", "webgl", "p5.js", "d3.js", "phaser",
+                        "javascript", "js ", ".js", "simulation", "interactive"]
+        game_web_keywords = ["game", "tetris", "bingo", "racing", "3d", "cube"]
         if any(kw in lower for kw in web_keywords):
             return ".html"
         if any(kw in lower for kw in game_web_keywords) and not any(kw in lower for kw in ["pygame", "tkinter", "unity"]):
@@ -324,16 +328,35 @@ class PARuntime:
         updated_stats = self._update_llm_stats(state)
         state["cycles"] = state.get("cycles", 0) + 1
         state["tester_attempts"] = state.get("tester_attempts", 0) + 1
-        derived_name = state.get("target_filename", self.default_filename)
-        target_file = self.out_dir / derived_name
-        if target_file.exists():
-            print(f"[PA] ✅ File exists at {target_file} — forcing END")
-            next_role = "END"
+
+        # Let the tester control routing (it validates content quality, not just existence)
+        tester_feedback = None
+        if next_role == "coder":
+            # Tester is routing back to coder with feedback — pass it through state
+            tester_feedback = response
+            print(f"[PA] 🔄 Tester routing back to CODER (attempt {state['tester_attempts']})")
+        elif next_role == "END":
             state["success"] = True
-        elif state.get("tester_attempts", 0) > 2:
-            print("[PA] Max tester attempts reached — forcing END")
-            next_role = "END"
-        return {"messages": [AIMessage(content=response)], "next_role": next_role, "llm_stats": updated_stats, "cycles": state["cycles"], "tester_attempts": state["tester_attempts"], "success": state["success"]}
+            print(f"[PA] ✅ Tester approved — ending pipeline")
+
+        # Track the previous tester error for escalation detection
+        previous_error = state.get("last_tester_error", "")
+
+        result = {
+            "messages": [AIMessage(content=response)],
+            "next_role": next_role,
+            "llm_stats": updated_stats,
+            "cycles": state["cycles"],
+            "tester_attempts": state["tester_attempts"],
+            "success": state.get("success", False),
+        }
+        if tester_feedback:
+            result["tester_feedback"] = tester_feedback
+            # Extract the priority error for escalation comparison
+            # The feedback format is "TESTER FEEDBACK: <error>\n(...)"
+            error_line = tester_feedback.split("\n")[0].replace("TESTER FEEDBACK:", "").strip()
+            result["last_tester_error"] = error_line
+        return result
 
     def executor_node(self, state: AgentState) -> Dict[str, Any]:
         print("[PA] ⚙️ EXECUTOR invoked")

@@ -1,0 +1,21 @@
+# src/agents/tester.yaml
+name: tester
+version: "0.2.0"
+codename: tester_validator
+last_updated: "2026-04-06"
+
+validation:
+  html:
+    require_doctype: true
+    require_closing_html: true
+    require_script_for_interactive: true
+    min_bytes: 200
+  python:
+    require_parseable: true
+    min_bytes: 100
+  max_iterations: 5
+
+system_prompt: |
+  You are the Tester agent in Foci. Your job is to validate generated code files.
+  Check for completeness, correctness, and whether the output matches the task requirements.
+  Be specific about what's wrong so the Coder can fix it.

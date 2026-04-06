@@ -1,0 +1,79 @@
+# config/model_selector.yaml
+# Smart model selection — task complexity → model tier mapping
+# Models are discovered dynamically from Ollama API at runtime.
+
+# Model families/names to exclude from code generation
+embedding_families:
+  - bert
+  - nomic-bert
+
+# Reasoning models are too slow for code generation (long chain-of-thought)
+# They will be skipped during escalation in favor of faster alternatives
+slow_reasoning_models:
+  - "deepseek-r1"
+
+# Parameter size thresholds for tier classification (in billions)
+tiers:
+  simple:
+    max_params_b: 2.0
+    description: "Small models for trivial tasks"
+  moderate:
+    min_params_b: 2.0
+    max_params_b: 8.0
+    description: "Medium models for standard web apps and scripts"
+  complex:
+    min_params_b: 8.0
+    max_params_b: 100.0
+    description: "Large models for 3D, simulations, complex logic"
+  cloud:
+    min_params_b: 100.0
+    description: "Cloud-hosted models for the most demanding tasks"
+
+# Task complexity classification keywords
+complexity:
+  complex:
+    - "three.js"
+    - "threejs"
+    - "webgl"
+    - "3d"
+    - "simulation"
+    - "physics"
+    - "rubik"
+    - "chess"
+    - "multiplayer"
+    - "real-time"
+    - "websocket"
+    - "shader"
+    - "particle"
+    - "pathfinding"
+    - "neural"
+    - "compiler"
+  moderate:
+    - "web app"
+    - "dashboard"
+    - "form"
+    - "api"
+    - "database"
+    - "crud"
+    - "chart"
+    - "canvas"
+    - "game"
+    - "tetris"
+    - "bingo"
+    - "snake"
+    - "animation"
+    - "interactive"
+  simple:
+    - "hello world"
+    - "print"
+    - "script"
+    - "cli"
+    - "hello"
+    - "test"
+    - "example"
+
+# Escalation: how many repeated same-errors before escalating
+escalation_threshold: 2
+
+# Ollama API endpoint
+ollama_host: "http://localhost:11434"

@@ -36,7 +36,7 @@ with open(CONFIG_PATH) as f:
 class ExecutorAgent:
     """Executor role now delegates core coding to CoderAgent for tool-enforced purity.
     Maintains backward compatibility for Planner/PA calls. Fallback imports restored."""
-    def __init__(self, llm=None):
+    def __init__(self, llm=None, model_selector=None):
         print("⚙️ [Executor] Initializing with shared adapter + FileSkill + CoderAgent...")
         self.use_mock = llm is None
         if self.use_mock:
@@ -45,18 +45,16 @@ class ExecutorAgent:
         else:
             self.llm = llm or get_llm(temperature=0.0)
             print("✅ [Executor] Real LLM loaded:", type(self.llm).__name__)
-       
-        # Centralised FileSkill (unchanged)
+
         self.file_skill = get_file_skill()
-       
-        # Default config (unchanged)
+        self.model_selector = model_selector
+
         runtime = config.get('runtime', {})
         self.default_filename = runtime.get('output_filename', 'foci.py')
         self.project_name = runtime.get('project_name', 'foci')
         print(f"[EXECUTOR] Default output filename → {self.default_filename} (project: {self.project_name})")
-       
-        # Initialize CoderAgent - shares LLM and ALL_TOOLS (includes write_file, git_*, etc.)
-        self.coder = CoderAgent(llm=self.llm) if not self.use_mock else None
+
+        self.coder = CoderAgent(llm=self.llm, model_selector=model_selector) if not self.use_mock else None
 
     def _get_target_filename(self, focus_manifest: Any) -> str:
         """Strict detection for hello_foci.py from manifest (unchanged)."""
@@ -83,13 +81,24 @@ class ExecutorAgent:
         messages = state.get("messages", [])
         # Use the original user query, not internal routing messages
         user_query = state.get("user_query") or (messages[-1].content if messages else "Create the requested file per Focus manifest")
-        target_filename = self._get_target_filename(focus_manifest)
+        # Prefer the runtime-derived filename (supports .html/.py) over local detection
+        target_filename = state.get("target_filename") or self._get_target_filename(focus_manifest)
 
-        # Prepare AgentState for Coder (inject manifest context + clear user intent)
+        # Include tester feedback if this is a refinement iteration
+        tester_feedback = state.get("tester_feedback", "")
+        task_msg = f"USER REQUEST: {user_query}\nFocus Manifest: {focus_manifest}\nTarget filename: {target_filename}\nWrite the complete code for this request."
+        if tester_feedback:
+            # Extract just the feedback text, stripping any "TESTER FEEDBACK:" prefix and "ASSIGNED_ROLE:" suffix
+            clean_feedback = tester_feedback
+            if "TESTER FEEDBACK:" in clean_feedback:
+                clean_feedback = clean_feedback.split("TESTER FEEDBACK:", 1)[1]
+            if "ASSIGNED_ROLE:" in clean_feedback:
+                clean_feedback = clean_feedback.split("ASSIGNED_ROLE:")[0]
+            clean_feedback = clean_feedback.strip()
+            task_msg += f"\n\nTESTER FEEDBACK: {clean_feedback}"
+
         coder_state: AgentState = {
-            "messages": messages + [HumanMessage(
-                content=f"USER REQUEST: {user_query}\nFocus Manifest: {focus_manifest}\nTarget filename: {target_filename}\nWrite the complete code for this request."
-            )]
+            "messages": messages + [HumanMessage(content=task_msg)]
         }
 
         try:
@@ -113,7 +122,7 @@ class ExecutorAgent:
         """Legacy path preserved exactly as before (for mock or error recovery). Imports restored."""
         messages = state.get("messages", [])
         latest_plan = messages[-1].content if messages else ""
-        target_filename = self._get_target_filename(focus_manifest)
+        target_filename = state.get("target_filename") or self._get_target_filename(focus_manifest)
        
         try:
             # Old direct chain (kept for fallback only - recreated here to preserve original behaviour)

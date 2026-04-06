@@ -22,6 +22,7 @@ from src.memory.simple_memory import memory
 from src.agents.assistant.hybrid_llm_router import get_hybrid_router
 from src.runtime.llm_provider import LLMProvider
 from .db_visualiser import DatabaseVisualiser  # ← Database Visualiser component
+from .output_preview import OutputPreview      # ← Output Preview component
 
 BOOTSTRAP_PATH = Path(__file__).parent / "assistant.yaml"
 with open(BOOTSTRAP_PATH, encoding="utf-8") as f:
@@ -41,7 +42,9 @@ class Assistant:
         self.load_chat_config()
         self.router = get_hybrid_router()
         self._llm_provider = self.router.provider  # Share the router's LLMProvider
-        self.db_visualiser = DatabaseVisualiser()  # ← NEW
+        self.db_visualiser = DatabaseVisualiser()
+        self.output_preview = OutputPreview()
+        self._last_output_file = None
         print(f"✅ Assistant '{self.name}' ready with swarm conductor + evolved intent routing (level {self.interactivity_level})")
 
     def load_personality(self):
@@ -129,6 +132,8 @@ class Assistant:
             manifest = result.get("generated_manifest", {})
             filename = self._derive_filename(manifest, instructions)
             preview = result.get("output_file", "unknown")
+            self._last_output_file = preview
+            self.output_preview._current_file = preview
             reply = self._generate_aria_reply(
                 f"Focus complete. File: {filename}\nPreview: {preview}\nSuccess: {result.get('success')}",
                 is_focus_result=True,
@@ -175,6 +180,8 @@ class Assistant:
             manifest = result.get("generated_manifest", {})
             filename = self._derive_filename(manifest, task_description)
             preview = result.get("output_file", "unknown")
+            self._last_output_file = preview
+            self.output_preview._current_file = preview
             reply = self._generate_aria_reply(
                 f"Focus complete. File: {filename}\nPreview: {preview}\nSuccess: {result.get('success')}",
                 is_focus_result=True,
@@ -205,6 +212,8 @@ class Assistant:
                 manifest = result.get("generated_manifest", {})
                 filename = self._derive_filename(manifest, summary)
                 preview = result.get("output_file", "unknown")
+                self._last_output_file = preview
+                self.output_preview._current_file = preview
                 reply = self._generate_aria_reply(
                     f"Focus complete. File: {filename}\nPreview: {preview}\nSuccess: {result.get('success')}",
                     is_focus_result=True,
@@ -261,17 +270,23 @@ class Assistant:
                 break
 
     def launch_web(self):
-        """Updated web UI with slide-in Database Visualiser panel (accordion drawer)."""
+        """Updated web UI with Output Preview + Database Visualiser panels (accordion drawers)."""
         visualiser = self.db_visualiser
+        previewer = self.output_preview
 
         # Gradio 6.0 wrapper for ChatInterface (expects (message, history))
         def gradio_chat(message: str, history: list):
             """Wrapper so ChatInterface can call our .chat() method."""
             return self.chat(message)
 
+        def poll_preview():
+            """Called by timer to update the preview panel when output changes."""
+            return previewer.build_preview_html()
+
         with gr.Blocks(title=f"✦ {self.name} — Foci Personal Assistant") as demo:  # theme moved to launch()
             with gr.Row():
                 gr.Markdown(f"# ✦ {self.name} — Foci Swarm Assistant")
+                preview_btn = gr.Button("🖥️ Preview", variant="secondary", size="sm")
                 db_btn = gr.Button("📊 DB", variant="secondary", size="sm")
 
             # Main chat (original behaviour preserved)
@@ -282,6 +297,17 @@ class Assistant:
                 examples=["Hello Aria, how are you?", "Can you help me build a 3D racing game?", "!focus Create a real-time stock dashboard", "!status"],
             )
 
+            # Output preview panel
+            with gr.Accordion("🖥️ Output Preview", open=False) as preview_acc:
+                preview_components = previewer.render_panel()
+
+            # Auto-refresh preview every 5 seconds
+            timer = gr.Timer(value=5)
+            timer.tick(fn=poll_preview, outputs=[preview_components["preview_html"]])
+
+            # Manual refresh via header button
+            preview_btn.click(fn=poll_preview, outputs=[preview_components["preview_html"]])
+
             # Slide-in drawer (accordion) for the full visualiser
             with gr.Accordion("📊 Research Database & Vector Store Explorer", open=False):
                 with gr.Tabs():
@@ -291,7 +317,7 @@ class Assistant:
                         visualiser.render_vector_store_tab()
 
             # Footer
-            gr.Markdown("---\n**Foci** • Personal AI with focused swarms | Research DB + Vector Memory live")
+            gr.Markdown("---\n**Foci** • Personal AI with focused swarms | Output Preview + Research DB + Vector Memory live")
 
         # Gradio 6.0 fix: theme passed here
         demo.launch(
