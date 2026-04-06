@@ -4,20 +4,21 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Rubik's Cube Simulation</title>
-    <link rel="stylesheet" href="style.css">
+    <link rel="stylesheet" href="styles.css">
 </head>
 <body>
     <div id="controls">
-        <button onclick="rotateFace('U')">Rotate U</button>
-        <button onclick="rotateFace('D')">Rotate D</button>
-        <button onclick="rotateFace('F')">Rotate F</button>
-        <button onclick="rotateFace('B')">Rotate B</button>
-        <button onclick="rotateFace('L')">Rotate L</button>
-        <button onclick="rotateFace('R')">Rotate R</button>
-        <button onclick="resetCube()">Reset Cube</button>
+        <button onclick="rotateX('cw')">X CW</button>
+        <button onclick="rotateX('ccw')">X CCW</button>
+        <button onclick="rotateY('cw')">Y CW</button>
+        <button onclick="rotateY('ccw')">Y CCW</button>
+        <button onclick="rotateZ('cw')">Z CW</button>
+        <button onclick="rotateZ('ccw')">Z CCW</button>
     </div>
-    <div id="cube-container"></div>
+    <div id="canvas-container">
+        <canvas id="rubiks-cube"></canvas>
+    </div>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
-    <script src="cube_simulation.js"></script>
+    <script src="script.js"></script>
 </body>
 </html>
