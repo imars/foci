@@ -33,11 +33,47 @@
         });
         renderer.setSize(window.innerWidth, window.innerHeight);
 
-        // Initialize cube geometry and material
-        const geometry = new THREE.BoxGeometry(1, 1, 1);
-        const material = new THREE.MeshBasicMaterial({ color: 0x00ff00 });
-        const cube = new THREE.Mesh(geometry, material);
-        scene.add(cube);
+        // Create Rubik's Cube with 26 visible cubies
+        const cubies = [];
+        const cubeSize = 0.9;
+        const spacing = 1.1;
+        
+        // Define colors for each face
+        const colors = {
+            front: 0xff0000,   // Red
+            back: 0xff8800,    // Orange
+            top: 0xffffff,     // White
+            bottom: 0xffff00,  // Yellow
+            left: 0x00ff00,    // Green
+            right: 0x0000ff    // Blue
+        };
+
+        // Create 3x3x3 grid of cubies (excluding center)
+        for (let x = -1; x <= 1; x++) {
+            for (let y = -1; y <= 1; y++) {
+                for (let z = -1; z <= 1; z++) {
+                    // Skip the center cubie
+                    if (x === 0 && y === 0 && z === 0) continue;
+                    
+                    // Create materials for each face
+                    const materials = [
+                        new THREE.MeshBasicMaterial({ color: z === 1 ? colors.front : 0x000000 }), // Front
+                        new THREE.MeshBasicMaterial({ color: z === -1 ? colors.back : 0x000000 }),  // Back
+                        new THREE.MeshBasicMaterial({ color: y === 1 ? colors.top : 0x000000 }),   // Top
+                        new THREE.MeshBasicMaterial({ color: y === -1 ? colors.bottom : 0x000000 }), // Bottom
+                        new THREE.MeshBasicMaterial({ color: x === -1 ? colors.left : 0x000000 }),  // Left
+                        new THREE.MeshBasicMaterial({ color: x === 1 ? colors.right : 0x000000 })   // Right
+                    ];
+                    
+                    const geometry = new THREE.BoxGeometry(cubeSize, cubeSize, cubeSize);
+                    const cubie = new THREE.Mesh(geometry, materials);
+                    
+                    cubie.position.set(x * spacing, y * spacing, z * spacing);
+                    scene.add(cubie);
+                    cubies.push(cubie);
+                }
+            }
+        }
 
         // Initialize camera position and controls
         camera.position.z = 5;
@@ -45,8 +81,10 @@
 
         // Function to update cube rotation
         function updateCubeRotation() {
-            cube.rotation.x += 0.01;
-            cube.rotation.y += 0.01;
+            cubies.forEach(cubie => {
+                cubie.rotation.x += 0.01;
+                cubie.rotation.y += 0.01;
+            });
         }
 
         // Function to handle window resize event
@@ -67,14 +105,20 @@
 
         // Event listeners for UI controls
         document.getElementById('speed-up').addEventListener('click', () => {
-            cube.rotationSpeed += 0.1;
+            cubies.forEach(cubie => {
+                cubie.rotationSpeed += 0.1;
+            });
         });
         document.getElementById('speed-down').addEventListener('click', () => {
-            cube.rotationSpeed -= 0.1;
+            cubies.forEach(cubie => {
+                cubie.rotationSpeed -= 0.1;
+            });
         });
         document.getElementById('reset').addEventListener('click', () => {
-            cube.rotation.x = 0;
-            cube.rotation.y = 0;
+            cubies.forEach(cubie => {
+                cubie.rotation.x = 0;
+                cubie.rotation.y = 0;
+            });
         });
 
         // Event listener for window resize
