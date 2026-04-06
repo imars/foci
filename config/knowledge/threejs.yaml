@@ -30,18 +30,62 @@ coder_rules:
 
 build_steps:
   rubik:
-    - step: "Create HTML boilerplate with three.js r128 CDN, scene, camera (spherical orbit with theta/phi), renderer, AmbientLight + DirectionalLight"
-      test: "DOCTYPE, three.min.js, THREE.Scene, THREE.PerspectiveCamera, WebGLRenderer, AmbientLight, DirectionalLight, theta, phi, lookAt"
-    - step: "Create 26 cubies in a 3x3x3 grid (-1 to 1, skip center) with BoxGeometry, 6 MeshLambertMaterial per mesh, colored faces (+x red, -x orange, +y white, -y yellow, +z green, -z blue, internal black). Store initialPosition and initialQuaternion in userData."
-      test: "for, BoxGeometry, MeshLambertMaterial, initialPosition, initialQuaternion"
-    - step: "Add mouse drag camera orbit using mousedown/mousemove/mouseup that updates theta/phi and repositions camera via spherical coordinates conversion. Do NOT rotate cubeGroup."
-      test: "mousedown, mousemove, mouseup, theta, phi, Math.sin, Math.cos, camera.lookAt"
-    - step: "Add rotateFace() function: select cubies where Math.round(pos.axis)===layer, apply rotation directly with pos.applyAxisAngle + quaternion.premultiply (no temporary group reparenting), snap positions with Math.round after. Add keydown listener for U/R/F/D/L/B keys."
-      test: "rotateFace, applyAxisAngle, premultiply, Math.round, keydown"
-    - step: "Add Scramble button (queues 20 random face rotations) and Solve button (resets all cubies to initialPosition/initialQuaternion). Add visible controls div with instructions."
-      test: "scramble, Scramble, solve, Solve, button, initialPosition"
+    - step: "Create HTML boilerplate with <!DOCTYPE html>, <html>, <head>, <body>. Add a <script> tag loading three.js r128 from CDN: https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"
+      test: "DOCTYPE, three.min.js"
+    - step: "Create a THREE.Scene, a THREE.PerspectiveCamera, and a THREE.WebGLRenderer with antialias:true. Append renderer.domElement to document.body. Set renderer size to window.innerWidth/innerHeight."
+      test: "THREE.Scene, THREE.PerspectiveCamera, WebGLRenderer, document.body"
+    - step: "Add a THREE.AmbientLight (soft white) and a THREE.DirectionalLight (bright, positioned above-right). Add a requestAnimationFrame animation loop that calls renderer.render(scene, camera)."
+      test: "AmbientLight, DirectionalLight, requestAnimationFrame, renderer.render"
+    - step: "Create a cubeGroup (THREE.Group) added to the scene. Use three nested for-loops (x, y, z from -1 to 1) to create 26 cubies (skip when x===0 && y===0 && z===0). Each cubie is a THREE.Mesh with THREE.BoxGeometry. Position each cubie at (x, y, z) and add to cubeGroup."
+      test: "THREE.Group, for, BoxGeometry, THREE.Mesh, cubeGroup"
+    - step: "Give each cubie 6 MeshLambertMaterial as an array (one per face). Color mapping: +x red (#ff0000), -x orange (#ff8c00), +y white (#ffffff), -y yellow (#ffff00), +z green (#00ff00), -z blue (#0000ff). Internal faces (where cubie is not on that edge) should be black (#111111)."
+      test: "MeshLambertMaterial, #ff0000, #ff8c00, #ffffff, #ffff00, #00ff00, #0000ff"
+    - step: "After creating each cubie, store its initial state in userData: cubie.userData.initialPosition = cubie.position.clone() and cubie.userData.initialQuaternion = cubie.quaternion.clone(). These are used later for the solve function."
+      test: "initialPosition, initialQuaternion, .clone()"
+    - step: "Set up camera orbit variables: let theta = 0.8, phi = 0.6, radius = 7. Position the camera using spherical-to-cartesian conversion: camera.position.set(radius*Math.sin(phi)*Math.sin(theta), radius*Math.cos(phi), radius*Math.sin(phi)*Math.cos(theta)). Call camera.lookAt(cubeGroup.position)."
+      test: "theta, phi, radius, Math.sin, Math.cos, camera.lookAt"
+    - step: "Add mousedown, mousemove, and mouseup event listeners on the renderer's domElement. On drag, update theta and phi based on mouse delta, then reposition the camera using the same spherical coordinate formula. Do NOT rotate cubeGroup for camera orbit."
+      test: "mousedown, mousemove, mouseup, addEventListener"
+    - step: "Implement a rotateFace(axis, layer, direction) function. Select cubies from cubeGroup.children where Math.round(cubie.position[axis]) === layer. For each selected cubie: compute axis vector, call cubie.position.applyAxisAngle(axisVec, angle), then apply rotation to cubie.quaternion using premultiply with a new quaternion from setFromAxisAngle."
+      test: "rotateFace, Math.round, applyAxisAngle, premultiply, setFromAxisAngle"
+    - step: "Inside rotateFace, after applying the rotation to each cubie, snap positions to integers: cubie.position.x = Math.round(cubie.position.x), same for y and z. This prevents floating-point drift after multiple rotations."
+      test: "Math.round(cubie.position"
+    - step: "Add a keydown event listener. Map keys U/R/F/D/L/B to rotateFace calls with the correct axis and layer (e.g., U = y-axis, layer 1). When shift is held, reverse the direction for counter-clockwise rotation."
+      test: "keydown, shiftKey"
+    - step: "Add an HTML controls div with: a Scramble button that calls a scramble() function performing 20 random rotateFace calls, a Solve button that calls a solve() function resetting every cubie to its userData.initialPosition and userData.initialQuaternion, and text instructions for keyboard controls."
+      test: "Scramble, Solve, button, scramble, solve, initialPosition"
 
 tester_checks:
+  # === Checks moved from hardcoded tester.py ===
+  - pattern: "THREE\\.Scene|new THREE"
+    must_exist: true
+    error: "three.js is loaded but no THREE objects created. Add: new THREE.Scene(), new THREE.PerspectiveCamera(), new THREE.WebGLRenderer(), and geometry/mesh objects."
+
+  - pattern: "THREE\\.Mesh"
+    must_exist: true
+    only_when_query_has:
+      - "rubik"
+      - "cube"
+    error: "A Rubik's cube needs 26 visible cubies (3x3x3 minus center). Create THREE.Mesh objects in nested for-loops."
+
+  - pattern: "for\\s*\\("
+    must_exist: true
+    only_when_query_has:
+      - "rubik"
+      - "cube"
+    error: "A Rubik's cube needs nested for-loops to create a 3x3x3 grid of cubies. Use three nested for-loops (x, y, z from -1 to 1)."
+
+  - pattern: "addEventListener|onclick|onmousedown|onkeydown"
+    must_exist: true
+    only_when_query_has:
+      - "interactive"
+      - "simulation"
+      - "game"
+      - "control"
+      - "playable"
+    error: "No user interaction found. Add mouse/keyboard event listeners (addEventListener) for interactivity."
+
+  # === Original knowledge-driven checks ===
   - pattern: "OrbitControls"
     must_not_exist: true
     exclude_pattern: "OrbitControls.js"

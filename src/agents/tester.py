@@ -56,7 +56,8 @@ class TesterAgent:
         return issues
 
     def _check_technology_match(self, content: str, filename: str, user_query: str) -> List[str]:
-        """Check the output uses the right technology for the task."""
+        """Check the output uses the right technology for the task (generic checks only).
+        Domain-specific checks live in config/knowledge/*.yaml."""
         issues = []
         query_lower = user_query.lower()
         is_html = filename.endswith((".html", ".htm"))
@@ -69,9 +70,6 @@ class TesterAgent:
             issues.append(f"Task requires HTML/JavaScript but file is {Path(filename).suffix}. Output .html instead.")
 
         if is_html:
-            if "three.js" in query_lower or "threejs" in query_lower:
-                if "three" not in content.lower():
-                    issues.append("Task requires three.js — add <script src=\"https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js\"></script>.")
             if 'src="script.js"' in content or "src='script.js'" in content:
                 issues.append("References external script.js — ALL JavaScript must be INLINE in <script> tags.")
             if 'href="styles.css"' in content or "href='styles.css'" in content:
@@ -79,38 +77,30 @@ class TesterAgent:
         return issues
 
     def _check_completeness(self, content: str, filename: str, user_query: str) -> List[str]:
-        """Check functional completeness — does the code actually implement the task?"""
+        """Check functional completeness — generic checks + knowledge-driven domain checks.
+        Domain-specific checks (three.js, Rubik's, etc.) live in config/knowledge/*.yaml."""
         issues = []
         is_html = filename.endswith((".html", ".htm"))
-        query_lower = user_query.lower()
 
         if is_html:
             min_bytes = self.config.get("validation", {}).get("html", {}).get("min_bytes", 200)
             if len(content) < min_bytes:
                 issues.append(f"File is only {len(content)} bytes — too short for a real implementation (need {min_bytes}+).")
 
-            # Check for inline JS logic
-            script_blocks = re.findall(r'<script(?:\s[^>]*)?>(.+?)</script>', content, re.DOTALL)
-            # Filter out CDN-only script tags
-            inline_js = "".join(b for b in script_blocks if not b.strip().startswith("//") and len(b.strip()) > 10)
-            if len(inline_js.strip()) < 100:
-                issues.append("No substantial inline JavaScript found. Write actual implementation logic in <script> tags, not just CDN imports.")
+            # Check for inline JS logic — only when task implies interactivity
+            query_lower = user_query.lower()
+            interactive_keywords = ["interactive", "simulation", "game", "control", "playable",
+                                    "three.js", "threejs", "canvas", "animation", "p5.js", "d3.js",
+                                    "phaser", "webgl", "dynamic"]
+            if any(kw in query_lower for kw in interactive_keywords):
+                script_blocks = re.findall(r'<script(?:\s[^>]*)?>(.+?)</script>', content, re.DOTALL)
+                inline_js = "".join(b for b in script_blocks if not b.strip().startswith("//") and len(b.strip()) > 10)
+                if len(inline_js.strip()) < 100:
+                    issues.append("No substantial inline JavaScript found. Write actual implementation logic in <script> tags, not just CDN imports.")
 
-            # Check for task-specific implementation markers (generic structural checks)
-            if "three.js" in query_lower or "threejs" in query_lower or "three" in content.lower():
-                if "THREE.Scene" not in content and "new THREE" not in content:
-                    issues.append("three.js is loaded but no THREE objects created. Add: scene, camera, renderer, and geometry.")
-            if "rubik" in query_lower or ("cube" in query_lower and "3x3" in query_lower):
-                mesh_count = len(re.findall(r'new THREE\.Mesh\(', content))
-                has_cube_loop = bool(re.search(r'for\s*\(', content))
-                if mesh_count < 3 and not has_cube_loop:
-                    issues.append(f"A Rubik's cube needs 26 visible cubies (3x3x3). Found only {mesh_count} mesh(es). Use nested for-loops to create a 3x3x3 grid.")
             # Domain-specific checks from config/knowledge/*.yaml
             knowledge_issues = apply_tester_checks(content, user_query)
             issues.extend(knowledge_issues)
-            if any(kw in query_lower for kw in ["interactive", "simulation", "game", "control"]):
-                if "addEventListener" not in content and "onclick" not in content.lower():
-                    issues.append("No user interaction found. Add mouse/keyboard event listeners for interactivity.")
         else:
             min_bytes = self.config.get("validation", {}).get("python", {}).get("min_bytes", 100)
             if len(content) < min_bytes:

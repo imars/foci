@@ -327,6 +327,14 @@ class CoderAgent:
             else:
                 version_dir = "out"
             output_path = self.file_skill.write_file(filename=target_filename, content=content, directory=version_dir)
+            # Update root symlink: out/{slug}/{file} → v{N}/{file}
+            if task_slug:
+                root_link = Path(f"out/{task_slug}/{target_filename}")
+                relative_target = Path(f"v{version}/{target_filename}")
+                if root_link.is_symlink() or root_link.exists():
+                    root_link.unlink()
+                root_link.symlink_to(relative_target)
+                print(f"🔗 [CoderAgent] {root_link} → {relative_target}")
             git_commit(f"{self.config['commit_message_prefix']} {target_filename}")
             print(f"✅ [CoderAgent] Wrote v{version}/{target_filename} → {output_path} ({len(content)} chars)")
             summary = f"Handoff to tester: wrote {target_filename} v{version} ({len(content)} chars)."
