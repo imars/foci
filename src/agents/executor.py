@@ -169,7 +169,11 @@ NEXT_FOCUS_ID: <same>"""),
         # Delegate write to FileSkill
         try:
             task_slug = state.get("task_slug", "")
-            out_dir = f"out/{task_slug}" if task_slug else "out"
+            version = (state.get("output_version") or 0) + 1
+            if task_slug:
+                out_dir = f"out/{task_slug}/v{version}"
+            else:
+                out_dir = "out"
             output_path = self.file_skill.write_file(
                 filename=target_filename,
                 content=content,
