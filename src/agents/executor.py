@@ -168,10 +168,12 @@ NEXT_FOCUS_ID: <same>"""),
        
         # Delegate write to FileSkill
         try:
+            task_slug = state.get("task_slug", "")
+            out_dir = f"out/{task_slug}" if task_slug else "out"
             output_path = self.file_skill.write_file(
                 filename=target_filename,
                 content=content,
-                directory="out"
+                directory=out_dir
             )
             print(f"✅ Executor delegated write to FileSkill → {output_path}")
         except Exception as e:

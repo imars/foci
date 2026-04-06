@@ -312,7 +312,9 @@ class CoderAgent:
     def _write_and_return(self, state: AgentState, target_filename: str, content: str, current_model: str = "") -> dict:
         """Write content to file, commit, and return success."""
         try:
-            output_path = self.file_skill.write_file(filename=target_filename, content=content, directory="out")
+            task_slug = state.get("task_slug", "")
+            out_dir = f"out/{task_slug}" if task_slug else "out"
+            output_path = self.file_skill.write_file(filename=target_filename, content=content, directory=out_dir)
             git_commit(f"{self.config['commit_message_prefix']} {target_filename}")
             print(f"✅ [CoderAgent] Wrote {target_filename} → {output_path} ({len(content)} chars)")
             summary = f"Handoff to tester: wrote {target_filename} ({len(content)} chars)."

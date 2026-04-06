@@ -45,7 +45,10 @@ class ResearcherAgent:
         self.system_prompt = CONFIG["prompt_templates"]["research_system"]
         print(f"✅ [ResearcherAgent v0.3.5] Initialized — Groq-native JSON (escaped) + VectorMemory Tier-2 + YamlValidator")
 
-    def research(self, query: str, task_id: str = "unknown", debug_mode: bool = False) -> Dict[str, Any]:
+    def research(self, query: str, task_id: str = "unknown", debug_mode: bool = False, task_slug: str = "") -> Dict[str, Any]:
+        if task_slug:
+            self.research_dir = Path(f"out/{task_slug}/research_reports")
+            self.research_dir.mkdir(parents=True, exist_ok=True)
         self.db_skill.log_conversation(f"Research started (smart mode): {query}", "coordinator", query)
         self.db_skill.log_conversation("Tier 1 scan complete", "system", query)
 
