@@ -2,10 +2,15 @@
 # Smart model selection — task complexity → model tier mapping
 # Models are discovered dynamically from Ollama API at runtime.
 
-# Embedding model families to exclude from code generation
+# Model families/names to exclude from code generation
 embedding_families:
   - bert
   - nomic-bert
+
+# Reasoning models are too slow for code generation (long chain-of-thought)
+# They will be skipped during escalation in favor of faster alternatives
+slow_reasoning_models:
+  - "deepseek-r1"
 
 # Parameter size thresholds for tier classification (in billions)
 tiers:
