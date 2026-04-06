@@ -1,15 +1,12 @@
 # src/agents/tester.py
-"""TesterAgent — validates output files and provides feedback for iterative refinement.
-Loads config from sibling tester.yaml. Routes back to coder with feedback up to max_iterations.
-"""
+"""TesterAgent — validates output files and provides incremental build guidance.
+Loads config from sibling tester.yaml. Routes back to coder with specific
+next-step feedback for iterative development."""
 import ast
 import re
-from typing import Tuple, Dict, Any
+from typing import Tuple, Dict, Any, List
 from pathlib import Path
 import yaml
-from langchain_core.prompts import ChatPromptTemplate
-from langchain_core.output_parsers import StrOutputParser
-from src.adapters.foci_backend_adapter import get_llm
 from src.skills.file_skill import get_file_skill
 
 # Load config from sibling YAML
@@ -22,119 +19,161 @@ except Exception:
 
 
 class TesterAgent:
-    """Validates output files against quality criteria. Routes back to coder
-    with specific feedback when validation fails (up to max_iterations)."""
+    """Validates output files and provides incremental build guidance.
+    Routes back to coder with specific next-step instructions."""
 
     def __init__(self, llm=None):
         print("🧪 [Tester] Initializing with validation config...")
-        self.llm = llm if llm is not None else get_llm(temperature=0.0)
-        self.use_mock = self.llm is None
+        self.llm = llm
         self.file_skill = get_file_skill()
         self.config = _CONFIG
         self.max_iterations = self.config.get("validation", {}).get("max_iterations", 5)
         print(f"✅ [Tester] Ready (max_iterations: {self.max_iterations})")
 
-    def _validate_file(self, filepath: str, user_query: str = "") -> Tuple[bool, str]:
-        """Read and validate the output file. Returns (passed, feedback)."""
-        path = Path(filepath)
-        if not path.exists():
-            return False, f"Output file does not exist: {path.name}. Coder must write the file."
-
-        try:
-            content = path.read_text(encoding="utf-8")
-        except Exception as e:
-            return False, f"Cannot read output file: {e}"
-
-        is_html = path.suffix in (".html", ".htm")
+    def _check_structural(self, content: str, filename: str, user_query: str) -> List[str]:
+        """Check structural validity (closing tags, syntax, etc.)."""
+        issues = []
+        is_html = filename.endswith((".html", ".htm"))
         html_cfg = self.config.get("validation", {}).get("html", {})
         py_cfg = self.config.get("validation", {}).get("python", {})
-        issues = []
 
-        # Check if file type matches task requirements
-        query_lower = user_query.lower()
-        js_keywords = ["three.js", "threejs", "webgl", "javascript", "p5.js", "d3.js", "phaser", ".js"]
-        web_keywords = ["web", "html", "browser", "canvas", "simulation", "interactive"]
-        expects_html = any(kw in query_lower for kw in js_keywords + web_keywords)
-        if expects_html and not is_html:
-            issues.append(f"Task requires HTML/JavaScript output (mentions {', '.join(kw for kw in js_keywords + web_keywords if kw in query_lower)}), but file is {path.suffix}. Output a complete .html file instead.")
+        if content.strip().startswith("```"):
+            issues.append("File starts with markdown code fence (```). Strip ALL markdown — output raw code only.")
+            return issues  # fatal, don't check further
 
         if is_html:
-            min_bytes = html_cfg.get("min_bytes", 200)
-            if len(content) < min_bytes:
-                issues.append(f"File is too short ({len(content)} bytes, need {min_bytes}+). Write a complete implementation.")
             if html_cfg.get("require_doctype", True) and "<!DOCTYPE" not in content.upper()[:50]:
-                issues.append("Missing <!DOCTYPE html> declaration at the start.")
+                issues.append("Missing <!DOCTYPE html> at the start.")
             if html_cfg.get("require_closing_html", True) and "</html>" not in content:
-                issues.append("HTML is truncated — missing </html> closing tag. Output the COMPLETE file.")
-            if html_cfg.get("require_script_for_interactive", True):
-                interactive_keywords = ["game", "tetris", "bingo", "snake", "pong", "interactive", "canvas", "animation",
-                                        "simulation", "cube", "3d", "three.js", "webgl"]
-                if any(kw in query_lower for kw in interactive_keywords) and "<script" not in content:
-                    issues.append("Interactive task requires <script> with logic, but none found.")
-                # Check that requested libraries are actually included
-                if "three.js" in query_lower or "threejs" in query_lower:
-                    if "three" not in content.lower():
-                        issues.append("Task requires three.js but the library is not loaded. Include a <script> tag loading three.js from CDN.")
-                # Check that it's truly self-contained (no external file refs)
-                if 'src="script.js"' in content or "src='script.js'" in content:
-                    issues.append("References external script.js that doesn't exist. All JavaScript must be INLINE in <script> tags within the HTML file.")
-                if 'href="styles.css"' in content or "href='styles.css'" in content:
-                    issues.append("References external styles.css that doesn't exist. All CSS must be INLINE in <style> tags within the HTML file.")
-                # Check there's actual JS logic (not just CDN imports)
-                script_blocks = re.findall(r'<script(?:\s[^>]*)?>(.+?)</script>', content, re.DOTALL)
-                inline_js = "".join(script_blocks)
-                if len(inline_js.strip()) < 50:
-                    issues.append("No meaningful inline JavaScript found. The file only has CDN imports but no actual implementation code. Write ALL game/simulation logic inline in <script> tags.")
-            # Check for code fence contamination
-            if content.strip().startswith("```"):
-                issues.append("File starts with markdown code fence (```). Strip all markdown fences — output only raw HTML.")
+                issues.append("HTML is truncated — missing </html>. Output the COMPLETE file.")
         else:
-            min_bytes = py_cfg.get("min_bytes", 100)
-            if len(content) < min_bytes:
-                issues.append(f"File is too short ({len(content)} bytes, need {min_bytes}+). Write a complete implementation.")
             if py_cfg.get("require_parseable", True):
                 try:
                     ast.parse(content)
                 except SyntaxError as e:
-                    issues.append(f"Python syntax error at line {e.lineno}: {e.msg}. Fix the syntax.")
-            if content.strip().startswith("```"):
-                issues.append("File starts with markdown code fence (```). Strip all markdown fences — output only raw Python.")
+                    issues.append(f"Python syntax error at line {e.lineno}: {e.msg}.")
+        return issues
 
-        if issues:
-            feedback = f"Validation FAILED for {path.name}:\n" + "\n".join(f"  - {i}" for i in issues)
-            return False, feedback
+    def _check_technology_match(self, content: str, filename: str, user_query: str) -> List[str]:
+        """Check the output uses the right technology for the task."""
+        issues = []
+        query_lower = user_query.lower()
+        is_html = filename.endswith((".html", ".htm"))
 
-        return True, f"Validation PASSED for {path.name} ({len(content)} bytes)."
+        js_keywords = ["three.js", "threejs", "webgl", "javascript", "p5.js", "d3.js", "phaser", ".js"]
+        web_keywords = ["web", "html", "browser", "canvas", "simulation", "interactive"]
+        expects_html = any(kw in query_lower for kw in js_keywords + web_keywords)
+
+        if expects_html and not is_html:
+            issues.append(f"Task requires HTML/JavaScript but file is {Path(filename).suffix}. Output .html instead.")
+
+        if is_html:
+            if "three.js" in query_lower or "threejs" in query_lower:
+                if "three" not in content.lower():
+                    issues.append("Task requires three.js — add <script src=\"https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js\"></script>.")
+            if 'src="script.js"' in content or "src='script.js'" in content:
+                issues.append("References external script.js — ALL JavaScript must be INLINE in <script> tags.")
+            if 'href="styles.css"' in content or "href='styles.css'" in content:
+                issues.append("References external styles.css — ALL CSS must be INLINE in <style> tags.")
+        return issues
+
+    def _check_completeness(self, content: str, filename: str, user_query: str) -> List[str]:
+        """Check functional completeness — does the code actually implement the task?"""
+        issues = []
+        is_html = filename.endswith((".html", ".htm"))
+        query_lower = user_query.lower()
+
+        if is_html:
+            min_bytes = self.config.get("validation", {}).get("html", {}).get("min_bytes", 200)
+            if len(content) < min_bytes:
+                issues.append(f"File is only {len(content)} bytes — too short for a real implementation (need {min_bytes}+).")
+
+            # Check for inline JS logic
+            script_blocks = re.findall(r'<script(?:\s[^>]*)?>(.+?)</script>', content, re.DOTALL)
+            # Filter out CDN-only script tags
+            inline_js = "".join(b for b in script_blocks if not b.strip().startswith("//") and len(b.strip()) > 10)
+            if len(inline_js.strip()) < 100:
+                issues.append("No substantial inline JavaScript found. Write actual implementation logic in <script> tags, not just CDN imports.")
+
+            # Check for task-specific implementation markers
+            if "three.js" in query_lower or "threejs" in query_lower:
+                if "THREE.Scene" not in content and "new THREE" not in content:
+                    issues.append("three.js is loaded but no THREE objects created. Add: scene, camera, renderer, and geometry.")
+            if "rubik" in query_lower or "cube" in query_lower:
+                # Check for 3x3x3 structure (should have multiple cubes/meshes)
+                mesh_count = content.count("new THREE.Mesh")
+                if mesh_count < 2:
+                    issues.append(f"A Rubik's cube needs 26 visible cubies (3x3x3 minus center). Found only {mesh_count} mesh(es). Create the full 3x3x3 grid of small cubes with colored faces.")
+                if "for" not in content and mesh_count < 5:
+                    issues.append("Use loops to create the 3x3x3 grid of cubies instead of hardcoding each one.")
+            if any(kw in query_lower for kw in ["interactive", "simulation", "game", "control"]):
+                if "addEventListener" not in content and "onclick" not in content.lower():
+                    issues.append("No user interaction found. Add mouse/keyboard event listeners for interactivity.")
+        else:
+            min_bytes = self.config.get("validation", {}).get("python", {}).get("min_bytes", 100)
+            if len(content) < min_bytes:
+                issues.append(f"File is only {len(content)} bytes — need {min_bytes}+ for a real implementation.")
+
+        return issues
+
+    def _prioritize_feedback(self, issues: List[str], iteration: int) -> str:
+        """Return the most important issue to fix next. Early iterations focus on
+        structure, later ones on completeness."""
+        if not issues:
+            return ""
+        # Structural issues are always top priority
+        structural_keywords = ["truncated", "missing </html>", "syntax error", "code fence", "external"]
+        for issue in issues:
+            if any(kw in issue.lower() for kw in structural_keywords):
+                return issue
+        # Return the first completeness issue
+        return issues[0]
 
     def test(self, state: Dict[str, Any], focus_manifest: Any) -> Tuple[str, str]:
-        """Main entry point — called by pa_runtime.tester_node.
-        Returns (response_text, next_role)."""
+        """Main entry point. Returns (response_text, next_role)."""
         tester_attempts = state.get("tester_attempts", 0)
         target_filename = state.get("target_filename", "foci.py")
         user_query = state.get("user_query", "")
         out_dir = Path("out").resolve()
-        filepath = str(out_dir / target_filename)
+        filepath = out_dir / target_filename
 
         print(f"🧪 [Tester] Validating {target_filename} (attempt {tester_attempts + 1}/{self.max_iterations})")
 
-        passed, feedback = self._validate_file(filepath, user_query)
+        if not filepath.exists():
+            feedback = f"Output file {target_filename} does not exist. Coder must create it."
+            if tester_attempts + 1 >= self.max_iterations:
+                return f"VALIDATION FAILED (max iterations): {feedback}\nASSIGNED_ROLE: END", "END"
+            return f"TESTER FEEDBACK: {feedback}\nASSIGNED_ROLE: coder", "coder"
 
-        if passed:
-            print(f"✅ [Tester] {target_filename} PASSED validation")
-            response = f"VALIDATION PASSED: {feedback}\nASSIGNED_ROLE: END"
-            return response, "END"
+        try:
+            content = filepath.read_text(encoding="utf-8")
+        except Exception as e:
+            return f"TESTER FEEDBACK: Cannot read file: {e}\nASSIGNED_ROLE: coder", "coder"
 
-        # Validation failed
-        print(f"⚠️ [Tester] {target_filename} FAILED: {feedback}")
+        # Run all checks
+        all_issues = []
+        all_issues.extend(self._check_structural(content, target_filename, user_query))
+        all_issues.extend(self._check_technology_match(content, target_filename, user_query))
+        all_issues.extend(self._check_completeness(content, target_filename, user_query))
+
+        if not all_issues:
+            print(f"✅ [Tester] {target_filename} PASSED all checks ({len(content)} bytes)")
+            return f"VALIDATION PASSED: {target_filename} ({len(content)} bytes) meets all requirements.\nASSIGNED_ROLE: END", "END"
+
+        # Pick the most important issue to fix next
+        next_issue = self._prioritize_feedback(all_issues, tester_attempts)
+        remaining = len(all_issues) - 1
+
+        print(f"⚠️ [Tester] {target_filename} has {len(all_issues)} issue(s). Priority: {next_issue[:80]}")
 
         if tester_attempts + 1 >= self.max_iterations:
-            print(f"🔒 [Tester] Max iterations ({self.max_iterations}) reached — accepting best effort")
-            response = f"VALIDATION FAILED (max iterations reached): {feedback}\nASSIGNED_ROLE: END"
-            return response, "END"
+            print(f"🔒 [Tester] Max iterations ({self.max_iterations}) — accepting best effort")
+            return f"VALIDATION FAILED (max iterations, {len(all_issues)} issues remain): {next_issue}\nASSIGNED_ROLE: END", "END"
 
-        # Route back to coder with feedback
-        response = f"VALIDATION FAILED: {feedback}\nASSIGNED_ROLE: coder"
-        return response, "coder"
+        feedback = f"TESTER FEEDBACK: {next_issue}"
+        if remaining > 0:
+            feedback += f"\n({remaining} more issue(s) to address after this one)"
+        return f"{feedback}\nASSIGNED_ROLE: coder", "coder"
 
 
 # Singleton

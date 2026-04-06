@@ -1,8 +1,8 @@
 # src/agents/coder.py
 """
-CoderAgent — dual-mode code generation (tool-calling + text extraction)
+CoderAgent — dual-mode incremental code generation (tool-calling + text extraction)
 Loads prompt + config from sibling coder.yaml.
-Supports iterative refinement via tester feedback.
+Builds files incrementally: reads existing output, extends/fixes based on tester feedback.
 """
 from src.types.agent_state import AgentState
 from langchain_core.prompts import ChatPromptTemplate
@@ -24,6 +24,7 @@ with open(BOOTSTRAP_PATH, encoding="utf-8") as f:
 
 CODER_SYSTEM_PROMPT = _BOOTSTRAP["system_prompt"]
 TEXT_EXTRACTION_PROMPT = _BOOTSTRAP.get("text_extraction_prompt", "Write the complete code. Output ONLY code, no explanations.")
+INCREMENTAL_PROMPT = _BOOTSTRAP.get("incremental_prompt", "")
 
 
 def create_coder_chain(llm: BaseLanguageModel, tools: list[BaseTool]) -> Runnable:
@@ -35,20 +36,16 @@ def create_coder_chain(llm: BaseLanguageModel, tools: list[BaseTool]) -> Runnabl
         llm_with_tools = llm.bind_tools(tools)
     else:
         llm_with_tools = llm
-    chain = prompt | llm_with_tools
-    print(f"✅ Coder chain created (tools: {len(tools)})")
-    return chain
+    return prompt | llm_with_tools
 
 
 def _extract_code(text: str) -> str | None:
     """Extract code from LLM response, stripping markdown fences."""
     if not text:
         return None
-    # Try fenced code blocks
     blocks = re.findall(r"```\w*\s*\n?(.*?)```", text, re.DOTALL)
     if blocks:
         return blocks[0].strip()
-    # No fences — strip any leading/trailing fence remnants
     cleaned = re.sub(r"^```\w*\s*\n?", "", text.strip())
     cleaned = re.sub(r"\n?```\s*$", "", cleaned).strip()
     return cleaned if cleaned else None
@@ -65,27 +62,27 @@ def _validate_content(content: str, filename: str, config: dict) -> tuple[bool, 
     if is_html:
         min_bytes = val_cfg.get("html_min_bytes", 200)
         if len(content) < min_bytes:
-            return False, f"HTML file is too short ({len(content)} bytes, need {min_bytes}+). Include a complete implementation."
+            return False, f"HTML is too short ({len(content)} bytes, need {min_bytes}+)."
         if val_cfg.get("html_require_closing", True) and "</html>" not in content:
-            return False, "HTML is truncated — missing </html> closing tag. Output the COMPLETE file."
+            return False, "HTML is truncated — missing </html> closing tag."
         return True, ""
 
-    # Python validation
     min_bytes = val_cfg.get("python_min_bytes", 100)
     if len(content) < min_bytes:
-        return False, f"Python file is too short ({len(content)} bytes, need {min_bytes}+). Include a complete implementation."
+        return False, f"Python is too short ({len(content)} bytes, need {min_bytes}+)."
     if val_cfg.get("python_require_parseable", True):
         try:
             import ast
             ast.parse(content)
         except SyntaxError as e:
-            return False, f"Python syntax error: {e}. Fix the syntax and output the complete corrected file."
+            return False, f"Python syntax error: {e}."
     return True, ""
 
 
 class CoderAgent:
-    """Dual-mode CoderAgent: tries tool-calling first (remote LLMs), falls back to
-    text extraction (local models). Supports iterative refinement via tester feedback."""
+    """Dual-mode CoderAgent with incremental builds. Tries tool-calling (remote LLMs),
+    falls back to text extraction (local models). Reads existing file and extends it
+    when tester provides feedback."""
 
     def __init__(self, llm=None, tools=None):
         self.llm = llm or get_llm()
@@ -120,6 +117,33 @@ class CoderAgent:
             if ctx["user_request"] or "Target filename:" in msg.content:
                 break
         return ctx
+
+    def _read_existing_file(self, filename: str) -> str | None:
+        """Read the current output file if it exists."""
+        content = self.file_skill.read_file(filename, directory="out")
+        if content and len(content.strip()) > 20:
+            return content
+        return None
+
+    def _build_incremental_prompt(self, user_request: str, target_filename: str,
+                                   existing_code: str, tester_feedback: str) -> str:
+        """Build a prompt that asks the LLM to extend/fix existing code."""
+        prompt_parts = [INCREMENTAL_PROMPT or TEXT_EXTRACTION_PROMPT]
+        prompt_parts.append(f"\nTask: {user_request}")
+        prompt_parts.append(f"Target file: {target_filename}")
+        prompt_parts.append(f"\nHere is the CURRENT code that needs improvement:")
+        prompt_parts.append(f"```\n{existing_code}\n```")
+        prompt_parts.append(f"\nTESTER FEEDBACK (fix these specific issues):\n{tester_feedback}")
+        prompt_parts.append(f"\nOutput the COMPLETE updated file. Include ALL existing code plus your fixes/additions.")
+        return "\n".join(prompt_parts)
+
+    def _build_initial_prompt(self, user_request: str, target_filename: str) -> str:
+        """Build a prompt for the first iteration (no existing code)."""
+        return (
+            f"{TEXT_EXTRACTION_PROMPT}\n\n"
+            f"Task: {user_request}\n"
+            f"Target file: {target_filename}\n"
+        )
 
     async def code(self, state: AgentState) -> dict:
         messages = list(state.get("messages", []))
@@ -156,65 +180,73 @@ class CoderAgent:
                     except Exception:
                         pass
             if tool_executed:
-                response = await self.chain.ainvoke({"messages": messages})
-                final_content = getattr(response, "content", str(response))
-                commit_result = git_commit(f"{self.config['commit_message_prefix']} {target_filename}")
+                git_commit(f"{self.config['commit_message_prefix']} {target_filename}")
                 print(f"✅ [CoderAgent] Tool-calling mode wrote {target_filename}")
                 return {
                     "messages": state.get("messages", []) + [AIMessage(content=f"Handoff to tester: wrote {target_filename} via tools.")],
                     "next": "tester"
                 }
 
-        # === MODE 2: Text extraction (local models / fallback) ===
-        print(f"🔧 [CoderAgent] Text extraction mode for: {user_request[:60]}...")
-        llm_response_text = getattr(response, "content", str(response))
-        content = _extract_code(llm_response_text)
+        # === MODE 2: Text extraction with incremental builds ===
+        existing_code = self._read_existing_file(target_filename)
+        is_incremental = bool(tester_feedback and existing_code)
 
-        # Validate the extraction
-        if content:
-            is_valid, feedback = _validate_content(content, target_filename, self.config)
-            if not is_valid:
-                print(f"⚠️ [CoderAgent] Initial response invalid: {feedback}")
-                content = None
-
-        # If first extraction failed, re-prompt with focused instruction
-        if not content and user_request:
-            print(f"🔧 [CoderAgent] Re-prompting with text extraction prompt...")
-            feedback_context = ""
-            if tester_feedback:
-                feedback_context = f"\n\nPREVIOUS TESTER FEEDBACK (fix these issues):\n{tester_feedback}\n"
-            prompt = (
-                f"{TEXT_EXTRACTION_PROMPT}\n\n"
-                f"Task: {user_request}\n"
-                f"Target file: {target_filename}\n"
-                f"{feedback_context}"
-            )
-            try:
-                retry_response = self.llm.invoke(prompt)
-                raw = retry_response.content.strip()
-                content = _extract_code(raw)
-                if content:
-                    is_valid, feedback = _validate_content(content, target_filename, self.config)
-                    if not is_valid:
-                        print(f"⚠️ [CoderAgent] Re-prompt also invalid: {feedback}")
-                        content = None
-            except Exception as e:
-                print(f"⚠️ [CoderAgent] Re-prompt failed: {e}")
-
-        # Write whatever we have
-        if content:
-            try:
-                output_path = self.file_skill.write_file(filename=target_filename, content=content, directory="out")
-                git_commit(f"{self.config['commit_message_prefix']} {target_filename}")
-                print(f"✅ [CoderAgent] Text extraction wrote {target_filename} → {output_path} ({len(content)} chars)")
-                summary = f"Handoff to tester: wrote {target_filename} ({len(content)} chars) via text extraction."
-            except Exception as e:
-                print(f"❌ [CoderAgent] Write failed: {e}")
-                summary = f"Handoff to tester: FAILED to write {target_filename}: {e}"
+        if is_incremental:
+            print(f"🔧 [CoderAgent] INCREMENTAL BUILD: extending {target_filename} based on tester feedback")
+            prompt = self._build_incremental_prompt(user_request, target_filename, existing_code, tester_feedback)
         else:
-            summary = f"Handoff to tester: FAILED to generate valid code for {target_filename}. LLM did not produce usable output."
-            print(f"❌ [CoderAgent] No valid content generated for {target_filename}")
+            print(f"🔧 [CoderAgent] INITIAL BUILD for: {user_request[:60]}...")
+            # Try the chain response first
+            llm_response_text = getattr(response, "content", str(response))
+            content = _extract_code(llm_response_text)
+            if content:
+                is_valid, feedback = _validate_content(content, target_filename, self.config)
+                if is_valid:
+                    return self._write_and_return(state, target_filename, content)
+                print(f"⚠️ [CoderAgent] Initial response invalid: {feedback}")
+            # Fall back to focused prompt
+            prompt = self._build_initial_prompt(user_request, target_filename)
 
+        # Invoke LLM with the constructed prompt
+        try:
+            retry_response = self.llm.invoke(prompt)
+            raw = retry_response.content.strip()
+            content = _extract_code(raw)
+            if content:
+                is_valid, feedback = _validate_content(content, target_filename, self.config)
+                if is_valid:
+                    return self._write_and_return(state, target_filename, content)
+                print(f"⚠️ [CoderAgent] Generated code invalid: {feedback}")
+                # For incremental builds where validation fails, keep the existing code
+                # rather than losing progress
+                if is_incremental and existing_code:
+                    print(f"⚠️ [CoderAgent] Keeping existing file (incremental update failed validation)")
+                    summary = f"Handoff to tester: attempted to fix {target_filename} but new version failed validation ({feedback}). Existing file preserved."
+                    return {
+                        "messages": state.get("messages", []) + [AIMessage(content=summary)],
+                        "next": "tester"
+                    }
+        except Exception as e:
+            print(f"⚠️ [CoderAgent] LLM invocation failed: {e}")
+
+        # Nothing worked
+        summary = f"Handoff to tester: FAILED to generate valid code for {target_filename}."
+        print(f"❌ [CoderAgent] No valid content generated for {target_filename}")
+        return {
+            "messages": state.get("messages", []) + [AIMessage(content=summary)],
+            "next": "tester"
+        }
+
+    def _write_and_return(self, state: AgentState, target_filename: str, content: str) -> dict:
+        """Write content to file, commit, and return success."""
+        try:
+            output_path = self.file_skill.write_file(filename=target_filename, content=content, directory="out")
+            git_commit(f"{self.config['commit_message_prefix']} {target_filename}")
+            print(f"✅ [CoderAgent] Wrote {target_filename} → {output_path} ({len(content)} chars)")
+            summary = f"Handoff to tester: wrote {target_filename} ({len(content)} chars)."
+        except Exception as e:
+            print(f"❌ [CoderAgent] Write failed: {e}")
+            summary = f"Handoff to tester: FAILED to write {target_filename}: {e}"
         self.memory.add_message(AIMessage(content=summary))
         return {
             "messages": state.get("messages", []) + [AIMessage(content=summary)],
