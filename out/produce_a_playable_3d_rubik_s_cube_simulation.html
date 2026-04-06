@@ -103,10 +103,20 @@
                         // Skip the center cube (not visible in a Rubik's Cube)
                         if (x === 0 && y === 0 && z === 0) continue;
 
-                        // Create materials for each face
+                        // Create materials for each face with appropriate colors
                         const materials = [];
                         for (let i = 0; i < 6; i++) {
-                            materials.push(new THREE.MeshLambertMaterial({ color: colors[i] }));
+                            let color = colors[6]; // default to black (internal)
+                            
+                            // Assign colors based on position
+                            if (x === 1 && i === 0) color = colors[0]; // right face (red)
+                            if (x === -1 && i === 1) color = colors[1]; // left face (orange)
+                            if (y === 1 && i === 2) color = colors[2]; // top face (white)
+                            if (y === -1 && i === 3) color = colors[3]; // bottom face (yellow)
+                            if (z === 1 && i === 4) color = colors[4]; // front face (green)
+                            if (z === -1 && i === 5) color = colors[5]; // back face (blue)
+                            
+                            materials.push(new THREE.MeshLambertMaterial({ color: color }));
                         }
 
                         // Create individual cube
