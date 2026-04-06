@@ -4,15 +4,16 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Tetris</title>
-    <link rel="stylesheet" href="tetris.css">
+    <link rel="stylesheet" href="styles.css">
 </head>
 <body>
-    <div id="game-container">
-        <div id="grid"></div>
-        <div id="preview"></div>
-        <div id="score">Score: 0</div>
-        <button id="start-pause">Start</button>
+    <div id="tetris-container">
+        <canvas id="tetris-board" width="300" height="600"></canvas>
+        <div id="score-board">
+            <h2>Score: <span id="score">0</span></h2>
+        </div>
     </div>
-    <script src="tetris.js"></script>
+    <script src="tetris_game.js"></script>
+    <script src="tetris_app.js"></script>
 </body>
 </html>
