@@ -3,6 +3,7 @@
 Loads config from sibling tester.yaml. Routes back to coder with feedback up to max_iterations.
 """
 import ast
+import re
 from typing import Tuple, Dict, Any
 from pathlib import Path
 import yaml
@@ -74,6 +75,16 @@ class TesterAgent:
                 if "three.js" in query_lower or "threejs" in query_lower:
                     if "three" not in content.lower():
                         issues.append("Task requires three.js but the library is not loaded. Include a <script> tag loading three.js from CDN.")
+                # Check that it's truly self-contained (no external file refs)
+                if 'src="script.js"' in content or "src='script.js'" in content:
+                    issues.append("References external script.js that doesn't exist. All JavaScript must be INLINE in <script> tags within the HTML file.")
+                if 'href="styles.css"' in content or "href='styles.css'" in content:
+                    issues.append("References external styles.css that doesn't exist. All CSS must be INLINE in <style> tags within the HTML file.")
+                # Check there's actual JS logic (not just CDN imports)
+                script_blocks = re.findall(r'<script(?:\s[^>]*)?>(.+?)</script>', content, re.DOTALL)
+                inline_js = "".join(script_blocks)
+                if len(inline_js.strip()) < 50:
+                    issues.append("No meaningful inline JavaScript found. The file only has CDN imports but no actual implementation code. Write ALL game/simulation logic inline in <script> tags.")
             # Check for code fence contamination
             if content.strip().startswith("```"):
                 issues.append("File starts with markdown code fence (```). Strip all markdown fences — output only raw HTML.")

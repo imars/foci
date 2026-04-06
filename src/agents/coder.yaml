@@ -35,9 +35,11 @@ text_extraction_prompt: |
   RULES:
   1. Output ONLY code — no explanations, no markdown fences, no commentary.
   2. The code must be COMPLETE — include ALL closing tags, brackets, and imports.
-  3. For HTML: include <!DOCTYPE html>, full <head>, <body>, <script>, and ALL closing tags.
-  4. For Python: include all imports and a complete working implementation.
-  5. If you received tester feedback, fix the specific issues mentioned.
+  3. For HTML: EVERYTHING must be in ONE file. ALL CSS inline in <style> tags. ALL JavaScript inline in <script> tags. NEVER reference external files like script.js or styles.css.
+  4. For HTML with libraries (three.js, p5.js, etc.): load the library from a CDN via <script src="...">, then write ALL application code inline in a separate <script> tag.
+  5. For Python: include all imports and a complete working implementation.
+  6. If you received tester feedback, fix the specific issues mentioned.
+  7. The implementation must be FUNCTIONAL — not just boilerplate or stubs.
 
 commit_message_prefix: "feat(foci): implement"
 
