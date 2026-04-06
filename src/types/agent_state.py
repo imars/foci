@@ -28,3 +28,4 @@ class AgentState(TypedDict):
     cycles: int
     user_query: Optional[str]
     target_filename: Optional[str]
+    tester_feedback: Optional[str]
