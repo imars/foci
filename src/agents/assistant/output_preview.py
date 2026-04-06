@@ -34,6 +34,18 @@ class OutputPreview:
         url = f"{self.static_base}/out/{name}"
 
         if name.endswith((".html", ".htm")):
+            # Read the HTML file and embed it directly via srcdoc iframe
+            # (Gradio blocks src= iframes but allows srcdoc)
+            try:
+                file_content = path.read_text(encoding="utf-8")
+            except Exception:
+                file_content = ""
+            # Escape for srcdoc attribute (double-encode quotes and ampersands)
+            srcdoc_content = (file_content
+                .replace("&", "&amp;")
+                .replace('"', "&quot;")
+                .replace("<", "&lt;")
+                .replace(">", "&gt;"))
             return (
                 f'<div style="font-family:sans-serif;">'
                 f'<div style="display:flex;justify-content:space-between;align-items:center;padding:0.5rem 0;">'
@@ -41,7 +53,9 @@ class OutputPreview:
                 f'<a href="{url}" target="_blank" style="color:#0af;text-decoration:none;font-size:0.9rem;">'
                 f'Open in new tab &#x2197;</a>'
                 f'</div>'
-                f'<iframe src="{url}" style="width:100%;height:600px;border:2px solid #333;border-radius:8px;background:#fff;"></iframe>'
+                f'<iframe srcdoc="{srcdoc_content}" '
+                f'style="width:100%;height:600px;border:2px solid #333;border-radius:8px;background:#fff;" '
+                f'sandbox="allow-scripts allow-same-origin"></iframe>'
                 f'</div>'
             )
 
