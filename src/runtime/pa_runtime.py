@@ -183,6 +183,31 @@ class PARuntime:
             return False
         return True
 
+    def _generate_task_slug(self, user_query: str) -> str:
+        """Generate a short kebab-case project slug from the user query."""
+        import re as _re
+        # Try LLM first
+        try:
+            result = self.llm_provider.get_llm(remote=True).invoke(
+                f"Generate a 1-3 word kebab-case project name for this task. Reply with ONLY the slug, nothing else. No quotes, no explanation.\nTask: {user_query}"
+            )
+            raw = result.content.strip().strip('"\'`').lower()
+            # Sanitize: keep only lowercase letters, digits, hyphens
+            slug = _re.sub(r'[^a-z0-9-]', '-', raw)
+            slug = _re.sub(r'-+', '-', slug).strip('-')[:30]
+            if slug and len(slug) >= 2:
+                print(f"📁 [PA] Task slug (LLM): {slug}")
+                return slug
+        except Exception as e:
+            print(f"⚠️ [PA] Slug generation failed: {e}")
+        # Fallback: extract key words from query
+        words = _re.sub(r'[^a-z0-9\s]', '', user_query.lower()).split()
+        stop = {"a", "an", "the", "of", "for", "to", "and", "in", "on", "with", "produce", "create", "build", "make", "implement", "write", "generate"}
+        key = [w for w in words if w not in stop][:3]
+        slug = "-".join(key) if key else "project"
+        print(f"📁 [PA] Task slug (fallback): {slug}")
+        return slug[:30]
+
     def add_task(self, user_query: str, focus_manifest: Any = None) -> Tuple[str, AgentState]:
         task_id = uuid.uuid4().hex[:12]
         focus_branch = f"agent/focus-{task_id}"
@@ -198,7 +223,12 @@ class PARuntime:
         else:
             initial_messages = loaded_messages
         saved_stats = self.memory.get("llm_stats", {"calls": 0, "model": self.model_name, "total_tokens": 0})
-        target_filename = self._derive_filename(focus_manifest or {}, user_query)
+        task_slug = self._generate_task_slug(user_query)
+        ext = self._infer_extension(user_query)
+        target_filename = f"{task_slug}{ext}"
+        # Ensure output subdirectory exists
+        task_out_dir = self.out_dir / task_slug
+        task_out_dir.mkdir(parents=True, exist_ok=True)
         init_state: AgentState = {
             "messages": initial_messages,
             "focus_manifest": focus_manifest or {},
@@ -213,9 +243,10 @@ class PARuntime:
             "tester_attempts": 0,
             "success": False,
             "user_query": user_query,
-            "target_filename": target_filename
+            "target_filename": target_filename,
+            "task_slug": task_slug,
         }
-        print(f"[PA] Starting task {task_id} on branch {focus_branch} (loaded {len(saved_msgs)} messages)")
+        print(f"[PA] Starting task {task_id} → {task_slug}/ on branch {focus_branch} (loaded {len(saved_msgs)} messages)")
         return task_id, init_state
 
     def _update_llm_stats(self, state: AgentState) -> Dict[str, Any]:
@@ -255,7 +286,7 @@ class PARuntime:
         # Use original user_query, not the last AI routing message
         latest_query = state.get("user_query") or (state.get("messages", [])[-1].content if state.get("messages") else "Research topic")
         print(f"[PA] 🔬 Researching: {latest_query[:80]}...")
-        report = self.researcher.research(latest_query, task_id=state.get("task_id", "unknown"))
+        report = self.researcher.research(latest_query, task_id=state.get("task_id", "unknown"), task_slug=state.get("task_slug", ""))
         response = f"Research completed: {report.get('summary', 'No summary')}"
         updated_stats = self._update_llm_stats(state)
         state["cycles"] = state.get("cycles", 0) + 1
@@ -400,15 +431,17 @@ class PARuntime:
         updated_stats = self._update_llm_stats(state)
         state["cycles"] = state.get("cycles", 0) + 1
         derived_name = state.get("target_filename", self.default_filename)
-        target_file = self.out_dir / derived_name
+        task_slug = state.get("task_slug", "")
+        target_file = self.out_dir / task_slug / derived_name if task_slug else self.out_dir / derived_name
         if target_file.exists():
             print(f"[PA] ✅ File exists at {target_file} — forcing END")
             next_role = "END"
             state["success"] = True
         return {"messages": [AIMessage(content=response)], "next_role": next_role, "llm_stats": updated_stats, "cycles": state["cycles"], "success": state["success"]}
 
-    def _guaranteed_focus_write(self, target_filename: str, user_query: str = ""):
-        target = self.out_dir / target_filename
+    def _guaranteed_focus_write(self, target_filename: str, user_query: str = "", task_slug: str = ""):
+        target = self.out_dir / task_slug / target_filename if task_slug else self.out_dir / target_filename
+        target.parent.mkdir(parents=True, exist_ok=True)
         task_desc = user_query or target_filename.rsplit(".", 1)[0].replace("_", " ")
         if target_filename.endswith(".html"):
             content = f"""<!DOCTYPE html>
@@ -456,12 +489,13 @@ print("Python version:", sys.version)
     def run(self, initial_state: AgentState, max_steps: int = 50):
         config = {"recursion_limit": max_steps}
         result = self.graph.invoke(initial_state, config)
-        target_filename = self._get_target_filename(initial_state.get("focus_manifest"), initial_state.get("user_query", ""))
-        target_file = self.out_dir / target_filename
+        target_filename = result.get("target_filename") or self._get_target_filename(initial_state.get("focus_manifest"), initial_state.get("user_query", ""))
+        task_slug = result.get("task_slug") or initial_state.get("task_slug", "")
+        target_file = self.out_dir / task_slug / target_filename if task_slug else self.out_dir / target_filename
         success = target_file.exists()
         if not success:
             print("⚠️ Agent claimed success but file missing — triggering fallback")
-            target_file = self._guaranteed_focus_write(target_filename, initial_state.get("user_query", ""))
+            target_file = self._guaranteed_focus_write(target_filename, initial_state.get("user_query", ""), task_slug)
             success = True
         result["success"] = success
         result["final_memory_messages"] = len(result.get("messages", []))
