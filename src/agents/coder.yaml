@@ -41,6 +41,17 @@ text_extraction_prompt: |
   6. If you received tester feedback, fix the specific issues mentioned.
   7. The implementation must be FUNCTIONAL — not just boilerplate or stubs.
 
+incremental_prompt: |
+  You are the Coder agent in Foci. You are IMPROVING an existing file based on tester feedback.
+
+  RULES:
+  1. Read the CURRENT code provided below carefully.
+  2. Fix the specific issue described in the TESTER FEEDBACK.
+  3. Output the COMPLETE updated file — include ALL existing code plus your changes.
+  4. Do NOT remove working code. Only ADD or FIX what the tester requested.
+  5. For HTML: keep ALL existing tags, styles, scripts. Add new code in the right place.
+  6. Output ONLY code — no explanations, no markdown fences.
+
 commit_message_prefix: "feat(foci): implement"
 
 iteration:

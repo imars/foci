@@ -5,63 +5,53 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Rubik's Cube Simulation</title>
     <style>
-        body { margin: 0; }
+        body { margin: 0; overflow: hidden; }
         canvas { display: block; }
     </style>
 </head>
 <body>
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
-    <script>
-        // Set up WebGL renderer
-        const scene = new THREE.Scene();
-        const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
-        const renderer = new THREE.WebGLRenderer();
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+    // Scene setup
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+    const renderer = new THREE.WebGLRenderer();
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    document.body.appendChild(renderer.domElement);
+
+    // Cube parameters
+    const cubeSize = 2;
+    const cubeColor = 0x00ff00;
+    const cubeMaterial = new THREE.MeshBasicMaterial({ color: cubeColor });
+
+    // Cube geometry
+    const cubeGeometry = new THREE.BoxGeometry(cubeSize, cubeSize, cubeSize);
+    const cube = new THREE.Mesh(cubeGeometry, cubeMaterial);
+    scene.add(cube);
+
+    // Camera position
+    camera.position.z = 5;
+
+    // Animation loop
+    function animate() {
+        requestAnimationFrame(animate);
+
+        // Rotate cube
+        cube.rotation.x += 0.01;
+        cube.rotation.y += 0.01;
+
+        renderer.render(scene, camera);
+    }
+
+    // Event listener for window resize
+    window.addEventListener('resize', () => {
+        camera.aspect = window.innerWidth / window.innerHeight;
+        camera.updateProjectionMatrix();
         renderer.setSize(window.innerWidth, window.innerHeight);
-        document.body.appendChild(renderer.domElement);
+    });
 
-        // Cube properties
-        const cubeSize = 2;
-        const colors = [0xff0000, 0x00ff00, 0x0000ff, 0xffff00, 0xff00ff, 0x00ffff];
-
-        // Create a cube
-        const geometry = new THREE.BoxGeometry(cubeSize, cubeSize, cubeSize);
-        const material = new THREE.MeshBasicMaterial({ color: 0x000000 });
-        const cube = new THREE.Mesh(geometry, material);
-        scene.add(cube);
-
-        // Cube rotations
-        let rotationX = 0;
-        let rotationY = 0;
-        let rotationZ = 0;
-
-        // Set up rotation controls
-        function rotateCube() {
-            requestAnimationFrame(rotateCube);
-            cube.rotation.x = rotationX;
-            cube.rotation.y = rotationY;
-            cube.rotation.z = rotationZ;
-            renderer.render(scene, camera);
-        }
-
-        // Handle mouse events for rotation
-        document.addEventListener('mousedown', (event) => {
-            rotationX += event.movementY * 0.01;
-            rotationY += event.movementX * 0.01;
-            rotationZ += event.movementY * 0.01;
-        });
-
-        // Set up camera and scene
-        camera.position.z = 5;
-
-        // Start the rotation
-        rotateCube();
-
-        // Handle window resize
-        window.addEventListener('resize', () => {
-            camera.aspect = window.innerWidth / window.innerHeight;
-            camera.updateProjectionMatrix();
-            renderer.setSize(window.innerWidth, window.innerHeight);
-        });
-    </script>
+    // Start animation
+    animate();
+</script>
 </body>
 </html>
