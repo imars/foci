@@ -1,0 +1,256 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>3D Rubik's Cube</title>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #222; }
+        canvas { display: block; }
+        .controls {
+            position: absolute;
+            bottom: 20px;
+            left: 50%;
+            transform: translateX(-50%);
+            color: white;
+            font-family: Arial, sans-serif;
+            text-align: center;
+            background-color: rgba(0,0,0,0.5);
+            padding: 10px;
+            border-radius: 5px;
+        }
+    </style>
+</head>
+<body>
+    <div class="controls">
+        Drag to rotate view | Click face then press key: U, R, F, D, L, B (shift for counter-clockwise)
+    </div>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <script>
+        let scene, camera, renderer, cubeGroup, raycaster, mouse;
+        let isDragging = false;
+        let previousMousePosition = { x: 0, y: 0 };
+        let rotationSpeed = 0.01;
+        let cubelets = [];
+        let selectedFace = null;
+        let cubeSize = 3;
+
+        const colors = [
+            0xff0000, // Right - Red
+            0xff8000, // Left - Orange
+            0x00ff00, // Up - Green
+            0xffffff, // Down - White
+            0x0000ff, // Front - Blue
+            0xffff00  // Back - Yellow
+        ];
+
+        const faceNormals = [
+            new THREE.Vector3(1, 0, 0),   // Right
+            new THREE.Vector3(-1, 0, 0),  // Left
+            new THREE.Vector3(0, 1, 0),   // Up
+            new THREE.Vector3(0, -1, 0),  // Down
+            new THREE.Vector3(0, 0, 1),   // Front
+            new THREE.Vector3(0, 0, -1)   // Back
+        ];
+
+        const faceNames = ['R', 'L', 'U', 'D', 'F', 'B'];
+
+        init();
+        animate();
+
+        function init() {
+            scene = new THREE.Scene();
+            camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+            renderer = new THREE.WebGLRenderer({ antialias: true });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            document.body.appendChild(renderer.domElement);
+
+            const ambientLight = new THREE.AmbientLight(0xffffff, 0.6);
+            scene.add(ambientLight);
+            
+            const directionalLight = new THREE.DirectionalLight(0xffffff, 0.8);
+            directionalLight.position.set(5, 10, 7);
+            scene.add(directionalLight);
+
+            cubeGroup = new THREE.Group();
+            scene.add(cubeGroup);
+
+            createCube();
+            camera.position.z = 10;
+            camera.position.y = 5;
+            camera.lookAt(0, 0, 0);
+
+            raycaster = new THREE.Raycaster();
+            mouse = new THREE.Vector2();
+
+            window.addEventListener('resize', onWindowResize);
+            renderer.domElement.addEventListener('mousedown', onMouseDown);
+            renderer.domElement.addEventListener('mousemove', onMouseMove);
+            renderer.domElement.addEventListener('mouseup', onMouseUp);
+            window.addEventListener('keydown', onKeyDown);
+        }
+
+        function createCube() {
+            const spacing = 1.05;
+            const half = (cubeSize - 1) / 2;
+
+            for (let x = 0; x < cubeSize; x++) {
+                for (let y = 0; y < cubeSize; y++) {
+                    for (let z = 0; z < cubeSize; z++) {
+                        if (x === 0 || x === cubeSize - 1 || y === 0 || y === cubeSize - 1 || z === 0 || z === cubeSize - 1) {
+                            const geometry = new THREE.BoxGeometry(0.9, 0.9, 0.9);
+                            const materials = [];
+
+                            for (let i = 0; i < 6; i++) {
+                                let color = 0x111111;
+                                
+                                if (x === cubeSize - 1) materials.push(new THREE.MeshLambertMaterial({ color: colors[0] }));
+                                else if (x === 0) materials.push(new THREE.MeshLambertMaterial({ color: colors[1] }));
+                                else materials.push(new THREE.MeshLambertMaterial({ color: color }));
+                                
+                                if (y === cubeSize - 1) materials.push(new THREE.MeshLambertMaterial({ color: colors[2] }));
+                                else if (y === 0) materials.push(new THREE.MeshLambertMaterial({ color: colors[3] }));
+                                else materials.push(new THREE.MeshLambertMaterial({ color: color }));
+                                
+                                if (z === cubeSize - 1) materials.push(new THREE.MeshLambertMaterial({ color: colors[4] }));
+                                else if (z === 0) materials.push(new THREE.MeshLambertMaterial({ color: colors[5] }));
+                                else materials.push(new THREE.MeshLambertMaterial({ color: color }));
+                            }
+
+                            const cubelet = new THREE.Mesh(geometry, materials);
+                            cubelet.position.set((x - half) * spacing, (y - half) * spacing, (z - half) * spacing);
+                            cubelet.userData = { originalPosition: cubelet.position.clone(), indices: { x, y, z } };
+                            cubeGroup.add(cubelet);
+                            cubelets.push(cubelet);
+                        }
+                    }
+                }
+            }
+        }
+
+        function onWindowResize() {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        }
+
+        function onMouseDown(event) {
+            isDragging = true;
+            previousMousePosition = { x: event.clientX, y: event.clientY };
+            
+            mouse.x = (event.clientX / window.innerWidth) * 2 - 1;
+            mouse.y = -(event.clientY / window.innerHeight) * 2 + 1;
+            
+            raycaster.setFromCamera(mouse, camera);
+            const intersects = raycaster.intersectObjects(cubelets);
+            
+            if (intersects.length > 0) {
+                const intersect = intersects[0];
+                const faceIndex = Math.floor(intersect.faceIndex / 2);
+                const worldNormal = intersect.face.normal.clone().applyMatrix3(new THREE.Matrix3().getNormalMatrix(intersect.object.matrixWorld));
+                worldNormal.normalize();
+                
+                for (let i = 0; i < faceNormals.length; i++) {
+                    if (worldNormal.dot(faceNormals[i]) > 0.9) {
+                        selectedFace = faceNames[i];
+                        break;
+                    }
+                }
+            }
+        }
+
+        function onMouseMove(event) {
+            if (isDragging) {
+                const deltaX = event.clientX - previousMousePosition.x;
+                const deltaY = event.clientY - previousMousePosition.y;
+                
+                cubeGroup.rotation.y += deltaX * rotationSpeed;
+                cubeGroup.rotation.x += deltaY * rotationSpeed;
+                
+                previousMousePosition = { x: event.clientX, y: event.clientY };
+            }
+        }
+
+        function onMouseUp() {
+            isDragging = false;
+        }
+
+        function onKeyDown(event) {
+            if (selectedFace) {
+                const face = selectedFace;
+                selectedFace = null;
+                
+                const clockwise = !event.shiftKey;
+                rotateFace(face, clockwise);
+            }
+        }
+
+        function rotateFace(face, clockwise) {
+            const axis = new THREE.Vector3();
+            const angle = clockwise ? Math.PI / 2 : -Math.PI / 2;
+            const half = (cubeSize - 1) / 2;
+            let targetCubies = [];
+            
+            switch (face) {
+                case 'U': axis.set(0, 1, 0); targetCubies = cubelets.filter(c => c.userData.indices.y === cubeSize - 1); break;
+                case 'D': axis.set(0, -1, 0); targetCubies = cubelets.filter(c => c.userData.indices.y === 0); break;
+                case 'R': axis.set(1, 0, 0); targetCubies = cubelets.filter(c => c.userData.indices.x === cubeSize - 1); break;
+                case 'L': axis.set(-1, 0, 0); targetCubies = cubelets.filter(c => c.userData.indices.x === 0); break;
+                case 'F': axis.set(0, 0, 1); targetCubies = cubelets.filter(c => c.userData.indices.z === cubeSize - 1); break;
+                case 'B': axis.set(0, 0, -1); targetCubies = cubelets.filter(c => c.userData.indices.z === 0); break;
+            }
+            
+            const quaternion = new THREE.Quaternion();
+            quaternion.setFromAxisAngle(axis, angle);
+            
+            targetCubies.forEach(cubie => {
+                const relativePos = cubie.position.clone().sub(cubeGroup.position);
+                relativePos.applyQuaternion(quaternion);
+                cubie.position.copy(relativePos.add(cubeGroup.position));
+                
+                cubie.quaternion.premultiply(quaternion);
+                
+                const indices = cubie.userData.indices;
+                let temp;
+                
+                if (face === 'U' || face === 'D') {
+                    if (face === 'U' && clockwise || face === 'D' && !clockwise) {
+                        temp = indices.x;
+                        indices.x = cubeSize - 1 - indices.z;
+                        indices.z = temp;
+                    } else {
+                        temp = indices.z;
+                        indices.z = cubeSize - 1 - indices.x;
+                        indices.x = temp;
+                    }
+                } else if (face === 'R' || face === 'L') {
+                    if (face === 'R' && clockwise || face === 'L' && !clockwise) {
+                        temp = indices.y;
+                        indices.y = cubeSize - 1 - indices.z;
+                        indices.z = temp;
+                    } else {
+                        temp = indices.z;
+                        indices.z = cubeSize - 1 - indices.y;
+                        indices.y = temp;
+                    }
+                } else if (face === 'F' || face === 'B') {
+                    if (face === 'F' && clockwise || face === 'B' && !clockwise) {
+                        temp = indices.x;
+                        indices.x = cubeSize - 1 - indices.y;
+                        indices.y = temp;
+                    } else {
+                        temp = indices.y;
+                        indices.y = cubeSize - 1 - indices.x;
+                        indices.x = temp;
+                    }
+                }
+            });
+        }
+
+        function animate() {
+            requestAnimationFrame(animate);
+            renderer.render(scene, camera);
+        }
+    </script>
+</body>
+</html>
