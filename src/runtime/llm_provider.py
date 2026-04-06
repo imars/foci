@@ -212,7 +212,7 @@ class HistoryTruncatingWrapper(BaseChatModel):
                 # === CONFIG-DRIVEN MULTI-PROVIDER FALLBACK ===
                 # Load model lists from config
                 _or_models = ["minimax/minimax-m2.5:free", "arcee-ai/trinity-mini:free", "nvidia/nemotron-3-nano-30b-a3b:free"]
-                _cb_models = ["llama-3.3-70b", "llama-3.1-8b"]
+                _cb_models = ["gpt-oss-120b", "llama3.1-8b"]
                 _gg_models = ["gemini-2.5-flash"]
                 try:
                     import yaml as _yaml
@@ -407,7 +407,7 @@ class LLMProvider:
         if not self.llm and cerebras_key:
             try:
                 from langchain_openai import ChatOpenAI
-                _cb_model = "llama-3.3-70b"
+                _cb_model = "llama3.1-8b"
                 try:
                     _mp = Path("config/model_priority.yaml")
                     if _mp.exists():
