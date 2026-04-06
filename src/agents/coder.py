@@ -118,37 +118,50 @@ class CoderAgent:
             if user_request and self.llm:
                 try:
                     print(f"🔧 [CoderAgent] Safety net generating code for: {user_request[:60]}...")
-                    code_prompt = f"Write the complete code for: {user_request}\n\nOutput ONLY the code, no explanations. Include all necessary imports and a complete working implementation."
+                    code_prompt = (
+                        f"Write a COMPLETE, SINGLE-FILE, working implementation for: {user_request}\n\n"
+                        "Output ONLY the code. No explanations. No markdown fences.\n"
+                        "The code must be complete — include ALL closing tags and brackets.\n"
+                        "For HTML: include <!DOCTYPE html>, <html>, <head>, <body>, <script>, and all closing tags."
+                    )
                     result = self.llm.invoke(code_prompt)
                     raw = result.content.strip()
                     # Strip code fence markers (```html, ```python, ``` etc.)
                     code_blocks = re.findall(r"```\w*\s*\n?(.*?)```", raw, re.DOTALL)
                     if code_blocks:
-                        content = code_blocks[0].strip()
+                        candidate = code_blocks[0].strip()
                     else:
-                        # No fences found — use raw but strip any leading/trailing fence lines
-                        content = re.sub(r"^```\w*\s*\n?", "", raw)
-                        content = re.sub(r"\n?```\s*$", "", content).strip()
-                    if len(content) > 50:
+                        candidate = re.sub(r"^```\w*\s*\n?", "", raw)
+                        candidate = re.sub(r"\n?```\s*$", "", candidate).strip()
+                    # Validate: HTML must be complete (has closing </html>), code must be substantial
+                    is_html = target_filename.endswith((".html", ".htm"))
+                    if is_html and "</html>" not in candidate:
+                        print(f"⚠️ [CoderAgent] LLM produced truncated HTML ({len(candidate)} chars) — discarding")
+                        candidate = None
+                    elif len(candidate) < 50:
+                        candidate = None
+                    if candidate:
+                        content = candidate
                         print(f"✅ [CoderAgent] Safety net generated {len(content)} chars of real code")
-                    else:
-                        content = None
                 except Exception as e:
                     print(f"⚠️ [CoderAgent] LLM code generation failed: {e}")
 
             # Step 2: Try to extract code blocks from the original LLM response
+            is_html = target_filename.endswith((".html", ".htm"))
             if not content and final_content:
                 html_match = re.search(r'```html\s*(.*?)```', final_content, re.DOTALL | re.IGNORECASE)
                 if html_match:
-                    content = html_match.group(1).strip()
-                else:
+                    extracted = html_match.group(1).strip()
+                    if not is_html or "</html>" in extracted:
+                        content = extracted
+                if not content:
                     code_match = re.search(r'```python\s*(.*?)```', final_content, re.DOTALL | re.IGNORECASE)
                     if code_match:
                         content = code_match.group(1).strip()
-                    else:
-                        generic_match = re.search(r'```\w*\s*(.*?)```', final_content, re.DOTALL)
-                        if generic_match:
-                            content = generic_match.group(1).strip()
+                if not content:
+                    generic_match = re.search(r'```\w*\s*(.*?)```', final_content, re.DOTALL)
+                    if generic_match:
+                        content = generic_match.group(1).strip()
 
             # Step 3: Generate a task-aware skeleton as last resort
             if not content or len(content) < 50:
