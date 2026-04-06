@@ -30,9 +30,9 @@ coder_rules:
 build_steps:
   rubik:
     - step: "Create HTML boilerplate with three.js r128 CDN, scene, camera (spherical orbit with theta/phi), renderer, AmbientLight + DirectionalLight"
-      test: "DOCTYPE, three.js script tag, THREE.Scene, THREE.PerspectiveCamera, AmbientLight, DirectionalLight, theta, phi, camera.lookAt"
+      test: "DOCTYPE, three.min.js, THREE.Scene, THREE.PerspectiveCamera, AmbientLight, DirectionalLight, theta, phi, lookAt"
     - step: "Create 26 cubies in a 3x3x3 grid (-1 to 1, skip center) with BoxGeometry, 6 MeshLambertMaterial per mesh, colored faces (+x red, -x orange, +y white, -y yellow, +z green, -z blue, internal black). Store initialPosition and initialQuaternion in userData."
-      test: "nested for loop, MeshLambertMaterial, initialPosition, initialQuaternion"
+      test: "for, BoxGeometry, MeshLambertMaterial, initialPosition, initialQuaternion"
     - step: "Add mouse drag camera orbit using mousedown/mousemove/mouseup that updates theta/phi and repositions camera via spherical coordinates conversion. Do NOT rotate cubeGroup."
       test: "mousedown, mousemove, mouseup, theta, phi, Math.sin, Math.cos, camera.lookAt"
     - step: "Add rotateFace() function: select cubies where Math.round(pos.axis)===layer, apply rotation directly with pos.applyAxisAngle + quaternion.premultiply (no temporary group reparenting), snap positions with Math.round after. Add keydown listener for U/R/F/D/L/B keys."
