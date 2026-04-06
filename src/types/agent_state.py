@@ -34,3 +34,4 @@ class AgentState(TypedDict):
     build_steps: Optional[List[Dict[str, str]]]   # From knowledge, populated by architect
     current_step_index: Optional[int]              # Which build step we're on (0-based)
     current_step: Optional[Dict[str, str]]         # The active step dict {step, test}
+    task_slug: Optional[str]                         # Short project name for output subfolder (e.g. "rubiks-cube")
