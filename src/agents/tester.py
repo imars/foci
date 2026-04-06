@@ -8,7 +8,7 @@ from typing import Tuple, Dict, Any, List
 from pathlib import Path
 import yaml
 from src.skills.file_skill import get_file_skill
-from src.runtime.knowledge import apply_tester_checks
+from src.runtime.knowledge import apply_tester_checks, validate_step_test
 
 # Load config from sibling YAML
 _TESTER_YAML = Path(__file__).parent / "tester.yaml"
@@ -156,6 +156,19 @@ class TesterAgent:
         all_issues = []
         all_issues.extend(self._check_structural(content, target_filename, user_query))
         all_issues.extend(self._check_technology_match(content, target_filename, user_query))
+
+        # If in build-step mode, validate current step's test criteria
+        current_step = state.get("current_step")
+        if current_step and current_step.get("test"):
+            step_idx = state.get("current_step_index", 0)
+            total = len(state.get("build_steps", []))
+            step_issues = validate_step_test(content, current_step["test"])
+            if step_issues:
+                print(f"📋 [Tester] Step {step_idx + 1}/{total} has {len(step_issues)} missing item(s)")
+                all_issues.extend([f"Build step {step_idx + 1} — {issue}" for issue in step_issues])
+            else:
+                print(f"📋 [Tester] Step {step_idx + 1}/{total} acceptance test PASSED")
+
         all_issues.extend(self._check_completeness(content, target_filename, user_query))
 
         if not all_issues:
