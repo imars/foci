@@ -3,137 +3,16 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Interactive Rubik's Cube Simulation</title>
-    <style>
-        body { margin: 0; overflow: hidden; }
-        #controls { position: absolute; top: 10px; left: 10px; }
-        #controls button { margin-right: 10px; }
-    </style>
+    <title>Rubik's Cube Simulation</title>
+    <link rel="stylesheet" href="styles.css">
 </head>
 <body>
-<div id="controls">
-    <button onclick="scrambleCube()">Scramble</button>
-    <button onclick="solveCube()">Solve</button>
-</div>
-<canvas id="cubeCanvas"></canvas>
-
-<script>
-    const cubeSize = 3;
-    const scrambleMoves = 20;
-
-    let camera, scene, renderer;
-    let cube;
-    let cubeRotation = 0;
-
-    init();
-    animate();
-
-    function init() {
-        // Scene and camera
-        scene = new THREE.Scene();
-        camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
-        camera.position.z = 5;
-
-        // Renderer
-        renderer = new THREE.WebGLRenderer();
-        renderer.setSize(window.innerWidth, window.innerHeight);
-        document.body.appendChild(renderer.domElement);
-
-        // Cube
-        cube = new RubiksCube(cubeSize);
-        cube.position.set(0, 0, -5);
-        scene.add(cube);
-
-        // Controls
-        const controls = document.getElementById('controls');
-        controls.appendChild(createButton('Scramble', scrambleMoves));
-        controls.appendChild(createButton('Solve', solveCube));
-
-        // Event listeners
-        window.addEventListener('resize', onWindowResize, false);
-    }
-
-    function animate() {
-        requestAnimationFrame(animate);
-        cube.update();
-        renderer.render(scene, camera);
-    }
-
-    function onWindowResize() {
-        camera.aspect = window.innerWidth / window.innerHeight;
-        camera.updateProjectionMatrix();
-        renderer.setSize(window.innerWidth, window.innerHeight);
-    }
-
-    function scrambleCube() {
-        cube.scramble(scrambleMoves);
-    }
-
-    function solveCube() {
-        cube.solve();
-    }
-
-    function createButton(text, onClick) {
-        const button = document.createElement('button');
-        button.textContent = text;
-        button.onclick = onClick;
-        return button;
-    }
-
-    class RubiksCube {
-        constructor(size) {
-            this.size = size;
-            this.cube = this.createCube();
-            this.faces = ['U', 'D', 'F', 'B', 'L', 'R'];
-            this.currentFace = 'U';
-            this.currentMove = 0;
-        }
-
-        createCube() {
-            // Create cube geometry and materials
-            const geometry = new THREE.BoxGeometry(1, 1, 1);
-            const material = new THREE.MeshBasicMaterial({ color: 0x00ff00 });
-            const cube = new THREE.Mesh(geometry, material);
-            // Add more faces and colors
-            return cube;
-        }
-
-        update() {
-            // Update cube rotation based on current move
-            if (this.currentMove) {
-                this.rotateFace(this.currentFace);
-                this.currentMove = 0;
-            }
-        }
-
-        rotateFace(face) {
-            // Rotate the specified face
-            this.currentFace = face;
-            this.currentMove++;
-        }
-
-        scramble(moves) {
-            // Randomly scramble the cube
-            for (let i = 0; i < moves; i++) {
-                const randomFace = this.faces[Math.floor(Math.random() * this.faces.length)];
-                this.rotateFace(randomFace);
-            }
-        }
-
-        solve() {
-            // Solve the cube using a predefined algorithm
-            // This is a placeholder for a real solving algorithm
-            this.rotateFace('F');
-            this.rotateFace('U');
-            this.rotateFace('R');
-            this.rotateFace('U2');
-            this.rotateFace('L');
-            this.rotateFace('U');
-            this.rotateFace('R');
-            this.rotateFace('U2');
-            this.rotateFace('L');
-        }
-    }
-</script>
+    <div id="controls">
+        <button id="scramble">Scramble</button>
+        <button id="solve">Solve</button>
+    </div>
+    <div id="cube"></div>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <script src="cube_script.js"></script>
 </body>
 </html>
