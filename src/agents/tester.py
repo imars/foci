@@ -49,6 +49,14 @@ class TesterAgent:
         py_cfg = self.config.get("validation", {}).get("python", {})
         issues = []
 
+        # Check if file type matches task requirements
+        query_lower = user_query.lower()
+        js_keywords = ["three.js", "threejs", "webgl", "javascript", "p5.js", "d3.js", "phaser", ".js"]
+        web_keywords = ["web", "html", "browser", "canvas", "simulation", "interactive"]
+        expects_html = any(kw in query_lower for kw in js_keywords + web_keywords)
+        if expects_html and not is_html:
+            issues.append(f"Task requires HTML/JavaScript output (mentions {', '.join(kw for kw in js_keywords + web_keywords if kw in query_lower)}), but file is {path.suffix}. Output a complete .html file instead.")
+
         if is_html:
             min_bytes = html_cfg.get("min_bytes", 200)
             if len(content) < min_bytes:
@@ -58,10 +66,14 @@ class TesterAgent:
             if html_cfg.get("require_closing_html", True) and "</html>" not in content:
                 issues.append("HTML is truncated — missing </html> closing tag. Output the COMPLETE file.")
             if html_cfg.get("require_script_for_interactive", True):
-                interactive_keywords = ["game", "tetris", "bingo", "snake", "pong", "interactive", "canvas", "animation"]
-                query_lower = user_query.lower()
+                interactive_keywords = ["game", "tetris", "bingo", "snake", "pong", "interactive", "canvas", "animation",
+                                        "simulation", "cube", "3d", "three.js", "webgl"]
                 if any(kw in query_lower for kw in interactive_keywords) and "<script" not in content:
-                    issues.append("Interactive task requires <script> with game logic, but none found.")
+                    issues.append("Interactive task requires <script> with logic, but none found.")
+                # Check that requested libraries are actually included
+                if "three.js" in query_lower or "threejs" in query_lower:
+                    if "three" not in content.lower():
+                        issues.append("Task requires three.js but the library is not loaded. Include a <script> tag loading three.js from CDN.")
             # Check for code fence contamination
             if content.strip().startswith("```"):
                 issues.append("File starts with markdown code fence (```). Strip all markdown fences — output only raw HTML.")
