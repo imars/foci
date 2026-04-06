@@ -1,0 +1,19 @@
+```html
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Testris</title>
+    <style>
+        body { display: flex; justify-content: center; align-items: center; height: 100vh; margin: 0; background: #111; }
+        canvas { border: 2px solid #fff; background: #000; }
+        button { margin: 10px; padding: 10px; font-size: 16px; }
+    </style>
+</head>
+<body>
+    <canvas id="gameCanvas" width="400" height="600"></canvas>
+    <div>
+        <button onclick="startGame()">Start</button>
+        <button onclick="pauseGame()">Pause</button>
+    </div>
+    <script>
+        const canvas = document.getElementById('gameCanvas');
