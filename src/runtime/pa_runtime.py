@@ -329,7 +329,13 @@ class PARuntime:
                 [{"type": "code_output", "query": user_query, "task_id": state.get("task_id", "")}]
             )
             print(f"💾 [VectorMemory] Indexed code output for: {user_query[:60]}")
-        return {"messages": [AIMessage(content=response)], "next_role": next_role, "llm_stats": updated_stats, "cycles": state["cycles"]}
+        coder_result = {"messages": [AIMessage(content=response)], "next_role": next_role, "llm_stats": updated_stats, "cycles": state["cycles"]}
+        # Pass through build step state
+        if state.get("build_steps"):
+            coder_result["build_steps"] = state["build_steps"]
+            coder_result["current_step_index"] = state.get("current_step_index", 0)
+            coder_result["current_step"] = state.get("current_step")
+        return coder_result
 
     def tester_node(self, state: AgentState) -> Dict[str, Any]:
         print("[PA] 🧪 TESTER invoked")
