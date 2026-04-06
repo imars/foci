@@ -18,6 +18,12 @@ coder_rules:
   - "For a Rubik's Cube: create 26 cubies in a 3x3x3 grid with BoxGeometry and exactly 6 materials per mesh (one per face)."
   - "Rubik's Cube face colors: +x red, -x orange, +y white, -y yellow, +z green, -z blue. Internal faces black."
   - "For a playable Rubik's Cube: implement rotateFace() using Quaternion.setFromAxisAngle(). Add keydown listener for U/R/F/D/L/B keys (shift for counter-clockwise)."
+  - "CRITICAL Rubik's Cube rotation: when selecting cubies for a face rotation, use Math.round(pos.x) === layer (not Math.sign). Math.sign(0) === 0 will miss center-layer cubies, causing the cube to fall apart."
+  - "CRITICAL Rubik's Cube rotation: use quaternion.premultiply() to accumulate rotations on cubies, NOT euler rotation (cube.rotation[axis] += angle). Euler angles break after multiple rotations."
+  - "CRITICAL Rubik's Cube solve: store each cubie's INITIAL solved position/quaternion at creation time (never overwrite it). The solve function must reset every cubie to its initial state."
+  - "Rubik's Cube rotation pattern: create a temporary THREE.Group, reparent the layer's cubies into it, animate the group rotation, then on completion: apply the rotation to each cubie's position via applyAxisAngle and quaternion via premultiply, reparent back to cubeGroup, and ROUND positions to snap to grid (Math.round to nearest integer). Without rounding, floating point drift causes cubies to separate after multiple rotations."
+  - "CRITICAL: After each face rotation finishes, snap every rotated cubie's position with: pos.x = Math.round(pos.x); pos.y = Math.round(pos.y); pos.z = Math.round(pos.z). This prevents floating-point drift."
+  - "Rubik's Cube must have Scramble and Solve buttons in a visible HTML controls div, not just keyboard shortcuts."
 
 tester_checks:
   - pattern: "OrbitControls"
@@ -46,3 +52,35 @@ tester_checks:
       - "rubik"
       - "playable"
     error: "No keyboard controls found. Add keydown event listener for face rotations (U/R/F/D/L/B keys, shift for counter-clockwise)."
+
+  - pattern: "Math\\.sign\\("
+    must_not_exist: true
+    only_when_query_has:
+      - "rubik"
+    error: "Do NOT use Math.sign() to select cubies for rotation — Math.sign(0)===0 misses center-layer cubies. Use Math.round(position) === layer instead."
+
+  - pattern: "cube\\.rotation\\[|euler.*\\+="
+    must_not_exist: true
+    only_when_query_has:
+      - "rubik"
+    error: "Do NOT accumulate euler rotations (cube.rotation[axis] += angle). Use quaternion.premultiply() to compose rotations correctly."
+
+  - pattern: "initialPosition|solvedPosition|initPos|savedPosition"
+    must_exist: true
+    only_when_query_has:
+      - "rubik"
+      - "solve"
+    error: "Solve needs each cubie's INITIAL solved position stored at creation time (e.g. userData.initialPosition). Do not overwrite it during rotations."
+
+  - pattern: "Math\\.round\\(.*pos|pos.*Math\\.round|snap|round.*position"
+    must_exist: true
+    only_when_query_has:
+      - "rubik"
+    error: "After each face rotation, ROUND cubie positions to prevent floating-point drift: pos.x = Math.round(pos.x). Without this, cubies separate after multiple moves."
+
+  - pattern: "scramble|Scramble"
+    must_exist: true
+    only_when_query_has:
+      - "rubik"
+      - "playable"
+    error: "A playable Rubik's cube needs a Scramble button (HTML button element, not just keyboard). Add <button onclick='scramble()'>Scramble</button>."
