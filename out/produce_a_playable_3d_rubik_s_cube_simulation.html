@@ -65,7 +65,7 @@
             camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
             updateCameraPosition();
 
-            renderer = new THREE.Renderer({ antialias: true });
+            renderer = new THREE.WebGLRenderer({ antialias: true });
             renderer.setSize(window.innerWidth, window.innerHeight);
             document.body.appendChild(renderer.domElement);
 
@@ -227,7 +227,7 @@
 
             currentAnimation.cubies.forEach(cubie => {
                 const initialPos = cubie.userData.initialPosition.clone();
-                const currentPos = initialPos.applyQuaternion(q);
+                const currentPos = initialPos.applyAxisAngle(currentAnimation.axisVec, partialAngle);
                 cubie.position.copy(currentPos);
                 
                 const visualQuaternion = new THREE.Quaternion().copy(cubie.userData.initialQuaternion);
@@ -241,7 +241,7 @@
             q.setFromAxisAngle(currentAnimation.axisVec, currentAnimation.angle);
 
             currentAnimation.cubies.forEach(cubie => {
-                const newPos = cubie.userData.initialPosition.clone().applyQuaternion(q);
+                const newPos = cubie.userData.initialPosition.clone().applyAxisAngle(currentAnimation.axisVec, currentAnimation.angle);
                 newPos.x = Math.round(newPos.x);
                 newPos.y = Math.round(newPos.y);
                 newPos.z = Math.round(newPos.z);
