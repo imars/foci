@@ -127,9 +127,17 @@ class CoderAgent:
                 break
         return ctx
 
-    def _read_existing_file(self, filename: str) -> str | None:
-        """Read the current output file if it exists."""
-        content = self.file_skill.read_file(filename, directory="out")
+    def _read_existing_file(self, filename: str, state: dict = None) -> str | None:
+        """Read the latest version of the output file if it exists."""
+        task_slug = (state or {}).get("task_slug", "")
+        version = (state or {}).get("output_version", 0)
+        if task_slug and version > 0:
+            directory = f"out/{task_slug}/v{version}"
+        elif task_slug:
+            directory = f"out/{task_slug}"
+        else:
+            directory = "out"
+        content = self.file_skill.read_file(filename, directory=directory)
         if content and len(content.strip()) > 20:
             return content
         return None
@@ -253,7 +261,7 @@ class CoderAgent:
                     print(f"⚠️ [ModelSelector] Could not load {selected}: {e}")
 
         # === MODE 2: Text extraction with incremental builds ===
-        existing_code = self._read_existing_file(target_filename)
+        existing_code = self._read_existing_file(target_filename, state)
         is_incremental = bool(tester_feedback and existing_code)
 
         # Get current build step (if using test-based decomposition)
@@ -310,14 +318,18 @@ class CoderAgent:
         }
 
     def _write_and_return(self, state: AgentState, target_filename: str, content: str, current_model: str = "") -> dict:
-        """Write content to file, commit, and return success."""
+        """Write content to versioned subfolder, commit, and return success."""
+        task_slug = state.get("task_slug", "")
+        version = (state.get("output_version") or 0) + 1
         try:
-            task_slug = state.get("task_slug", "")
-            out_dir = f"out/{task_slug}" if task_slug else "out"
-            output_path = self.file_skill.write_file(filename=target_filename, content=content, directory=out_dir)
+            if task_slug:
+                version_dir = f"out/{task_slug}/v{version}"
+            else:
+                version_dir = "out"
+            output_path = self.file_skill.write_file(filename=target_filename, content=content, directory=version_dir)
             git_commit(f"{self.config['commit_message_prefix']} {target_filename}")
-            print(f"✅ [CoderAgent] Wrote {target_filename} → {output_path} ({len(content)} chars)")
-            summary = f"Handoff to tester: wrote {target_filename} ({len(content)} chars)."
+            print(f"✅ [CoderAgent] Wrote v{version}/{target_filename} → {output_path} ({len(content)} chars)")
+            summary = f"Handoff to tester: wrote {target_filename} v{version} ({len(content)} chars)."
         except Exception as e:
             print(f"❌ [CoderAgent] Write failed: {e}")
             summary = f"Handoff to tester: FAILED to write {target_filename}: {e}"
@@ -325,6 +337,7 @@ class CoderAgent:
         result = {
             "messages": state.get("messages", []) + [AIMessage(content=summary)],
             "next": "tester",
+            "output_version": version,
         }
         if current_model:
             result["current_model"] = current_model
