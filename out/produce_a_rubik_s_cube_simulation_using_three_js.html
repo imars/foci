@@ -64,7 +64,13 @@
             for (let y = -1; y <= 1; y++) {
                 for (let z = -1; z <= 1; z++) {
                     if (!(x === 0 && y === 0 && z === 0)) { // Exclude the center cubie
-                        cube.rotation[ axis ] += angle;
+                        if (axis === 'x') {
+                            scene.children[scene.children.length - 1].rotation.x += angle;
+                        } else if (axis === 'y') {
+                            scene.children[scene.children.length - 1].rotation.y += angle;
+                        } else if (axis === 'z') {
+                            scene.children[scene.children.length - 1].rotation.z += angle;
+                        }
                     }
                 }
             }
