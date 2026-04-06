@@ -8,15 +8,15 @@
 </head>
 <body>
     <div id="controls">
-        <button id="rotate-front">Rotate Front</button>
-        <button id="rotate-back">Rotate Back</button>
-        <button id="rotate-left">Rotate Left</button>
-        <button id="rotate-right">Rotate Right</button>
-        <button id="rotate-up">Rotate Up</button>
-        <button id="rotate-down">Rotate Down</button>
-        <button id="reset">Reset</button>
+        <button onclick="rotateFace('U')">Rotate U</button>
+        <button onclick="rotateFace('D')">Rotate D</button>
+        <button onclick="rotateFace('F')">Rotate F</button>
+        <button onclick="rotateFace('B')">Rotate B</button>
+        <button onclick="rotateFace('L')">Rotate L</button>
+        <button onclick="rotateFace('R')">Rotate R</button>
+        <button onclick="resetCube()">Reset Cube</button>
     </div>
-    <div id="cube"></div>
+    <div id="cube-container"></div>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
     <script src="cube_simulation.js"></script>
 </body>
