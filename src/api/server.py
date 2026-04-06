@@ -48,7 +48,7 @@ app.add_middleware(
 OUT_DIR = Path(__file__).parents[2] / "out"
 UI_DIST = Path(__file__).parents[2] / "ui" / "dist"
 
-# Runtime singleton (lazy init)
+# Runtime singleton (lazy init, eager on startup)
 _runtime: EventEmittingRuntime | None = None
 
 
@@ -57,6 +57,13 @@ def get_runtime() -> EventEmittingRuntime:
     if _runtime is None:
         _runtime = EventEmittingRuntime(mode="pa")
     return _runtime
+
+
+@app.on_event("startup")
+async def startup_init():
+    """Eagerly initialize the runtime so the first request doesn't block."""
+    import asyncio
+    asyncio.get_running_loop().run_in_executor(None, get_runtime)
 
 
 # --- API Routes ---

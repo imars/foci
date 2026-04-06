@@ -8,9 +8,16 @@
     iframeKey++;
   }
 
+  // Auto-reload when version changes
+  $effect(() => {
+    if ($latestOutput?.version) {
+      iframeKey++;
+    }
+  });
+
   const previewUrl = $derived(
     $latestOutput
-      ? getOutputUrl(`${$latestOutput.slug}/${$latestOutput.filename}`)
+      ? getOutputUrl(`${$latestOutput.slug}/${$latestOutput.filename}`) + `?v=${iframeKey}`
       : null
   );
 </script>
