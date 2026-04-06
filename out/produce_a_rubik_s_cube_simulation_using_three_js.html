@@ -4,21 +4,64 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Rubik's Cube Simulation</title>
-    <link rel="stylesheet" href="styles.css">
+    <style>
+        body { margin: 0; }
+        canvas { display: block; }
+    </style>
 </head>
 <body>
-    <div id="controls">
-        <button id="rotateU">Rotate U</button>
-        <button id="rotateD">Rotate D</button>
-        <button id="rotateL">Rotate L</button>
-        <button id="rotateR">Rotate R</button>
-        <button id="rotateF">Rotate F</button>
-        <button id="rotateB">Rotate B</button>
-        <button id="solve">Solve</button>
-        <button id="reset">Reset</button>
-    </div>
-    <div id="cube"></div>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
-    <script src="script.js"></script>
+    <script>
+        // Set up WebGL renderer
+        const scene = new THREE.Scene();
+        const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+        const renderer = new THREE.WebGLRenderer();
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        document.body.appendChild(renderer.domElement);
+
+        // Cube properties
+        const cubeSize = 2;
+        const colors = [0xff0000, 0x00ff00, 0x0000ff, 0xffff00, 0xff00ff, 0x00ffff];
+
+        // Create a cube
+        const geometry = new THREE.BoxGeometry(cubeSize, cubeSize, cubeSize);
+        const material = new THREE.MeshBasicMaterial({ color: 0x000000 });
+        const cube = new THREE.Mesh(geometry, material);
+        scene.add(cube);
+
+        // Cube rotations
+        let rotationX = 0;
+        let rotationY = 0;
+        let rotationZ = 0;
+
+        // Set up rotation controls
+        function rotateCube() {
+            requestAnimationFrame(rotateCube);
+            cube.rotation.x = rotationX;
+            cube.rotation.y = rotationY;
+            cube.rotation.z = rotationZ;
+            renderer.render(scene, camera);
+        }
+
+        // Handle mouse events for rotation
+        document.addEventListener('mousedown', (event) => {
+            rotationX += event.movementY * 0.01;
+            rotationY += event.movementX * 0.01;
+            rotationZ += event.movementY * 0.01;
+        });
+
+        // Set up camera and scene
+        camera.position.z = 5;
+
+        // Start the rotation
+        rotateCube();
+
+        // Handle window resize
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+    </script>
 </body>
 </html>
