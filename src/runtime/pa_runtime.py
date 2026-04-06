@@ -324,16 +324,28 @@ class PARuntime:
         updated_stats = self._update_llm_stats(state)
         state["cycles"] = state.get("cycles", 0) + 1
         state["tester_attempts"] = state.get("tester_attempts", 0) + 1
-        derived_name = state.get("target_filename", self.default_filename)
-        target_file = self.out_dir / derived_name
-        if target_file.exists():
-            print(f"[PA] ✅ File exists at {target_file} — forcing END")
-            next_role = "END"
+
+        # Let the tester control routing (it validates content quality, not just existence)
+        tester_feedback = None
+        if next_role == "coder":
+            # Tester is routing back to coder with feedback — pass it through state
+            tester_feedback = response
+            print(f"[PA] 🔄 Tester routing back to CODER (attempt {state['tester_attempts']})")
+        elif next_role == "END":
             state["success"] = True
-        elif state.get("tester_attempts", 0) > 2:
-            print("[PA] Max tester attempts reached — forcing END")
-            next_role = "END"
-        return {"messages": [AIMessage(content=response)], "next_role": next_role, "llm_stats": updated_stats, "cycles": state["cycles"], "tester_attempts": state["tester_attempts"], "success": state["success"]}
+            print(f"[PA] ✅ Tester approved — ending pipeline")
+
+        result = {
+            "messages": [AIMessage(content=response)],
+            "next_role": next_role,
+            "llm_stats": updated_stats,
+            "cycles": state["cycles"],
+            "tester_attempts": state["tester_attempts"],
+            "success": state.get("success", False),
+        }
+        if tester_feedback:
+            result["tester_feedback"] = tester_feedback
+        return result
 
     def executor_node(self, state: AgentState) -> Dict[str, Any]:
         print("[PA] ⚙️ EXECUTOR invoked")

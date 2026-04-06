@@ -86,11 +86,14 @@ class ExecutorAgent:
         # Prefer the runtime-derived filename (supports .html/.py) over local detection
         target_filename = state.get("target_filename") or self._get_target_filename(focus_manifest)
 
-        # Prepare AgentState for Coder (inject manifest context + clear user intent)
+        # Include tester feedback if this is a refinement iteration
+        tester_feedback = state.get("tester_feedback", "")
+        task_msg = f"USER REQUEST: {user_query}\nFocus Manifest: {focus_manifest}\nTarget filename: {target_filename}\nWrite the complete code for this request."
+        if tester_feedback:
+            task_msg += f"\n\nTESTER FEEDBACK:\n{tester_feedback}"
+
         coder_state: AgentState = {
-            "messages": messages + [HumanMessage(
-                content=f"USER REQUEST: {user_query}\nFocus Manifest: {focus_manifest}\nTarget filename: {target_filename}\nWrite the complete code for this request."
-            )]
+            "messages": messages + [HumanMessage(content=task_msg)]
         }
 
         try:

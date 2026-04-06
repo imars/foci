@@ -1,7 +1,8 @@
 # src/agents/coder.py
 """
-CoderAgent — tool-first file creation with persistent git + bulletproof safety net
-NOW LOADS PROMPT + CONFIG FROM sibling coder.yaml (per new separation protocol)
+CoderAgent — dual-mode code generation (tool-calling + text extraction)
+Loads prompt + config from sibling coder.yaml.
+Supports iterative refinement via tester feedback.
 """
 from src.types.agent_state import AgentState
 from langchain_core.prompts import ChatPromptTemplate
@@ -16,31 +17,76 @@ from src.memory.simple_memory import SimpleMemory
 from src.skills.file_skill import get_file_skill
 from src.skills.git_skill import git_status, git_commit
 
-# === Load config & prompt from sibling YAML (new separation standard) ===
+# === Load config & prompt from sibling YAML ===
 BOOTSTRAP_PATH = Path(__file__).parent / "coder.yaml"
 with open(BOOTSTRAP_PATH, encoding="utf-8") as f:
     _BOOTSTRAP = yaml.safe_load(f)
 
 CODER_SYSTEM_PROMPT = _BOOTSTRAP["system_prompt"]
+TEXT_EXTRACTION_PROMPT = _BOOTSTRAP.get("text_extraction_prompt", "Write the complete code. Output ONLY code, no explanations.")
 
-def create_coder_chain(
-    llm: BaseLanguageModel,
-    tools: list[BaseTool],
-) -> Runnable:
-    """Loads chain mode from coder.yaml"""
+
+def create_coder_chain(llm: BaseLanguageModel, tools: list[BaseTool]) -> Runnable:
     prompt = ChatPromptTemplate.from_messages([
         ("system", CODER_SYSTEM_PROMPT),
         ("placeholder", "{messages}"),
     ])
-    llm_with_tools = llm.bind_tools(tools)
+    if tools:
+        llm_with_tools = llm.bind_tools(tools)
+    else:
+        llm_with_tools = llm
     chain = prompt | llm_with_tools
-    print(f"✅ Coder chain created in {_BOOTSTRAP['chain_config']['mode']} mode (Groq-ready)")
+    print(f"✅ Coder chain created (tools: {len(tools)})")
     return chain
 
 
+def _extract_code(text: str) -> str | None:
+    """Extract code from LLM response, stripping markdown fences."""
+    if not text:
+        return None
+    # Try fenced code blocks
+    blocks = re.findall(r"```\w*\s*\n?(.*?)```", text, re.DOTALL)
+    if blocks:
+        return blocks[0].strip()
+    # No fences — strip any leading/trailing fence remnants
+    cleaned = re.sub(r"^```\w*\s*\n?", "", text.strip())
+    cleaned = re.sub(r"\n?```\s*$", "", cleaned).strip()
+    return cleaned if cleaned else None
+
+
+def _validate_content(content: str, filename: str, config: dict) -> tuple[bool, str]:
+    """Validate generated content. Returns (is_valid, feedback_message)."""
+    val_cfg = config.get("iteration", {}).get("validation", {})
+    is_html = filename.endswith((".html", ".htm"))
+
+    if not content or len(content.strip()) < 20:
+        return False, "Generated content is empty or trivially short."
+
+    if is_html:
+        min_bytes = val_cfg.get("html_min_bytes", 200)
+        if len(content) < min_bytes:
+            return False, f"HTML file is too short ({len(content)} bytes, need {min_bytes}+). Include a complete implementation."
+        if val_cfg.get("html_require_closing", True) and "</html>" not in content:
+            return False, "HTML is truncated — missing </html> closing tag. Output the COMPLETE file."
+        return True, ""
+
+    # Python validation
+    min_bytes = val_cfg.get("python_min_bytes", 100)
+    if len(content) < min_bytes:
+        return False, f"Python file is too short ({len(content)} bytes, need {min_bytes}+). Include a complete implementation."
+    if val_cfg.get("python_require_parseable", True):
+        try:
+            import ast
+            ast.parse(content)
+        except SyntaxError as e:
+            return False, f"Python syntax error: {e}. Fix the syntax and output the complete corrected file."
+    return True, ""
+
+
 class CoderAgent:
-    """Fully-fledged CoderAgent — enforces Git + file tools + ROBUST SAFETY NET.
-    All boilerplate/prompts now live in coder.yaml. Safety net still guarantees write_file even on TPD/MockLLM."""
+    """Dual-mode CoderAgent: tries tool-calling first (remote LLMs), falls back to
+    text extraction (local models). Supports iterative refinement via tester feedback."""
+
     def __init__(self, llm=None, tools=None):
         self.llm = llm or get_llm()
         self.tools = tools or ALL_TOOLS
@@ -48,18 +94,48 @@ class CoderAgent:
         self.chain = create_coder_chain(self.llm, self.tools)
         self.file_skill = get_file_skill()
         self.config = _BOOTSTRAP
-        print(f"✅ [CoderAgent] Initialized from coder.yaml v{self.config['version']} (safety_net: {self.config['safety_net']['enabled']})")
+        self.max_attempts = self.config.get("iteration", {}).get("max_attempts", 5)
+        print(f"✅ [CoderAgent] v{self.config['version']} (tools: {len(self.tools)}, max_iter: {self.max_attempts})")
+
+    def _parse_task_context(self, messages: list) -> dict:
+        """Extract target_filename, user_request, and tester_feedback from messages."""
+        ctx = {"target_filename": "foci.py", "user_request": "", "tester_feedback": ""}
+        for msg in reversed(messages):
+            if not isinstance(msg, HumanMessage):
+                continue
+            if msg.content.startswith("Current git_status:"):
+                continue
+            if "Target filename:" in msg.content:
+                match = re.search(r"Target filename:\s*([^\n]+)", msg.content)
+                if match:
+                    ctx["target_filename"] = match.group(1).strip()
+            if "USER REQUEST:" in msg.content:
+                ctx["user_request"] = msg.content.split("USER REQUEST:")[1].split("\n")[0].strip()
+            if "Task:" in msg.content:
+                task_match = re.search(r"Task:\s*(.+)", msg.content)
+                if task_match and not ctx["user_request"]:
+                    ctx["user_request"] = task_match.group(1).strip()
+            if "TESTER FEEDBACK:" in msg.content:
+                ctx["tester_feedback"] = msg.content.split("TESTER FEEDBACK:")[1].strip()
+            if ctx["user_request"] or "Target filename:" in msg.content:
+                break
+        return ctx
 
     async def code(self, state: AgentState) -> dict:
         messages = list(state.get("messages", []))
 
-        # Rule 3: Always read git_status first
+        # Add git status context
         try:
-            git_status_str = git_status()
-            messages.append(HumanMessage(content=f"Current git_status:\n{git_status_str}"))
+            messages.append(HumanMessage(content=f"Current git_status:\n{git_status()}"))
         except Exception:
             messages.append(HumanMessage(content="Current git_status: unavailable"))
 
+        ctx = self._parse_task_context(messages)
+        target_filename = ctx["target_filename"]
+        user_request = ctx["user_request"]
+        tester_feedback = ctx["tester_feedback"]
+
+        # === MODE 1: Tool-calling (remote LLMs with structured output) ===
         response = await self.chain.ainvoke({"messages": messages})
         tool_executed = False
 
@@ -79,157 +155,72 @@ class CoderAgent:
                             tool_executed = True
                     except Exception:
                         pass
+            if tool_executed:
+                response = await self.chain.ainvoke({"messages": messages})
+                final_content = getattr(response, "content", str(response))
+                commit_result = git_commit(f"{self.config['commit_message_prefix']} {target_filename}")
+                print(f"✅ [CoderAgent] Tool-calling mode wrote {target_filename}")
+                return {
+                    "messages": state.get("messages", []) + [AIMessage(content=f"Handoff to tester: wrote {target_filename} via tools.")],
+                    "next": "tester"
+                }
 
-            response = await self.chain.ainvoke({"messages": messages})
+        # === MODE 2: Text extraction (local models / fallback) ===
+        print(f"🔧 [CoderAgent] Text extraction mode for: {user_request[:60]}...")
+        llm_response_text = getattr(response, "content", str(response))
+        content = _extract_code(llm_response_text)
 
-        final_content = getattr(response, "content", str(response))
+        # Validate the extraction
+        if content:
+            is_valid, feedback = _validate_content(content, target_filename, self.config)
+            if not is_valid:
+                print(f"⚠️ [CoderAgent] Initial response invalid: {feedback}")
+                content = None
 
-        # === ROBUST SAFETY NET (still active — now configurable via YAML) ===
-        if not tool_executed and self.config["safety_net"]["enabled"]:
-            print("🔧 [CoderAgent] SAFETY NET ACTIVATED (no tool_calls) — writing via FileSkill")
-            target_filename = self.config["safety_net"]["default_filename"]
-            user_task = ""
-            user_request = ""
-            for msg in reversed(messages):
-                if not isinstance(msg, HumanMessage):
-                    continue
-                # Skip internal messages (git status, system info)
-                if msg.content.startswith("Current git_status:"):
-                    continue
-                if "Target filename:" in msg.content:
-                    match = re.search(r"Target filename:\s*([^\n]+)", msg.content)
-                    if match:
-                        target_filename = match.group(1).strip()
-                if "Task:" in msg.content:
-                    task_match = re.search(r"Task:\s*(.+)", msg.content)
-                    if task_match:
-                        user_task = task_match.group(1).strip()
-                if "USER REQUEST:" in msg.content:
-                    user_request = msg.content.split("USER REQUEST:")[1].split("\n")[0].strip()
-                # Found a real task message — stop searching
-                if user_task or user_request or "Target filename:" in msg.content:
-                    break
-
-            # Step 1: Try to generate real content via a direct LLM call
-            content = None
-            if not user_request:
-                user_request = user_task
-
-            if user_request and self.llm:
-                try:
-                    print(f"🔧 [CoderAgent] Safety net generating code for: {user_request[:60]}...")
-                    code_prompt = (
-                        f"Write a COMPLETE, SINGLE-FILE, working implementation for: {user_request}\n\n"
-                        "Output ONLY the code. No explanations. No markdown fences.\n"
-                        "The code must be complete — include ALL closing tags and brackets.\n"
-                        "For HTML: include <!DOCTYPE html>, <html>, <head>, <body>, <script>, and all closing tags."
-                    )
-                    result = self.llm.invoke(code_prompt)
-                    raw = result.content.strip()
-                    # Strip code fence markers (```html, ```python, ``` etc.)
-                    code_blocks = re.findall(r"```\w*\s*\n?(.*?)```", raw, re.DOTALL)
-                    if code_blocks:
-                        candidate = code_blocks[0].strip()
-                    else:
-                        candidate = re.sub(r"^```\w*\s*\n?", "", raw)
-                        candidate = re.sub(r"\n?```\s*$", "", candidate).strip()
-                    # Validate: HTML must be complete (has closing </html>), code must be substantial
-                    is_html = target_filename.endswith((".html", ".htm"))
-                    if is_html and "</html>" not in candidate:
-                        print(f"⚠️ [CoderAgent] LLM produced truncated HTML ({len(candidate)} chars) — discarding")
-                        candidate = None
-                    elif len(candidate) < 50:
-                        candidate = None
-                    if candidate:
-                        content = candidate
-                        print(f"✅ [CoderAgent] Safety net generated {len(content)} chars of real code")
-                except Exception as e:
-                    print(f"⚠️ [CoderAgent] LLM code generation failed: {e}")
-
-            # Step 2: Try to extract code blocks from the original LLM response
-            is_html = target_filename.endswith((".html", ".htm"))
-            if not content and final_content:
-                html_match = re.search(r'```html\s*(.*?)```', final_content, re.DOTALL | re.IGNORECASE)
-                if html_match:
-                    extracted = html_match.group(1).strip()
-                    if not is_html or "</html>" in extracted:
-                        content = extracted
-                if not content:
-                    code_match = re.search(r'```python\s*(.*?)```', final_content, re.DOTALL | re.IGNORECASE)
-                    if code_match:
-                        content = code_match.group(1).strip()
-                if not content:
-                    generic_match = re.search(r'```\w*\s*(.*?)```', final_content, re.DOTALL)
-                    if generic_match:
-                        content = generic_match.group(1).strip()
-
-            # Step 3: Generate a task-aware skeleton as last resort
-            if not content or len(content) < 50:
-                task_desc = user_request or user_task or target_filename
-                if target_filename.endswith(".html"):
-                    task_desc = user_request or user_task or target_filename.replace("_", " ").replace(".html", "")
-                    content = f"""<!DOCTYPE html>
-<html lang="en">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>{task_desc}</title>
-    <style>
-        body {{ margin: 0; display: flex; justify-content: center; align-items: center; min-height: 100vh; background: #1a1a2e; color: #eee; font-family: sans-serif; }}
-        canvas {{ border: 2px solid #e94560; background: #16213e; }}
-        .container {{ text-align: center; }}
-        h1 {{ color: #e94560; }}
-    </style>
-</head>
-<body>
-    <div class="container">
-        <h1>{task_desc}</h1>
-        <canvas id="gameCanvas" width="400" height="600"></canvas>
-        <p>Generated by Foci CoderAgent (safety net) &mdash; replace with full implementation</p>
-    </div>
-    <script>
-        const canvas = document.getElementById('gameCanvas');
-        const ctx = canvas.getContext('2d');
-        ctx.fillStyle = '#e94560';
-        ctx.font = '20px sans-serif';
-        ctx.textAlign = 'center';
-        ctx.fillText('Task: {task_desc}', canvas.width/2, canvas.height/2);
-        ctx.fillText('Skeleton ready for implementation', canvas.width/2, canvas.height/2 + 30);
-    </script>
-</body>
-</html>"""
-                else:
-                    content = f"""#!/usr/bin/env python3
-\"\"\"
-Foci-generated artifact ({target_filename})
-Task: {task_desc}
-Written via CoderAgent safety net when LLM returned no tool_calls.
-\"\"\"
-import sys
-print("Foci v0.1 — {task_desc}")
-print("Python version:", sys.version)
-# TODO: Implement {task_desc}
-"""
-
+        # If first extraction failed, re-prompt with focused instruction
+        if not content and user_request:
+            print(f"🔧 [CoderAgent] Re-prompting with text extraction prompt...")
+            feedback_context = ""
+            if tester_feedback:
+                feedback_context = f"\n\nPREVIOUS TESTER FEEDBACK (fix these issues):\n{tester_feedback}\n"
+            prompt = (
+                f"{TEXT_EXTRACTION_PROMPT}\n\n"
+                f"Task: {user_request}\n"
+                f"Target file: {target_filename}\n"
+                f"{feedback_context}"
+            )
             try:
-                output_path = self.file_skill.write_file(
-                    filename=target_filename,
-                    content=content,
-                    directory="out"
-                )
-                commit_result = git_commit(f"{self.config['safety_net']['default_commit_message_prefix']} {target_filename} (safety net)")
-                print(f"✅ [CoderAgent] SAFETY NET wrote {target_filename} → {output_path}")
-                tool_executed = True
+                retry_response = self.llm.invoke(prompt)
+                raw = retry_response.content.strip()
+                content = _extract_code(raw)
+                if content:
+                    is_valid, feedback = _validate_content(content, target_filename, self.config)
+                    if not is_valid:
+                        print(f"⚠️ [CoderAgent] Re-prompt also invalid: {feedback}")
+                        content = None
             except Exception as e:
-                print(f"❌ [CoderAgent] Safety net failed: {e}")
+                print(f"⚠️ [CoderAgent] Re-prompt failed: {e}")
 
-        final_content = "Handoff to tester: Created requested file per Focus manifest (safety net ensured write)."
-        self.memory.add_message(AIMessage(content=final_content))
+        # Write whatever we have
+        if content:
+            try:
+                output_path = self.file_skill.write_file(filename=target_filename, content=content, directory="out")
+                git_commit(f"{self.config['commit_message_prefix']} {target_filename}")
+                print(f"✅ [CoderAgent] Text extraction wrote {target_filename} → {output_path} ({len(content)} chars)")
+                summary = f"Handoff to tester: wrote {target_filename} ({len(content)} chars) via text extraction."
+            except Exception as e:
+                print(f"❌ [CoderAgent] Write failed: {e}")
+                summary = f"Handoff to tester: FAILED to write {target_filename}: {e}"
+        else:
+            summary = f"Handoff to tester: FAILED to generate valid code for {target_filename}. LLM did not produce usable output."
+            print(f"❌ [CoderAgent] No valid content generated for {target_filename}")
 
+        self.memory.add_message(AIMessage(content=summary))
         return {
-            "messages": state.get("messages", []) + [AIMessage(content=final_content)],
+            "messages": state.get("messages", []) + [AIMessage(content=summary)],
             "next": "tester"
         }
+
 
 # Project-specific imports (kept for fallback)
 try:
