@@ -1,19 +1,59 @@
 {
   "llm_stats": {
-    "calls": 508,
+    "calls": 518,
     "model": "llama-3.3-70b-versatile",
     "total_tokens": 0
   },
   "messages": [
     {
-      "type": "ai",
+      "role": "ai",
       "content": "Handoff to tester: wrote produce_a_tetris_web_app.html (541 chars).",
-      "additional_kwargs": {}
+      "type": "AIMessage"
     },
     {
-      "type": "ai",
+      "role": "ai",
       "content": "Handoff to tester: wrote produce_a_tetris_web_app.html (521 chars).",
-      "additional_kwargs": {}
+      "type": "AIMessage"
+    },
+    {
+      "role": "human",
+      "content": "Produce a Tetris web app",
+      "type": "HumanMessage"
+    },
+    {
+      "role": "ai",
+      "content": "NEXT_STEP: Analyze query and route accordingly\nREASON: Hybrid ChromaDB routing applied\nASSIGNED_ROLE: researcher\nNEXT_FOCUS_ID: bfde2448f1d5",
+      "type": "AIMessage"
+    },
+    {
+      "role": "ai",
+      "content": "Research completed: Research on: Produce a Tetris web app",
+      "type": "AIMessage"
+    },
+    {
+      "role": "ai",
+      "content": "Focus manifest generated: focus_tetris_web_app",
+      "type": "AIMessage"
+    },
+    {
+      "role": "ai",
+      "content": "Handoff to tester: wrote produce_a_tetris_web_app.html (684 chars).",
+      "type": "AIMessage"
+    },
+    {
+      "role": "ai",
+      "content": "TESTER FEEDBACK: No substantial inline JavaScript found. Write actual implementation logic in <script> tags, not just CDN imports.\nASSIGNED_ROLE: coder",
+      "type": "AIMessage"
+    },
+    {
+      "role": "ai",
+      "content": "Handoff to tester: wrote produce_a_tetris_web_app.html (8297 chars).",
+      "type": "AIMessage"
+    },
+    {
+      "role": "ai",
+      "content": "VALIDATION PASSED: produce_a_tetris_web_app.html (8297 bytes) meets all requirements.\nASSIGNED_ROLE: END",
+      "type": "AIMessage"
     }
   ],
   "focus_count": 5,
