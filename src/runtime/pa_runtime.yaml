@@ -11,6 +11,7 @@ config:
   project_name: "foci"
   max_steps: 50
   recursion_limit: 50
+  max_cycles: 16         # enough for: planner(1) + researcher(1) + architect(1) + 5x(coder+tester) + buffer
   out_dir: "out"
   data_dir: "data"
 
