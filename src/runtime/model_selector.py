@@ -170,7 +170,15 @@ class ModelSelector:
             from langchain_groq import ChatGroq
             return ChatGroq(model="llama-3.3-70b-versatile", temperature=temperature, max_tokens=4096)
 
-        return ChatOllama(model=model_name, base_url=self.ollama_host, temperature=temperature, timeout=120)
+        # Cloud-hosted models need longer timeout and generous token limit
+        is_cloud = "cloud" in model_name
+        return ChatOllama(
+            model=model_name,
+            base_url=self.ollama_host,
+            temperature=temperature,
+            timeout=300 if is_cloud else 120,
+            num_predict=8192 if is_cloud else 4096,
+        )
 
 
 # Singleton
