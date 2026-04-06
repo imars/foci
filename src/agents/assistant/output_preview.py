@@ -8,12 +8,25 @@ import gradio as gr
 class OutputPreview:
     """Reusable Gradio component that previews the agent's output file."""
 
-    def __init__(self, static_base: str = "http://localhost:8000"):
+    def __init__(self, static_base: str = "http://localhost:8000", out_dir: str = "out"):
         self.static_base = static_base
+        self.out_dir = Path(out_dir)
         self._current_file: str | None = None
 
+    def _latest_output_file(self) -> str | None:
+        """Auto-detect the most recently modified file in out/ directory."""
+        try:
+            files = [f for f in self.out_dir.iterdir()
+                     if f.is_file() and f.suffix in ('.html', '.htm', '.py', '.js')]
+            if files:
+                latest = max(files, key=lambda f: f.stat().st_mtime)
+                return str(latest)
+        except Exception:
+            pass
+        return None
+
     def build_preview_html(self, filepath: str | None = None) -> str:
-        filepath = filepath or self._current_file
+        filepath = filepath or self._current_file or self._latest_output_file()
         if not filepath or filepath == "unknown":
             return (
                 '<div style="text-align:center;padding:3rem;color:#888;font-family:sans-serif;">'

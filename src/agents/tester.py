@@ -96,9 +96,15 @@ class TesterAgent:
                 issues.append("No substantial inline JavaScript found. Write actual implementation logic in <script> tags, not just CDN imports.")
 
             # Check for task-specific implementation markers
-            if "three.js" in query_lower or "threejs" in query_lower:
+            if "three.js" in query_lower or "threejs" in query_lower or "three" in content.lower():
                 if "THREE.Scene" not in content and "new THREE" not in content:
                     issues.append("three.js is loaded but no THREE objects created. Add: scene, camera, renderer, and geometry.")
+                # OrbitControls is NOT in the base three.js CDN — it will crash
+                if "OrbitControls" in content and "OrbitControls.js" not in content and "addons" not in content:
+                    issues.append("OrbitControls is NOT included in the base three.js CDN build. Remove it and implement manual mouse drag rotation using mousedown/mousemove/mouseup events instead.")
+                # MeshBasicMaterial has no shading — looks flat/ugly for 3D
+                if "MeshBasicMaterial" in content and "MeshLambertMaterial" not in content and "MeshPhongMaterial" not in content and "MeshStandardMaterial" not in content:
+                    issues.append("MeshBasicMaterial has no lighting/shading. Use MeshLambertMaterial or MeshPhongMaterial with AmbientLight + DirectionalLight for proper 3D appearance.")
             if "rubik" in query_lower or ("cube" in query_lower and "3x3" in query_lower):
                 # Check for 3x3x3 structure — count actual Mesh instantiations (not MeshMaterial)
                 mesh_count = len(re.findall(r'new THREE\.Mesh\(', content))
@@ -110,6 +116,14 @@ class TesterAgent:
                 has_cube_loop = bool(re.search(r'for\s*\(', content))
                 if mesh_count < 3 and not has_cube_loop:
                     issues.append(f"A Rubik's cube needs 26 visible cubies (3x3x3). Found only {mesh_count} mesh(es). Use nested for-loops (x,y,z from -1 to 1) to create small cubes with different colored faces.")
+            if "rubik" in query_lower and "playable" in query_lower:
+                # A playable Rubik's cube must have face rotation logic
+                has_rotation = bool(re.search(r'rotateFace|rotate_face|rotateLayer|applyQuaternion|setFromAxisAngle', content))
+                has_keydown = "keydown" in content or "keypress" in content
+                if not has_rotation:
+                    issues.append("A playable Rubik's cube needs face rotation logic (e.g. rotateFace function using Quaternion.setFromAxisAngle). Add keyboard-driven face rotations for U/R/F/D/L/B keys.")
+                if not has_keydown:
+                    issues.append("No keyboard controls found. Add keydown event listener for face rotations (U/R/F/D/L/B keys, shift for counter-clockwise).")
             if any(kw in query_lower for kw in ["interactive", "simulation", "game", "control"]):
                 if "addEventListener" not in content and "onclick" not in content.lower():
                     issues.append("No user interaction found. Add mouse/keyboard event listeners for interactivity.")
