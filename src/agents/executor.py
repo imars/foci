@@ -90,7 +90,14 @@ class ExecutorAgent:
         tester_feedback = state.get("tester_feedback", "")
         task_msg = f"USER REQUEST: {user_query}\nFocus Manifest: {focus_manifest}\nTarget filename: {target_filename}\nWrite the complete code for this request."
         if tester_feedback:
-            task_msg += f"\n\nTESTER FEEDBACK:\n{tester_feedback}"
+            # Extract just the feedback text, stripping any "TESTER FEEDBACK:" prefix and "ASSIGNED_ROLE:" suffix
+            clean_feedback = tester_feedback
+            if "TESTER FEEDBACK:" in clean_feedback:
+                clean_feedback = clean_feedback.split("TESTER FEEDBACK:", 1)[1]
+            if "ASSIGNED_ROLE:" in clean_feedback:
+                clean_feedback = clean_feedback.split("ASSIGNED_ROLE:")[0]
+            clean_feedback = clean_feedback.strip()
+            task_msg += f"\n\nTESTER FEEDBACK: {clean_feedback}"
 
         coder_state: AgentState = {
             "messages": messages + [HumanMessage(content=task_msg)]

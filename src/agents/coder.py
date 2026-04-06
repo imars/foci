@@ -113,7 +113,13 @@ class CoderAgent:
                 if task_match and not ctx["user_request"]:
                     ctx["user_request"] = task_match.group(1).strip()
             if "TESTER FEEDBACK:" in msg.content:
-                ctx["tester_feedback"] = msg.content.split("TESTER FEEDBACK:")[1].strip()
+                # Get everything after the LAST "TESTER FEEDBACK:" to handle nested prefixes
+                parts = msg.content.split("TESTER FEEDBACK:")
+                raw_feedback = parts[-1].strip()
+                # Strip any trailing "ASSIGNED_ROLE:" metadata
+                if "ASSIGNED_ROLE:" in raw_feedback:
+                    raw_feedback = raw_feedback.split("ASSIGNED_ROLE:")[0].strip()
+                ctx["tester_feedback"] = raw_feedback
             if ctx["user_request"] or "Target filename:" in msg.content:
                 break
         return ctx
