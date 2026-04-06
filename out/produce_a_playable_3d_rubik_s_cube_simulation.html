@@ -318,6 +318,15 @@
             renderer.render(scene, camera);
         }
 
+        // Add applyAxisAngle method to Vector3 prototype if it doesn't exist
+        if (!THREE.Vector3.prototype.applyAxisAngle) {
+            THREE.Vector3.prototype.applyAxisAngle = function (axis, angle) {
+                const quaternion = new THREE.Quaternion();
+                quaternion.setFromAxisAngle(axis, angle);
+                return this.applyQuaternion(quaternion);
+            };
+        }
+
         init();
     </script>
 </body>
