@@ -1,8 +1,7 @@
 <!DOCTYPE html>
-<html lang="en">
+<html>
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Rubik's Cube Simulation</title>
     <style>
         body { margin: 0; }
@@ -12,67 +11,57 @@
 <body>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
 <script>
-    class RubiksCube {
-        constructor() {
-            this.scene = new THREE.Scene();
-            this.camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
-            this.renderer = new THREE.WebGLRenderer({ antialias: true });
-            this.renderer.setSize(window.innerWidth, window.innerHeight);
-            document.body.appendChild(this.renderer.domElement);
+    // Initialize the scene, camera, and renderer
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+    const renderer = new THREE.WebGLRenderer();
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    document.body.appendChild(renderer.domElement);
 
-            this.camera.position.z = 5;
+    // Define cube dimensions and colors
+    const size = 1;
+    const colors = [
+        0x00ff00, 0xff0000, 0x0000ff, 0xffff00,
+        0xff00ff, 0x00ffff, 0xffa500, 0x800080
+    ];
 
-            this.cube = this.createCube();
-            this.scene.add(this.cube);
+    // Create cube geometry and materials
+    const geometry = new THREE.BoxGeometry(size, size, size);
+    const material = new THREE.MeshBasicMaterial({ color: 0x000000, wireframe: true });
+    const cube = new THREE.Mesh(geometry, material);
+    scene.add(cube);
 
-            window.addEventListener('resize', this.onWindowResize.bind(this));
+    // Initial rotation (no rotation for now)
+    cube.rotation.set(0, 0, 0);
 
-            this.render();
-        }
-
-        createCube() {
-            const geometry = new THREE.BoxGeometry(1, 1, 1);
-            const material = new THREE.MeshBasicMaterial({ color: 0x00ff00 });
-
-            const cube = new THREE.Mesh(geometry, material);
-
-            const colors = [
-                0xff0000, 0x00ff00, 0x0000ff,
-                0xffff00, 0xff00ff, 0x00ffff
-            ];
-
-            const faces = [
-                [new THREE.MeshFaceMaterial([new THREE.MeshBasicMaterial({ color: colors[0] })]), new THREE.MeshFaceMaterial([new THREE.MeshBasicMaterial({ color: colors[1] })]), new THREE.MeshFaceMaterial([new THREE.MeshBasicMaterial({ color: colors[2] })]),
-                new THREE.MeshFaceMaterial([new THREE.MeshBasicMaterial({ color: colors[3] })]), new THREE.MeshFaceMaterial([new THREE.MeshBasicMaterial({ color: colors[4] })]), new THREE.MeshFaceMaterial([new THREE.MeshBasicMaterial({ color: colors[5] })])]
-            ];
-
-            for (let i = 0; i < 6; i++) {
-                const face = faces[i];
-                for (let j = 0; j < 9; j++) {
-                    const x = (j % 3) - 1;
-                    const y = Math.floor(j / 3) - 1;
-                    const z = i - 2;
-                    face[j].position.set(x, y, z);
-                    this.scene.add(face[j]);
-                }
-            }
-
-            return cube;
-        }
-
-        onWindowResize() {
-            this.camera.aspect = window.innerWidth / window.innerHeight;
-            this.camera.updateProjectionMatrix();
-            this.renderer.setSize(window.innerWidth, window.innerHeight);
-        }
-
-        render() {
-            requestAnimationFrame(this.render.bind(this));
-            this.renderer.render(this.scene, this.camera);
-        }
+    // Function to update the cube's color based on the face
+    function updateCubeColor(face) {
+        material.color.set(colors[face]);
     }
 
-    new RubiksCube();
+    // Function to rotate the cube
+    function rotateCube(axis, angle) {
+        cube.rotation[ axis ] += angle;
+    }
+
+    // Setup the render loop
+    function animate() {
+        requestAnimationFrame(animate);
+        renderer.render(scene, camera);
+    }
+
+    // Set initial camera position
+    camera.position.z = 5;
+
+    // Render the scene
+    animate();
+
+    // Handle window resize
+    window.addEventListener('resize', () => {
+        camera.aspect = window.innerWidth / window.innerHeight;
+        camera.updateProjectionMatrix();
+        renderer.setSize(window.innerWidth, window.innerHeight);
+    });
 </script>
 </body>
 </html>
