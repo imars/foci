@@ -361,9 +361,8 @@ class PARuntime:
                 [{"type": "code_output", "query": user_query, "task_id": state.get("task_id", "")}]
             )
             print(f"💾 [VectorMemory] Indexed code output for: {user_query[:60]}")
-        # Increment output version (each coder pass = new version)
-        new_version = (state.get("output_version") or 0) + 1
-        coder_result = {"messages": [AIMessage(content=response)], "next_role": next_role, "llm_stats": updated_stats, "cycles": state["cycles"], "output_version": new_version}
+        # Use the version set by CoderAgent (propagated via executor), not a separate increment
+        coder_result = {"messages": [AIMessage(content=response)], "next_role": next_role, "llm_stats": updated_stats, "cycles": state["cycles"], "output_version": state.get("output_version", 0)}
         # Pass through build step state
         if state.get("build_steps"):
             coder_result["build_steps"] = state["build_steps"]
