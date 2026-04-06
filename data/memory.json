@@ -1,6 +1,6 @@
 {
   "llm_stats": {
-    "calls": 520,
+    "calls": 523,
     "model": "llama-3.3-70b-versatile",
     "total_tokens": 0
   },
@@ -16,23 +16,8 @@
       "type": "AIMessage"
     },
     {
-      "role": "human",
-      "content": "Produce a Tetris web app",
-      "type": "HumanMessage"
-    },
-    {
       "role": "ai",
       "content": "NEXT_STEP: Analyze query and route accordingly\nREASON: Hybrid ChromaDB routing applied\nASSIGNED_ROLE: researcher\nNEXT_FOCUS_ID: bfde2448f1d5",
-      "type": "AIMessage"
-    },
-    {
-      "role": "ai",
-      "content": "Research completed: Research on: Produce a Tetris web app",
-      "type": "AIMessage"
-    },
-    {
-      "role": "ai",
-      "content": "Focus manifest generated: focus_tetris_web_app",
       "type": "AIMessage"
     },
     {

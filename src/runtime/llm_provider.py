@@ -143,6 +143,9 @@ class HistoryTruncatingWrapper(BaseChatModel):
         object.__setattr__(self, "rate_limits", {
             "groq": {"tpm_limit": 12000, "last_check": 0, "calls_this_minute": 0},
             "hf": {"tpm_limit": 30000, "last_check": 0, "calls_this_minute": 0},
+            "cerebras": {"tpm_limit": 60000, "last_check": 0, "calls_this_minute": 0},
+            "google": {"tpm_limit": 10000, "last_check": 0, "calls_this_minute": 0},
+            "openrouter": {"tpm_limit": 10000, "last_check": 0, "calls_this_minute": 0},
         })
 
     def _truncate_messages(self, messages: List[BaseMessage]) -> List[BaseMessage]:
@@ -171,7 +174,19 @@ class HistoryTruncatingWrapper(BaseChatModel):
 
     def _generate(self, messages: List[BaseMessage], stop: Optional[List[str]] = None, **kwargs) -> ChatResult:
         messages = self._truncate_messages(messages)
-        self._check_rate_limit("groq" if "groq" in str(type(self.llm)).lower() else "hf")
+        # Detect provider for rate limiting
+        _llm_info = str(type(self.llm)).lower() + str(getattr(self.llm, 'openai_api_base', ''))
+        if "cerebras" in _llm_info:
+            _provider = "cerebras"
+        elif "generativelanguage" in _llm_info:
+            _provider = "google"
+        elif "openrouter" in _llm_info:
+            _provider = "openrouter"
+        elif "groq" in _llm_info:
+            _provider = "groq"
+        else:
+            _provider = "hf"
+        self._check_rate_limit(_provider)
 
         if getattr(self, "_tpd_exhausted", False):
             print("🔄 [LLMWrapper] TPD exhausted – using permanent MockLLM")
@@ -194,18 +209,62 @@ class HistoryTruncatingWrapper(BaseChatModel):
                     print(f"⚠️ [LLMWrapper] Rate limit hit — retrying after 5s...")
                     time.sleep(5)
                     return self._generate(messages, stop, **kwargs)
-                # Try alternative free OpenRouter models
+                # === CONFIG-DRIVEN MULTI-PROVIDER FALLBACK ===
+                # Load model lists from config
+                _or_models = ["minimax/minimax-m2.5:free", "arcee-ai/trinity-mini:free", "nvidia/nemotron-3-nano-30b-a3b:free"]
+                _cb_models = ["llama-3.3-70b", "llama-3.1-8b"]
+                _gg_models = ["gemini-2.5-flash"]
+                try:
+                    import yaml as _yaml
+                    _mp = Path("config/model_priority.yaml")
+                    if _mp.exists():
+                        with open(_mp) as _f:
+                            _pd = _yaml.safe_load(_f)
+                        _or_models = _pd.get("priority_openrouter", _or_models)
+                        _cb_models = _pd.get("priority_cerebras", _cb_models)
+                        _gg_models = _pd.get("priority_google", _gg_models)
+                except Exception:
+                    pass
+                from langchain_openai import ChatOpenAI
+                # Try OpenRouter free models (12+ from config)
                 openrouter_key = os.getenv("OPENROUTER_API_KEY", "").strip()
                 if openrouter_key:
-                    from langchain_openai import ChatOpenAI
-                    for alt in ["minimax/minimax-m2.5:free", "arcee-ai/trinity-mini:free", "nvidia/nemotron-3-nano-30b-a3b:free"]:
+                    for alt in _or_models:
                         try:
-                            print(f"🔄 [LLMWrapper] Trying alternative model: {alt}")
-                            alt_llm = ChatOpenAI(model=alt, openai_api_base="https://openrouter.ai/api/v1", openai_api_key=openrouter_key, temperature=0.7, max_tokens=1024)
+                            print(f"🔄 [LLMWrapper] Trying OpenRouter: {alt}")
+                            alt_llm = ChatOpenAI(model=alt, openai_api_base="https://openrouter.ai/api/v1", openai_api_key=openrouter_key, temperature=0.7, max_tokens=4096)
                             result = alt_llm.invoke(messages, **kwargs)
                             object.__setattr__(self, "llm", alt_llm)
                             object.__setattr__(self, "_rate_limit_retries", 0)
-                            print(f"✅ [LLMWrapper] Switched to {alt}")
+                            print(f"✅ [LLMWrapper] Switched to OpenRouter ({alt})")
+                            return ChatResult(generations=[ChatGeneration(message=result)])
+                        except Exception:
+                            continue
+                # Try Cerebras (extremely fast, 30 RPM, 1M tokens/day free)
+                cerebras_key = os.getenv("CEREBRAS_API_KEY", "").strip()
+                if cerebras_key:
+                    for cm in _cb_models:
+                        try:
+                            print(f"🔄 [LLMWrapper] Trying Cerebras: {cm}")
+                            c_llm = ChatOpenAI(model=cm, openai_api_base="https://api.cerebras.ai/v1", openai_api_key=cerebras_key, temperature=0.7, max_tokens=4096)
+                            result = c_llm.invoke(messages, **kwargs)
+                            object.__setattr__(self, "llm", c_llm)
+                            object.__setattr__(self, "_rate_limit_retries", 0)
+                            print(f"✅ [LLMWrapper] Switched to Cerebras ({cm})")
+                            return ChatResult(generations=[ChatGeneration(message=result)])
+                        except Exception:
+                            continue
+                # Try Google Gemini (15 RPM, 1000 RPD free)
+                google_key = os.getenv("GOOGLE_API_KEY", "").strip()
+                if google_key:
+                    for gm in _gg_models:
+                        try:
+                            print(f"🔄 [LLMWrapper] Trying Google Gemini: {gm}")
+                            g_llm = ChatOpenAI(model=gm, openai_api_base="https://generativelanguage.googleapis.com/v1beta/openai/", openai_api_key=google_key, temperature=0.7, max_tokens=4096)
+                            result = g_llm.invoke(messages, **kwargs)
+                            object.__setattr__(self, "llm", g_llm)
+                            object.__setattr__(self, "_rate_limit_retries", 0)
+                            print(f"✅ [LLMWrapper] Switched to Google Gemini ({gm})")
                             return ChatResult(generations=[ChatGeneration(message=result)])
                         except Exception:
                             continue
@@ -300,7 +359,7 @@ class LLMProvider:
 
         print("=" * 80)
         print("🚀 LLM STARTUP SANITY CHECK")
-        print(" Fallback chain: GROQ → ANTHROPIC → OPENROUTER → HF → MOCK | OLLAMA (local)")
+        print(" Fallback chain: GROQ → ANTHROPIC → CEREBRAS → GEMINI → OPENROUTER → HF → MOCK | OLLAMA (local)")
 
         groq_key = os.getenv("GROQ_API_KEY", "").strip()
         hf_token = os.getenv("HF_TOKEN", "").strip() or os.getenv("HUGGINGFACEHUB_API_TOKEN", "").strip()
@@ -310,7 +369,11 @@ class LLMProvider:
         anthropic_key_check = os.getenv("ANTHROPIC_API_KEY", "").strip()
         print(f" ANTHROPIC_API_KEY length : {len(anthropic_key_check)} chars")
         print(f" GROQ_API_KEY length : {len(groq_key)} chars")
+        cerebras_key = os.getenv("CEREBRAS_API_KEY", "").strip()
+        google_key = os.getenv("GOOGLE_API_KEY", "").strip()
         print(f" OPENROUTER_API_KEY length : {len(openrouter_key)} chars")
+        print(f" CEREBRAS_API_KEY length  : {len(cerebras_key)} chars")
+        print(f" GOOGLE_API_KEY length    : {len(google_key)} chars")
         print(f" HF Token length : {len(hf_token)} chars")
         print(f" Ollama host : {ollama_host}")
         print("=" * 80)
@@ -338,6 +401,54 @@ class LLMProvider:
                 print("✅ REMOTE LLM ready → Anthropic/Claude")
             except Exception as e:
                 print(f"❌ Anthropic failed: {e}")
+
+        # === CEREBRAS FALLBACK (extremely fast, 300+ tok/s, OpenAI-compatible) ===
+        cerebras_key = os.getenv("CEREBRAS_API_KEY", "").strip()
+        if not self.llm and cerebras_key:
+            try:
+                from langchain_openai import ChatOpenAI
+                _cb_model = "llama-3.3-70b"
+                try:
+                    _mp = Path("config/model_priority.yaml")
+                    if _mp.exists():
+                        with open(_mp) as _f:
+                            _cb_model = yaml.safe_load(_f).get("priority_cerebras", [_cb_model])[0]
+                except Exception:
+                    pass
+                self.llm = ChatOpenAI(
+                    model=_cb_model,
+                    openai_api_base="https://api.cerebras.ai/v1",
+                    openai_api_key=cerebras_key,
+                    temperature=0.7,
+                    max_tokens=4096,
+                )
+                print(f"✅ REMOTE LLM ready → Cerebras ({_cb_model})")
+            except Exception as e:
+                print(f"❌ Cerebras failed: {e}")
+
+        # === GOOGLE GEMINI FALLBACK (OpenAI-compatible, 15 RPM free) ===
+        google_key = os.getenv("GOOGLE_API_KEY", "").strip()
+        if not self.llm and google_key:
+            try:
+                from langchain_openai import ChatOpenAI
+                _gg_model = "gemini-2.5-flash"
+                try:
+                    _mp = Path("config/model_priority.yaml")
+                    if _mp.exists():
+                        with open(_mp) as _f:
+                            _gg_model = yaml.safe_load(_f).get("priority_google", [_gg_model])[0]
+                except Exception:
+                    pass
+                self.llm = ChatOpenAI(
+                    model=_gg_model,
+                    openai_api_base="https://generativelanguage.googleapis.com/v1beta/openai/",
+                    openai_api_key=google_key,
+                    temperature=0.7,
+                    max_tokens=4096,
+                )
+                print(f"✅ REMOTE LLM ready → Google Gemini ({_gg_model})")
+            except Exception as e:
+                print(f"❌ Google Gemini failed: {e}")
 
         # === OPENROUTER FALLBACK ===
         openrouter_key = os.getenv("OPENROUTER_API_KEY", "").strip()
