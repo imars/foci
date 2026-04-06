@@ -89,29 +89,31 @@ class CoderAgent:
             print("🔧 [CoderAgent] SAFETY NET ACTIVATED (no tool_calls) — writing via FileSkill")
             target_filename = self.config["safety_net"]["default_filename"]
             user_task = ""
+            user_request = ""
             for msg in reversed(messages):
-                if isinstance(msg, HumanMessage):
-                    if "Target filename:" in msg.content:
-                        match = re.search(r"Target filename:\s*([^\n]+)", msg.content)
-                        if match:
-                            target_filename = match.group(1).strip()
-                    if "Task:" in msg.content:
-                        task_match = re.search(r"Task:\s*(.+)", msg.content)
-                        if task_match:
-                            user_task = task_match.group(1).strip()
+                if not isinstance(msg, HumanMessage):
+                    continue
+                # Skip internal messages (git status, system info)
+                if msg.content.startswith("Current git_status:"):
+                    continue
+                if "Target filename:" in msg.content:
+                    match = re.search(r"Target filename:\s*([^\n]+)", msg.content)
+                    if match:
+                        target_filename = match.group(1).strip()
+                if "Task:" in msg.content:
+                    task_match = re.search(r"Task:\s*(.+)", msg.content)
+                    if task_match:
+                        user_task = task_match.group(1).strip()
+                if "USER REQUEST:" in msg.content:
+                    user_request = msg.content.split("USER REQUEST:")[1].split("\n")[0].strip()
+                # Found a real task message — stop searching
+                if user_task or user_request or "Target filename:" in msg.content:
                     break
 
             # Step 1: Try to generate real content via a direct LLM call
             content = None
-            user_request = user_task
             if not user_request:
-                for msg in reversed(messages):
-                    if isinstance(msg, HumanMessage) and "USER REQUEST:" in msg.content:
-                        user_request = msg.content.split("USER REQUEST:")[1].split("\n")[0].strip()
-                        break
-                    elif isinstance(msg, HumanMessage):
-                        user_request = msg.content[:200]
-                        break
+                user_request = user_task
 
             if user_request and self.llm:
                 try:
