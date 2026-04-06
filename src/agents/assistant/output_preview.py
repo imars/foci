@@ -14,10 +14,11 @@ class OutputPreview:
         self._current_file: str | None = None
 
     def _latest_output_file(self) -> str | None:
-        """Auto-detect the most recently modified file in out/ directory."""
+        """Auto-detect the most recently modified file in out/ directory (recursive)."""
         try:
-            files = [f for f in self.out_dir.iterdir()
-                     if f.is_file() and f.suffix in ('.html', '.htm', '.py', '.js')]
+            files = [f for f in self.out_dir.rglob("*")
+                     if f.is_file() and f.suffix in ('.html', '.htm', '.py', '.js')
+                     and 'research_reports' not in str(f)]
             if files:
                 latest = max(files, key=lambda f: f.stat().st_mtime)
                 return str(latest)
@@ -44,7 +45,12 @@ class OutputPreview:
             )
 
         name = path.name
-        url = f"{self.static_base}/out/{name}"
+        # Build URL with subfolder if file is nested under out/
+        try:
+            rel = path.relative_to(Path("out").resolve())
+            url = f"{self.static_base}/out/{rel}"
+        except ValueError:
+            url = f"{self.static_base}/out/{name}"
 
         if name.endswith((".html", ".htm")):
             # Read the HTML file and embed it directly via srcdoc iframe

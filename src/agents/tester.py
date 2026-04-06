@@ -136,7 +136,8 @@ class TesterAgent:
         tester_attempts = state.get("tester_attempts", 0)
         target_filename = state.get("target_filename", "foci.py")
         user_query = state.get("user_query", "")
-        out_dir = Path("out").resolve()
+        task_slug = state.get("task_slug", "")
+        out_dir = Path("out").resolve() / task_slug if task_slug else Path("out").resolve()
         filepath = out_dir / target_filename
 
         print(f"🧪 [Tester] Validating {target_filename} (attempt {tester_attempts + 1}/{self.max_iterations})")
