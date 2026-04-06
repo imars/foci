@@ -168,10 +168,14 @@ class CoderAgent:
         tester_feedback = ctx["tester_feedback"]
 
         # === MODE 1: Tool-calling (remote LLMs with structured output) ===
-        response = await self.chain.ainvoke({"messages": messages})
+        response = None
         tool_executed = False
+        try:
+            response = await self.chain.ainvoke({"messages": messages})
+        except Exception as chain_err:
+            print(f"⚠️ [CoderAgent] Chain LLM failed: {chain_err} — will use model_selector")
 
-        if hasattr(response, "tool_calls") and response.tool_calls:
+        if response and hasattr(response, "tool_calls") and response.tool_calls:
             for tool_call in response.tool_calls:
                 tool_name = tool_call["name"]
                 args = tool_call["args"]
