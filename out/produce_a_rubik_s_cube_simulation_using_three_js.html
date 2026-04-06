@@ -1,59 +1,17 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
-    <title>Rubik's Cube Simulation</title>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>3x3x3 Rubik's Cube Simulation</title>
+    <link rel="stylesheet" href="styles.css">
     <style>
-        body { margin: 0; }
-        canvas { width: 100%; height: 100%; }
+        body { margin: 0; overflow: hidden; }
+        canvas { display: block; }
     </style>
 </head>
 <body>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
-<script>
-    // Scene, Camera, Renderer
-    const scene = new THREE.Scene();
-    const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
-    const renderer = new THREE.WebGLRenderer();
-    renderer.setSize(window.innerWidth, window.innerHeight);
-    document.body.appendChild(renderer.domElement);
-
-    // Cube
-    const cubeSize = 2;
-    const cubeGeometry = new THREE.BoxGeometry(cubeSize, cubeSize, cubeSize);
-    const cubeMaterial = new THREE.MeshBasicMaterial({ color: 0x00ff00 });
-    const cube = new THREE.Mesh(cubeGeometry, cubeMaterial);
-    scene.add(cube);
-
-    cube.position.set(0, 0, -5);
-
-    // Cube rotations
-    let rotationX = 0;
-    let rotationY = 0;
-    let rotationZ = 0;
-
-    function animate() {
-        requestAnimationFrame(animate);
-
-        rotationX += 0.01;
-        rotationY += 0.01;
-        rotationZ += 0.01;
-
-        cube.rotation.x = rotationX;
-        cube.rotation.y = rotationY;
-        cube.rotation.z = rotationZ;
-
-        renderer.render(scene, camera);
-    }
-
-    window.addEventListener('resize', () => {
-        camera.aspect = window.innerWidth / window.innerHeight;
-        camera.updateProjectionMatrix();
-        renderer.setSize(window.innerWidth, window.innerHeight);
-    });
-
-    camera.position.z = 5;
-
-    animate();
-</script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <script src="cube_script.js"></script>
 </body>
 </html>
