@@ -42,3 +42,7 @@ gitpython
 
 # Pub/sub
 pyzmq
+
+# FastAPI + Svelte UI backend
+fastapi
+uvicorn[standard]
