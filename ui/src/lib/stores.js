@@ -27,3 +27,12 @@ export const sidebarOpen = writable(true);
  * @type {import('svelte/store').Writable<number>}
  */
 export const detailLevel = writable(4);
+
+/**
+ * Loki proactivity level.
+ * 0 = Reactive (only act when asked)
+ * 1 = Suggestive (suggest but don't auto-act)
+ * 2 = Active (proactively dispatch agents)
+ * @type {import('svelte/store').Writable<number>}
+ */
+export const proactivityLevel = writable(1);

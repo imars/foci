@@ -72,13 +72,15 @@ def main():
                         help='Run quick ArchitectAgent test (upscale command)')
     parser.add_argument('--debug', action='store_true',
                         help='Enable debug mode for ResearcherAgent (dumps raw Pydantic object)')
+    parser.add_argument('--port', type=int, default=7860,
+                        help='Port for --mode api (default 7860)')
     args = parser.parse_args()
 
     # ── FastAPI + Svelte UI ─────────────────────
     if args.mode == "api":
-        print("🚀 Starting Foci API server on port 7860...")
+        print(f"🚀 Starting Foci API server on port {args.port}...")
         import uvicorn
-        uvicorn.run("src.api.server:app", host="0.0.0.0", port=7860, reload=True)
+        uvicorn.run("src.api.server:app", host="0.0.0.0", port=args.port, reload=True)
         return
 
     # ── NEW: Assistant front-end (CLI + Gradio web UI) ─────────────────────
