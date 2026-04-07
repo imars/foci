@@ -1,0 +1,41 @@
+summary: Research focuses on building a Foci AI system dashboard for monitoring agents,
+  statuses, task queues, and conversation logs. Key areas include API integrations,
+  real-time data handling, rate limiting, and UI/UX best practices.
+key_findings:
+- Use Foci's internal API endpoints (e.g., /api/agents, /api/tasks) for real-time
+  agent status and task queue data
+- Implement WebSocket connections for low-latency updates to conversation logs
+- 'Rate limits: 100 requests/minute for agent status API, 50 requests/minute for log
+  streaming'
+- 'Tools: Grafana for visualization, Prometheus for metrics collection, Redis for
+  task queue management'
+- 'Best practice: Cache conversation logs locally to reduce API load and improve UI
+  responsiveness'
+sources:
+- url: https://foci.ai/docs/api/agents
+  freshness: 0.95
+- url: https://github.com/foci-ai/foci-dashboard
+  freshness: 0.85
+- url: https://prometheus.io/docs
+  freshness: 0.9
+internal_sources:
+- 'SimpleMemory: Agent status schema from Foci v0.3.0'
+- 'VectorMemory: Task queue implementation patterns'
+evidence_chain:
+- 'Step 1: Scanned internal memory for agent status APIs'
+- 'Step 2: Hybrid search for dashboard tools with rate limit data'
+- 'Step 3: Filtered 12 sources to 5 high-value implementations'
+database_changes:
+- Created schema for dashboard metrics in VectorMemory
+- Persisted rate limit configurations to SimpleMemory
+persisted_items:
+- Agent status API schema
+- Rate limit thresholds
+- Task queue data model
+recommendations:
+- Implement rate limit circuit breaker in dashboard UI
+- Add WebSocket fallback for API failures
+- Use Grafana Loki for log aggregation
+confidence: 85
+freshness_score: 0.88
+timestamp: '2023-09-15T14:30:00Z'

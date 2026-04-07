@@ -24,11 +24,17 @@
   let sseController = $state(null);
 
   async function handleSubmit(prompt) {
-    if (!$isRunning) {
-      events.set([]);
-      latestOutput.set(null);
-    }
+    // Keep conversation history — don't clear events between turns
     isRunning.set(true);
+
+    // Show user's message in the chat
+    events.update((prev) => [...prev, {
+      event_type: 'agent_message',
+      agent: 'user',
+      content: prompt,
+      timestamp: Date.now() / 1000,
+      metadata: {},
+    }]);
 
     try {
       const taskId = await submitTask(prompt);
@@ -103,6 +109,11 @@
         <span class="text-xs text-[var(--text-muted)]">— your foci agent</span>
       </div>
       <div class="flex items-center gap-3">
+        <a
+          href="/dashboard"
+          target="_blank"
+          class="text-[10px] text-[var(--text-muted)] hover:text-[var(--accent)] transition-colors uppercase tracking-wider"
+        >Dashboard</a>
         <DetailSlider />
         {#if !$sidebarOpen}
           <button
