@@ -27,7 +27,7 @@ load_dotenv(override=True)
 
 from fastapi import FastAPI, HTTPException, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse, FileResponse
+from fastapi.responses import StreamingResponse, FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
 from src.api.models import TaskSubmission, TaskResponse
@@ -160,6 +160,38 @@ async def serve_output(path: str):
     return FileResponse(file_path, media_type=media_types.get(suffix, "application/octet-stream"))
 
 
-# Serve built Svelte app in production
+# Serve built Svelte app in production, or show build instructions
 if UI_DIST.exists():
     app.mount("/", StaticFiles(directory=str(UI_DIST), html=True), name="ui")
+else:
+    @app.get("/")
+    async def ui_not_built():
+        return HTMLResponse("""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Foci — UI Not Built</title>
+  <style>
+    body { font-family: -apple-system, system-ui, sans-serif; background: #0d1117; color: #e6edf3; display: flex; justify-content: center; align-items: center; min-height: 100vh; margin: 0; }
+    .card { background: #161b22; border: 1px solid #30363d; border-radius: 12px; padding: 48px; max-width: 520px; text-align: center; }
+    h1 { font-size: 1.5rem; margin-bottom: 12px; }
+    p { color: #8b949e; line-height: 1.6; margin-bottom: 20px; }
+    code { background: #0d1117; border: 1px solid #30363d; border-radius: 6px; padding: 2px 8px; font-size: 0.9rem; color: #58a6ff; }
+    pre { background: #0d1117; border: 1px solid #30363d; border-radius: 8px; padding: 16px; text-align: left; margin: 20px 0; overflow-x: auto; color: #e6edf3; font-size: 0.85rem; }
+    .status { color: #d29922; font-weight: 600; }
+    a { color: #58a6ff; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Loki</h1>
+    <p class="status">UI not built yet</p>
+    <p>The Foci API is running, but the Svelte frontend needs to be compiled first.</p>
+    <pre>cd ui && npm install && npm run build</pre>
+    <p>Then restart the server. Or run the Vite dev server for hot-reload:</p>
+    <pre>cd ui && npm run dev</pre>
+    <p style="font-size:0.85rem">Dev server runs at <a href="http://localhost:5173">localhost:5173</a> and proxies API calls here.</p>
+  </div>
+</body>
+</html>""")
