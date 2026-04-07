@@ -2,11 +2,11 @@
   import PipelineLog from './components/PipelineLog.svelte';
   import InputBar from './components/InputBar.svelte';
   import OutputPreview from './components/OutputPreview.svelte';
+  import DetailSlider from './components/DetailSlider.svelte';
   import { submitTask, streamEvents } from './lib/api.js';
   import { events, currentTaskId, isRunning, latestOutput, sidebarOpen } from './lib/stores.js';
 
   async function handleSubmit(prompt) {
-    // Reset state for new task
     events.set([]);
     latestOutput.set(null);
     isRunning.set(true);
@@ -18,18 +18,15 @@
       streamEvents(taskId, (event) => {
         events.update((prev) => [...prev, event]);
 
-        // Track latest output
         if (event.event_type === 'output_written' && event.metadata) {
           latestOutput.set({
             slug: event.metadata.task_slug,
             filename: event.metadata.filename,
             version: event.metadata.version,
           });
-          // Open sidebar when output appears
           sidebarOpen.set(true);
         }
 
-        // Pipeline finished
         if (event.event_type === 'task_complete' || event.event_type === 'error') {
           isRunning.set(false);
         }
@@ -59,7 +56,8 @@
         <span class="text-base font-bold text-[var(--text-primary)]">&#9670; foci</span>
         <span class="text-xs text-[var(--text-muted)]">pipeline</span>
       </div>
-      <div class="flex items-center gap-2">
+      <div class="flex items-center gap-3">
+        <DetailSlider />
         {#if !$sidebarOpen}
           <button
             onclick={() => sidebarOpen.set(true)}

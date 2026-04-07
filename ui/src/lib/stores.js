@@ -17,3 +17,13 @@ export const latestOutput = writable(null);
 
 /** @type {import('svelte/store').Writable<boolean>} */
 export const sidebarOpen = writable(true);
+
+/**
+ * Detail level for pipeline log filtering.
+ * 1 = Critical (errors + task_complete)
+ * 2 = Summary (+ agent_start)
+ * 3 = Normal (+ output cards)
+ * 4 = Verbose (+ agent_message)
+ * @type {import('svelte/store').Writable<number>}
+ */
+export const detailLevel = writable(4);
