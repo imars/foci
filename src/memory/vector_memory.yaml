@@ -10,7 +10,7 @@ purpose: |
   High-quality semantic memory layer for heuristic routing and long-term recall.
   Uses Ollama embeddings (nomic-embed-text or mxbai-embed-large) for top-tier quality.
   Chroma-style API (add, similarity_search) backed by numpy + JSON for zero new dependencies.
-  Persists under data/vector_memory/ — survives restarts and grows with Aria.
+  Persists under data/vector_memory/ — survives restarts and grows with Loki.
 
 config:
   embedding_model: "nomic-embed-text"

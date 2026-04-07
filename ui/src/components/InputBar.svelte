@@ -29,7 +29,7 @@
         bind:value={inputValue}
         onkeydown={handleKeydown}
         disabled={$isRunning}
-        placeholder={$isRunning ? 'Pipeline running...' : 'Describe what to build...'}
+        placeholder={$isRunning ? 'Working on it...' : 'What can I help with?'}
         class="w-full bg-[var(--bg-input)] text-[var(--text-primary)] border border-[var(--border)] rounded-lg px-4 py-2.5 text-sm font-[var(--font-mono)] placeholder-[var(--text-muted)] focus:outline-none focus:border-[var(--accent)] disabled:opacity-50 transition-colors"
       />
       {#if $isRunning}
