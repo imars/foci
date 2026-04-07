@@ -355,7 +355,7 @@ mvp_success_criteria:
   - "Run 2–5 agents under a single Focus"
   - "Success signaling"
   - "Dependency activation"
-  - "Standalone PA mode with Aria"
+  - "Standalone PA mode with Loki"
   - "Visualization of active Focuses and research database"
   - "Git PR workflow for Focus updates"
   - "Hybrid persistence and LLM routing working end-to-end"
