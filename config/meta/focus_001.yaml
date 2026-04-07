@@ -1,7 +1,7 @@
 name: focus_001
-version: "0.3.0"
+version: "0.4.0"
 codename: foci_master_blueprint
-last_updated: "2026-03-08"
+last_updated: "2026-04-07"
 author: systems_architect (Grok)
 
 purpose: |
@@ -14,13 +14,13 @@ description: |
   A hierarchical, dynamically composable multi-agent architecture where every "focus" is a first-class, versioned,
   self-describing agent configuration (YAML + optional code artifacts) that can be discovered, activated, suspended,
   composed, or retired at runtime by the meta_foci_agent.
-  The system is designed for continuous self-improvement and protocol maturation, now incorporating hybrid LLM routing
-  and hybrid persistence as canonical primitives.
+  The system is designed for continuous self-improvement and protocol maturation, now incorporating hybrid LLM routing,
+  hybrid persistence, versioned output, domain knowledge base, and a chat-first Svelte 5 + FastAPI SSE frontend as canonical primitives.
 
 bootstrap_strategy:
   enabled: true
   dependencies_on_existing_protocol:
-    - project.yaml (now canonical; meta_foci_agent owns it — v2.1.0+)
+    - project.yaml (now canonical; meta_foci_agent owns it — v2.2.0+)
     - agent_communication_v1 (already implemented via project.yaml)
     - state_persistence_hooks (already implemented via project.yaml)
     - yaml_schema_validator (already implemented via project.yaml)
@@ -28,9 +28,9 @@ bootstrap_strategy:
     - hybrid_llm_routing (LLMProvider + HybridLLMRouter node — remote safe personality + local full tools)
     - hybrid_persistence_hierarchy (SimpleMemory + VectorMemory ChromaDB + DbSkill SQLite with smart gating)
   seeding_sequence:
-    - Load current project.yaml v2.1.0 and all focus_*.yaml files via existing parser
+    - Load current project.yaml v2.2.0 and all focus_*.yaml files via existing parser
     - Instantiate meta_foci_agent using implemented agent_messaging primitives
-    - Hand meta_foci_agent this very file (focus_001.yaml v0.3.0) as its initial goal
+    - Hand meta_foci_agent this very file (focus_001.yaml v0.4.0) as its initial goal
     - Enter self-improvement loop (meta agent may propose further updates to itself, project.yaml, or any agent YAML)
     - Automatically initialise HybridLLMRouter and Hybrid Persistence Hierarchy during bootstrap
 
@@ -42,9 +42,10 @@ architecture:
     - domain_foci: leaf agents (focus_002.yaml, focus_003.yaml, …) each owning a narrow, high-coherence domain
     - execution_runtime: sandboxed Python 3.12+ REPL + tool registry (chatroom_send, code_execution, etc.)
     - persistence: Hybrid Persistence Hierarchy (SimpleMemory JSON KV + VectorMemory real ChromaDB + DbSkill SQLite with gated snapshots)
-    - interfaces: YAML API, chatroom, CLI, Loki front-end with intent-aware escalation
+    - interfaces: YAML API, chatroom, CLI, Loki front-end (Svelte 5 + Tailwind + FastAPI SSE) with intent-aware escalation
     - hybrid_llm_layer: LLMProvider + HybridLLMRouter (remote safe + local full tools + TPD resilience)
-  bootstrap: "meta_foci_agent seeded with focus_001.yaml v0.3.0 + project.yaml v2.1.0; automatically initialises hybrid routing and persistence layers"
+    - knowledge_base: domain-specific rules (config/knowledge/*.yaml) loaded at runtime
+  bootstrap: "meta_foci_agent seeded with focus_001.yaml v0.4.0 + project.yaml v2.2.0; automatically initialises hybrid routing, persistence layers, and knowledge base"
 
 core_components:
   - name: focus_schema
@@ -118,10 +119,12 @@ implementation_phases:
       - foci_agent.py refactor: delegate spec/decomposition work to Architect
   - phase: 2_interfaces_and_monitoring
     deliverables:
-      - REST/CLI/WebSocket adapters
+      - FastAPI SSE backend + REST endpoints (task submit, event stream, cancel, output serving)
+      - Svelte 5 + Tailwind frontend with pipeline log, detail slider, OutputPreview, version navigation
       - real-time focus dashboard spec
       - metrics & logging integration
       - Loki front-end with DatabaseVisualiser
+      - Versioned output folders (out/<slug>/v<N>/) with LLM-generated task slugs
   - phase: 3_self_improvement
     deliverables:
       - meta agent can edit its own YAML + project.yaml
@@ -129,14 +132,14 @@ implementation_phases:
       - automated testing pipeline for new foci
 
 standards_and_conventions:
-  yaml: 1.2
-  language: Python 3.12.3 (use only pre-installed libs listed in tool registry)
-  versioning: semantic (major.minor.patch); every focus_*.yaml must declare version
-  testing: every generated component must ship with unit + integration tests
-  documentation: every focus must contain a "purpose" field long enough for an LLM to act autonomously
-  - Every complex task must route specification work through the Architect agent
-  - All agents must load configuration exclusively from sibling *.yaml files
-  - All I/O must route through FileSkill/GitSkill/DbSkill
+  yaml: "1.2"
+  language: "Python 3.12.3 (use only pre-installed libs listed in tool registry)"
+  versioning: "semantic (major.minor.patch); every focus_*.yaml must declare version"
+  testing: "every generated component must ship with unit + integration tests"
+  documentation: "every focus must contain a purpose field long enough for an LLM to act autonomously"
+  specification_routing: "every complex task must route specification work through the Architect agent"
+  config_loading: "all agents must load configuration exclusively from sibling *.yaml files"
+  io_routing: "all I/O must route through FileSkill/GitSkill/DbSkill"
 
 evolution_guidelines:
   - Any agent (including meta) may propose a new focus_*.yaml or an edit to project.yaml.
@@ -145,13 +148,13 @@ evolution_guidelines:
   - All changes are committed to the living project.yaml and focus catalog.
 
 validation_criteria:
-  - The meta_foci_agent, when seeded with this file + project.yaml v2.1.0 + existing protocol, must be able to generate a working foci system end-to-end.
+  - The meta_foci_agent, when seeded with this file + project.yaml v2.2.0 + existing protocol, must be able to generate a working foci system end-to-end.
   - Hybrid LLM routing and Hybrid Persistence Hierarchy must initialise correctly.
   - Zero manual intervention required after initial bootstrap.
   - System must remain coherent after 10+ self-improvement cycles.
   - No infinite loops under any condition (loop-breakers and safety_nets enforced).
 
 references:
-  - project.yaml (living protocol definition — single source of truth, v2.1.0+)
+  - project.yaml (living protocol definition — single source of truth, v2.2.0+)
   - Implemented primitives: chatroom_send, wait, code_execution, browse_page, etc.
-  - Emergent primitives now canonical: YAML-driven bootstrap, hybrid_llm_routing, hybrid_persistence_hierarchy
+  - Emergent primitives now canonical: YAML-driven bootstrap, hybrid_llm_routing, hybrid_persistence_hierarchy, knowledge_base, versioned_output

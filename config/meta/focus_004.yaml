@@ -1,14 +1,15 @@
 name: focus_004
-version: "0.1.0"
+version: "0.1.1"
 codename: persistence_layer
-last_updated: "2026-02-27"
+last_updated: "2026-04-07"
 author: systems_architect
 
 purpose: |
   Manages all persistent state for the Foci system including focus registry, task instances,
-  success signals, artifacts, and SQLite backend. Implements the focus_state.sqlite and
-  artifact_store as described in focus_001. Provides CRUD operations and query capabilities
-  for discovery and lifecycle.
+  success signals, artifacts, and the Hybrid Persistence Hierarchy (SimpleMemory + VectorMemory ChromaDB + DbSkill SQLite).
+  Implements focus_state.sqlite and artifact_store as described in focus_001.
+  Provides CRUD operations and query capabilities for discovery and lifecycle.
+  All persistence routes through centralised skills (FileSkill, GitSkill, DbSkill).
 
 inputs:
   - name: operation
