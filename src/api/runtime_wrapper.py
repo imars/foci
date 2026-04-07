@@ -14,6 +14,19 @@ class EventEmittingRuntime(PARuntime):
         super().__init__(mode=mode)
         self._current_bus: TaskEventBus | None = None
         self._current_task_id: str | None = None
+        self._cancelled: bool = False
+
+    def cancel(self) -> None:
+        """Signal the running pipeline to stop at the next node transition."""
+        self._cancelled = True
+
+    def _check_cancelled(self, state: Dict[str, Any]) -> bool:
+        """If cancelled, emit event and force END. Returns True if cancelled."""
+        if self._cancelled:
+            self._emit("error", agent="system", content="Pipeline cancelled by user.")
+            state["next_role"] = "END"
+            return True
+        return False
 
     def _emit(self, event_type: str, agent: str = "", content: str = "", **metadata) -> None:
         if self._current_bus:
@@ -28,6 +41,8 @@ class EventEmittingRuntime(PARuntime):
     # === Node overrides — emit events around parent calls ===
 
     def planner_node(self, state: Dict[str, Any]) -> Dict[str, Any]:
+        if self._check_cancelled(state):
+            return {"messages": state.get("messages", []), "next_role": "END"}
         self._emit("agent_start", agent="planner")
         result = super().planner_node(state)
         msg = result.get("messages", [{}])[-1]
@@ -37,6 +52,8 @@ class EventEmittingRuntime(PARuntime):
         return result
 
     def researcher_node(self, state: Dict[str, Any]) -> Dict[str, Any]:
+        if self._check_cancelled(state):
+            return {"messages": state.get("messages", []), "next_role": "END"}
         self._emit("agent_start", agent="researcher")
         result = super().researcher_node(state)
         msg = result.get("messages", [{}])[-1]
@@ -45,10 +62,11 @@ class EventEmittingRuntime(PARuntime):
         return result
 
     def architect_node(self, state: Dict[str, Any]) -> Dict[str, Any]:
+        if self._check_cancelled(state):
+            return {"messages": state.get("messages", []), "next_role": "END"}
         self._emit("agent_start", agent="architect")
         result = super().architect_node(state)
         msg = result.get("messages", [{}])[-1]
-        # Report build steps if discovered
         steps = result.get("build_steps", [])
         self._emit("agent_message", agent="architect",
                    content=getattr(msg, "content", str(msg)),
@@ -56,6 +74,8 @@ class EventEmittingRuntime(PARuntime):
         return result
 
     def coder_node(self, state: Dict[str, Any]) -> Dict[str, Any]:
+        if self._check_cancelled(state):
+            return {"messages": state.get("messages", []), "next_role": "END", "output_version": state.get("output_version", 0)}
         self._emit("agent_start", agent="coder",
                    step_index=state.get("current_step_index"),
                    step_total=len(state.get("build_steps") or []))
@@ -74,6 +94,8 @@ class EventEmittingRuntime(PARuntime):
         return result
 
     def tester_node(self, state: Dict[str, Any]) -> Dict[str, Any]:
+        if self._check_cancelled(state):
+            return {"messages": state.get("messages", []), "next_role": "END"}
         self._emit("agent_start", agent="tester",
                    attempt=state.get("tester_attempts", 0) + 1)
         result = super().tester_node(state)
@@ -85,6 +107,8 @@ class EventEmittingRuntime(PARuntime):
         return result
 
     def executor_node(self, state: Dict[str, Any]) -> Dict[str, Any]:
+        if self._check_cancelled(state):
+            return {"messages": state.get("messages", []), "next_role": "END"}
         self._emit("agent_start", agent="executor")
         result = super().executor_node(state)
         msg = result.get("messages", [{}])[-1]
@@ -97,6 +121,7 @@ class EventEmittingRuntime(PARuntime):
 
     async def run_task(self, user_query: str) -> str:
         """Submit and run a task, emitting events throughout. Returns task_id."""
+        self._cancelled = False
         bus = create_bus("pending")
         self._current_bus = bus
 

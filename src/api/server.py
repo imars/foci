@@ -95,6 +95,16 @@ async def submit_task(body: TaskSubmission, background_tasks: BackgroundTasks):
     return TaskResponse(task_id=task_id)
 
 
+@app.post("/api/tasks/{task_id}/cancel")
+async def cancel_task(task_id: str):
+    """Cancel a running pipeline task."""
+    runtime = get_runtime()
+    if runtime._current_task_id == task_id:
+        runtime.cancel()
+        return {"status": "cancelled"}
+    raise HTTPException(status_code=404, detail=f"No running task: {task_id}")
+
+
 @app.get("/api/tasks/{task_id}/events")
 async def stream_events(task_id: str):
     """SSE endpoint streaming pipeline events for a task."""
