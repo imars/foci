@@ -24,11 +24,17 @@
   let sseController = $state(null);
 
   async function handleSubmit(prompt) {
-    if (!$isRunning) {
-      events.set([]);
-      latestOutput.set(null);
-    }
+    // Keep conversation history — don't clear events between turns
     isRunning.set(true);
+
+    // Show user's message in the chat
+    events.update((prev) => [...prev, {
+      event_type: 'agent_message',
+      agent: 'user',
+      content: prompt,
+      timestamp: Date.now() / 1000,
+      metadata: {},
+    }]);
 
     try {
       const taskId = await submitTask(prompt);
