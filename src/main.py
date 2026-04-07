@@ -58,8 +58,8 @@ load_dotenv(override=True)
 
 def main():
     parser = argparse.ArgumentParser(description="Foci — Personal AI with focused swarms")
-    parser.add_argument('--mode', choices=['pa', 'foci', 'cli', 'web', 'research', 'inspect'], default='pa',
-                        help='pa (default), foci (meta mode), cli/web (new Assistant front-end), research (standalone ResearcherAgent), inspect (agent comms + memory debug)')
+    parser.add_argument('--mode', choices=['pa', 'foci', 'cli', 'web', 'api', 'research', 'inspect'], default='pa',
+                        help='pa (default), foci (meta mode), cli/web (Assistant front-end), api (FastAPI + Svelte UI), research (standalone ResearcherAgent), inspect (agent comms + memory debug)')
     parser.add_argument('--topic', type=str, default=None,
                         help='Research topic string for --mode research')
     parser.add_argument('--limit', type=int, default=30,
@@ -73,6 +73,13 @@ def main():
     parser.add_argument('--debug', action='store_true',
                         help='Enable debug mode for ResearcherAgent (dumps raw Pydantic object)')
     args = parser.parse_args()
+
+    # ── FastAPI + Svelte UI ─────────────────────
+    if args.mode == "api":
+        print("🚀 Starting Foci API server on port 7860...")
+        import uvicorn
+        uvicorn.run("src.api.server:app", host="0.0.0.0", port=7860, reload=True)
+        return
 
     # ── NEW: Assistant front-end (CLI + Gradio web UI) ─────────────────────
     if args.mode in ("cli", "web"):

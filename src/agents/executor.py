@@ -98,20 +98,28 @@ class ExecutorAgent:
             task_msg += f"\n\nTESTER FEEDBACK: {clean_feedback}"
 
         coder_state: AgentState = {
-            "messages": messages + [HumanMessage(content=task_msg)]
+            "messages": messages + [HumanMessage(content=task_msg)],
+            "task_slug": state.get("task_slug", ""),
+            "output_version": state.get("output_version", 0),
+            "target_filename": target_filename,
+            "build_steps": state.get("build_steps"),
+            "current_step_index": state.get("current_step_index"),
+            "current_step": state.get("current_step"),
         }
 
         try:
             # Delegate to CoderAgent (async-safe wrapper for sync Executor)
             result = asyncio.run(self.coder.code(coder_state))
-            
+
             print("✅ [Executor] CoderAgent executed successfully (pure file content written)")
-            
+
             final_message = result.get("messages", [])[-1].content if result.get("messages") else ""
             next_role = result.get("next", "tester")
-            
-            # REMOVED reviewer mapping (legacy; new graph uses tester → END)
-            
+
+            # Propagate output_version from coder result back to state
+            if "output_version" in result:
+                state["output_version"] = result["output_version"]
+
             return final_message, next_role
             
         except Exception as e:
