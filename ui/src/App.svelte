@@ -4,13 +4,30 @@
   import OutputPreview from './components/OutputPreview.svelte';
   import DetailSlider from './components/DetailSlider.svelte';
   import { submitTask, streamEvents, cancelTask } from './lib/api.js';
-  import { events, currentTaskId, isRunning, latestOutput, sidebarOpen } from './lib/stores.js';
+  import { events, currentTaskId, isRunning, latestOutput, sidebarOpen, proactivityLevel } from './lib/stores.js';
+
+  const proactivityLabels = ['reactive', 'suggestive', 'active'];
+  const proactivityColors = ['var(--text-muted)', 'var(--warning)', 'var(--agent-loki)'];
+
+  async function cycleProactivity() {
+    const next = ($proactivityLevel + 1) % 3;
+    proactivityLevel.set(next);
+    try {
+      await fetch('/api/settings/proactivity', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ level: next }),
+      });
+    } catch (e) { /* silent */ }
+  }
 
   let sseController = $state(null);
 
   async function handleSubmit(prompt) {
-    events.set([]);
-    latestOutput.set(null);
+    if (!$isRunning) {
+      events.set([]);
+      latestOutput.set(null);
+    }
     isRunning.set(true);
 
     try {
@@ -27,6 +44,11 @@
             version: event.metadata.version,
           });
           sidebarOpen.set(true);
+        }
+
+        // Sync proactivity if Loki changed it
+        if (event.metadata?.proactivity !== undefined) {
+          proactivityLevel.set(event.metadata.proactivity);
         }
 
         if (event.event_type === 'task_complete' || event.event_type === 'error') {
@@ -72,7 +94,12 @@
     <!-- Header -->
     <header class="flex items-center justify-between px-4 py-2 border-b border-[var(--border)] bg-[var(--bg-secondary)] shrink-0">
       <div class="flex items-center gap-2">
-        <span class="text-base font-bold text-[var(--text-primary)]">Loki</span>
+        <button
+          onclick={cycleProactivity}
+          class="text-base font-bold transition-colors cursor-pointer hover:opacity-80"
+          style="color: {proactivityColors[$proactivityLevel]}"
+          title="{proactivityLabels[$proactivityLevel]} — click to cycle"
+        >Loki</button>
         <span class="text-xs text-[var(--text-muted)]">— your foci agent</span>
       </div>
       <div class="flex items-center gap-3">
