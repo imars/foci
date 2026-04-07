@@ -3,7 +3,7 @@
   import { detailLevel } from '../lib/stores.js';
   import { getOutputUrl } from '../lib/api.js';
   import AgentBadge from './AgentBadge.svelte';
-  import { tick } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import { slide } from 'svelte/transition';
 
   let scrollContainer = $state(null);
@@ -36,7 +36,7 @@
    * 3 = Normal:   + output_group
    * 4 = Verbose:  + tester messages
    */
-  const LEVEL1_AGENTS = new Set(['aria', 'user']);
+  const LEVEL1_AGENTS = new Set(['loki', 'user']);
   const LEVEL2_AGENTS = new Set(['system', 'coder']);
   const LEVEL3_AGENTS = new Set(['planner', 'researcher', 'architect', 'tester']);
 
@@ -54,8 +54,10 @@
   function buildDisplayItems(eventList) {
     const items = [];
     const outputGroups = {};
+
     for (let i = 0; i < eventList.length; i++) {
       const event = eventList[i];
+
       if (event.event_type === 'output_written') {
         const slug = event.metadata?.task_slug || 'unknown';
         if (!outputGroups[slug]) {
@@ -64,6 +66,7 @@
             slug,
             filename: event.metadata?.filename || event.content,
             versions: [event],
+            iterationEvents: [],
             key: `output-${slug}`,
           };
           outputGroups[slug] = group;
@@ -72,7 +75,18 @@
           outputGroups[slug].versions.push(event);
         }
       } else {
-        items.push({ type: 'event', event, key: `event-${i}` });
+        // Once an output group exists, absorb coder/tester events into it
+        // so iteration cycles don't spam the log
+        const isIterationAgent = event.agent === 'coder' || event.agent === 'tester';
+        const isIterationEvent = event.event_type === 'agent_start' || event.event_type === 'agent_message';
+        const groupSlugs = Object.keys(outputGroups);
+
+        if (isIterationAgent && isIterationEvent && groupSlugs.length > 0) {
+          const latestSlug = groupSlugs[groupSlugs.length - 1];
+          outputGroups[latestSlug].iterationEvents.push(event);
+        } else {
+          items.push({ type: 'event', event, key: `event-${i}` });
+        }
       }
     }
     return items;
@@ -102,6 +116,19 @@
     }
   });
 
+  // Sync fold state with detail slider — expanding visible items, collapsing hidden ones
+  $effect(() => {
+    const level = $detailLevel;
+    const items = untrack(() => displayItems);
+    const newExpanded = new Set();
+    for (const item of items) {
+      if (getItemLevel(item) <= level) {
+        newExpanded.add(item.key);
+      }
+    }
+    untrack(() => { expanded = newExpanded; });
+  });
+
   function formatTime(ts) {
     return new Date(ts * 1000).toLocaleTimeString('en-US', {
       hour12: false,
@@ -120,7 +147,7 @@
     <div class="flex items-center justify-center h-full text-[var(--text-muted)]">
       <div class="text-center space-y-3">
         <div class="text-4xl opacity-30">&#9670;</div>
-        <p class="text-sm">Submit a task to begin</p>
+        <p class="text-sm">Ask Loki anything</p>
       </div>
     </div>
   {:else}
@@ -133,6 +160,8 @@
         {@const viewIdx = getViewVersion(item.slug, versions)}
         {@const viewEvent = versions[viewIdx]}
         {@const isHtml = (item.filename || '').endsWith('.html')}
+        {@const iterEvents = item.iterationEvents || []}
+        {@const iterLogKey = `${item.key}-iter`}
         <div class="my-2 rounded-lg border border-[var(--border)] bg-[var(--bg-secondary)] overflow-hidden">
           <button
             class="w-full flex items-center justify-between px-3 py-2 cursor-pointer hover:bg-[var(--bg-tertiary)] transition-colors"
@@ -189,6 +218,29 @@
               {:else}
                 <div class="px-3 py-2 text-sm text-[var(--text-secondary)]">
                   Output written: {item.filename} ({viewEvent.metadata?.version || '?'})
+                </div>
+              {/if}
+              {#if iterEvents.length > 0}
+                <div class="border-t border-[var(--border-light)]">
+                  <button
+                    class="w-full flex items-center gap-2 px-3 py-1.5 text-[10px] text-[var(--text-muted)] hover:bg-[var(--bg-tertiary)] transition-colors"
+                    onclick={(e) => { e.stopPropagation(); toggle(iterLogKey); }}
+                  >
+                    <span class="shrink-0 w-2 chevron" class:rotate-90={isExpanded(iterLogKey)}>&#9654;</span>
+                    <span>{iterEvents.filter(e => e.event_type === 'agent_message').length} iteration logs</span>
+                  </button>
+                  {#if isExpanded(iterLogKey)}
+                    <div class="px-3 pb-2 space-y-0.5" transition:slide={{ duration: 150 }}>
+                      {#each iterEvents as ie}
+                        {#if ie.event_type === 'agent_message' && ie.content}
+                          <div class="flex items-start gap-2 text-[11px]">
+                            <AgentBadge agent={ie.agent} small={true} />
+                            <span class="text-[var(--text-muted)] font-[var(--font-mono)] break-words">{truncate(ie.content, 120)}</span>
+                          </div>
+                        {/if}
+                      {/each}
+                    </div>
+                  {/if}
                 </div>
               {/if}
             </div>

@@ -72,8 +72,8 @@
     <!-- Header -->
     <header class="flex items-center justify-between px-4 py-2 border-b border-[var(--border)] bg-[var(--bg-secondary)] shrink-0">
       <div class="flex items-center gap-2">
-        <span class="text-base font-bold text-[var(--text-primary)]">&#9670; foci</span>
-        <span class="text-xs text-[var(--text-muted)]">pipeline</span>
+        <span class="text-base font-bold text-[var(--text-primary)]">Loki</span>
+        <span class="text-xs text-[var(--text-muted)]">— your foci agent</span>
       </div>
       <div class="flex items-center gap-3">
         <DetailSlider />

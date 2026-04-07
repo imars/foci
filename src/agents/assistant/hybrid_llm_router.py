@@ -2,7 +2,7 @@
 """
 HybridLLMRouter — LangGraph node for dual-LLM routing + evolved intent detection.
 UPDATED: intent_check now returns rich category (exploratory_help, idea_development, concrete_build, explicit_focus).
-This enables Aria to conduct the swarm naturally while keeping !focus as explicit trigger.
+This enables Loki to conduct the swarm naturally while keeping !focus as explicit trigger.
 Original line count: 118 → updated line count: 138 (20 lines added for richer intent categories — no omissions).
 """
 from typing import Literal, Dict, Any
@@ -31,8 +31,8 @@ class HybridLLMRouter:
         return "remote"
 
     def intent_check(self, user_input: str) -> Dict:
-        """Evolved intent check — returns category so Aria can conduct the swarm naturally."""
-        prompt = f'''You are Aria. Quick intent check ONLY.
+        """Evolved intent check — returns category so Loki can conduct the swarm naturally."""
+        prompt = f'''You are Loki. Quick intent check ONLY.
 User: "{user_input}"
 
 Classify into EXACTLY one category:

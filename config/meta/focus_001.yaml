@@ -42,7 +42,7 @@ architecture:
     - domain_foci: leaf agents (focus_002.yaml, focus_003.yaml, …) each owning a narrow, high-coherence domain
     - execution_runtime: sandboxed Python 3.12+ REPL + tool registry (chatroom_send, code_execution, etc.)
     - persistence: Hybrid Persistence Hierarchy (SimpleMemory JSON KV + VectorMemory real ChromaDB + DbSkill SQLite with gated snapshots)
-    - interfaces: YAML API, chatroom, CLI, Aria front-end with intent-aware escalation
+    - interfaces: YAML API, chatroom, CLI, Loki front-end with intent-aware escalation
     - hybrid_llm_layer: LLMProvider + HybridLLMRouter (remote safe + local full tools + TPD resilience)
   bootstrap: "meta_foci_agent seeded with focus_001.yaml v0.3.0 + project.yaml v2.1.0; automatically initialises hybrid routing and persistence layers"
 
@@ -121,7 +121,7 @@ implementation_phases:
       - REST/CLI/WebSocket adapters
       - real-time focus dashboard spec
       - metrics & logging integration
-      - Aria front-end with DatabaseVisualiser
+      - Loki front-end with DatabaseVisualiser
   - phase: 3_self_improvement
     deliverables:
       - meta agent can edit its own YAML + project.yaml

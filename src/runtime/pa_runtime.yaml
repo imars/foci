@@ -33,7 +33,7 @@ heuristic_routing:
   default_after_planner: "coder"
   vector_threshold: 0.65
   intent_confidence_threshold: 0.82   # new: only escalate on concrete intent
-  proactive_escalation: true          # Aria can suggest starting a focus
+  proactive_escalation: true          # Loki can suggest starting a focus
 
 vector_db:
   enabled: true
