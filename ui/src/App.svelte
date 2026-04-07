@@ -6,6 +6,8 @@
   import { submitTask, streamEvents } from './lib/api.js';
   import { events, currentTaskId, isRunning, latestOutput, sidebarOpen } from './lib/stores.js';
 
+  let sseController = $state(null);
+
   async function handleSubmit(prompt) {
     events.set([]);
     latestOutput.set(null);
@@ -15,7 +17,7 @@
       const taskId = await submitTask(prompt);
       currentTaskId.set(taskId);
 
-      streamEvents(taskId, (event) => {
+      sseController = streamEvents(taskId, (event) => {
         events.update((prev) => [...prev, event]);
 
         if (event.event_type === 'output_written' && event.metadata) {
@@ -29,6 +31,7 @@
 
         if (event.event_type === 'task_complete' || event.event_type === 'error') {
           isRunning.set(false);
+          sseController = null;
         }
       });
     } catch (err) {
@@ -44,6 +47,24 @@
       ]);
       isRunning.set(false);
     }
+  }
+
+  function handleStop() {
+    if (sseController) {
+      sseController.close();
+      sseController = null;
+    }
+    isRunning.set(false);
+    events.update((prev) => [
+      ...prev,
+      {
+        event_type: 'error',
+        agent: 'system',
+        content: 'Pipeline stopped by user.',
+        timestamp: Date.now() / 1000,
+        metadata: {},
+      },
+    ]);
   }
 </script>
 
@@ -73,7 +94,7 @@
     <PipelineLog />
 
     <!-- Input bar -->
-    <InputBar onsubmit={handleSubmit} />
+    <InputBar onsubmit={handleSubmit} onstop={handleStop} />
   </div>
 
   <!-- Preview sidebar -->

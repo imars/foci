@@ -2,7 +2,7 @@
   import { isRunning } from '../lib/stores.js';
 
   /** @type {(prompt: string) => void} */
-  let { onsubmit = () => {} } = $props();
+  let { onsubmit = () => {}, onstop = () => {} } = $props();
 
   let inputValue = $state('');
 
@@ -38,12 +38,21 @@
         </div>
       {/if}
     </div>
-    <button
-      onclick={handleSubmit}
-      disabled={$isRunning || !inputValue.trim()}
-      class="px-4 py-2.5 bg-[var(--accent-dim)] text-[var(--accent)] text-sm font-bold rounded-lg hover:bg-[var(--accent-dim)]/80 disabled:opacity-30 disabled:cursor-not-allowed transition-opacity shrink-0"
-    >
-      Run
-    </button>
+    {#if $isRunning}
+      <button
+        onclick={onstop}
+        class="px-4 py-2.5 bg-[var(--error)]/20 text-[var(--error)] text-sm font-bold rounded-lg hover:bg-[var(--error)]/30 transition-opacity shrink-0"
+      >
+        Stop
+      </button>
+    {:else}
+      <button
+        onclick={handleSubmit}
+        disabled={!inputValue.trim()}
+        class="px-4 py-2.5 bg-[var(--accent-dim)] text-[var(--accent)] text-sm font-bold rounded-lg hover:bg-[var(--accent-dim)]/80 disabled:opacity-30 disabled:cursor-not-allowed transition-opacity shrink-0"
+      >
+        Run
+      </button>
+    {/if}
   </div>
 </div>
