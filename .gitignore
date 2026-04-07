@@ -22,6 +22,9 @@ __pycache__/
 .Trashes
 __MACOSX/
 
+# Runtime data
+data/
+
 # Logs
 *.log
 logs/
