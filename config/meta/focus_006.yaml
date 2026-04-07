@@ -1,13 +1,15 @@
 name: focus_006
-version: "0.1.0"
+version: "0.1.1"
 codename: comms_layer
-last_updated: "2026-02-27"
+last_updated: "2026-04-07"
 author: systems_architect
 
 purpose: |
   Implements and maintains the agent communication primitives: chatroom_send, wait,
   and team messaging as used throughout the system. Ensures reliable inter-agent
   coordination and message routing as the foundation of swarm behavior.
+  Now includes SSE (Server-Sent Events) streaming for real-time pipeline event delivery
+  to the Svelte frontend (agent_start, agent_message, output_written, task_complete, error events).
 
 inputs:
   - name: message

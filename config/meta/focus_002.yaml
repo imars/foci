@@ -1,8 +1,7 @@
-<DOCUMENT filename="focus_002.yaml">
 name: focus_002
-version: "0.1.2"
+version: "0.1.3"
 codename: architect_specialist
-last_updated: "2026-02-27"
+last_updated: "2026-04-07"
 author: systems_architect
 
 purpose: |
@@ -12,6 +11,8 @@ purpose: |
   decomposing broad focuses into concise sub-foci, and upscaling underspecified goals.
   It serves as the primary mechanism for all complex task specification work across the swarm,
   remaining model- and blueprint-agnostic at all times.
+  Now production-ready with ResearcherAgent delegation for complex domains (finance, APIs, real-time systems)
+  and static fallbacks for GROQ TPD resilience. Implemented in architect.py v0.2.9+ with architect.yaml companion.
 
 inputs:
   - name: target_spec
@@ -57,4 +58,3 @@ safety_constraints:
 dependencies:
   - focus_001
   - focus_003
-</DOCUMENT>
