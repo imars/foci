@@ -2,6 +2,12 @@
   "version": "0.0.1",
   "configurations": [
     {
+      "name": "foci-api",
+      "runtimeExecutable": "/Users/ian/dev/projects/agents/foci-venv/bin/python3",
+      "runtimeArgs": ["src/main.py", "--mode", "api"],
+      "port": 7860
+    },
+    {
       "name": "foci-ui",
       "runtimeExecutable": "/usr/local/bin/npx",
       "runtimeArgs": ["vite", "--port", "5173"],
@@ -12,13 +18,13 @@
     },
     {
       "name": "foci-assistant-web",
-      "runtimeExecutable": ".venv/bin/python3",
+      "runtimeExecutable": "/Users/ian/dev/projects/agents/foci-venv/bin/python3",
       "runtimeArgs": ["src/main.py", "--mode", "web"],
       "port": 7860
     },
     {
       "name": "static-server",
-      "runtimeExecutable": ".venv/bin/python3",
+      "runtimeExecutable": "/Users/ian/dev/projects/agents/foci-venv/bin/python3",
       "runtimeArgs": ["-m", "http.server", "8000"],
       "port": 8000
     }
