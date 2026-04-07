@@ -3,7 +3,7 @@
   import InputBar from './components/InputBar.svelte';
   import OutputPreview from './components/OutputPreview.svelte';
   import DetailSlider from './components/DetailSlider.svelte';
-  import { submitTask, streamEvents } from './lib/api.js';
+  import { submitTask, streamEvents, cancelTask } from './lib/api.js';
   import { events, currentTaskId, isRunning, latestOutput, sidebarOpen } from './lib/stores.js';
 
   let sseController = $state(null);
@@ -49,22 +49,20 @@
     }
   }
 
-  function handleStop() {
+  async function handleStop() {
+    // Tell the server to cancel the pipeline
+    const taskId = sseController ? null : null;
+    let currentId;
+    currentTaskId.subscribe((v) => currentId = v)();
+    if (currentId) {
+      await cancelTask(currentId).catch(() => {});
+    }
+    // Close the SSE stream
     if (sseController) {
       sseController.close();
       sseController = null;
     }
     isRunning.set(false);
-    events.update((prev) => [
-      ...prev,
-      {
-        event_type: 'error',
-        agent: 'system',
-        content: 'Pipeline stopped by user.',
-        timestamp: Date.now() / 1000,
-        metadata: {},
-      },
-    ]);
   }
 </script>
 

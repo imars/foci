@@ -54,6 +54,14 @@ export function streamEvents(taskId, onEvent) {
 }
 
 /**
+ * Cancel a running pipeline task.
+ * @param {string} taskId
+ */
+export async function cancelTask(taskId) {
+  await fetch(`${API_BASE}/tasks/${taskId}/cancel`, { method: 'POST' });
+}
+
+/**
  * Get the URL for an output file.
  * @param {string} path - relative path within out/ (e.g. "rubiks-cube/rubiks-cube.html")
  * @returns {string}

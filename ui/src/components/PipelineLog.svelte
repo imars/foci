@@ -102,14 +102,6 @@
     }
   });
 
-  $effect(() => {
-    for (const item of displayItems) {
-      if (item.type === 'output_group') {
-        outputViewVersion = { ...outputViewVersion, [item.slug]: item.versions.length - 1 };
-      }
-    }
-  });
-
   function formatTime(ts) {
     return new Date(ts * 1000).toLocaleTimeString('en-US', {
       hour12: false,
