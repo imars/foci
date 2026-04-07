@@ -2,6 +2,14 @@
   "version": "0.0.1",
   "configurations": [
     {
+      "name": "foci-ui",
+      "runtimeExecutable": "/usr/local/bin/node",
+      "runtimeArgs": ["/usr/local/bin/npx", "vite", "--port", "5173"],
+      "port": 5173,
+      "cwd": "ui",
+      "autoPort": true
+    },
+    {
       "name": "foci-assistant-web",
       "runtimeExecutable": ".venv/bin/python3",
       "runtimeArgs": ["src/main.py", "--mode", "web"],
