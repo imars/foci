@@ -1,8 +1,10 @@
 <script>
+  import { untrack } from 'svelte';
   import { latestOutput, sidebarOpen } from '../lib/stores.js';
   import { getOutputUrl } from '../lib/api.js';
 
   let iframeKey = $state(0);
+  let prevVersion = null;
 
   function reload() {
     iframeKey++;
@@ -10,8 +12,10 @@
 
   // Auto-reload when version changes
   $effect(() => {
-    if ($latestOutput?.version) {
-      iframeKey++;
+    const v = $latestOutput?.version;
+    if (v && v !== prevVersion) {
+      prevVersion = v;
+      untrack(() => iframeKey++);
     }
   });
 
