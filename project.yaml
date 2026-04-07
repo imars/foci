@@ -1,14 +1,17 @@
 codename: Loki
 final_product_name: Foci
-version: "2.1.0"
+version: "2.2.0"
 format: yaml
 document_date: "2026-02-21"
-last_updated: "2026-03-08"
+last_updated: "2026-04-07"
 status: living_protocol_definition
 maintained_by: meta_foci_agent (with systems_architect oversight)
 license: MIT
 
 changelog:
+  - version: "2.2.0"
+    date: "2026-04-07"
+    summary: "Loki rebrand with chat-first Svelte 5 + Tailwind frontend, FastAPI SSE backend, versioned output folders with per-task slugs, server-side task cancellation, tester HTML/Python validation with max iteration guard, domain knowledge base (config/knowledge/), detail slider filtering, OutputPreview with folder browsing and iframe preview, eager runtime init. All focus_*.yaml versions bumped in lockstep."
   - version: "2.1.0"
     date: "2026-03-08"
     summary: "Back-engineered and elevated new fundamental primitives from full implementation: YAML-driven agent bootstrap, Hybrid LLM routing (remote safe + local tools), Hybrid Persistence Hierarchy (SimpleMemory + VectorMemory ChromaDB + DbSkill), heuristic/vector routing, centralised skills execution, resilience layer (safety_net, auto-prune, loop-breakers, TPD fallbacks), Aria conductor front-end with 4-category intent detection, and mature ArchitectAgent with Researcher delegation. Added emergent_primitives section. Strengthened architect_agent, architecture_layers, and models_and_inference. All focus_*.yaml versions will be bumped in lockstep."
@@ -61,6 +64,10 @@ project_metadata:
     - architect-agent
     - hybrid-persistence
     - intent-routing
+    - svelte
+    - fastapi
+    - sse-streaming
+    - knowledge-base
   license: MIT
 
 one_sentence_purpose: |
@@ -204,8 +211,16 @@ emergent_primitives:
     usage: MA-RAG in ResearcherAgent, complex query detection in PARuntime, observability in Assistant (DatabaseVisualiser).
   centralised_execution_model:
     description: All file I/O, git operations, and persistence MUST route exclusively through FileSkill, GitSkill, and DbSkill. Direct use of pathlib, os, or json outside these skills is forbidden.
+  knowledge_base:
+    description: |
+      Domain-specific rules and constraints stored in config/knowledge/*.yaml. Loaded by agents at runtime to enforce domain best practices (e.g., threejs.yaml for 3D rendering rules like WebGLRenderer usage). Extensible — any agent can propose new knowledge files via Focus Update.
+    invariant: "Knowledge files are versioned YAML, validated by the same parser as focus manifests."
+  versioned_output:
+    description: |
+      Every pipeline run produces artifacts in out/<task-slug>/v<N>/ folders. LLM-generated slugs name the task directory. Each iteration creates a new version folder, enabling full history browsing and regression comparison. OutputPreview (Svelte) provides iframe-based browsing with version navigation.
+    invariant: "No output is ever overwritten — every iteration is preserved for audit and comparison."
   resilience_and_hygiene_layer:
-    description: Includes CoderAgent safety_net (guaranteed write), multiple loop-breakers (consecutive_routing counters in Planner and PARuntime), Tester forced progression, Architect TPD/static fallbacks, memory auto-prune after every research run, and smart gating on all DB/vector writes.
+    description: Includes CoderAgent safety_net (guaranteed write), multiple loop-breakers (consecutive_routing counters in Planner and PARuntime), Tester forced progression (HTML doctype/closing tag validation, Python parseable check, max 5 iterations), Architect TPD/static fallbacks, memory auto-prune after every research run, smart gating on all DB/vector writes, and server-side task cancellation.
     invariant: "The system must never enter infinite loops and must always produce an artifact (even under rate limits or mock mode)."
 
 foci_architecture:
@@ -217,9 +232,9 @@ foci_architecture:
     - domain_foci: leaf agents (focus_002.yaml …) each owning a narrow, high-coherence domain
     - execution_runtime: sandboxed Python 3.12+ REPL + tool registry (chatroom_send, code_execution, etc.)
     - persistence: Hybrid Persistence Hierarchy (SimpleMemory + VectorMemory (Chroma) + DbSkill (SQLite))
-    - interfaces: YAML API, chatroom, CLI, Aria front-end with intent-aware escalation
+    - interfaces: YAML API, chatroom, CLI, Loki front-end (Svelte 5 + Tailwind + Gradio) with FastAPI SSE backend and intent-aware escalation
     - hybrid_llm_layer: LLMProvider + HybridLLMRouter (remote safe personality + local full tools)
-  bootstrap: "meta_foci_agent seeded with focus_001.yaml + this project.yaml; automatically spawns Architect instances as needed"
+  bootstrap: "meta_foci_agent seeded with focus_001.yaml + this project.yaml v2.2.0; automatically spawns Architect instances as needed"
 
 architect_agent:
   description: |
@@ -249,7 +264,8 @@ protocol_evolution_rules:
     - Every change must improve coherence, measurability, efficiency, or self-improvement capability
     - All focus_*.yaml files remain compatible with this definition
     - Agents have access to any available model; multiple agents using different models interoperate seamlessly
-    - Hybrid persistence and hybrid LLM routing are now canonical (v2.1.0)
+    - Hybrid persistence and hybrid LLM routing are now canonical (v2.1.0+)
+    - Versioned output and knowledge base are canonical (v2.2.0)
 
 focus_manifest_schema:
   description: minimal schema
@@ -307,14 +323,15 @@ agent_runtime:
   model_access: "Any available model (local or remote) may be selected per-agent or per-task; full interop guaranteed via standardized messaging and content-addressed artifacts"
 
 architecture_layers:
-  - "Human / Admin UI → Aria front-end (CLI + Gradio) with DatabaseVisualiser"
+  - "Human / Admin UI → Loki front-end (Svelte 5 + Tailwind + Gradio) with DatabaseVisualiser, detail slider, pipeline log"
   - "Focus Registry & Storage → Hybrid Persistence Hierarchy"
   - "Coordination → LangGraph state machine (PARuntime) + conditional routing + HybridLLMRouter"
   - "Agent Runtime → YAML-driven agents + centralised skills (FileSkill, GitSkill, DbSkill)"
   - "Specification Layer → ArchitectAgent (researcher delegation + static fallbacks)"
   - "Skill Access → MCP + skill registry"
   - "Local Security → Sandbox + safety_net patterns"
-  - "Observability → DbSkill logs, vector snapshots, memory inspector"
+  - "Observability → DbSkill logs, vector snapshots, memory inspector, versioned output folders"
+  - "Knowledge → Domain-specific rules (config/knowledge/*.yaml) loaded at runtime"
 
 models_and_inference: |
   Agents have transparent, pluggable access to any available model through LLMProvider and FociBackendAdapter.
@@ -364,6 +381,8 @@ guiding_slogans:
   - "Any model, any agent, full interop"
   - "Let the Architect break it down — narrow scope wins."
   - "Resilience is non-negotiable (safety_net + fallbacks + auto-prune)"
+  - "Chat-first, escalate to swarm."
+  - "Every iteration preserved — versioned output is audit."
 
 meta_focus_self_bootstrapping_and_improvement: |
   The Meta-Focus (governed by focus_001.yaml) continuously evolves the protocol, UX, efficiency…

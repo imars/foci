@@ -1,0 +1,131 @@
+# Foci CLI Reference
+
+## Usage
+
+```bash
+python src/main.py [--mode MODE] [OPTIONS]
+```
+
+## Modes
+
+### `--mode pa` (default)
+
+Personal Assistant runtime. Loads a focus manifest and runs the LangGraph-based agent pipeline.
+
+```bash
+python src/main.py
+python src/main.py --mode pa
+```
+
+Uses `example_focus.yaml` or `examples/example_focus.yaml` as the default manifest.
+
+### `--mode api`
+
+Starts the FastAPI backend + Svelte UI server on port 7860.
+
+```bash
+python src/main.py --mode api
+```
+
+**Endpoints:**
+| Method | Path | Description |
+|--------|------|-------------|
+| POST | `/api/tasks` | Submit a pipeline task (body: `{"prompt": "..."}`) |
+| GET | `/api/tasks/{id}/events` | SSE stream of pipeline events |
+| POST | `/api/tasks/{id}/cancel` | Cancel a running task |
+| GET | `/api/output/{path}` | Serve files from `out/` directory |
+| GET | `/` | Serve Svelte UI (from `ui/dist/`) |
+
+### `--mode cli`
+
+Interactive terminal chat with the Loki assistant.
+
+```bash
+python src/main.py --mode cli
+```
+
+### `--mode web`
+
+Gradio web UI for the assistant.
+
+```bash
+python src/main.py --mode web
+```
+
+### `--mode foci`
+
+Meta-focus self-improvement cycle. Loads `config/meta/focus_001.yaml` and runs the FociAgent.
+
+```bash
+python src/main.py --mode foci
+```
+
+### `--mode research`
+
+Standalone ResearcherAgent for topic research.
+
+```bash
+python src/main.py --mode research --topic "quantum computing applications"
+python src/main.py --mode research --topic "REST API design" --debug
+```
+
+**Options:**
+- `--topic TEXT` — Research topic (default: "creating multiplayer 3d air sims")
+- `--debug` — Enable debug mode (dumps raw Pydantic object + sidecar YAML)
+
+Reports are saved to `out/research_reports/`.
+
+### `--mode inspect`
+
+Memory and communications inspector. Displays SimpleMemory messages, vector/DB data, and research reports.
+
+```bash
+python src/main.py --mode inspect
+python src/main.py --mode inspect --limit 50
+python src/main.py --mode inspect --search "architect"
+python src/main.py --mode inspect --clean
+```
+
+**Options:**
+- `--limit N` — Max items to display (default: 30)
+- `--search TERM` — Filter results by keyword
+- `--clean` — Auto-prune duplicate messages from SimpleMemory
+
+## Additional Flags
+
+### `--test-architect`
+
+Run a quick ArchitectAgent test with the "upscale" command. Only applies in PA mode.
+
+```bash
+python src/main.py --test-architect
+```
+
+Output is saved to `out/architect_test/`.
+
+## Environment Variables
+
+Set in `.env` or export directly:
+
+- `ANTHROPIC_API_KEY` — Anthropic Claude API key
+- `GROQ_API_KEY` — Groq API key (for hybrid routing)
+- `OPENROUTER_API_KEY` — OpenRouter API key (optional)
+- `HF_TOKEN` — HuggingFace token (optional)
+
+## Output Structure
+
+```
+out/
+  <task-slug>/
+    v1/
+      index.html (or other artifacts)
+    v2/
+      index.html
+    ...
+  research_reports/
+    <timestamp>_<hash>_<topic>.yaml
+  architect_test/
+    <focus_name>_<timestamp>.yaml
+```
+
+Each pipeline iteration creates a new version folder. No outputs are ever overwritten.

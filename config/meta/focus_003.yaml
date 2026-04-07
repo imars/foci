@@ -1,8 +1,7 @@
-<DOCUMENT filename="focus_003.yaml">
 name: focus_003
-version: "0.1.0"
+version: "0.1.1"
 codename: yaml_parser_validator
-last_updated: "2026-02-27"
+last_updated: "2026-04-07"
 author: systems_architect
 
 purpose: |
@@ -10,6 +9,7 @@ purpose: |
   Ensures every focus conforms to the canonical schema defined in focus_001.yaml.
   Provides FociLinter functionality and content-addressable ID generation (hashing).
   Critical foundation for bootstrap and all self-modification operations.
+  Now also validates domain knowledge base files (config/knowledge/*.yaml).
 
 inputs:
   - name: yaml_content
@@ -32,12 +32,11 @@ workflow:
   - Return structured result or detailed error report
 
 metrics:
-  - validation_success_rate: > 99.5%
-  - average_validation_time_ms: < 50
+  - validation_success_rate: "> 99.5%"
+  - average_validation_time_ms: "< 50ms"
 
 safety_constraints:
   - Reject malformed or malicious YAML
 
 dependencies:
   - focus_001
-</DOCUMENT>

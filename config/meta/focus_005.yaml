@@ -1,13 +1,15 @@
 name: focus_005
-version: "0.1.0"
+version: "0.1.1"
 codename: execution_runtime
-last_updated: "2026-02-27"
+last_updated: "2026-04-07"
 author: systems_architect
 
 purpose: |
   Owns the sandboxed Python 3.12+ REPL execution environment and tool registry.
   Responsible for safe code_execution tool usage, tool registration, and agent runtime
   isolation. Directly powers the code_execution tool available to all agents.
+  Now also hosts the FastAPI SSE backend (src/api/server.py) for task submission, event streaming,
+  server-side task cancellation, and output file serving on port 7860.
 
 inputs:
   - name: code_snippet
