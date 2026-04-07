@@ -74,10 +74,22 @@ def main():
                         help='Enable debug mode for ResearcherAgent (dumps raw Pydantic object)')
     parser.add_argument('--port', type=int, default=7860,
                         help='Port for --mode api (default 7860)')
+    parser.add_argument('--no-rebuild', action='store_true',
+                        help='Skip UI rebuild before starting API server')
     args = parser.parse_args()
 
     # ── FastAPI + Svelte UI ─────────────────────
     if args.mode == "api":
+        import subprocess
+        ui_dir = Path(project_root) / "ui"
+        if not getattr(args, 'no_rebuild', False) and (ui_dir / "package.json").exists():
+            print("🔨 Rebuilding Svelte UI...")
+            result = subprocess.run(["npm", "run", "build"], cwd=str(ui_dir),
+                                    capture_output=True, text=True)
+            if result.returncode == 0:
+                print("✅ UI build complete")
+            else:
+                print(f"⚠️ UI build failed (server will start without fresh UI):\n{result.stderr[-300:]}")
         print(f"🚀 Starting Foci API server on port {args.port}...")
         import uvicorn
         uvicorn.run("src.api.server:app", host="0.0.0.0", port=args.port, reload=True)
