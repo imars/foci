@@ -48,7 +48,7 @@ See [docs/QUICKSTART.md](docs/QUICKSTART.md) for detailed setup.
 - [Quick Start](docs/QUICKSTART.md) -- Installation and first run
 - [Architecture](docs/ARCHITECTURE.md) -- System design and agent pipeline
 - [CLI Reference](docs/CLI.md) -- All modes, flags, and endpoints
-- [Protocol Definition](project.yaml) -- Complete living protocol (v2.2.0)
+- [Protocol Definition](docs/project.yaml) -- Complete living protocol (v2.2.0)
 
 ## License
 
