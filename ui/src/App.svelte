@@ -109,6 +109,11 @@
         <span class="text-xs text-[var(--text-muted)]">— your foci agent</span>
       </div>
       <div class="flex items-center gap-3">
+        <a
+          href="/dashboard"
+          target="_blank"
+          class="text-[10px] text-[var(--text-muted)] hover:text-[var(--accent)] transition-colors uppercase tracking-wider"
+        >Dashboard</a>
         <DetailSlider />
         {#if !$sidebarOpen}
           <button

@@ -176,6 +176,22 @@ async def serve_output(path: str):
     return FileResponse(file_path, media_type=media_types.get(suffix, "application/octet-stream"))
 
 
+# Dashboard route — serve from ui/public or out/
+DASHBOARD_PATHS = [
+    Path(__file__).parents[2] / "ui" / "public" / "dashboard.html",
+    Path(__file__).parents[2] / "out" / "foci-dashboard" / "foci-dashboard.html",
+]
+
+
+@app.get("/dashboard")
+async def serve_dashboard():
+    """Serve the Foci system dashboard."""
+    for p in DASHBOARD_PATHS:
+        if p.is_file():
+            return FileResponse(p, media_type="text/html")
+    raise HTTPException(status_code=404, detail="Dashboard not found — build it first")
+
+
 # Serve built Svelte app in production
 if UI_DIST.exists():
     app.mount("/", StaticFiles(directory=str(UI_DIST), html=True), name="ui")

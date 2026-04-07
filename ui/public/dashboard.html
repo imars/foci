@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Foci Dashboard</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+      background: #0d1117; color: #e6edf3; min-height: 100vh;
+    }
+    header {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 16px 24px; border-bottom: 1px solid #30363d;
+      background: #161b22;
+    }
+    header h1 { font-size: 1.25rem; font-weight: 700; }
+    header h1 span { color: #d29922; }
+    .header-meta { font-size: 0.75rem; color: #8b949e; }
+    .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; padding: 24px; }
+    .panel {
+      background: #161b22; border: 1px solid #30363d; border-radius: 12px;
+      padding: 20px; overflow: hidden;
+    }
+    .panel-title {
+      font-size: 0.7rem; font-weight: 600; text-transform: uppercase;
+      letter-spacing: 0.08em; color: #8b949e; margin-bottom: 16px;
+    }
+    .full-width { grid-column: 1 / -1; }
+
+    /* Agent cards */
+    .agent-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+    .agent-card {
+      background: #0d1117; border: 1px solid #30363d; border-radius: 8px;
+      padding: 12px; display: flex; flex-direction: column; gap: 6px;
+      transition: border-color 0.3s;
+    }
+    .agent-card:hover { border-color: #58a6ff; }
+    .agent-header { display: flex; align-items: center; justify-content: space-between; }
+    .agent-name { font-size: 0.85rem; font-weight: 600; }
+    .status-dot {
+      width: 8px; height: 8px; border-radius: 50%;
+      transition: background 0.5s;
+    }
+    .status-idle { background: #3fb950; box-shadow: 0 0 6px #3fb95060; }
+    .status-busy { background: #d29922; box-shadow: 0 0 6px #d2992260; animation: pulse 1.5s infinite; }
+    .status-error { background: #f85149; box-shadow: 0 0 6px #f8514960; }
+    @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.5; } }
+    .agent-meta { font-size: 0.7rem; color: #8b949e; }
+    .agent-stat { font-size: 0.7rem; color: #58a6ff; }
+
+    /* Task table */
+    table { width: 100%; border-collapse: collapse; font-size: 0.82rem; }
+    th {
+      text-align: left; padding: 8px 12px; border-bottom: 1px solid #30363d;
+      color: #8b949e; font-weight: 500; font-size: 0.72rem;
+      text-transform: uppercase; letter-spacing: 0.05em;
+    }
+    td { padding: 10px 12px; border-bottom: 1px solid #21262d; }
+    tr:hover td { background: #1c2128; }
+    .badge {
+      display: inline-block; padding: 2px 8px; border-radius: 10px;
+      font-size: 0.7rem; font-weight: 600;
+    }
+    .badge-complete { background: #3fb95020; color: #3fb950; }
+    .badge-running { background: #d2992220; color: #d29922; }
+    .badge-failed { background: #f8514920; color: #f85149; }
+    .task-id { color: #58a6ff; font-family: monospace; font-size: 0.78rem; }
+
+    /* Memory panel */
+    .mem-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
+    .mem-card {
+      background: #0d1117; border: 1px solid #30363d; border-radius: 8px;
+      padding: 16px; text-align: center;
+    }
+    .mem-value { font-size: 2rem; font-weight: 700; color: #58a6ff; }
+    .mem-label { font-size: 0.72rem; color: #8b949e; margin-top: 4px; }
+    .mem-preview {
+      grid-column: 1 / -1; background: #0d1117; border: 1px solid #30363d;
+      border-radius: 8px; padding: 14px; font-size: 0.8rem; color: #8b949e;
+      font-family: monospace; line-height: 1.6;
+    }
+
+    /* Live indicator */
+    .live { display: flex; align-items: center; gap: 6px; }
+    .live-dot {
+      width: 6px; height: 6px; border-radius: 50%; background: #3fb950;
+      animation: pulse 2s infinite;
+    }
+    .live-text { font-size: 0.7rem; color: #3fb950; }
+
+    @media (max-width: 768px) {
+      .grid { grid-template-columns: 1fr; }
+      .agent-grid { grid-template-columns: repeat(2, 1fr); }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1><span>Loki</span> — Foci Dashboard</h1>
+    </div>
+    <div style="display: flex; align-items: center; gap: 16px;">
+      <div class="live"><div class="live-dot"></div><span class="live-text">Live</span></div>
+      <div class="header-meta" id="clock"></div>
+    </div>
+  </header>
+
+  <div class="grid">
+    <!-- Agent Status Panel -->
+    <div class="panel">
+      <div class="panel-title">Agent Status</div>
+      <div class="agent-grid" id="agent-grid"></div>
+    </div>
+
+    <!-- Memory Inspector -->
+    <div class="panel">
+      <div class="panel-title">Memory Inspector</div>
+      <div class="mem-grid">
+        <div class="mem-card">
+          <div class="mem-value" id="mem-conversations">42</div>
+          <div class="mem-label">Conversations</div>
+        </div>
+        <div class="mem-card">
+          <div class="mem-value" id="mem-notes">8</div>
+          <div class="mem-label">Loki Notes</div>
+        </div>
+        <div class="mem-card">
+          <div class="mem-value" id="mem-vectors">247</div>
+          <div class="mem-label">Vector Entries</div>
+        </div>
+        <div class="mem-preview" id="mem-last-result">
+          <strong style="color:#e6edf3;">Last Result:</strong><br>
+          Pipeline completed: foci-dashboard.html, success=true
+        </div>
+      </div>
+    </div>
+
+    <!-- Task History -->
+    <div class="panel full-width">
+      <div class="panel-title">Task History</div>
+      <table>
+        <thead>
+          <tr>
+            <th>Task ID</th>
+            <th>Prompt</th>
+            <th>Status</th>
+            <th>Agents</th>
+            <th>Time</th>
+          </tr>
+        </thead>
+        <tbody id="task-table"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <script>
+    // Agent definitions
+    const agents = [
+      { name: 'Loki', role: 'Orchestrator', color: '#d29922' },
+      { name: 'Planner', role: 'Coordinator', color: '#58a6ff' },
+      { name: 'Researcher', role: 'Deep Research', color: '#bc8cff' },
+      { name: 'Architect', role: 'Focus Design', color: '#f78166' },
+      { name: 'Coder', role: 'Code Gen', color: '#3fb950' },
+      { name: 'Tester', role: 'Validation', color: '#f85149' },
+    ];
+
+    const statuses = ['idle', 'busy', 'error'];
+    const agentState = agents.map(() => ({
+      status: 'idle',
+      tasks: Math.floor(Math.random() * 20),
+      lastActive: randomTime(),
+    }));
+
+    function randomTime() {
+      const mins = Math.floor(Math.random() * 60);
+      return mins === 0 ? 'just now' : `${mins}m ago`;
+    }
+
+    // Render agent cards
+    function renderAgents() {
+      const grid = document.getElementById('agent-grid');
+      grid.innerHTML = agents.map((a, i) => `
+        <div class="agent-card" id="agent-${i}">
+          <div class="agent-header">
+            <span class="agent-name" style="color:${a.color}">${a.name}</span>
+            <div class="status-dot status-${agentState[i].status}"></div>
+          </div>
+          <div class="agent-meta">${a.role}</div>
+          <div class="agent-stat">${agentState[i].tasks} tasks &middot; ${agentState[i].lastActive}</div>
+        </div>
+      `).join('');
+    }
+
+    // Mock task history
+    const tasks = [
+      { id: 'a80b61b', prompt: 'Build comprehensive Foci dashboard', status: 'complete', agents: 'loki → architect → coder', time: '00:31:02' },
+      { id: '178f65c8', prompt: 'Hello Loki, how are you?', status: 'complete', agents: 'loki', time: '00:23:21' },
+      { id: '1aa4bc7d', prompt: 'Proceed with POC — build it', status: 'running', agents: 'loki → planner → researcher', time: '00:23:36' },
+      { id: 'fcae1ed4', prompt: 'Add memory inspector panel', status: 'complete', agents: 'loki → architect', time: '00:25:56' },
+      { id: '5e856419', prompt: '!focus foci-dashboard.html', status: 'complete', agents: 'planner → researcher → architect → coder → tester', time: '00:31:35' },
+      { id: 'e4a7cba9', prompt: 'Research email organization', status: 'failed', agents: 'loki → researcher', time: '00:18:44' },
+    ];
+
+    function renderTasks() {
+      const tbody = document.getElementById('task-table');
+      tbody.innerHTML = tasks.map(t => `
+        <tr>
+          <td><span class="task-id">${t.id}</span></td>
+          <td>${t.prompt}</td>
+          <td><span class="badge badge-${t.status}">${t.status}</span></td>
+          <td style="color:#8b949e;font-size:0.75rem">${t.agents}</td>
+          <td style="color:#8b949e;font-family:monospace;font-size:0.78rem">${t.time}</td>
+        </tr>
+      `).join('');
+    }
+
+    // Simulate live status changes
+    function simulateActivity() {
+      const idx = Math.floor(Math.random() * agents.length);
+      const roll = Math.random();
+      if (roll < 0.6) agentState[idx].status = 'idle';
+      else if (roll < 0.9) agentState[idx].status = 'busy';
+      else agentState[idx].status = 'error';
+      agentState[idx].lastActive = 'just now';
+      agentState[idx].tasks += Math.random() > 0.7 ? 1 : 0;
+      renderAgents();
+    }
+
+    // Clock
+    function updateClock() {
+      document.getElementById('clock').textContent =
+        new Date().toLocaleTimeString('en-US', { hour12: false });
+    }
+
+    // Init
+    renderAgents();
+    renderTasks();
+    updateClock();
+    setInterval(simulateActivity, 3000);
+    setInterval(updateClock, 1000);
+  </script>
+</body>
+</html>
