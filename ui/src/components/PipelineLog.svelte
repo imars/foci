@@ -233,20 +233,21 @@
         {/if}
 
       {:else if item.event.event_type === 'agent_message'}
-        <!-- Agent output — always has content, always foldable -->
+        <!-- Agent output — heading toggles, content expands below -->
         <button
-          class="w-full text-left pl-1 py-1 flex items-start gap-2 cursor-pointer hover:bg-[var(--bg-tertiary)] rounded transition-colors"
+          class="w-full text-left pl-1 py-1 flex items-center gap-2 cursor-pointer hover:bg-[var(--bg-tertiary)] rounded transition-colors"
           onclick={() => toggle(item.key)}
         >
-          <span class="text-xs text-[var(--text-muted)] mt-0.5 shrink-0 w-3 chevron" class:rotate-90={isExpanded(item.key)}>&#9654;</span>
-          {#if isExpanded(item.key)}
-            <pre class="text-sm text-[var(--text-primary)] whitespace-pre-wrap break-words m-0 font-[var(--font-mono)] flex-1">{item.event.content}</pre>
-          {:else}
-            <span class="text-sm text-[var(--text-secondary)] font-[var(--font-mono)] truncate flex-1">
-              {truncate(item.event.content)}
-            </span>
-          {/if}
+          <span class="text-xs text-[var(--text-muted)] shrink-0 w-3 chevron" class:rotate-90={isExpanded(item.key)}>&#9654;</span>
+          <span class="text-sm text-[var(--text-secondary)] font-[var(--font-mono)] truncate flex-1">
+            {truncate(item.event.content)}
+          </span>
         </button>
+        {#if isExpanded(item.key)}
+          <div class="pl-6 py-1" transition:slide={{ duration: 150 }}>
+            <pre class="text-sm text-[var(--text-primary)] whitespace-pre-wrap break-words m-0 font-[var(--font-mono)]">{item.event.content}</pre>
+          </div>
+        {/if}
 
       {:else if item.event.event_type === 'task_complete'}
         <!-- Task completion — chevron only if has detail content -->
@@ -284,20 +285,21 @@
         {/if}
 
       {:else if item.event.event_type === 'error'}
-        <!-- Error — always has content, always foldable -->
+        <!-- Error — heading toggles, content expands below -->
         <button
-          class="w-full text-left pl-1 py-1 flex items-start gap-2 cursor-pointer hover:bg-[var(--bg-tertiary)] rounded transition-colors"
+          class="w-full text-left pl-1 py-1 flex items-center gap-2 cursor-pointer hover:bg-[var(--bg-tertiary)] rounded transition-colors"
           onclick={() => toggle(item.key)}
         >
-          <span class="text-xs text-[var(--text-muted)] mt-0.5 shrink-0 w-3 chevron" class:rotate-90={isExpanded(item.key)}>&#9654;</span>
-          {#if isExpanded(item.key)}
-            <pre class="text-sm text-[var(--error)] whitespace-pre-wrap break-words m-0 font-[var(--font-mono)] flex-1">{item.event.content}</pre>
-          {:else}
-            <span class="text-sm text-[var(--error)] font-[var(--font-mono)] truncate flex-1">
-              {truncate(item.event.content)}
-            </span>
-          {/if}
+          <span class="text-xs text-[var(--text-muted)] shrink-0 w-3 chevron" class:rotate-90={isExpanded(item.key)}>&#9654;</span>
+          <span class="text-sm text-[var(--error)] font-[var(--font-mono)] truncate flex-1">
+            {truncate(item.event.content)}
+          </span>
         </button>
+        {#if isExpanded(item.key)}
+          <div class="pl-6 py-1" transition:slide={{ duration: 150 }}>
+            <pre class="text-sm text-[var(--error)] whitespace-pre-wrap break-words m-0 font-[var(--font-mono)]">{item.event.content}</pre>
+          </div>
+        {/if}
       {/if}
       </div>
     {/each}
