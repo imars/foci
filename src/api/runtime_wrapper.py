@@ -254,16 +254,11 @@ class EventEmittingRuntime(PARuntime):
             # Execute actions (if any)
             last_action_result = None
 
-            # Auto-escalate to pipeline if:
-            # 1. Loki explicitly set run_pipeline=true
-            # 2. Loki tried to dispatch coder/tester (they need full pipeline)
-            # 3. At proactivity 2 and user clearly wants something produced
-            _build_words = {"produce", "build", "create", "make", "generate", "write", "develop", "implement"}
-            _user_wants_build = any(w in stripped.lower().split() for w in _build_words)
+            # Pipeline decision is LLM-driven — trust Loki's run_pipeline flag.
+            # Only keyword fallback: agents that require full pipeline.
             needs_pipeline = (
                 action_plan.run_pipeline
                 or any(a.get("agent") in ("coder", "tester", "executor") for a in action_plan.actions)
-                or (self._proactivity >= 2 and _user_wants_build)
             )
 
             if needs_pipeline:
