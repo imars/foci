@@ -161,7 +161,7 @@ class EventEmittingRuntime(PARuntime):
     def _load_context(self):
         mem = self._get_memory()
         return (
-            mem.get("messages", [])[-12:],    # Last 6 turns
+            mem.get("loki_history", [])[-12:],  # Last 6 turns (Loki-only)
             mem.get("loki_notes", []),
             mem.get("loki_deferred", []),
             mem.get("loki_last_result", None),
@@ -170,13 +170,13 @@ class EventEmittingRuntime(PARuntime):
     def _save_context(self, plan: LokiActionPlan, user_prompt: str, reply: str,
                       last_result: Optional[str] = None) -> None:
         mem = self._get_memory()
-        # Save conversation turn
-        messages = mem.get("messages", [])
-        messages.extend([
+        # Save conversation turn to Loki's own history (separate from pipeline messages)
+        history = mem.get("loki_history", [])
+        history.extend([
             {"role": "human", "content": user_prompt},
             {"role": "assistant", "content": reply},
         ])
-        mem.set("messages", messages[-100:])
+        mem.set("loki_history", history[-100:])
 
         # Save notes
         if plan.notes:
