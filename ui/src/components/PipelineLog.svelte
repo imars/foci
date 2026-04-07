@@ -41,6 +41,7 @@
   const LEVEL3_AGENTS = new Set(['planner', 'researcher', 'architect', 'tester']);
 
   function getItemLevel(item) {
+    if (item.type === 'user_turn') return 1;
     if (item.type === 'loki_turn') return 1;
     if (item.type === 'output_group') return 2;
     const t = item.event?.event_type;
@@ -59,6 +60,17 @@
 
     for (let i = 0; i < eventList.length; i++) {
       const event = eventList[i];
+
+      // User messages
+      if (event.agent === 'user') {
+        items.push({
+          type: 'user_turn',
+          message: event.content,
+          timestamp: event.timestamp,
+          key: `user-${i}`,
+        });
+        continue;
+      }
 
       // Group Loki events into turns
       if (event.agent === 'loki') {
@@ -182,7 +194,21 @@
     {#each displayItems as item (item.key)}
       {@const visible = getItemLevel(item) <= $detailLevel}
       <div class="detail-item" class:detail-hidden={!visible}>
-      {#if item.type === 'loki_turn'}
+      {#if item.type === 'user_turn'}
+        <!-- User message -->
+        <div class="pt-2 pb-1">
+          <div class="flex items-center gap-2 pb-1">
+            <span class="text-[10px] font-bold text-[var(--text-muted)] uppercase tracking-wider">You</span>
+            <span class="text-[9px] text-[var(--text-muted)] tabular-nums">
+              {formatTime(item.timestamp)}
+            </span>
+          </div>
+          <div class="pl-1 text-sm text-[var(--text-secondary)] whitespace-pre-wrap break-words font-[var(--font-sans)] leading-relaxed">
+            {item.message}
+          </div>
+        </div>
+
+      {:else if item.type === 'loki_turn'}
         <!-- Loki chat turn — inline header + plain text message -->
         <div class="pt-2 pb-1">
           <div class="flex items-center gap-2 pb-1">
