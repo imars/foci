@@ -41,6 +41,7 @@
   const LEVEL3_AGENTS = new Set(['planner', 'researcher', 'architect', 'tester']);
 
   function getItemLevel(item) {
+    if (item.type === 'loki_turn') return 1;
     if (item.type === 'output_group') return 2;
     const t = item.event?.event_type;
     const agent = item.event?.agent || '';
@@ -54,9 +55,37 @@
   function buildDisplayItems(eventList) {
     const items = [];
     const outputGroups = {};
+    let currentLokiTurn = null;
 
     for (let i = 0; i < eventList.length; i++) {
       const event = eventList[i];
+
+      // Group Loki events into turns
+      if (event.agent === 'loki') {
+        if (event.event_type === 'agent_start') {
+          currentLokiTurn = {
+            type: 'loki_turn',
+            status: event.content || 'Loki is thinking...',
+            message: null,
+            timestamp: event.timestamp,
+            key: `loki-${i}`,
+          };
+          items.push(currentLokiTurn);
+        } else if (event.event_type === 'agent_message' && currentLokiTurn) {
+          currentLokiTurn.message = event.content;
+          currentLokiTurn.status = null; // Clear thinking status
+        } else if (event.event_type === 'agent_message') {
+          // Loki message without a preceding start — show standalone
+          items.push({
+            type: 'loki_turn',
+            status: null,
+            message: event.content,
+            timestamp: event.timestamp,
+            key: `loki-${i}`,
+          });
+        }
+        continue;
+      }
 
       if (event.event_type === 'output_written') {
         const slug = event.metadata?.task_slug || 'unknown';
@@ -76,7 +105,6 @@
         }
       } else {
         // Once an output group exists, absorb coder/tester events into it
-        // so iteration cycles don't spam the log
         const isIterationAgent = event.agent === 'coder' || event.agent === 'tester';
         const isIterationEvent = event.event_type === 'agent_start' || event.event_type === 'agent_message';
         const groupSlugs = Object.keys(outputGroups);
@@ -154,7 +182,26 @@
     {#each displayItems as item (item.key)}
       {@const visible = getItemLevel(item) <= $detailLevel}
       <div class="detail-item" class:detail-hidden={!visible}>
-      {#if item.type === 'output_group'}
+      {#if item.type === 'loki_turn'}
+        <!-- Loki chat turn — inline header + plain text message -->
+        <div class="pt-2 pb-1">
+          <div class="flex items-center gap-2 pb-1">
+            <AgentBadge agent="loki" small={true} />
+            <span class="text-[9px] text-[var(--text-muted)] tabular-nums">
+              {formatTime(item.timestamp)}
+            </span>
+            {#if item.status}
+              <span class="text-xs text-[var(--text-muted)] italic loki-thinking">{item.status}</span>
+            {/if}
+          </div>
+          {#if item.message}
+            <div class="pl-1 text-sm text-[var(--text-primary)] whitespace-pre-wrap break-words font-[var(--font-sans)] leading-relaxed">
+              {item.message}
+            </div>
+          {/if}
+        </div>
+
+      {:else if item.type === 'output_group'}
         <!-- Grouped output card -->
         {@const versions = item.versions}
         {@const viewIdx = getViewVersion(item.slug, versions)}
@@ -361,6 +408,13 @@
     transition: opacity 0.15s ease, max-height 0.3s ease 0.15s, margin 0.3s ease 0.15s, padding 0.3s ease 0.15s;
     max-height: 2000px;
     overflow: hidden;
+  }
+  .loki-thinking {
+    animation: loki-fade 3s ease-in-out infinite;
+  }
+  @keyframes loki-fade {
+    0%, 100% { opacity: 0.4; }
+    50% { opacity: 1; }
   }
   .detail-hidden {
     opacity: 0;
