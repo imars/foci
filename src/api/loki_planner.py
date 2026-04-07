@@ -1,0 +1,127 @@
+"""Loki Action Planner — LLM-powered orchestration of Foci agents."""
+import json
+import re
+from dataclasses import dataclass, field
+from typing import List, Dict, Any, Optional
+
+
+@dataclass
+class LokiActionPlan:
+    reply: str = ""
+    actions: List[Dict[str, str]] = field(default_factory=list)
+    notes: List[str] = field(default_factory=list)
+    defer: List[Dict[str, str]] = field(default_factory=list)
+    run_pipeline: bool = False
+    set_proactivity: Optional[int] = None
+
+
+SYSTEM_PROMPT = """You are Loki, an intelligent AI agent orchestrator. You GET THINGS DONE. Given a user message, decide what to do.
+
+Available agents you can dispatch:
+- researcher: Deep research on topics, APIs, best practices, current events. Use when the user needs information gathering.
+- architect: Creates structured plans, specifications, and focus manifests. Use for planning, decomposition, or design tasks.
+- coder + tester + full pipeline: Writes code and builds applications. Set run_pipeline=true to dispatch the full build pipeline (planner → researcher → architect → coder → tester).
+
+Proactivity levels (current: {proactivity}):
+- 0 (reactive): NEVER dispatch agents unless explicitly asked. Only chat.
+- 1 (suggestive): Suggest what agents could do, but don't dispatch without confirmation.
+- 2 (active): Dispatch agents proactively when you're confident it would help.
+
+Context:
+{context}
+
+Respond with ONLY valid JSON (no markdown, no backticks):
+{{"reply": "your conversational response", "actions": [{{"agent": "name", "task": "description"}}], "notes": ["things to remember"], "defer": [{{"agent": "name", "task": "description"}}], "run_pipeline": false, "set_proactivity": null}}
+
+Rules:
+- reply: ALWAYS present. Your natural conversational response to the user. Keep it concise.
+- actions: Empty for casual chat. Include agents that help RIGHT NOW.
+- run_pipeline: Set to true when the user wants something BUILT, CREATED, or PRODUCED. This is the key action — don't be shy about using it. If the user says "build it", "make it", "do it", "go ahead", "yes", "let's go" — that means run_pipeline=true.
+- notes: Things worth remembering for future turns.
+- defer: Actions to do later.
+- set_proactivity: Set to 0, 1, or 2 ONLY if the user asks to change it. Otherwise null.
+
+IMPORTANT — when to set run_pipeline=true:
+- User explicitly asks to build/create/produce something
+- User confirms a plan ("yes", "go ahead", "do it", "let's build it", "make it so")
+- User says they want to proceed after a discussion about what to build
+- An architect manifest already exists and the user wants to move forward
+DO NOT keep asking for confirmation when the user has clearly expressed intent to build. ACT.
+
+When uncertain, ask ONE clarifying question. Don't ask repeatedly.
+If agents already produced results in context, reference them and propose next steps.
+If a manifest/plan exists and the user wants to proceed, set run_pipeline=true immediately."""
+
+
+def _build_context(conversation_history: List[Dict], notes: List[str],
+                   deferred: List[Dict], last_result: Optional[str] = None) -> str:
+    parts = []
+    if conversation_history:
+        recent = conversation_history[-12:]  # Last 6 turns
+        lines = []
+        for msg in recent:
+            role = msg.get("role", "?")
+            content = msg.get("content", "")[:400]
+            lines.append(f"  {role}: {content}")
+        parts.append("Recent conversation:\n" + "\n".join(lines))
+    if notes:
+        parts.append("Notes:\n  " + "\n  ".join(notes[-10:]))
+    if deferred:
+        items = [f"  - {d.get('agent', '?')}: {d.get('task', '?')}" for d in deferred[-5:]]
+        parts.append("Deferred actions:\n" + "\n".join(items))
+    if last_result:
+        parts.append(f"Last agent result (already produced — reference this, don't re-create):\n  {last_result[:800]}")
+    return "\n\n".join(parts) if parts else "No prior context."
+
+
+def _parse_plan(text: str) -> LokiActionPlan:
+    """Parse LLM response into LokiActionPlan, with fallback extraction."""
+    # Strip markdown code fences if present
+    cleaned = text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+
+    try:
+        data = json.loads(cleaned)
+        return LokiActionPlan(
+            reply=str(data.get("reply", "")),
+            actions=[a for a in data.get("actions", []) if isinstance(a, dict)],
+            notes=[str(n) for n in data.get("notes", []) if n],
+            defer=[d for d in data.get("defer", []) if isinstance(d, dict)],
+            run_pipeline=bool(data.get("run_pipeline", False)),
+            set_proactivity=data.get("set_proactivity"),
+        )
+    except (json.JSONDecodeError, TypeError, ValueError):
+        pass
+
+    # Fallback: try to extract JSON from mixed text
+    match = re.search(r'\{[^{}]*"reply"[^{}]*\}', text, re.DOTALL)
+    if match:
+        try:
+            data = json.loads(match.group())
+            return LokiActionPlan(reply=str(data.get("reply", text)))
+        except (json.JSONDecodeError, TypeError):
+            pass
+
+    # Last resort: treat entire response as a chat reply
+    return LokiActionPlan(reply=text.strip() or "I'm here to help! What would you like to do?")
+
+
+def plan(user_prompt: str, conversation_history: List[Dict],
+         notes: List[str], deferred: List[Dict],
+         proactivity: int, llm, last_result: Optional[str] = None) -> LokiActionPlan:
+    """Generate a Loki action plan for the given user prompt."""
+    context = _build_context(conversation_history, notes, deferred, last_result)
+    system = SYSTEM_PROMPT.format(proactivity=proactivity, context=context)
+    prompt = f"{system}\n\nUser: {user_prompt}"
+
+    try:
+        response = llm.invoke(prompt)
+        text = response.content.strip()
+        return _parse_plan(text)
+    except Exception as e:
+        print(f"⚠️ [Loki Planner] LLM call failed: {type(e).__name__}: {e}")
+        return LokiActionPlan(
+            reply="I'm here — what can I help you with?",
+        )
