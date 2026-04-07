@@ -70,7 +70,7 @@ class Assistant:
         if self.summary_turns % 8 == 0:
             self.focus_count = memory.get("focus_count", 0)
             self.interactivity_level = min(2, max(0, self.focus_count // 3))
-            print(f"📈 [Aria] Interactivity level now {self.interactivity_level}")
+            print(f"📈 [Loki] Interactivity level now {self.interactivity_level}")
 
     def _update_rolling_summary(self):
         if not self.rolling_summary_enabled or len(self.history) % CONFIG["rolling_summary"]["every_n_turns"] != 0:
@@ -90,22 +90,22 @@ class Assistant:
         safe = safe.strip("_") or "generated_focus"
         return f"{safe}.py"
 
-    def _generate_aria_reply(self, content: str, is_focus_result: bool = False) -> str:
+    def _generate_loki_reply(self, content: str, is_focus_result: bool = False) -> str:
         remote_llm = self._llm_provider.get_llm(remote=True)
         if is_focus_result:
-            prompt = f"You are Aria. User just finished a focus. Result:\n{content}\nReply warmly, proactively, in character (suggest next step)."
+            prompt = f"You are Loki. User just finished a focus. Result:\n{content}\nReply warmly, proactively, in character (suggest next step)."
         else:
-            prompt = f"You are Aria. Reply warmly and concisely to: {content}"
+            prompt = f"You are Loki. Reply warmly and concisely to: {content}"
         try:
             reply = remote_llm.invoke(prompt)
             return reply.content.strip()
         except Exception as e:
-            print(f"⚠️ [Aria] Reply generation failed: {type(e).__name__} — returning raw content")
+            print(f"⚠️ [Loki] Reply generation failed: {type(e).__name__} — returning raw content")
             return content
 
     def _conductor_call(self, agent: str, task: str):
-        """Aria internally commands any agent (Researcher, Architect, Coder, etc.)."""
-        print(f"🎼 [Aria Conductor] Calling {agent} for: {task[:80]}...")
+        """Loki internally commands any agent (Researcher, Architect, Coder, etc.)."""
+        print(f"🎼 [Loki Conductor] Calling {agent} for: {task[:80]}...")
         if agent == "researcher":
             from src.agents.researcher import ResearcherAgent
             researcher = ResearcherAgent({}, None, self._llm_provider.get_llm(remote=False))
@@ -124,7 +124,7 @@ class Assistant:
         stripped = user_input.strip()
         if stripped.startswith(self.command_prefix + " "):
             instructions = stripped[len(self.command_prefix) + 1 :].strip()
-            print(f"🚀 [Aria] Running full focus: {instructions[:60]}...")
+            print(f"🚀 [Loki] Running full focus: {instructions[:60]}...")
             task_id, init_state = self.runtime.add_task(instructions)
             result = self.runtime.run(init_state, max_steps=self.max_steps_focus)
             self.focus_count += 1
@@ -134,7 +134,7 @@ class Assistant:
             preview = result.get("output_file", "unknown")
             self._last_output_file = preview
             self.output_preview._current_file = preview
-            reply = self._generate_aria_reply(
+            reply = self._generate_loki_reply(
                 f"Focus complete. File: {filename}\nPreview: {preview}\nSuccess: {result.get('success')}",
                 is_focus_result=True,
             )
@@ -143,35 +143,24 @@ class Assistant:
             return reply
 
         if stripped == self.status_command:
-            print("📊 [Aria] Quick status check...")
+            print("📊 [Loki] Quick status check...")
             status_msg = self._llm_provider.get_llm(remote=True).invoke(
                 "Return current git status and list of files in out/ (safe read-only)."
             ).content
-            reply = self._generate_aria_reply(f"Status:\n{status_msg}")
+            reply = self._generate_loki_reply(f"Status:\n{status_msg}")
             self.history.append(f"Assistant: {reply}")
             self._update_rolling_summary()
             return reply
 
-        # ── INTENT DETECTION: keyword heuristics + LLM classification ─────────
-        lower = stripped.lower()
-
-        # Hard keyword triggers — bypass flaky LLM intent detection
-        build_keywords = ["make", "build", "create", "write", "generate", "implement", "develop", "code", "produce", "design", "set up", "spin up", "put together", "whip up", "craft"]
+        # ── PENDING PLAN CONFIRMATION ─────────────────────
         confirm_keywords = ["yes", "yeah", "yep", "sure", "do it", "go ahead", "let's go", "please", "ok", "okay", "go for it"]
-        is_build_request = any(k in lower for k in build_keywords) and len(stripped) > 8
+        lower = stripped.lower()
         is_confirmation = lower in confirm_keywords or any(lower.startswith(k) for k in confirm_keywords)
-
-        # Track the pending topic across turns for context
         pending_topic = getattr(self, "_pending_topic", None)
 
-        if pending_topic and (is_confirmation or not is_build_request):
-            # User confirmed OR provided refinements to a pending build topic
-            # Merge refinements into the topic if they're not just "yes"
-            if is_confirmation:
-                task_description = pending_topic
-            else:
-                task_description = f"{pending_topic}. Requirements: {stripped}"
-            print(f"🚀 [Aria] Running focus: {task_description[:80]}...")
+        if pending_topic and is_confirmation:
+            task_description = pending_topic
+            print(f"🚀 [Loki] Running agreed plan: {task_description[:80]}...")
             self._pending_topic = None
             task_id, init_state = self.runtime.add_task(task_description)
             result = self.runtime.run(init_state, max_steps=self.max_steps_focus)
@@ -182,65 +171,16 @@ class Assistant:
             preview = result.get("output_file", "unknown")
             self._last_output_file = preview
             self.output_preview._current_file = preview
-            reply = self._generate_aria_reply(
+            reply = self._generate_loki_reply(
                 f"Focus complete. File: {filename}\nPreview: {preview}\nSuccess: {result.get('success')}",
                 is_focus_result=True,
             )
-        elif is_build_request:
-            # Build context from recent conversation history
-            context = stripped
-            if len(self.history) > 1:
-                recent = [h for h in self.history[-6:] if h.startswith("Human:")]
-                context_parts = [h.replace("Human: ", "") for h in recent]
-                context_parts.append(stripped)
-                context = " | ".join(context_parts)
-
-            # Try LLM intent detection for summary, but don't rely on it for the decision
-            intent = self.router.intent_check(context)
-            summary = intent.get("summary", "").strip() or stripped
-
-            # Ask for confirmation on first build request, execute on direct imperative
-            imperative_words = ["make the", "make me", "make a", "build the", "build me", "build a", "create the", "create me", "create a", "write the", "write me", "write a", "produce the", "produce me", "produce a", "generate the", "generate a", "just do it", "please produce", "please make", "please build", "please create", "please write"]
-            is_imperative = any(k in lower for k in imperative_words)
-
-            if is_imperative or self.focus_count > 0:
-                print(f"🔥 [Aria] Executing focus: {summary[:60]}...")
-                task_id, init_state = self.runtime.add_task(summary)
-                result = self.runtime.run(init_state, max_steps=self.max_steps_focus)
-                self.focus_count += 1
-                memory.set("focus_count", self.focus_count)
-                manifest = result.get("generated_manifest", {})
-                filename = self._derive_filename(manifest, summary)
-                preview = result.get("output_file", "unknown")
-                self._last_output_file = preview
-                self.output_preview._current_file = preview
-                reply = self._generate_aria_reply(
-                    f"Focus complete. File: {filename}\nPreview: {preview}\nSuccess: {result.get('success')}",
-                    is_focus_result=True,
-                )
-            else:
-                self._pending_topic = summary
-                reply = self._generate_aria_reply(
-                    f"I can build that for you — '{summary}'. Want me to spin up the swarm and get it done?"
-                )
         else:
-            # No keyword match — fall back to LLM intent detection
-            intent = self.router.intent_check(user_input)
-            category = intent.get("category", "exploratory_help")
-            confidence = intent.get("confidence", 0.0)
-            summary = intent.get("summary", "").strip() or stripped
-
-            if category in ("concrete_build", "explicit_focus") and confidence >= 0.7:
-                print(f"🤖 [Aria] LLM fallback detected build intent: '{summary}' (confidence {confidence:.2f})")
-                self._pending_topic = summary
-                reply = self._generate_aria_reply(
-                    f"I can build that for you — '{summary}'. Want me to spin up the swarm and get it done?"
-                )
-            elif "research" in lower or "latest" in lower:
-                internal_report = self._conductor_call("researcher", user_input)
-                reply = self._generate_aria_reply(f"Here's what I found: {internal_report.get('summary', 'No summary')}")
-            else:
-                reply = self._generate_aria_reply(user_input)
+            # ── DEFAULT: conversation ─────────────────────
+            # Clear any pending topic if the user moved on
+            if pending_topic and not is_confirmation:
+                self._pending_topic = None
+            reply = self._generate_loki_reply(user_input)
 
         self.history.append(f"Assistant: {reply}")
         self._update_rolling_summary()
@@ -294,7 +234,7 @@ class Assistant:
                 fn=gradio_chat,
                 title="",
                 description=self.greeting,
-                examples=["Hello Aria, how are you?", "Can you help me build a 3D racing game?", "!focus Create a real-time stock dashboard", "!status"],
+                examples=["Hello Loki, how are you?", "Can you help me build a 3D racing game?", "!focus Create a real-time stock dashboard", "!status"],
             )
 
             # Output preview panel

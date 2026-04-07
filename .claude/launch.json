@@ -3,11 +3,12 @@
   "configurations": [
     {
       "name": "foci-ui",
-      "runtimeExecutable": "/usr/local/bin/node",
-      "runtimeArgs": ["/usr/local/bin/npx", "vite", "--port", "5173"],
+      "runtimeExecutable": "/usr/local/bin/npx",
+      "runtimeArgs": ["vite", "--port", "5173"],
       "port": 5173,
       "cwd": "ui",
-      "autoPort": true
+      "autoPort": true,
+      "env": { "PATH": "/usr/local/bin:/usr/bin:/bin" }
     },
     {
       "name": "foci-assistant-web",

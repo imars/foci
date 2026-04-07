@@ -9,6 +9,7 @@
     coder: 'var(--agent-coder)',
     tester: 'var(--agent-tester)',
     executor: 'var(--agent-executor)',
+    loki: 'var(--agent-loki)',
     system: 'var(--agent-system)',
   };
 
