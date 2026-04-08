@@ -336,8 +336,6 @@ class EventEmittingRuntime(PARuntime):
                 pipeline_query = self._resolve_pipeline_query(stripped, history)
                 # Save context before delegating to pipeline
                 self._save_context(action_plan, stripped, action_plan.reply)
-                self._emit("agent_message", agent="loki",
-                           content="Dispatching the full agent pipeline...")
 
                 # Detect model preference — LLM extraction + keyword fallback
                 model_pref = action_plan.model_preference
