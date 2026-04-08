@@ -195,8 +195,8 @@ class ArchitectAgent:
         """LLM-powered upscale with ResearcherAgent delegation (with full tool access + persistent logging)."""
         system_prompt = self.prompts["llm_upscale_system"].replace("{{ target_spec }}", target_spec)
 
-        # Researcher delegation with tools for depth
-        if self.researcher and any(k in target_spec.lower() for k in ["stock", "price", "ticker", "trading", "monitoring", "real-time", "api", "rate limit", "websocket", "redis"]):
+        # Researcher delegation — let the LLM decide relevance, no keyword gating
+        if self.researcher:
             print(f"🔬 [Architect] Delegating deep research to ResearcherAgent (with tools)...")
             research_report = self.researcher.research(f"Best current practices, APIs, tools, rate limits and implementation details for: {target_spec}")
             system_prompt += f"\n\n=== RESEARCH REPORT FROM RESEARCHERAGENT ===\n{yaml.dump(research_report, default_flow_style=False)}\n=== END RESEARCH REPORT ===\n"
@@ -235,13 +235,7 @@ class ArchitectAgent:
                 return self._smart_static_upscale(target_spec)
 
     def _smart_static_upscale(self, target_spec: str) -> Dict:
-        """Smart domain-aware static fallback."""
-        lower_spec = target_spec.lower()
-        for fb_name, fb in self.fallbacks.items():
-            if fb_name == "stock_price_domain" and any(k in lower_spec for k in fb["trigger_keywords"]):
-                print("🔍 [Architect] Detected stock-price domain — generating rich manifest")
-                return yaml.safe_load(fb["manifest"])
-
+        """Generic static fallback when LLM fails."""
         # Generic fallback with safe template rendering
         generic = self.fallbacks["generic"]["manifest"]
         rendered = generic.replace("{{ generated_name }}", self._generate_focus_name(target_spec))

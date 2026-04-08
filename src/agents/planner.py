@@ -5,6 +5,8 @@ Decides researcher/architect/coder/tester/executor/END
 Loads full prompt + success criteria from planner.yaml
 NEW: Emergency loop-breaker for repeating "Hybrid ChromaDB" routing pattern.
 """
+import hashlib
+import time
 from typing import Tuple, Dict, Any
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.output_parsers import StrOutputParser
@@ -38,7 +40,8 @@ class PlannerAgent:
         conversation = "\n".join([f"{m.type}: {m.content}" for m in messages[-10:]])
 
         if self.use_mock or self.llm is None:
-            response = f"NEXT_STEP: Route based on manifest\nREASON: Coordinator fallback\nASSIGNED_ROLE: architect\nNEXT_FOCUS_ID: c366cea7a213"
+            fallback_id = hashlib.md5(f"fallback-{time.time()}".encode()).hexdigest()[:12]
+            response = f"NEXT_STEP: Route based on manifest\nREASON: Coordinator fallback\nASSIGNED_ROLE: architect\nNEXT_FOCUS_ID: {fallback_id}"
             return response, "architect"
 
         try:
@@ -49,7 +52,8 @@ class PlannerAgent:
             print("✅ [Planner] Coordinator decision made")
         except Exception as e:
             print(f"⚠️ Planner error: {e} — fallback to architect")
-            response = f"NEXT_STEP: Create rich manifest\nREASON: Safe coordinator fallback\nASSIGNED_ROLE: architect\nNEXT_FOCUS_ID: c366cea7a213"
+            fallback_id = hashlib.md5(f"fallback-{time.time()}".encode()).hexdigest()[:12]
+            response = f"NEXT_STEP: Create rich manifest\nREASON: Safe coordinator fallback\nASSIGNED_ROLE: architect\nNEXT_FOCUS_ID: {fallback_id}"
 
         # === EMERGENCY LOOP-BREAKER ===
         if "Hybrid ChromaDB routing applied" in response or "route accordingly" in response.lower():

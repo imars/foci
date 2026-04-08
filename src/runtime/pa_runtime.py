@@ -125,7 +125,7 @@ class PARuntime:
             return True
 
         lower = query.lower()
-        keywords = ["research", "api", "rate limit", "dashboard", "monitoring", "real-time", "websocket", "polygon", "stock", "ticker", "trading", "build", "game", "3d", "racing", "browser", "webgl", "pygame", "web based", "bingo", "canvas", "prove", "theorem", "fermat", "mathematical", "proof", "last theorem", "number theory", "math", "mathematics", "3d game", "unity", "three.js", "webgl game"]
+        keywords = ["research", "api", "rate limit", "build", "game", "3d", "racing", "browser", "webgl", "pygame", "web based", "bingo", "canvas", "prove", "theorem", "fermat", "mathematical", "proof", "last theorem", "number theory", "math", "mathematics", "3d game", "unity", "three.js", "webgl game"]
         if any(kw in lower for kw in keywords) or len(query) > _BOOTSTRAP["heuristic_routing"]["min_complex_length"]:
             print("[PA] 💡 Keyword fallback (game/math/proof) triggered → Researcher")
             return True

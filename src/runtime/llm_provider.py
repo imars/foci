@@ -47,17 +47,6 @@ print("Hello from the first real Focus!")
 if sys.version_info < (3, 8):
     print("⚠️ Warning: Python < 3.8 detected")
 """
-        elif any(k in last_msg for k in ["stock", "price", "ticker", "monitoring", "real-time", "dashboard"]):
-            content = """#!/usr/bin/env python3
-import streamlit as st
-import time
-st.title("Foci Real-Time Monitoring Dashboard")
-st.subheader("Prometheus + Grafana + New Relic Integration")
-st.write("Live metrics updating every 5 seconds")
-data = [10, 25, 18, 32, 45]
-st.line_chart(data)
-print("✅ Dashboard focus completed - Streamlit app ready in out/")
-"""
         elif any(k in last_msg for k in ["tetris", "game", "web", "html", "canvas", "browser", "bingo"]):
             # Extract a task description from the message for the title
             task_desc = "Web Game"
