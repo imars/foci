@@ -1,13 +1,47 @@
 <script>
   import { untrack } from 'svelte';
-  import { latestOutput, sidebarOpen } from '../lib/stores.js';
+  import { events, latestOutput, sidebarOpen, proactivityLevel } from '../lib/stores.js';
   import { getOutputUrl } from '../lib/api.js';
+
+  const proactivityColors = ['var(--text-muted)', 'var(--warning)', 'var(--agent-loki)'];
 
   let iframeKey = $state(0);
   let prevVersion = null;
+  let galleryEl = $state(null);
+  let isDragging = $state(false);
+  let dragStartY = 0;
+  let scrollStartY = 0;
 
   function reload() {
     iframeKey++;
+  }
+
+  function toggle() {
+    sidebarOpen.update((v) => !v);
+  }
+
+  function selectOutput(output) {
+    latestOutput.set(output);
+    sidebarOpen.set(true);
+  }
+
+  // Drag-to-scroll handlers
+  function startDrag(e) {
+    isDragging = true;
+    dragStartY = e.clientY;
+    scrollStartY = galleryEl?.scrollTop ?? 0;
+    galleryEl?.setPointerCapture(e.pointerId);
+  }
+
+  function onDrag(e) {
+    if (!isDragging || !galleryEl) return;
+    const dy = dragStartY - e.clientY;
+    galleryEl.scrollTop = scrollStartY + dy;
+  }
+
+  function endDrag(e) {
+    isDragging = false;
+    galleryEl?.releasePointerCapture(e.pointerId);
   }
 
   // Auto-reload when version changes
@@ -19,6 +53,21 @@
     }
   });
 
+  // Derive all previewable outputs (latest version per slug)
+  const allOutputs = $derived.by(() => {
+    const bySlug = {};
+    for (const e of $events) {
+      if (e.event_type === 'output_written' && e.metadata) {
+        bySlug[e.metadata.task_slug] = {
+          slug: e.metadata.task_slug,
+          filename: e.metadata.filename,
+          version: e.metadata.version,
+        };
+      }
+    }
+    return Object.values(bySlug);
+  });
+
   const previewUrl = $derived(
     $latestOutput
       ? getOutputUrl(`${$latestOutput.slug}/${$latestOutput.filename}`) + `?v=${iframeKey}`
@@ -26,40 +75,69 @@
   );
 </script>
 
-{#if $sidebarOpen}
-  <aside class="w-[400px] min-w-[320px] border-l border-[var(--border)] bg-[var(--bg-secondary)] flex flex-col shrink-0">
-    <!-- Header -->
-    <div class="flex items-center justify-between px-3 py-2 border-b border-[var(--border)]">
-      <div class="flex items-center gap-2">
-        <span class="text-sm font-bold text-[var(--text-secondary)]">Preview</span>
-        {#if $latestOutput}
-          <span class="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold bg-[var(--accent-dim)] text-[var(--accent)]">
-            v{$latestOutput.version}
-          </span>
-        {/if}
-      </div>
-      <div class="flex items-center gap-1">
-        {#if $latestOutput}
-          <button
-            onclick={reload}
-            class="p-1 text-[var(--text-muted)] hover:text-[var(--text-primary)] transition-colors"
-            title="Reload preview"
-          >
-            &#8635;
-          </button>
-        {/if}
-        <button
-          onclick={() => sidebarOpen.set(false)}
-          class="p-1 text-[var(--text-muted)] hover:text-[var(--text-primary)] transition-colors"
-          title="Close preview"
-        >
-          &#10005;
-        </button>
-      </div>
-    </div>
+<div class="flex flex-col shrink-0 border-l border-[var(--border)] relative">
+  <!-- Header tab — always visible, aligns with main header -->
+  <button
+    onclick={toggle}
+    class="flex items-center gap-2 px-4 py-2 border-b border-[var(--border)] bg-[var(--bg-secondary)] shrink-0 cursor-pointer transition-colors text-left hover:opacity-80"
+    style="color: {$sidebarOpen ? proactivityColors[$proactivityLevel] : 'var(--text-muted)'}; opacity: {$sidebarOpen ? 0.5 : 1}"
+  >
+    <span class="text-base font-bold whitespace-nowrap">Preview</span>
+    {#if $sidebarOpen && $latestOutput}
+      <span class="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold bg-[var(--accent-dim)] text-[var(--accent)]">
+        v{$latestOutput.version}
+      </span>
+      <div class="flex-1"></div>
+      <button
+        onclick={(e) => { e.stopPropagation(); reload(); }}
+        class="p-1 text-[var(--text-muted)] hover:text-[var(--text-primary)] transition-colors"
+        title="Reload preview"
+      >
+        &#8635;
+      </button>
+    {/if}
+  </button>
 
-    <!-- Content -->
-    <div class="flex-1 overflow-hidden">
+  <!-- Thumbnail gallery — visible when panel is closed -->
+  {#if allOutputs.length > 0}
+    <div
+      bind:this={galleryEl}
+      class="absolute top-[41px] left-0 right-0 bottom-0 overflow-y-auto flex flex-col gap-2 p-2 cursor-grab"
+      class:cursor-grabbing={isDragging}
+      style="opacity: {$sidebarOpen ? 0 : 1}; pointer-events: {$sidebarOpen ? 'none' : 'auto'}; transition: opacity 0.2s ease; scrollbar-width: none;"
+      onpointerdown={startDrag}
+      onpointermove={onDrag}
+      onpointerup={endDrag}
+    >
+      {#each allOutputs as output}
+        <button
+          onclick={() => selectOutput(output)}
+          class="w-full text-left shrink-0 rounded border border-[var(--border)] overflow-hidden hover:border-[var(--accent)] transition-colors bg-[var(--bg-primary)] opacity-50 hover:opacity-100"
+        >
+          <div class="w-full aspect-video overflow-hidden relative">
+            <iframe
+              src={getOutputUrl(`${output.slug}/${output.filename}`) + `?v=${output.version}`}
+              class="absolute top-0 left-0 w-[400%] h-[400%] border-0 bg-white pointer-events-none"
+              style="transform: scale(0.25); transform-origin: top left;"
+              sandbox="allow-scripts"
+              title="Preview thumbnail: {output.slug}"
+              tabindex="-1"
+            ></iframe>
+          </div>
+          <div class="px-2 py-1 text-[10px] text-[var(--text-muted)] truncate">
+            {output.slug} <span class="text-[var(--accent)]">v{output.version}</span>
+          </div>
+        </button>
+      {/each}
+    </div>
+  {/if}
+
+  <!-- Sliding panel body -->
+  <div
+    class="flex-1 overflow-hidden transition-[width] duration-300 ease-in-out"
+    style="width: {$sidebarOpen ? 400 : 0}px"
+  >
+    <div class="w-[400px] h-full">
       {#if previewUrl}
         {#key iframeKey}
           <iframe
@@ -78,13 +156,12 @@
         </div>
       {/if}
     </div>
-  </aside>
-{:else}
-  <button
-    onclick={() => sidebarOpen.set(true)}
-    class="absolute top-3 right-3 px-2 py-1 text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)] border border-[var(--border)] rounded bg-[var(--bg-secondary)] transition-colors z-10"
-    title="Show preview"
-  >
-    Preview &#9654;
-  </button>
-{/if}
+  </div>
+</div>
+
+<style>
+  /* Hide scrollbar for gallery */
+  .cursor-grab::-webkit-scrollbar {
+    display: none;
+  }
+</style>
