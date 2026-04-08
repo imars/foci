@@ -34,7 +34,8 @@ python src/main.py --mode api
 | GET | `/api/tasks/{id}/events` | SSE stream of pipeline events |
 | POST | `/api/tasks/{id}/cancel` | Cancel a running task |
 | GET | `/api/output/{path}` | Serve files from `out/` directory |
-| GET | `/` | Serve Svelte UI (from `ui/dist/`) |
+| GET | `/api/agents/status` | Live agent status (busy/idle, task counts) |
+| GET | `/` | Serve Svelte UI (from `ui/dist/`), or build instructions if not built |
 
 ### `--mode cli`
 
@@ -54,7 +55,7 @@ python src/main.py --mode web
 
 ### `--mode foci`
 
-Meta-focus self-improvement cycle. Loads `config/meta/focus_001.yaml` and runs the FociAgent.
+Meta-focus self-improvement cycle (FociAgent v2.0). Loads `config/meta/focus_001.yaml` and runs the FociAgent.
 
 ```bash
 python src/main.py --mode foci
@@ -110,7 +111,19 @@ Set in `.env` or export directly:
 - `ANTHROPIC_API_KEY` — Anthropic Claude API key
 - `GROQ_API_KEY` — Groq API key (for hybrid routing)
 - `OPENROUTER_API_KEY` — OpenRouter API key (optional)
+- `CEREBRAS_API_KEY` — Cerebras API key (optional)
+- `GOOGLE_API_KEY` — Google/Gemini API key (optional)
 - `HF_TOKEN` — HuggingFace token (optional)
+
+## Tests
+
+```bash
+# Decomposition hypothesis — proves small LLMs succeed on decomposed tasks
+pytest tests/test_decomposition_hypothesis.py -v
+
+# Rubik's cube decomposition — 12-step diff-based and cloud approaches
+pytest tests/test_rubik_decomposition.py -v
+```
 
 ## Output Structure
 

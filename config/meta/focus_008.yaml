@@ -1,7 +1,7 @@
 name: focus_008
-version: "0.1.1"
+version: "0.1.2"
 codename: testing_harness
-last_updated: "2026-04-07"
+last_updated: "2026-04-08"
 author: systems_architect
 
 purpose: |
@@ -10,6 +10,7 @@ purpose: |
   Supports validation_criteria from focus_001.
   TesterAgent now validates HTML (doctype presence, closing tags) and Python (parseable check),
   enforces max 5 iterations to prevent infinite refinement loops, and uses forced progression.
+  Knowledge-driven test patterns loaded from config/knowledge/*.yaml build_steps. Smart routing: tester validates before invoking coder on step advance.
 
 inputs:
   - name: component_to_test

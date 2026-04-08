@@ -1,7 +1,7 @@
 name: focus_005
-version: "0.1.1"
+version: "0.1.2"
 codename: execution_runtime
-last_updated: "2026-04-07"
+last_updated: "2026-04-08"
 author: systems_architect
 
 purpose: |
@@ -10,6 +10,7 @@ purpose: |
   isolation. Directly powers the code_execution tool available to all agents.
   Now also hosts the FastAPI SSE backend (src/api/server.py) for task submission, event streaming,
   server-side task cancellation, and output file serving on port 7860.
+  Includes agent status API endpoint (/api/agents/status) for live monitoring.
 
 inputs:
   - name: code_snippet
