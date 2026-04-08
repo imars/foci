@@ -38,11 +38,30 @@ class VectorMemory:
                 metadata={"hnsw:space": "cosine"}
             )
             return client, collection
-        except (KeyError, Exception) as e:
+        except Exception as e:
             print(f"⚠️ [VectorMemory] Corrupt database detected ({type(e).__name__}: {e}) — recreating")
-            shutil.rmtree(self.data_dir, ignore_errors=True)
+
+        # Recovery: wipe data and use a fresh dir to avoid stale sqlite locks
+        shutil.rmtree(self.data_dir, ignore_errors=True)
+        recovery_dir = self.data_dir.parent / "vector_memory_fresh"
+        shutil.rmtree(recovery_dir, ignore_errors=True)
+        recovery_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            client = chromadb.PersistentClient(path=str(recovery_dir))
+            collection = client.get_or_create_collection(
+                name=collection_name,
+                embedding_function=self.embedding_function,
+                metadata={"hnsw:space": "cosine"}
+            )
+            # Move recovered dir into place
+            recovery_dir.rename(self.data_dir)
+            print("✅ [VectorMemory] Recovered — fresh database created")
+            return client, collection
+        except Exception as e2:
+            print(f"⚠️ [VectorMemory] Recovery also failed ({type(e2).__name__}: {e2}) — falling back to ephemeral")
+            shutil.rmtree(recovery_dir, ignore_errors=True)
             self.data_dir.mkdir(parents=True, exist_ok=True)
-            client = chromadb.PersistentClient(path=str(self.data_dir))
+            client = chromadb.EphemeralClient()
             collection = client.get_or_create_collection(
                 name=collection_name,
                 embedding_function=self.embedding_function,
