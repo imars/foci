@@ -397,13 +397,14 @@ class PARuntime:
             build_steps = state.get("build_steps") or []
             step_idx = state.get("current_step_index", 0)
             if build_steps and step_idx < len(build_steps) - 1:
-                # Advance to next build step, route back to coder
+                # Advance to next build step — re-validate existing code
+                # against the new step before invoking the coder.
                 next_step_idx = step_idx + 1
                 state["current_step_index"] = next_step_idx
                 state["current_step"] = build_steps[next_step_idx]
                 state["tester_attempts"] = 0  # reset for new step
-                next_role = "coder"
-                print(f"[PA] 📋 Step {step_idx + 1}/{len(build_steps)} passed → advancing to step {next_step_idx + 1}: {build_steps[next_step_idx]['step'][:60]}...")
+                next_role = "tester"
+                print(f"[PA] 📋 Step {step_idx + 1}/{len(build_steps)} passed → validating step {next_step_idx + 1}: {build_steps[next_step_idx]['step'][:60]}...")
             else:
                 state["success"] = True
                 if build_steps:
