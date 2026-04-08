@@ -13,6 +13,7 @@ class LokiActionPlan:
     defer: List[Dict[str, str]] = field(default_factory=list)
     run_pipeline: bool = False
     set_proactivity: Optional[int] = None
+    model_preference: Optional[str] = None  # "local", "cloud", or specific model name
 
 
 SYSTEM_PROMPT = """You are Loki, an intelligent AI agent orchestrator. You GET THINGS DONE. Given a user message, decide what to do.
@@ -31,7 +32,7 @@ Context:
 {context}
 
 Respond with ONLY valid JSON (no markdown, no backticks):
-{{"reply": "your conversational response", "actions": [{{"agent": "name", "task": "description"}}], "notes": ["things to remember"], "defer": [{{"agent": "name", "task": "description"}}], "run_pipeline": false, "set_proactivity": null}}
+{{"reply": "your conversational response", "actions": [{{"agent": "name", "task": "description"}}], "notes": ["things to remember"], "defer": [{{"agent": "name", "task": "description"}}], "run_pipeline": false, "set_proactivity": null, "model_preference": null}}
 
 Rules:
 - reply: ALWAYS present. Your natural conversational response to the user. Keep it concise.
@@ -40,6 +41,7 @@ Rules:
 - notes: Things worth remembering for future turns.
 - defer: Actions to do later.
 - set_proactivity: Set to 0, 1, or 2 ONLY if the user asks to change it. Otherwise null.
+- model_preference: Extract if the user specifies a model preference. Set to "local" if they say "use local llms", "local models", "offline", "run locally". Set to "cloud" if they say "use cloud", "remote model". Set to a specific model name if they name one (e.g. "use qwen3:4b", "use deepseek"). Otherwise null.
 
 IMPORTANT — when to set run_pipeline=true:
 - User explicitly asks to build/create/produce something
@@ -102,6 +104,7 @@ def _parse_plan(text: str) -> LokiActionPlan:
             defer=[d for d in data.get("defer", []) if isinstance(d, dict)],
             run_pipeline=bool(data.get("run_pipeline", False)),
             set_proactivity=data.get("set_proactivity"),
+            model_preference=data.get("model_preference"),
         )
     except (json.JSONDecodeError, TypeError, ValueError):
         pass

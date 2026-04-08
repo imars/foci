@@ -36,3 +36,4 @@ class AgentState(TypedDict):
     current_step: Optional[Dict[str, str]]         # The active step dict {step, test}
     task_slug: Optional[str]                         # Short project name for output subfolder (e.g. "rubiks-cube")
     output_version: Optional[int]                    # Current output version (1, 2, 3...) — increments on each coder write
+    model_preference: Optional[str]                  # User-requested model constraint: "local", "cloud", or specific model name

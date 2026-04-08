@@ -105,15 +105,51 @@ class ModelSelector:
                 return m["params_b"]
         return 0.0
 
-    def select_model(self, query: str) -> str:
-        """Select the best available model for a task."""
+    def select_model(self, query: str, preference: str = None) -> str:
+        """Select the best available model for a task.
+        Args:
+            query: The task description (used for complexity classification).
+            preference: User preference — "local" forces local-only models,
+                       "cloud" prefers cloud, or a specific model name.
+        """
         models = self._usable_models()
         if not models:
             return "qwen3:4b"  # hardcoded fallback
 
+        # Handle specific model name preference
+        if preference and preference not in ("local", "cloud"):
+            for m in models:
+                if preference in m["name"]:
+                    print(f"🎯 [ModelSelector] User requested '{preference}' → {m['name']}")
+                    return m["name"]
+            print(f"⚠️ [ModelSelector] Requested model '{preference}' not found, falling back to auto")
+
+        # Handle "cloud" preference
+        if preference == "cloud":
+            # Prefer cloud-hosted models
+            for m in models:
+                if "cloud" in m["name"]:
+                    print(f"🎯 [ModelSelector] User requested cloud → {m['name']}")
+                    return m["name"]
+            # Fall through to remote APIs
+            openrouter_key = os.getenv("OPENROUTER_API_KEY", "").strip()
+            if openrouter_key:
+                print(f"🎯 [ModelSelector] User requested cloud → OpenRouter")
+                return "__openrouter__"
+
         complexity = self.classify_complexity(query)
         tier = self._tier_for_complexity(complexity)
         min_params = self._min_params_for_tier(tier)
+
+        # Handle "local" preference — skip remote APIs entirely,
+        # use the largest local model available
+        if preference == "local":
+            local_models = [m for m in models if "cloud" not in m["name"]]
+            if local_models:
+                best = local_models[-1]  # largest local model (sorted ascending)
+                print(f"🎯 [ModelSelector] User requested LOCAL → {best['name']} ({best['params_b']}B)")
+                return best["name"]
+            print(f"⚠️ [ModelSelector] No local models available, using best available")
 
         # Find smallest usable model that meets the tier requirement
         for m in models:
@@ -122,7 +158,8 @@ class ModelSelector:
                 return m["name"]
 
         # No usable model large enough — check remote APIs for complex tasks
-        if complexity == "complex":
+        # (skip if user requested "local")
+        if complexity == "complex" and preference != "local":
             openrouter_key = os.getenv("OPENROUTER_API_KEY", "").strip()
             if openrouter_key:
                 print(f"🎯 [ModelSelector] Complex task, no local model big enough → OpenRouter")
