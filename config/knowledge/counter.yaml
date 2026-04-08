@@ -1,0 +1,56 @@
+# config/knowledge/counter.yaml
+# Minimal domain for testing the decomposition hypothesis.
+# A simple counter web page — fast to generate, easy to validate.
+
+name: counter
+
+detect_keywords:
+  - "counter"
+  - "increment"
+  - "click counter"
+
+coder_rules:
+  - "Create a single self-contained HTML file with all CSS and JS inline."
+  - "The counter display must use a <div> or <span> with id='count'."
+  - "The increment button must use an onclick handler."
+  - "Use document.getElementById to update the counter display."
+
+build_steps:
+  counter:
+    - step: "Create HTML boilerplate: <!DOCTYPE html>, <html>, <head> with <title>, <body>, closing tags."
+      test: "DOCTYPE, </html>, </body>, <title>"
+    - step: "Add a <div id='count'>0</div> inside the body to display the current count."
+      test: "id=\"count\", 0"
+    - step: "Add a <button> element with an onclick attribute that calls an increment() function."
+      test: "<button, onclick, increment"
+    - step: "Add a <script> tag with: a count variable initialized to 0, an increment() function that increments count and updates the div using document.getElementById('count').textContent = count."
+      test: "getElementById, textContent, function increment"
+
+  # Even simpler task for the smallest models
+  hello:
+    - step: "Create HTML boilerplate: <!DOCTYPE html>, <html>, <head>, <body>, closing tags."
+      test: "DOCTYPE, </html>"
+    - step: "Add an <h1> element with the text 'Hello World' inside the body."
+      test: "<h1>, Hello World"
+
+tester_checks:
+  - pattern: "id=[\"']count[\"']"
+    must_exist: true
+    only_when_query_has:
+      - "counter"
+      - "increment"
+    error: "Missing counter display element. Add <div id='count'>0</div>."
+
+  - pattern: "<button"
+    must_exist: true
+    only_when_query_has:
+      - "counter"
+      - "click"
+    error: "No button element found. Add <button onclick='increment()'>Click me</button>."
+
+  - pattern: "getElementById|querySelector"
+    must_exist: true
+    only_when_query_has:
+      - "counter"
+      - "increment"
+    error: "No DOM manipulation found. Use document.getElementById('count') to update the display."

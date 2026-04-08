@@ -46,3 +46,8 @@ pyzmq
 # FastAPI + Svelte UI backend
 fastapi
 uvicorn[standard]
+
+# Testing
+pytest
+pytest-asyncio
+pytest-timeout
