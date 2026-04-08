@@ -276,9 +276,20 @@ class EventEmittingRuntime(PARuntime):
             last_action_result = None
 
             # Pipeline decision is LLM-driven — trust Loki's run_pipeline flag.
-            # Only keyword fallback: agents that require full pipeline.
+            # At proactivity 2, also detect obvious build requests the LLM missed.
+            _build_keywords = ("build", "create", "produce", "make", "implement",
+                               "generate", "write", "develop", "code")
+            proactive_override = (
+                self._proactivity >= 2
+                and not action_plan.run_pipeline
+                and any(kw in stripped.lower() for kw in _build_keywords)
+            )
+            if proactive_override:
+                print(f"⬆️ [Loki] Proactivity override: detected build request at level 2 → run_pipeline=true")
+
             needs_pipeline = (
                 action_plan.run_pipeline
+                or proactive_override
                 or any(a.get("agent") in ("coder", "tester", "executor") for a in action_plan.actions)
             )
 
