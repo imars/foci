@@ -96,16 +96,27 @@ class TestValidateContent:
 
 class TestPromptBuilding:
     """Test that CoderAgent prompt builders include the right context.
-    We can't instantiate CoderAgent fully (needs LLM/tools), so we test
-    the class methods via a minimally-patched instance."""
+    We instantiate with a minimal mock that satisfies LangChain's Runnable check."""
+
+    @pytest.fixture(autouse=True)
+    def _chdir(self, monkeypatch):
+        """Knowledge loader needs project root as CWD."""
+        monkeypatch.chdir(Path(__file__).parent.parent)
+        import src.runtime.knowledge as k
+        k._cache = None
 
     @pytest.fixture
-    def coder(self, mock_llm):
-        """Create a CoderAgent with mocked dependencies."""
+    def coder(self):
         from unittest.mock import patch, MagicMock
-        with patch("src.agents.coder.get_llm", return_value=mock_llm("fake")), \
+        from langchain_core.runnables import RunnableLambda
+
+        # Create a fake LLM that is also a LangChain Runnable
+        fake_llm = RunnableLambda(lambda x: MagicMock(content="fake", tool_calls=[]))
+        fake_llm.bind_tools = lambda tools: fake_llm
+
+        with patch("src.agents.coder.get_llm", return_value=fake_llm), \
              patch("src.agents.coder.ALL_TOOLS", []):
-            agent = CoderAgent(llm=mock_llm("fake"), tools=[])
+            agent = CoderAgent(llm=fake_llm, tools=[])
         return agent
 
     def test_initial_prompt_includes_task(self, coder):
@@ -123,8 +134,8 @@ class TestPromptBuilding:
             "counter page", "counter.html", existing,
             "Missing button element"
         )
-        assert "old" in prompt  # existing code included
-        assert "Missing button" in prompt  # feedback included
+        assert "old" in prompt
+        assert "Missing button" in prompt
         assert "counter.html" in prompt
 
     def test_incremental_prompt_includes_step_context(self, coder):
