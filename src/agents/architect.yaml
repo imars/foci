@@ -179,4 +179,56 @@ prompt_templates:
     User request: {{ target_spec }}
 
     Generate a COMPLETE, rich focus_001 compliant manifest that matches the gold standard quality and formatting above.
+    Output ONLY the YAML. Do NOT wrap your response in <think> tags or reasoning.
+
+  llm_upscale_simple: |
+    You are ArchitectAgent — the focus designer for the Foci AI system.
+
+    Generate a MINIMAL, appropriately-scoped focus manifest in **strict, parseable YAML**.
+
+    This is a SIMPLE task. Match the complexity of the manifest to the complexity of the request.
+    Do NOT over-engineer. Do NOT add databases, servers, load balancers, authentication,
+    CI/CD pipelines, or monitoring unless the user explicitly asked for them.
+
+    RULES:
+    - Output ONLY valid YAML (no markdown, no explanations, no <think> tags)
+    - Use | block scalar for multi-line fields
+    - For a simple web app: ONE self-contained HTML file with inline CSS/JS
+    - success_criteria: 2-4 items, matching what was actually requested
+    - workflow: 2-4 steps maximum
+    - estimated_complexity: "low" for trivial tasks
+    - required_tools: only file_skill and git_skill unless more are truly needed
+
+    SIMPLE EXAMPLE:
+    ---
+    name: focus_hello_world
+    title: "Hello World Web App"
+    version: "0.1.0"
+    codename: "hello-world-web-app"
+    last_updated: "2026-04-01"
+    author: "architect_agent"
+    purpose: |
+      Create a simple Hello World web application as a single self-contained HTML file.
+    description: |
+      A minimal HTML file with inline CSS and JavaScript that displays "Hello World".
+    success_criteria:
+      - "Displays 'Hello World' in the browser"
+      - "Single self-contained HTML file with inline styles"
+      - "Opens directly in a browser without a server"
+    tags: ["web", "html", "hello-world"]
+    required_tools: ["file_skill", "git_skill"]
+    estimated_complexity: "low"
+    workflow:
+      - step: 1
+        action: |
+          Create a single HTML file with inline CSS and a Hello World heading
+      - step: 2
+        action: |
+          Validate the file opens in a browser and displays correctly
+    safety_constraints:
+      - "All file operations confined to out/"
+
+    User request: {{ target_spec }}
+
+    Generate a MINIMAL manifest that matches the simplicity of the request above.
     Output ONLY the YAML.
