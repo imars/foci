@@ -46,7 +46,7 @@ class Focus:
 
         if not data.get('focus_prompt'):
             phases_str = "\n".join([
-                f"• Phase {p.get('phase', 'N/A')}: {', '.join(p.get('deliverables', ['no deliverables']))}"
+                f"• Phase {p.get('phase', 'N/A')}: {', '.join(str(d) for d in p.get('deliverables', ['no deliverables']))}"
                 for p in self.implementation_phases
             ])
             self.focus_prompt: str = f"{self.purpose}\n\n{self.description}\n\nBootstrap Strategy:\n{self.bootstrap_strategy}\n\nImplementation Phases:\n{phases_str}"

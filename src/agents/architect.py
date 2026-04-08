@@ -78,13 +78,19 @@ class ArchitectAgent:
         return blueprints or {"default": {}}
 
     def _extract_focus_schema(self) -> Dict[str, Any]:
-        """Extract schema from any internalized blueprint (agnostic)."""
+        """Extract schema from any internalized blueprint (agnostic).
+        Handles core_components as both dict and list of dicts."""
         for bp in self.master_blueprints.values():
             if isinstance(bp, dict):
                 core = bp.get("core_components", {})
-                schema = core.get("focus_schema", {})
-                if schema:
-                    return schema
+                if isinstance(core, dict):
+                    schema = core.get("focus_schema", {})
+                    if schema:
+                        return schema
+                elif isinstance(core, list):
+                    for item in core:
+                        if isinstance(item, dict) and item.get("name") == "focus_schema":
+                            return item
         return {}
 
     def process(self, target_spec: str, command: str = "upscale", context: Optional[Dict] = None) -> Dict[str, Any]:
