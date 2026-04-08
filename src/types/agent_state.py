@@ -37,3 +37,4 @@ class AgentState(TypedDict):
     task_slug: Optional[str]                         # Short project name for output subfolder (e.g. "rubiks-cube")
     output_version: Optional[int]                    # Current output version (1, 2, 3...) — increments on each coder write
     model_preference: Optional[str]                  # User-requested model constraint: "local", "cloud", or specific model name
+    coding_mode: Optional[str]                       # User-requested coding mode: "diff" (snippet-based) or "full" (full-file)

@@ -327,9 +327,10 @@ class CoderAgent:
             total = len(state.get("build_steps", []))
             print(f"📋 [CoderAgent] Build step {step_idx + 1}/{total}: {current_step.get('step', '')[:60]}...")
 
-        # === MODE 3: Diff-based generation (small local models) ===
+        # === MODE 3: Diff-based generation (small local models or user-requested) ===
+        coding_mode = state.get("coding_mode")
         use_diff = (is_incremental and current_step and
-                    self._should_use_diff_mode(current_model, len(existing_code or "")))
+                    (coding_mode == "diff" or self._should_use_diff_mode(current_model, len(existing_code or ""))))
 
         if use_diff:
             print(f"🧩 [CoderAgent] DIFF MODE: snippet-only generation for {target_filename} "
