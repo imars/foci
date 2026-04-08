@@ -73,9 +73,15 @@ class ModelSelector:
         return models
 
     def classify_complexity(self, query: str) -> str:
-        """Classify task complexity based on keywords."""
+        """Classify task complexity based on keywords.
+        Simple is checked first so 'hello world web app' doesn't match
+        'web app' as moderate before 'hello world' as simple."""
         lower = query.lower()
-        for level in ("complex", "moderate", "simple"):
+        # Simple keywords take priority — prevents over-classifying trivial tasks
+        simple_kw = self.complexity_keywords.get("simple", [])
+        if any(kw in lower for kw in simple_kw):
+            return "simple"
+        for level in ("complex", "moderate"):
             keywords = self.complexity_keywords.get(level, [])
             if any(kw in lower for kw in keywords):
                 return level
@@ -141,13 +147,19 @@ class ModelSelector:
         tier = self._tier_for_complexity(complexity)
         min_params = self._min_params_for_tier(tier)
 
-        # Handle "local" preference — skip remote APIs entirely,
-        # use the largest local model available
+        # Handle "local" preference — skip remote APIs, but still
+        # respect complexity tiers so simple tasks use small fast models.
         if preference == "local":
             local_models = [m for m in models if "cloud" not in m["name"]]
             if local_models:
-                best = local_models[-1]  # largest local model (sorted ascending)
-                print(f"🎯 [ModelSelector] User requested LOCAL → {best['name']} ({best['params_b']}B)")
+                # Find smallest local model that meets the tier requirement
+                for m in local_models:
+                    if m["params_b"] >= min_params:
+                        print(f"🎯 [ModelSelector] LOCAL + {complexity} → {m['name']} ({m['params_b']}B)")
+                        return m["name"]
+                # No model meets tier — use largest available local model
+                best = local_models[-1]
+                print(f"🎯 [ModelSelector] LOCAL fallback → {best['name']} ({best['params_b']}B)")
                 return best["name"]
             print(f"⚠️ [ModelSelector] No local models available, using best available")
 
