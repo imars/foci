@@ -119,13 +119,19 @@ class PARuntime:
         if not _BOOTSTRAP.get("vector_db", {}).get("enabled", True):
             return False
 
+        # Fast-path: simple tasks skip research entirely (same pattern as architect)
+        lower = query.lower()
+        _simple_keywords = ("hello world", "hello", "print", "script", "test", "example")
+        if any(kw in lower for kw in _simple_keywords):
+            print(f"[PA] ⚡ Simple task detected — direct to Coder (skipping researcher)")
+            return False
+
         results = self.vector_memory.query(query, n_results=1)
         if results and results[0]["score"] >= self.vector_threshold:
             print(f"[PA] 🔍 ChromaDB strong match (score {results[0]['score']:.2f}) → Researcher")
             return True
 
-        lower = query.lower()
-        keywords = ["research", "api", "rate limit", "build", "game", "3d", "racing", "browser", "webgl", "pygame", "web based", "bingo", "canvas", "prove", "theorem", "fermat", "mathematical", "proof", "last theorem", "number theory", "math", "mathematics", "3d game", "unity", "three.js", "webgl game"]
+        keywords = ["research", "api", "rate limit", "game", "3d", "racing", "webgl", "pygame", "bingo", "prove", "theorem", "fermat", "mathematical", "proof", "last theorem", "number theory", "math", "mathematics", "3d game", "unity", "three.js", "webgl game"]
         if any(kw in lower for kw in keywords) or len(query) > _BOOTSTRAP["heuristic_routing"]["min_complex_length"]:
             print("[PA] 💡 Keyword fallback (game/math/proof) triggered → Researcher")
             return True
