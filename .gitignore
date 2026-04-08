@@ -42,3 +42,4 @@ venv/
 
 # Ignore Claude AI's internal worktrees
 Claude/.claude/worktrees/
+out/
