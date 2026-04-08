@@ -194,12 +194,8 @@ async def get_agents_status():
         {"name": "Tester", "role": "Validation", "color": "#f85149"},
     ]
 
-    # Check which agents have recent bus activity
-    active_agents = set()
-    for bus in runtime._active_tasks.values():
-        for event in bus._events:
-            if hasattr(event, "agent") and event.agent:
-                active_agents.add(event.agent.lower())
+    # If any tasks are active, the pipeline is running
+    has_active_task = bool(runtime._active_tasks)
 
     # Task counts from history
     task_history = memory.get("task_history", [])
@@ -207,16 +203,15 @@ async def get_agents_status():
     agents = []
     for ad in agent_defs:
         key = ad["name"].lower()
-        is_busy = key in active_agents
         # Count tasks where this agent participated
         task_count = sum(1 for t in task_history if key in t.get("agents", "").lower())
         agents.append({
             "name": ad["name"],
             "role": ad["role"],
             "color": ad["color"],
-            "status": "busy" if is_busy else "idle",
+            "status": "busy" if has_active_task else "idle",
             "tasks": task_count,
-            "lastActive": "now" if is_busy else "idle",
+            "lastActive": "now" if has_active_task else "idle",
         })
 
     return {"agents": agents}
