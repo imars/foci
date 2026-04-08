@@ -5,6 +5,7 @@ Chroma-style API (.add, .query) for semantic heuristic routing and long-term mem
 Persistent under data/vector_memory/. Zero fallback — uses the exact model you pulled.
 Fully compliant with project.yaml (all writes inside data/, sandbox-safe).
 """
+import shutil
 import chromadb
 from chromadb.utils.embedding_functions import OllamaEmbeddingFunction
 from pathlib import Path
@@ -18,23 +19,36 @@ class VectorMemory:
         self.collection_name = collection_name
         self.embedding_model = embedding_model
 
-        # Real ChromaDB persistent client
-        self.client = chromadb.PersistentClient(path=str(self.data_dir))
-        
         # Official Ollama embedding function (high-quality mxbai-embed-large)
         self.embedding_function = OllamaEmbeddingFunction(
             model_name=embedding_model,
             url="http://localhost:11434/api/embeddings"
         )
-        
-        # Get or create collection
-        self.collection = self.client.get_or_create_collection(
-            name=collection_name,
-            embedding_function=self.embedding_function,
-            metadata={"hnsw:space": "cosine"}
-        )
-        
+
+        self.client, self.collection = self._init_collection(collection_name)
         print(f"✅ [VectorMemory] Real ChromaDB ready — collection '{collection_name}' with {self.collection.count()} entries | model: {embedding_model}")
+
+    def _init_collection(self, collection_name: str):
+        """Initialize ChromaDB, auto-recovering from corrupt/incompatible databases."""
+        try:
+            client = chromadb.PersistentClient(path=str(self.data_dir))
+            collection = client.get_or_create_collection(
+                name=collection_name,
+                embedding_function=self.embedding_function,
+                metadata={"hnsw:space": "cosine"}
+            )
+            return client, collection
+        except (KeyError, Exception) as e:
+            print(f"⚠️ [VectorMemory] Corrupt database detected ({type(e).__name__}: {e}) — recreating")
+            shutil.rmtree(self.data_dir, ignore_errors=True)
+            self.data_dir.mkdir(parents=True, exist_ok=True)
+            client = chromadb.PersistentClient(path=str(self.data_dir))
+            collection = client.get_or_create_collection(
+                name=collection_name,
+                embedding_function=self.embedding_function,
+                metadata={"hnsw:space": "cosine"}
+            )
+            return client, collection
 
     def add(self, documents: List[str], metadatas: Optional[List[Dict]] = None):
         """ChromaDB .add — stores documents + metadata for future semantic lookup."""
