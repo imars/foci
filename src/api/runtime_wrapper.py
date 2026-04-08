@@ -326,7 +326,7 @@ class EventEmittingRuntime(PARuntime):
             needs_pipeline = (
                 action_plan.run_pipeline
                 or proactive_override
-                or any(a.get("agent") in ("coder", "tester", "executor") for a in action_plan.actions)
+                or any(a.get("agent") in ("architect", "coder", "tester", "executor") for a in action_plan.actions)
             )
 
             if needs_pipeline:
