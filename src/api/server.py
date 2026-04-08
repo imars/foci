@@ -176,6 +176,87 @@ async def serve_output(path: str):
     return FileResponse(file_path, media_type=media_types.get(suffix, "application/octet-stream"))
 
 
+# --- Dashboard API endpoints ---
+
+@app.get("/api/agents/status")
+async def get_agents_status():
+    """Return live agent status based on runtime state."""
+    runtime = get_runtime()
+    from src.memory.simple_memory import memory
+
+    # Agent definitions matching the dashboard
+    agent_defs = [
+        {"name": "Loki", "role": "Orchestrator", "color": "#d29922"},
+        {"name": "Planner", "role": "Coordinator", "color": "#58a6ff"},
+        {"name": "Researcher", "role": "Deep Research", "color": "#bc8cff"},
+        {"name": "Architect", "role": "Focus Design", "color": "#f78166"},
+        {"name": "Coder", "role": "Code Gen", "color": "#3fb950"},
+        {"name": "Tester", "role": "Validation", "color": "#f85149"},
+    ]
+
+    # Check which agents have recent bus activity
+    active_agents = set()
+    for bus in runtime._active_tasks.values():
+        for event in bus._events:
+            if hasattr(event, "agent") and event.agent:
+                active_agents.add(event.agent.lower())
+
+    # Task counts from history
+    task_history = memory.get("task_history", [])
+
+    agents = []
+    for ad in agent_defs:
+        key = ad["name"].lower()
+        is_busy = key in active_agents
+        # Count tasks where this agent participated
+        task_count = sum(1 for t in task_history if key in t.get("agents", "").lower())
+        agents.append({
+            "name": ad["name"],
+            "role": ad["role"],
+            "color": ad["color"],
+            "status": "busy" if is_busy else "idle",
+            "tasks": task_count,
+            "lastActive": "now" if is_busy else "idle",
+        })
+
+    return {"agents": agents}
+
+
+@app.get("/api/memory/stats")
+async def get_memory_stats():
+    """Return memory inspector data from SimpleMemory."""
+    from src.memory.simple_memory import memory
+
+    loki_history = memory.get("loki_history", [])
+    loki_notes = memory.get("loki_notes", [])
+    last_result = memory.get("loki_last_result", None)
+
+    # Vector entry count (may fail if Ollama is offline)
+    vector_entries = 0
+    try:
+        from src.memory.vector_memory import get_vector_memory
+        vm = get_vector_memory()
+        vector_entries = vm.collection.count()
+    except Exception:
+        pass
+
+    return {
+        "conversations": len(loki_history) // 2,  # Each turn is 2 entries (human + assistant)
+        "loki_notes": len(loki_notes),
+        "vector_entries": vector_entries,
+        "last_result": last_result,
+    }
+
+
+@app.get("/api/tasks/history")
+async def get_tasks_history():
+    """Return task history from memory."""
+    from src.memory.simple_memory import memory
+    tasks = memory.get("task_history", [])
+    # Return most recent first, limit to 50
+    return {"tasks": list(reversed(tasks[-50:]))}
+
+
 # Dashboard route — serve from ui/public or out/
 DASHBOARD_PATHS = [
     Path(__file__).parents[2] / "ui" / "public" / "dashboard.html",

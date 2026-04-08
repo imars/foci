@@ -216,6 +216,24 @@ class EventEmittingRuntime(PARuntime):
             self._current_bus = None
             self._current_task_id = None
 
+    def _record_task(self, task_id: str, prompt: str, status: str,
+                     agents: str, start_time: float) -> None:
+        """Append a completed task summary to memory for dashboard history."""
+        mem = self._get_memory()
+        history = mem.get("task_history", [])
+        elapsed = time.time() - start_time
+        hours, remainder = divmod(int(elapsed), 3600)
+        mins, secs = divmod(remainder, 60)
+        history.append({
+            "id": task_id[:8],
+            "prompt": prompt[:120],
+            "status": status,
+            "agents": agents,
+            "time": f"{hours:02d}:{mins:02d}:{secs:02d}",
+            "timestamp": time.time(),
+        })
+        mem.set("task_history", history[-200:])
+
     async def run_task(self, user_query: str) -> str:
         """Loki-orchestrated task execution. Returns task_id."""
         self._cancelled = False
@@ -228,6 +246,9 @@ class EventEmittingRuntime(PARuntime):
         # ── Loki orchestration ──
         task_id = self._make_task_id(user_query)
         bus = self._setup_bus(task_id)
+
+        task_start = time.time()
+        agents_used = ["loki"]
 
         try:
             self._emit("agent_start", agent="loki", content="Loki is thinking...")
@@ -267,11 +288,14 @@ class EventEmittingRuntime(PARuntime):
                 self._emit("agent_message", agent="loki",
                            content="Dispatching the full agent pipeline...")
                 await self._run_pipeline_on_bus(stripped, task_id, bus)
+                self._record_task(task_id, stripped, "complete",
+                                  "loki \u2192 pipeline", task_start)
                 return task_id
 
             for action in action_plan.actions:
                 agent_name = action.get("agent", "")
                 agent_task = action.get("task", stripped)
+                agents_used.append(agent_name)
 
                 self._emit("agent_start", agent=agent_name,
                            content=f"{agent_name.title()} working on: {agent_task[:80]}...")
@@ -289,8 +313,12 @@ class EventEmittingRuntime(PARuntime):
             self._emit("task_complete", agent="system",
                        content=action_plan.reply,
                        success=True, task_id=task_id)
+            self._record_task(task_id, stripped, "complete",
+                              " \u2192 ".join(agents_used), task_start)
         except Exception as e:
             self._emit("error", agent="system", content=str(e))
+            self._record_task(task_id, stripped, "failed",
+                              " \u2192 ".join(agents_used), task_start)
         finally:
             self._teardown_bus(task_id, bus)
 
