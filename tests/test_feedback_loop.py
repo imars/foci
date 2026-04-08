@@ -25,13 +25,15 @@ from src.agents.tester import TesterAgent
 
 def _get_ollama_llm(model_name: str):
     from langchain_ollama import ChatOllama
-    return ChatOllama(model=model_name, temperature=0.3, timeout=120, num_predict=4096)
+    return ChatOllama(model=model_name, temperature=0.3, timeout=300, num_predict=2048)
 
 
 def _extract_code(text: str) -> str:
     import re
     if not text:
         return ""
+    # Strip qwen3 thinking blocks
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
     blocks = re.findall(r"```\w*\s*\n?(.*?)```", text, re.DOTALL)
     if blocks:
         return blocks[0].strip()
@@ -41,6 +43,7 @@ def _extract_code(text: str) -> str:
 
 
 SYSTEM_PROMPT = """\
+/no_think
 You are a code generator. Output ONLY raw HTML code, no explanations, no markdown fences.
 When given existing code and feedback, fix the specific issues mentioned.
 Output the COMPLETE updated file including ALL existing code plus your fixes."""
@@ -51,7 +54,7 @@ Output the COMPLETE updated file including ALL existing code plus your fixes."""
 # ---------------------------------------------------------------------------
 
 @pytest.mark.integration
-@pytest.mark.timeout(120)
+@pytest.mark.timeout(300)
 class TestFeedbackImproves:
     """Give a model deliberately broken HTML, provide tester feedback,
     and verify the fix attempt addresses the issue."""
@@ -140,7 +143,7 @@ class TestFeedbackImproves:
 # ---------------------------------------------------------------------------
 
 @pytest.mark.integration
-@pytest.mark.timeout(120)
+@pytest.mark.timeout(300)
 class TestStepAdvancement:
     """Verify that when content passes a step's test, the system correctly
     identifies it should advance to the next step."""
@@ -178,7 +181,7 @@ class TestStepAdvancement:
 # ---------------------------------------------------------------------------
 
 @pytest.mark.integration
-@pytest.mark.timeout(180)
+@pytest.mark.timeout(600)
 class TestIterativeConvergence:
     """Test that multiple feedback rounds converge toward passing."""
 

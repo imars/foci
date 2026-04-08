@@ -45,6 +45,7 @@ COUNTER_STEPS = [
 ]
 
 MONOLITHIC_PROMPT = f"""\
+/no_think
 You are a code generator. Output ONLY raw HTML code, no explanations, no markdown fences.
 
 Task: {COUNTER_TASK}
@@ -61,6 +62,7 @@ Requirements:
 Output the complete HTML file now:"""
 
 STEP_SYSTEM = """\
+/no_think
 You are a code generator. Output ONLY raw HTML/code, no explanations, no markdown fences.
 When given existing code to extend, output the COMPLETE updated file with your additions.
 Do NOT remove any existing code."""
@@ -106,21 +108,30 @@ def _save_result(result: TestRunResult, results_dir: Path):
 # ---------------------------------------------------------------------------
 
 def _get_ollama_llm(model_name: str):
-    """Create a ChatOllama instance for the given model."""
+    """Create a ChatOllama instance for the given model.
+    Disables qwen3 thinking mode for faster, more predictable output."""
     from langchain_ollama import ChatOllama
+    # qwen3 models default to "thinking" mode which adds <think>...</think>
+    # preamble. Disable it for faster code generation.
+    extra_kwargs = {}
+    if "qwen3" in model_name:
+        extra_kwargs["extra_body"] = {"options": {"num_ctx": 4096}}
     return ChatOllama(
         model=model_name,
         temperature=0.3,
-        timeout=120,
-        num_predict=4096,
+        timeout=300,
+        num_predict=2048,
+        **extra_kwargs,
     )
 
 
 def _extract_code(text: str) -> str:
-    """Extract code from LLM response, stripping markdown fences."""
+    """Extract code from LLM response, stripping markdown fences and think blocks."""
     import re
     if not text:
         return ""
+    # Strip qwen3 thinking blocks
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
     blocks = re.findall(r"```\w*\s*\n?(.*?)```", text, re.DOTALL)
     if blocks:
         return blocks[0].strip()
@@ -281,7 +292,7 @@ def _test_decomposed(model_name: str, results_dir: Path, max_retries: int = 2) -
 # ---------------------------------------------------------------------------
 
 @pytest.mark.integration
-@pytest.mark.timeout(120)
+@pytest.mark.timeout(600)
 class TestQwen3_1_7b:
     MODEL = "qwen3:1.7b"
 
@@ -340,7 +351,7 @@ class TestQwen3_1_7b:
 # ---------------------------------------------------------------------------
 
 @pytest.mark.integration
-@pytest.mark.timeout(180)
+@pytest.mark.timeout(600)
 class TestQwen3_4b:
     MODEL = "qwen3:4b"
 
@@ -395,7 +406,7 @@ class TestQwen3_4b:
 # ---------------------------------------------------------------------------
 
 @pytest.mark.integration
-@pytest.mark.timeout(300)
+@pytest.mark.timeout(900)
 class TestCrossModelComparison:
     """Compare decomposed performance across model sizes."""
 

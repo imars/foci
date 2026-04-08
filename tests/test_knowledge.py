@@ -1,8 +1,21 @@
 """Unit tests for src/runtime/knowledge.py — domain matching, build steps, validation."""
+import os
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).parent.parent))
+import pytest
+
+PROJECT_ROOT = Path(__file__).parent.parent
+sys.path.insert(0, str(PROJECT_ROOT))
+
+# Knowledge loader uses relative Path("config/knowledge"), so we must
+# run from the project root. Clear the cache so it reloads.
+@pytest.fixture(autouse=True)
+def _chdir_to_project(monkeypatch):
+    monkeypatch.chdir(PROJECT_ROOT)
+    # Clear the knowledge cache so each test session loads fresh
+    import src.runtime.knowledge as k
+    k._cache = None
 
 from src.runtime.knowledge import (
     match_domains,
