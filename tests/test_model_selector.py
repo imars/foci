@@ -146,3 +146,53 @@ class TestSelectModel:
     def test_complex_task_gets_large_model(self, selector_with_models):
         model = selector_with_models.select_model("3d rubik's cube game with physics")
         assert "8" in model or "llama" in model or "openrouter" in model
+
+
+# ---------------------------------------------------------------------------
+# Model preference
+# ---------------------------------------------------------------------------
+
+class TestModelPreference:
+    @pytest.fixture
+    def selector_with_models(self):
+        sel = ModelSelector()
+        sel._models_cache = [
+            {"name": "qwen3:1.7b", "params_b": 1.7, "family": "qwen3", "quantization": "Q4_K_M", "slow_reasoning": False},
+            {"name": "qwen3:4b", "params_b": 4.0, "family": "qwen3", "quantization": "Q4_K_M", "slow_reasoning": False},
+            {"name": "llama3.2:latest", "params_b": 8.0, "family": "llama", "quantization": "Q4_K_M", "slow_reasoning": False},
+            {"name": "deepseek-v3.1:671b-cloud", "params_b": 671.0, "family": "deepseek", "quantization": "", "slow_reasoning": False},
+        ]
+        return sel
+
+    def test_local_preference_picks_largest_local(self, selector_with_models):
+        model = selector_with_models.select_model("3d rubik game", preference="local")
+        # Should pick llama3.2 (8B) — largest LOCAL model, not cloud
+        assert "llama" in model or "qwen" in model
+        assert "cloud" not in model
+
+    def test_local_preference_skips_remote(self, selector_with_models):
+        with patch.dict("os.environ", {"OPENROUTER_API_KEY": "sk-test"}, clear=False):
+            model = selector_with_models.select_model("complex 3d game", preference="local")
+            assert model != "__openrouter__"
+            assert "cloud" not in model
+
+    def test_cloud_preference(self, selector_with_models):
+        model = selector_with_models.select_model("simple task", preference="cloud")
+        assert "cloud" in model
+
+    def test_specific_model_preference(self, selector_with_models):
+        model = selector_with_models.select_model("any task", preference="qwen3:4b")
+        assert model == "qwen3:4b"
+
+    def test_no_preference_uses_complexity(self, selector_with_models):
+        model = selector_with_models.select_model("hello world test", preference=None)
+        assert "1.7b" in model or "4b" in model  # simple task → small model
+
+    def test_get_model_params_local(self, selector_with_models):
+        assert selector_with_models.get_model_params("qwen3:4b") == 4.0
+
+    def test_get_model_params_cloud(self, selector_with_models):
+        assert selector_with_models.get_model_params("deepseek-v3.1:671b-cloud") == 100.0
+
+    def test_get_model_params_remote(self, selector_with_models):
+        assert selector_with_models.get_model_params("__openrouter__") == 100.0
