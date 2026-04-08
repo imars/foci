@@ -42,6 +42,10 @@ class TesterAgent:
             issues.append("File starts with markdown code fence (```). Strip ALL markdown — output raw code only.")
             return issues  # fatal, don't check further
 
+        # Strip <think>...</think> blocks before validation so reasoning
+        # model preamble doesn't cause false positives (e.g. DOCTYPE check).
+        content = re.sub(r"<think>.*?</think>\s*", "", content, flags=re.DOTALL)
+
         if is_html:
             if html_cfg.get("require_doctype", True) and "<!DOCTYPE" not in content.upper()[:50]:
                 issues.append("Missing <!DOCTYPE html> at the start.")
