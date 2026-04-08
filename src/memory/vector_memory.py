@@ -14,7 +14,8 @@ from datetime import datetime
 
 class VectorMemory:
     def __init__(self, collection_name: str = "heuristic_routing", embedding_model: str = "mxbai-embed-large"):
-        self.data_dir = Path("data/vector_memory")
+        from src.config.slate import slate_data_dir
+        self.data_dir = slate_data_dir() / "vector_memory"
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.collection_name = collection_name
         self.embedding_model = embedding_model

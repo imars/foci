@@ -76,7 +76,15 @@ def main():
                         help='Port for --mode api (default 7860)')
     parser.add_argument('--no-rebuild', action='store_true',
                         help='Skip UI rebuild before starting API server')
+    parser.add_argument('--slate', type=str, default='default',
+                        help='Named memory slate/profile (default uses existing paths; any other name isolates storage for a fresh start)')
     args = parser.parse_args()
+
+    # Set active slate before any singleton initialization
+    from src.config.slate import set_slate
+    set_slate(args.slate)
+    if args.slate != "default":
+        print(f"🗂️  Active slate: '{args.slate}' (isolated storage)")
 
     # ── FastAPI + Svelte UI ─────────────────────
     if args.mode == "api":
@@ -195,7 +203,8 @@ def main():
             from src.skills.file_skill import get_file_skill
             db = get_db_skill()
             fs = get_file_skill()
-            reports = sorted(Path("out/research_reports").glob("*.yaml"), reverse=True)[:5]
+            from src.config.slate import slate_out_dir
+            reports = sorted(Path(slate_out_dir() / "research_reports").glob("*.yaml"), reverse=True)[:5]
 
             print(f"🗃️  VECTOR/DB (DbSkill) + RESEARCH REPORTS — {len(reports)} recent reports")
             for p in reports:
