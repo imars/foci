@@ -1,0 +1,148 @@
+"""Unit tests for src/runtime/model_selector.py — complexity classification and escalation."""
+import sys
+from pathlib import Path
+from unittest.mock import patch, MagicMock
+import json
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).parent.parent))
+
+from src.runtime.model_selector import ModelSelector, _parse_param_size
+
+
+# ---------------------------------------------------------------------------
+# Parameter size parsing
+# ---------------------------------------------------------------------------
+
+class TestParseParamSize:
+    def test_billions(self):
+        assert _parse_param_size("8.2B") == 8.2
+
+    def test_millions(self):
+        assert _parse_param_size("494.03M") == pytest.approx(0.494, abs=0.001)
+
+    def test_plain_number(self):
+        assert _parse_param_size("4.0") == 4.0
+
+    def test_invalid(self):
+        assert _parse_param_size("unknown") == 0.0
+
+
+# ---------------------------------------------------------------------------
+# Complexity classification
+# ---------------------------------------------------------------------------
+
+class TestClassifyComplexity:
+    @pytest.fixture
+    def selector(self):
+        return ModelSelector()
+
+    def test_simple_task(self, selector):
+        assert selector.classify_complexity("hello world test script") == "simple"
+
+    def test_moderate_task(self, selector):
+        assert selector.classify_complexity("build a web app dashboard with charts") == "moderate"
+
+    def test_complex_task(self, selector):
+        assert selector.classify_complexity("create a 3d rubik's cube game with physics") == "complex"
+
+    def test_default_moderate(self, selector):
+        # A query with no matching keywords defaults to moderate
+        assert selector.classify_complexity("process some data files") == "moderate"
+
+    def test_threejs_is_complex(self, selector):
+        assert selector.classify_complexity("three.js animation with particle effects") == "complex"
+
+    def test_game_is_complex(self, selector):
+        assert selector.classify_complexity("make a tetris game") == "complex"
+
+
+# ---------------------------------------------------------------------------
+# Tier parameter thresholds
+# ---------------------------------------------------------------------------
+
+class TestTierParams:
+    @pytest.fixture
+    def selector(self):
+        return ModelSelector()
+
+    def test_simple_tier_zero_min(self, selector):
+        # Simple tier has no minimum (smallest model is fine)
+        min_params = selector._min_params_for_tier("simple")
+        assert min_params <= 2.0  # should accept tiny models
+
+    def test_moderate_tier(self, selector):
+        min_params = selector._min_params_for_tier("moderate")
+        assert min_params >= 2.0
+
+    def test_complex_tier(self, selector):
+        min_params = selector._min_params_for_tier("complex")
+        assert min_params >= 8.0
+
+
+# ---------------------------------------------------------------------------
+# Model escalation
+# ---------------------------------------------------------------------------
+
+class TestEscalation:
+    @pytest.fixture
+    def selector_with_models(self):
+        """ModelSelector with a mocked model list."""
+        sel = ModelSelector()
+        sel._models_cache = [
+            {"name": "qwen3:1.7b", "params_b": 1.7, "family": "qwen3", "quantization": "Q4_K_M", "slow_reasoning": False},
+            {"name": "qwen3:4b", "params_b": 4.0, "family": "qwen3", "quantization": "Q4_K_M", "slow_reasoning": False},
+            {"name": "llama3.2:latest", "params_b": 8.0, "family": "llama", "quantization": "Q4_K_M", "slow_reasoning": False},
+            {"name": "deepseek-r1:latest", "params_b": 8.0, "family": "deepseek", "quantization": "Q4_K_M", "slow_reasoning": True},
+        ]
+        return sel
+
+    def test_escalate_from_smallest(self, selector_with_models):
+        next_model = selector_with_models.escalate("qwen3:1.7b")
+        assert next_model == "qwen3:4b"
+
+    def test_escalate_from_medium(self, selector_with_models):
+        next_model = selector_with_models.escalate("qwen3:4b")
+        assert next_model == "llama3.2:latest"
+
+    def test_escalate_skips_slow_reasoning(self, selector_with_models):
+        """deepseek-r1 is marked slow_reasoning, should not appear in usable models."""
+        usable = selector_with_models._usable_models()
+        names = [m["name"] for m in usable]
+        assert "deepseek-r1:latest" not in names
+
+    def test_escalate_at_top_returns_none(self, selector_with_models):
+        """When at the largest usable model with no API keys, returns None."""
+        with patch.dict("os.environ", {"OPENROUTER_API_KEY": "", "GROQ_API_KEY": ""}, clear=False):
+            next_model = selector_with_models.escalate("llama3.2:latest")
+            assert next_model is None
+
+    def test_escalate_to_openrouter(self, selector_with_models):
+        with patch.dict("os.environ", {"OPENROUTER_API_KEY": "sk-test"}, clear=False):
+            next_model = selector_with_models.escalate("llama3.2:latest")
+            assert next_model == "__openrouter__"
+
+
+# ---------------------------------------------------------------------------
+# Model selection for task
+# ---------------------------------------------------------------------------
+
+class TestSelectModel:
+    @pytest.fixture
+    def selector_with_models(self):
+        sel = ModelSelector()
+        sel._models_cache = [
+            {"name": "qwen3:1.7b", "params_b": 1.7, "family": "qwen3", "quantization": "Q4_K_M", "slow_reasoning": False},
+            {"name": "qwen3:4b", "params_b": 4.0, "family": "qwen3", "quantization": "Q4_K_M", "slow_reasoning": False},
+            {"name": "llama3.2:latest", "params_b": 8.0, "family": "llama", "quantization": "Q4_K_M", "slow_reasoning": False},
+        ]
+        return sel
+
+    def test_simple_task_gets_small_model(self, selector_with_models):
+        model = selector_with_models.select_model("hello world test")
+        assert "1.7b" in model or "4b" in model  # should pick small
+
+    def test_complex_task_gets_large_model(self, selector_with_models):
+        model = selector_with_models.select_model("3d rubik's cube game with physics")
+        assert "8" in model or "llama" in model or "openrouter" in model
