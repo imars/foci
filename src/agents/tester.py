@@ -55,12 +55,32 @@ class TesterAgent:
                     issues.append(f"Python syntax error at line {e.lineno}: {e.msg}.")
         return issues
 
+    # Phrases that are confirmations, not task descriptions. If user_query
+    # matches one of these, context resolution upstream failed.
+    _CONFIRMATION_PHRASES = {
+        "go ahead", "yes", "do it", "please go ahead", "proceed", "start",
+        "begin", "continue", "let's do it", "let's go", "sure", "ok",
+        "okay", "yep", "go for it", "ship it", "sounds good", "please",
+        "please do", "build it", "let's build it", "make it so",
+    }
+
     def _check_technology_match(self, content: str, filename: str, user_query: str) -> List[str]:
         """Check the output uses the right technology for the task (generic checks only).
         Domain-specific checks live in config/knowledge/*.yaml."""
         issues = []
         query_lower = user_query.lower()
         is_html = filename.endswith((".html", ".htm"))
+
+        # Guard: if user_query is just a confirmation phrase, the pipeline
+        # received a context-less handoff. Flag it so the output doesn't
+        # get rubber-stamped against a vacuous query.
+        query_normalised = query_lower.strip().rstrip(".!")
+        if query_normalised in self._CONFIRMATION_PHRASES:
+            issues.append(
+                "user_query is a confirmation phrase, not a task description — "
+                "context was lost during pipeline handoff. Cannot validate."
+            )
+            return issues
 
         js_keywords = ["three.js", "threejs", "webgl", "javascript", "p5.js", "d3.js", "phaser", ".js"]
         web_keywords = ["web", "html", "browser", "canvas", "simulation", "interactive"]
