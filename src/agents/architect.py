@@ -195,11 +195,15 @@ class ArchitectAgent:
         """LLM-powered upscale with ResearcherAgent delegation (with full tool access + persistent logging)."""
         system_prompt = self.prompts["llm_upscale_system"].replace("{{ target_spec }}", target_spec)
 
-        # Researcher delegation — let the LLM decide relevance, no keyword gating
-        if self.researcher:
+        # Researcher delegation — skip for simple tasks, delegate for moderate/complex
+        _simple_keywords = ("hello world", "hello", "print", "script", "cli", "test", "example")
+        is_simple = any(kw in target_spec.lower() for kw in _simple_keywords)
+        if self.researcher and not is_simple:
             print(f"🔬 [Architect] Delegating deep research to ResearcherAgent (with tools)...")
             research_report = self.researcher.research(f"Best current practices, APIs, tools, rate limits and implementation details for: {target_spec}")
             system_prompt += f"\n\n=== RESEARCH REPORT FROM RESEARCHERAGENT ===\n{yaml.dump(research_report, default_flow_style=False)}\n=== END RESEARCH REPORT ===\n"
+        elif is_simple:
+            print(f"⚡ [Architect] Simple task detected — skipping researcher delegation")
 
         try:
             print("🧠 [Architect] Generating rich focus manifest with real LLM...")
