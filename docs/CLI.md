@@ -35,6 +35,11 @@ python src/main.py --mode api
 | POST | `/api/tasks/{id}/cancel` | Cancel a running task |
 | GET | `/api/output/{path}` | Serve files from `out/` directory |
 | GET | `/api/agents/status` | Live agent status (busy/idle, task counts) |
+| GET | `/api/settings/proactivity` | Get current Loki proactivity level |
+| POST | `/api/settings/proactivity` | Set proactivity level (body: `{"level": 0-2}`) |
+| GET | `/api/memory/stats` | Memory statistics (message count, LLM calls) |
+| GET | `/api/tasks/history` | Recent task history |
+| GET | `/dashboard` | Dashboard page |
 | GET | `/` | Serve Svelte UI (from `ui/dist/`), or build instructions if not built |
 
 ### `--mode cli`
@@ -103,6 +108,14 @@ python src/main.py --test-architect
 ```
 
 Output is saved to `out/architect_test/`.
+
+### `--port PORT`
+
+Override the default server port (default: 7860). Applies to `--mode api`.
+
+### `--no-rebuild`
+
+Skip automatic UI rebuild on server start.
 
 ## Environment Variables
 
