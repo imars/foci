@@ -98,8 +98,8 @@
   <!-- Main panel -->
   <div class="flex-1 flex flex-col min-w-0">
     <!-- Header -->
-    <header class="flex items-center justify-between px-4 py-2 border-b border-[var(--border)] bg-[var(--bg-secondary)] shrink-0">
-      <div class="flex items-center gap-2">
+    <header class="grid grid-cols-[1fr_auto_1fr] items-center px-4 py-2 border-b border-[var(--border)] bg-[var(--bg-secondary)] shrink-0">
+      <div class="flex items-center gap-2 whitespace-nowrap overflow-hidden">
         <button
           onclick={cycleProactivity}
           class="text-base font-bold transition-colors cursor-pointer hover:opacity-80"
@@ -115,15 +115,8 @@
           class="text-[10px] text-[var(--text-muted)] hover:text-[var(--accent)] transition-colors uppercase tracking-wider"
         >Dashboard</a>
         <DetailSlider />
-        {#if !$sidebarOpen}
-          <button
-            onclick={() => sidebarOpen.set(true)}
-            class="text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)] transition-colors"
-          >
-            Preview
-          </button>
-        {/if}
       </div>
+      <div></div>
     </header>
 
     <!-- Pipeline log -->
