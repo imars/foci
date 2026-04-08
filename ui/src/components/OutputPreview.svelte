@@ -26,22 +26,33 @@
   }
 
   // Drag-to-scroll handlers
+  let pendingDrag = false;
+
   function startDrag(e) {
-    isDragging = true;
+    pendingDrag = true;
+    isDragging = false;
     dragStartY = e.clientY;
     scrollStartY = galleryEl?.scrollTop ?? 0;
-    galleryEl?.setPointerCapture(e.pointerId);
   }
 
   function onDrag(e) {
-    if (!isDragging || !galleryEl) return;
+    if (!pendingDrag || !galleryEl) return;
     const dy = dragStartY - e.clientY;
-    galleryEl.scrollTop = scrollStartY + dy;
+    if (!isDragging && Math.abs(dy) > 3) {
+      isDragging = true;
+      galleryEl.setPointerCapture(e.pointerId);
+    }
+    if (isDragging) {
+      galleryEl.scrollTop = scrollStartY + dy;
+    }
   }
 
   function endDrag(e) {
+    pendingDrag = false;
+    if (isDragging) {
+      galleryEl?.releasePointerCapture(e.pointerId);
+    }
     isDragging = false;
-    galleryEl?.releasePointerCapture(e.pointerId);
   }
 
   // Auto-reload when version changes
