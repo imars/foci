@@ -428,9 +428,11 @@ class EventEmittingRuntime(PARuntime):
         _, init_state = self.add_task(query)
         if model_preference:
             init_state["model_preference"] = model_preference
+            self.runtime.memory.set("task_model_preference", model_preference)
             print(f"🎯 [Pipeline] Model preference: {model_preference}")
         if coding_mode:
             init_state["coding_mode"] = coding_mode
+            self.runtime.memory.set("task_coding_mode", coding_mode)
             print(f"🎯 [Pipeline] Coding mode: {coding_mode}")
         # Keep using the existing bus — don't create a new one
         self._current_bus = bus
