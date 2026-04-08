@@ -1,0 +1,338 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Rubik's Cube</title>
+    <style>
+        body { margin: 0; overflow: hidden; font-family: Arial, sans-serif; }
+        #controls { position: absolute; top: 10px; left: 10px; background: rgba(0,0,0,0.7); color: white; padding: 10px; border-radius: 5px; }
+        button { margin: 5px; padding: 8px 12px; background: #444; color: white; border: none; border-radius: 3px; cursor: pointer; }
+        button:hover { background: #666; }
+    </style>
+</head>
+<body>
+    <div id="controls">
+        <button id="scramble">Scramble</button>
+        <button id="solve">Solve</button>
+    </div>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <script>
+        let scene, camera, renderer;
+        let cubeGroup;
+        let cubies = [];
+        let isDragging = false;
+        let previousMouse = { x: 0, y: 0 };
+        let theta = 0;
+        let phi = 0;
+        let radius = 10;
+        let animationQueue = [];
+        let isAnimating = false;
+
+        const faceColors = [
+            new THREE.Color(0xff0000),  // +x: red
+            new THREE.Color(0xff8000),  // -x: orange
+            new THREE.Color(0xffffff),  // +y: white
+            new THREE.Color(0xffff00),  // -y: yellow
+            new THREE.Color(0x00ff00),  // +z: green
+            new THREE.Color(0x0000ff)   // -z: blue
+        ];
+
+        const faceMaterials = faceColors.map(color => new THREE.MeshLambertMaterial({ color }));
+
+        function init() {
+            scene = new THREE.Scene();
+            scene.background = new THREE.Color(0x222222);
+
+            camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+            updateCameraPosition();
+
+            renderer = new THREE.WebGLRenderer({ antialias: true });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            document.body.appendChild(renderer.domElement);
+
+            const ambientLight = new THREE.AmbientLight(0xffffff, 0.6);
+            scene.add(ambientLight);
+
+            const directionalLight = new THREE.DirectionalLight(0xffffff, 0.8);
+            directionalLight.position.set(5, 10, 7);
+            scene.add(directionalLight);
+
+            cubeGroup = new THREE.Group();
+            scene.add(cubeGroup);
+
+            createCube();
+
+            document.addEventListener('mousedown', onMouseDown);
+            document.addEventListener('mousemove', onMouseMove);
+            document.addEventListener('mouseup', onMouseUp);
+            document.addEventListener('keydown', onKeyDown);
+            document.getElementById('scramble').addEventListener('click', scramble);
+            document.getElementById('solve').addEventListener('click', solve);
+            window.addEventListener('resize', onWindowResize);
+
+            animate();
+        }
+
+        function createCube() {
+            cubies = [];
+            for (let x = -1; x <= 1; x++) {
+                for (let y = -1; y <= 1; y++) {
+                    for (let z = -1; z <= 1; z++) {
+                        if (x === 0 && y === 0 && z === 0) continue;
+
+                        const materials = [];
+                        for (let i = 0; i < 6; i++) {
+                            materials.push(faceMaterials[i]);
+                        }
+
+                        const geometry = new THREE.BoxGeometry(0.98, 0.98, 0.98);
+                        const cubie = new THREE.Mesh(geometry, materials);
+                        cubie.position.set(x, y, z);
+                        
+                        cubie.userData.initialPosition = new THREE.Vector3(x, y, z);
+                        cubie.userData.initialQuaternion = new THREE.Quaternion().copy(cubie.quaternion);
+                        
+                        cubeGroup.add(cubie);
+                        cubies.push(cubie);
+                    }
+                }
+            }
+        }
+
+        function rotateFace(face, clockwise, animate = true) {
+            if (isAnimating) return;
+            
+            const axisVec = new THREE.Vector3();
+            let layer;
+            
+            switch (face) {
+                case 'U': axisVec.set(0, 1, 0); layer = 1; break;
+                case 'D': axisVec.set(0, -1, 0); layer = -1; break;
+                case 'R': axisVec.set(1, 0, 0); layer = 1; break;
+                case 'L': axisVec.set(-1, 0, 0); layer = -1; break;
+                case 'F': axisVec.set(0, 0, 1); layer = 1; break;
+                case 'B': axisVec.set(0, 0, -1); layer = -1; break;
+            }
+            
+            const angle = clockwise ? -Math.PI / 2 : Math.PI / 2;
+            const cubiesToRotate = cubies.filter(cubie => {
+                const pos = cubie.position;
+                switch (face) {
+                    case 'U': case 'D': return Math.round(pos.y) === layer;
+                    case 'R': case 'L': return Math.round(pos.x) === layer;
+                    case 'F': case 'B': return Math.round(pos.z) === layer;
+                }
+            });
+            
+            if (animate) {
+                animationQueue.push({ cubies: cubiesToRotate, axisVec, angle });
+                processAnimationQueue();
+            } else {
+                finishRotation(cubiesToRotate, axisVec, angle);
+            }
+        }
+
+        function processAnimationQueue() {
+            if (isAnimating || animationQueue.length === 0) return;
+            
+            const { cubies, axisVec, angle } = animationQueue.shift();
+            isAnimating = true;
+            
+            const duration = 300;
+            const startTime = Date.now();
+            const finalPositions = cubies.map(cubie => {
+                const pos = cubie.position.clone();
+                pos.applyAxisAngle(axisVec, angle);
+                pos.x = Math.round(pos.x);
+                pos.y = Math.round(pos.y);
+                pos.z = Math.round(pos.z);
+                return pos;
+            });
+            
+            const initialPositions = cubies.map(cubie => cubie.position.clone());
+            const initialQuaternions = cubies.map(cubie => cubie.quaternion.clone());
+            
+            function animateStep() {
+                const elapsed = Date.now() - startTime;
+                const progress = Math.min(elapsed / duration, 1);
+                const easedProgress = progress < 0.5 ? 2 * progress * progress : 1 - Math.pow(-2 * progress + 2, 2) / 2;
+                const currentAngle = angle * easedProgress;
+                
+                const q = new THREE.Quaternion();
+                q.setFromAxisAngle(axisVec, currentAngle);
+                
+                cubies.forEach((cubie, index) => {
+                    const initialPos = initialPositions[index];
+                    const tempPos = initialPos.clone();
+                    tempPos.applyAxisAngle(axisVec, currentAngle);
+                    cubie.position.copy(tempPos);
+                    
+                    cubie.quaternion.copy(initialQuaternions[index]);
+                    cubie.quaternion.premultiply(q);
+                });
+                
+                if (progress < 1) {
+                    requestAnimationFrame(animateStep);
+                } else {
+                    finishRotation(cubies, axisVec, angle);
+                    isAnimating = false;
+                    processAnimationQueue();
+                }
+            }
+            
+            animateStep();
+        }
+
+        function finishRotation(cubies, axisVec, angle) {
+            const q = new THREE.Quaternion();
+            q.setFromAxisAngle(axisVec, angle);
+            
+            cubies.forEach(cubie => {
+                const pos = cubie.position;
+                pos.applyAxisAngle(axisVec, angle);
+                pos.x = Math.round(pos.x);
+                pos.y = Math.round(pos.y);
+                pos.z = Math.round(pos.z);
+                
+                cubie.quaternion.premultiply(q);
+            });
+        }
+
+        function scramble() {
+            if (isAnimating) return;
+            
+            const moves = ['U', 'D', 'R', 'L', 'F', 'B'];
+            for (let i = 0; i < 20; i++) {
+                const face = moves[Math.floor(Math.random() * moves.length)];
+                const clockwise = Math.random() > 0.5;
+                animationQueue.push({
+                    cubies: cubies.filter(cubie => {
+                        const pos = cubie.position;
+                        let layer;
+                        switch (face) {
+                            case 'U': layer = 1; return Math.round(pos.y) === layer;
+                            case 'D': layer = -1; return Math.round(pos.y) === layer;
+                            case 'R': layer = 1; return Math.round(pos.x) === layer;
+                            case 'L': layer = -1; return Math.round(pos.x) === layer;
+                            case 'F': layer = 1; return Math.round(pos.z) === layer;
+                            case 'B': layer = -1; return Math.round(pos.z) === layer;
+                        }
+                    }),
+                    axisVec: (() => {
+                        const vec = new THREE.Vector3();
+                        switch (face) {
+                            case 'U': case 'D': vec.set(0, 1, 0); break;
+                            case 'R': case 'L': vec.set(1, 0, 0); break;
+                            case 'F': case 'B': vec.set(0, 0, 1); break;
+                        }
+                        if ((face === 'D' || face === 'L' || face === 'B') && !clockwise) vec.negate();
+                        if ((face === 'U' || face === 'R' || face === 'F') && clockwise) vec.negate();
+                        return vec;
+                    })(),
+                    angle: Math.PI / 2
+                });
+            }
+            processAnimationQueue();
+        }
+
+        function solve() {
+            if (isAnimating) return;
+            
+            animationQueue = [];
+            isAnimating = true;
+            
+            const duration = 1000;
+            const startTime = Date.now();
+            const initialPositions = cubies.map(cubie => cubie.position.clone());
+            const initialQuaternions = cubies.map(cubie => cubie.quaternion.clone());
+            
+            function animateStep() {
+                const elapsed = Date.now() - startTime;
+                const progress = Math.min(elapsed / duration, 1);
+                
+                cubies.forEach((cubie, index) => {
+                    const targetPos = cubie.userData.initialPosition;
+                    const currentPos = initialPositions[index];
+                    
+                    cubie.position.x = currentPos.x + (targetPos.x - currentPos.x) * progress;
+                    cubie.position.y = currentPos.y + (targetPos.y - currentPos.y) * progress;
+                    cubie.position.z = currentPos.z + (targetPos.z - currentPos.z) * progress;
+                    
+                    THREE.Quaternion.slerp(initialQuaternions[index], cubie.userData.initialQuaternion, cubie.quaternion, progress);
+                });
+                
+                if (progress < 1) {
+                    requestAnimationFrame(animateStep);
+                } else {
+                    cubies.forEach(cubie => {
+                        cubie.position.copy(cubie.userData.initialPosition);
+                        cubie.quaternion.copy(cubie.userData.initialQuaternion);
+                    });
+                    isAnimating = false;
+                }
+            }
+            
+            animateStep();
+        }
+
+        function onKeyDown(event) {
+            if (isAnimating) return;
+            
+            const key = event.key.toUpperCase();
+            const shift = event.shiftKey;
+            
+            if (key === 'U') rotateFace('U', !shift);
+            if (key === 'D') rotateFace('D', !shift);
+            if (key === 'R') rotateFace('R', !shift);
+            if (key === 'L') rotateFace('L', !shift);
+            if (key === 'F') rotateFace('F', !shift);
+            if (key === 'B') rotateFace('B', !shift);
+        }
+
+        function onMouseDown(event) {
+            isDragging = true;
+            previousMouse.x = event.clientX;
+            previousMouse.y = event.clientY;
+        }
+
+        function onMouseMove(event) {
+            if (!isDragging) return;
+            
+            const deltaX = event.clientX - previousMouse.x;
+            const deltaY = event.clientY - previousMouse.y;
+            
+            theta -= deltaX * 0.01;
+            phi -= deltaY * 0.01;
+            phi = Math.max(-Math.PI / 2, Math.min(Math.PI / 2, phi));
+            
+            updateCameraPosition();
+            
+            previousMouse.x = event.clientX;
+            previousMouse.y = event.clientY;
+        }
+
+        function onMouseUp() {
+            isDragging = false;
+        }
+
+        function updateCameraPosition() {
+            camera.position.x = radius * Math.sin(theta) * Math.cos(phi);
+            camera.position.y = radius * Math.sin(phi);
+            camera.position.z = radius * Math.cos(theta) * Math.cos(phi);
+            camera.lookAt(cubeGroup.position);
+        }
+
+        function onWindowResize() {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        }
+
+        function animate() {
+            requestAnimationFrame(animate);
+            renderer.render(scene, camera);
+        }
+
+        init();
+    </script>
+</body>
+</html>
