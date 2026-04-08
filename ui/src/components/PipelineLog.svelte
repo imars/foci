@@ -39,7 +39,7 @@
   const LEVEL1_AGENTS = new Set(['loki', 'user']);
   const LEVEL2_AGENTS = new Set(['system', 'coder']);
   const LEVEL3_AGENTS = new Set(['planner', 'researcher', 'architect', 'tester']);
-  const GROUPABLE_AGENTS = new Set(['planner', 'researcher', 'architect']);
+  const GROUPABLE_AGENTS = new Set(['planner', 'researcher', 'architect', 'coder']);
 
   function getItemLevel(item) {
     if (item.type === 'user_turn') return 1;
@@ -104,7 +104,21 @@
         continue;
       }
 
-      // Group planner/researcher/architect events
+      // Once an output group exists, absorb coder/tester events into iteration logs
+      {
+        const isIterationAgent = event.agent === 'coder' || event.agent === 'tester';
+        const isIterationEvent = event.event_type === 'agent_start' || event.event_type === 'agent_message';
+        const groupSlugs = Object.keys(outputGroups);
+
+        if (isIterationAgent && isIterationEvent && groupSlugs.length > 0) {
+          currentAgentGroup = null;
+          const latestSlug = groupSlugs[groupSlugs.length - 1];
+          outputGroups[latestSlug].iterationEvents.push(event);
+          continue;
+        }
+      }
+
+      // Group planner/researcher/architect/coder events into foldable blocks
       if (GROUPABLE_AGENTS.has(event.agent)) {
         if (event.event_type === 'agent_start') {
           currentAgentGroup = {
@@ -157,17 +171,7 @@
           outputGroups[slug].versions.push(event);
         }
       } else {
-        // Once an output group exists, absorb coder/tester events into it
-        const isIterationAgent = event.agent === 'coder' || event.agent === 'tester';
-        const isIterationEvent = event.event_type === 'agent_start' || event.event_type === 'agent_message';
-        const groupSlugs = Object.keys(outputGroups);
-
-        if (isIterationAgent && isIterationEvent && groupSlugs.length > 0) {
-          const latestSlug = groupSlugs[groupSlugs.length - 1];
-          outputGroups[latestSlug].iterationEvents.push(event);
-        } else {
-          items.push({ type: 'event', event, key: `event-${i}` });
-        }
+        items.push({ type: 'event', event, key: `event-${i}` });
       }
     }
     return items;
