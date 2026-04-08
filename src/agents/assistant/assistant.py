@@ -234,7 +234,7 @@ class Assistant:
                 fn=gradio_chat,
                 title="",
                 description=self.greeting,
-                examples=["Hello Loki, how are you?", "Can you help me build a 3D racing game?", "!focus Create a real-time stock dashboard", "!status"],
+                examples=["Hello Loki, how are you?", "Can you help me build a 3D racing game?", "!focus Build a CLI task manager", "!status"],
             )
 
             # Output preview panel

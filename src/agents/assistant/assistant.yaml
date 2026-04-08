@@ -39,7 +39,7 @@ memory:
 
 routing_keywords:
   architect: ["design", "architecture", "decompose", "upscale", "refine", "blueprint", "spec", "plan"]
-  researcher: ["research", "api", "rate limit", "best practice", "current", "latest", "stock", "ticker", "websocket", "polygon"]
+  researcher: ["research", "api", "rate limit", "best practice", "current", "latest"]
 
 fallback_responses:
   unknown: "I'm not sure about that one. Would you like me to research it or break it down with the Architect?"

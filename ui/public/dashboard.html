@@ -156,55 +156,30 @@
   </div>
 
   <script>
-    // Agent definitions
-    const agents = [
-      { name: 'Loki', role: 'Orchestrator', color: '#d29922' },
-      { name: 'Planner', role: 'Coordinator', color: '#58a6ff' },
-      { name: 'Researcher', role: 'Deep Research', color: '#bc8cff' },
-      { name: 'Architect', role: 'Focus Design', color: '#f78166' },
-      { name: 'Coder', role: 'Code Gen', color: '#3fb950' },
-      { name: 'Tester', role: 'Validation', color: '#f85149' },
-    ];
+    // --- Live Dashboard: fetch from /api endpoints ---
 
-    const statuses = ['idle', 'busy', 'error'];
-    const agentState = agents.map(() => ({
-      status: 'idle',
-      tasks: Math.floor(Math.random() * 20),
-      lastActive: randomTime(),
-    }));
-
-    function randomTime() {
-      const mins = Math.floor(Math.random() * 60);
-      return mins === 0 ? 'just now' : `${mins}m ago`;
-    }
-
-    // Render agent cards
-    function renderAgents() {
+    // Render agent cards from API data
+    function renderAgents(agents) {
       const grid = document.getElementById('agent-grid');
       grid.innerHTML = agents.map((a, i) => `
         <div class="agent-card" id="agent-${i}">
           <div class="agent-header">
             <span class="agent-name" style="color:${a.color}">${a.name}</span>
-            <div class="status-dot status-${agentState[i].status}"></div>
+            <div class="status-dot status-${a.status}"></div>
           </div>
           <div class="agent-meta">${a.role}</div>
-          <div class="agent-stat">${agentState[i].tasks} tasks &middot; ${agentState[i].lastActive}</div>
+          <div class="agent-stat">${a.tasks} tasks &middot; ${a.lastActive}</div>
         </div>
       `).join('');
     }
 
-    // Mock task history
-    const tasks = [
-      { id: 'a80b61b', prompt: 'Build comprehensive Foci dashboard', status: 'complete', agents: 'loki → architect → coder', time: '00:31:02' },
-      { id: '178f65c8', prompt: 'Hello Loki, how are you?', status: 'complete', agents: 'loki', time: '00:23:21' },
-      { id: '1aa4bc7d', prompt: 'Proceed with POC — build it', status: 'running', agents: 'loki → planner → researcher', time: '00:23:36' },
-      { id: 'fcae1ed4', prompt: 'Add memory inspector panel', status: 'complete', agents: 'loki → architect', time: '00:25:56' },
-      { id: '5e856419', prompt: '!focus foci-dashboard.html', status: 'complete', agents: 'planner → researcher → architect → coder → tester', time: '00:31:35' },
-      { id: 'e4a7cba9', prompt: 'Research email organization', status: 'failed', agents: 'loki → researcher', time: '00:18:44' },
-    ];
-
-    function renderTasks() {
+    // Render task history table from API data
+    function renderTasks(tasks) {
       const tbody = document.getElementById('task-table');
+      if (!tasks.length) {
+        tbody.innerHTML = '<tr><td colspan="5" style="color:#8b949e;text-align:center;padding:24px">No tasks yet — submit a prompt to get started</td></tr>';
+        return;
+      }
       tbody.innerHTML = tasks.map(t => `
         <tr>
           <td><span class="task-id">${t.id}</span></td>
@@ -216,16 +191,40 @@
       `).join('');
     }
 
-    // Simulate live status changes
-    function simulateActivity() {
-      const idx = Math.floor(Math.random() * agents.length);
-      const roll = Math.random();
-      if (roll < 0.6) agentState[idx].status = 'idle';
-      else if (roll < 0.9) agentState[idx].status = 'busy';
-      else agentState[idx].status = 'error';
-      agentState[idx].lastActive = 'just now';
-      agentState[idx].tasks += Math.random() > 0.7 ? 1 : 0;
-      renderAgents();
+    // Update memory inspector panel
+    function renderMemory(stats) {
+      document.getElementById('mem-conversations').textContent = stats.conversations;
+      document.getElementById('mem-notes').textContent = stats.loki_notes;
+      document.getElementById('mem-vectors').textContent = stats.vector_entries;
+      const lastResult = document.getElementById('mem-last-result');
+      lastResult.innerHTML = stats.last_result
+        ? `<strong style="color:#e6edf3;">Last Result:</strong><br>${stats.last_result}`
+        : '<strong style="color:#8b949e;">No pipeline results yet</strong>';
+    }
+
+    // Fetch helpers with error handling
+    async function fetchAgents() {
+      try {
+        const res = await fetch('/api/agents/status');
+        const data = await res.json();
+        renderAgents(data.agents);
+      } catch (e) { console.warn('Agent status fetch failed:', e); }
+    }
+
+    async function fetchMemory() {
+      try {
+        const res = await fetch('/api/memory/stats');
+        const data = await res.json();
+        renderMemory(data);
+      } catch (e) { console.warn('Memory stats fetch failed:', e); }
+    }
+
+    async function fetchTasks() {
+      try {
+        const res = await fetch('/api/tasks/history');
+        const data = await res.json();
+        renderTasks(data.tasks);
+      } catch (e) { console.warn('Task history fetch failed:', e); }
     }
 
     // Clock
@@ -234,11 +233,15 @@
         new Date().toLocaleTimeString('en-US', { hour12: false });
     }
 
-    // Init
-    renderAgents();
-    renderTasks();
+    // Init — fetch all data, then poll
+    fetchAgents();
+    fetchMemory();
+    fetchTasks();
     updateClock();
-    setInterval(simulateActivity, 3000);
+
+    setInterval(fetchAgents, 3000);
+    setInterval(fetchMemory, 10000);
+    setInterval(fetchTasks, 5000);
     setInterval(updateClock, 1000);
   </script>
 </body>
