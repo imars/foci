@@ -287,28 +287,55 @@ class CoderAgent:
             # Fall back to focused prompt
             prompt = self._build_initial_prompt(user_request, target_filename, current_step)
 
-        # Invoke LLM with the constructed prompt (using potentially escalated model)
-        try:
-            retry_response = llm_for_generation.invoke(prompt)
-            raw = retry_response.content.strip()
-            content = _extract_code(raw)
-            if content:
-                is_valid, feedback = _validate_content(content, target_filename, self.config)
-                if is_valid:
-                    return self._write_and_return(state, target_filename, content, current_model)
-                print(f"⚠️ [CoderAgent] Generated code invalid: {feedback}")
-                if is_incremental and existing_code:
-                    print(f"⚠️ [CoderAgent] Keeping existing file (incremental update failed validation)")
-                    summary = f"Handoff to tester: attempted to fix {target_filename} but new version failed validation ({feedback}). Existing file preserved."
-                    return {
-                        "messages": state.get("messages", []) + [AIMessage(content=summary)],
-                        "next": "tester",
-                        "current_model": current_model,
-                    }
-        except Exception as e:
-            print(f"⚠️ [CoderAgent] LLM invocation failed: {e}")
+        # Invoke LLM with the constructed prompt — retry with escalation on failure
+        max_gen_attempts = 3
+        best_content = None
+        best_content_len = 0
 
-        # Nothing worked
+        for attempt in range(max_gen_attempts):
+            try:
+                retry_response = llm_for_generation.invoke(prompt)
+                raw = retry_response.content.strip()
+                content = _extract_code(raw)
+                if content:
+                    is_valid, feedback = _validate_content(content, target_filename, self.config)
+                    if is_valid:
+                        return self._write_and_return(state, target_filename, content, current_model)
+                    print(f"⚠️ [CoderAgent] Attempt {attempt + 1}/{max_gen_attempts} invalid: {feedback}")
+                    # Keep the longest content we've seen (even if invalid)
+                    if len(content) > best_content_len:
+                        best_content = content
+                        best_content_len = len(content)
+                else:
+                    print(f"⚠️ [CoderAgent] Attempt {attempt + 1}/{max_gen_attempts}: no code extracted")
+            except Exception as e:
+                print(f"⚠️ [CoderAgent] Attempt {attempt + 1}/{max_gen_attempts} failed: {e}")
+
+            # Escalate to a larger model for the next attempt
+            if self.model_selector and attempt < max_gen_attempts - 1:
+                next_model = self.model_selector.escalate(current_model)
+                if next_model:
+                    try:
+                        llm_for_generation = self.model_selector.get_llm(next_model)
+                        current_model = next_model
+                        print(f"⬆️ [CoderAgent] Escalating to {next_model} for retry")
+                    except Exception as e:
+                        print(f"⚠️ [CoderAgent] Escalation failed: {e}")
+
+        # All attempts exhausted — write best content if we have any (better than nothing)
+        if best_content and len(best_content) > (len(existing_code or "") if is_incremental else 0):
+            print(f"⚠️ [CoderAgent] Writing best available content ({best_content_len} bytes) despite validation failure")
+            return self._write_and_return(state, target_filename, best_content, current_model)
+
+        if is_incremental and existing_code:
+            print(f"⚠️ [CoderAgent] Keeping existing file (all attempts failed)")
+            summary = f"Handoff to tester: attempted to fix {target_filename} but all generation attempts failed. Existing file preserved."
+            return {
+                "messages": state.get("messages", []) + [AIMessage(content=summary)],
+                "next": "tester",
+                "current_model": current_model,
+            }
+
         summary = f"Handoff to tester: FAILED to generate valid code for {target_filename}."
         print(f"❌ [CoderAgent] No valid content generated for {target_filename}")
         return {
