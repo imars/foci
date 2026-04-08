@@ -346,8 +346,11 @@ class CoderAgent:
                     except Exception as e:
                         print(f"⚠️ [CoderAgent] Escalation to {next_model} failed: {e}")
         elif not current_model and self.model_selector and user_request:
-            # First iteration — select model based on task complexity
-            selected = self.model_selector.select_model(user_request)
+            # First iteration — select model based on task complexity + user preference
+            model_preference = state.get("model_preference")
+            selected = self.model_selector.select_model(
+                user_request, preference=model_preference
+            )
             if selected:
                 try:
                     llm_for_generation = self.model_selector.get_llm(selected)

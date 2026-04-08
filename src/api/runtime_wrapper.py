@@ -338,7 +338,20 @@ class EventEmittingRuntime(PARuntime):
                 self._save_context(action_plan, stripped, action_plan.reply)
                 self._emit("agent_message", agent="loki",
                            content="Dispatching the full agent pipeline...")
-                await self._run_pipeline_on_bus(pipeline_query, task_id, bus)
+
+                # Detect model preference — LLM extraction + keyword fallback
+                model_pref = action_plan.model_preference
+                if not model_pref:
+                    _lower = stripped.lower()
+                    if any(kw in _lower for kw in ("local llm", "local model", "run locally", "use local", "offline")):
+                        model_pref = "local"
+                    elif any(kw in _lower for kw in ("cloud model", "use cloud", "remote model")):
+                        model_pref = "cloud"
+
+                await self._run_pipeline_on_bus(
+                    pipeline_query, task_id, bus,
+                    model_preference=model_pref,
+                )
                 self._record_task(task_id, pipeline_query, "complete",
                                   "loki \u2192 pipeline", task_start)
                 return task_id
@@ -398,9 +411,13 @@ class EventEmittingRuntime(PARuntime):
         return task_id
 
     async def _run_pipeline_on_bus(self, query: str, task_id: str,
-                                   bus: TaskEventBus) -> None:
+                                   bus: TaskEventBus,
+                                   model_preference: str = None) -> None:
         """Run the full pipeline reusing an existing bus (for Loki delegation)."""
         _, init_state = self.add_task(query)
+        if model_preference:
+            init_state["model_preference"] = model_preference
+            print(f"🎯 [Pipeline] Model preference: {model_preference}")
         # Keep using the existing bus — don't create a new one
         self._current_bus = bus
         self._current_task_id = task_id
