@@ -1,7 +1,7 @@
 name: focus_004
-version: "0.1.1"
+version: "0.1.2"
 codename: persistence_layer
-last_updated: "2026-04-07"
+last_updated: "2026-04-08"
 author: systems_architect
 
 purpose: |
@@ -10,6 +10,7 @@ purpose: |
   Implements focus_state.sqlite and artifact_store as described in focus_001.
   Provides CRUD operations and query capabilities for discovery and lifecycle.
   All persistence routes through centralised skills (FileSkill, GitSkill, DbSkill).
+  VectorMemory now auto-recovers from corrupt ChromaDB databases.
 
 inputs:
   - name: operation
