@@ -348,6 +348,14 @@ class PARuntime:
 
     def coder_node(self, state: AgentState) -> Dict[str, Any]:
         print("[PA] 🎯 CODER invoked")
+        # Guard: don't produce another version if the pipeline already succeeded
+        if state.get("success"):
+            print("[PA] ⏹️ CODER skipped — pipeline already succeeded")
+            return {
+                "messages": [AIMessage(content="Pipeline already succeeded — skipping coder.")],
+                "next_role": "END",
+                "cycles": state.get("cycles", 0),
+            }
         manifest = state.get("generated_manifest") or state.get("focus_manifest") or {}
         response, next_role = self.executor.execute(state, manifest)
         updated_stats = self._update_llm_stats(state)
