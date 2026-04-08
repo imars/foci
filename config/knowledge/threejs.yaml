@@ -17,7 +17,7 @@ coder_rules:
   - "Implement mouse drag rotation manually using mousedown/mousemove/mouseup events."
   - "Use MeshLambertMaterial or MeshPhongMaterial (NOT MeshBasicMaterial) with AmbientLight + DirectionalLight for proper 3D shading."
   - "For a Rubik's Cube: create 26 cubies in a 3x3x3 grid with BoxGeometry and exactly 6 materials per mesh (one per face)."
-  - "Rubik's Cube face colors: +x red, -x orange, +y white, -y yellow, +z green, -z blue. Internal faces black."
+  - "Rubik's Cube face colors: +x red (0xff0000), -x orange (0xff8c00), +y white (0xffffff), -y yellow (0xffff00), +z green (0x00ff00), -z blue (0x0000ff). Internal faces black (0x111111). Use hex integer format (0xff0000), not CSS strings ('#ff0000')."
   - "For a playable Rubik's Cube: implement rotateFace() using Quaternion.setFromAxisAngle(). Add keydown listener for U/R/F/D/L/B keys (shift for counter-clockwise)."
   - "CRITICAL Rubik's Cube rotation: when selecting cubies for a face rotation, use Math.round(pos.x) === layer (not Math.sign). Math.sign(0) === 0 will miss center-layer cubies, causing the cube to fall apart."
   - "CRITICAL Rubik's Cube rotation: use quaternion.premultiply() to accumulate rotations on cubies, NOT euler rotation (cube.rotation[axis] += angle). Euler angles break after multiple rotations."
@@ -30,30 +30,52 @@ coder_rules:
 
 build_steps:
   rubik:
-    - step: "Create HTML boilerplate with <!DOCTYPE html>, <html>, <head>, <body>. Add a <script> tag loading three.js r128 from CDN: https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"
-      test: "DOCTYPE, three.min.js"
-    - step: "Create a THREE.Scene, a THREE.PerspectiveCamera, and a THREE.WebGLRenderer with antialias:true. Append renderer.domElement to document.body. Set renderer size to window.innerWidth/innerHeight."
+    - step: "Create HTML boilerplate with <!DOCTYPE html>, <html>, <head>, <body>. Add a <script> tag loading three.js r128 from CDN: https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js. Add an empty <script> block for application code."
+      test: "DOCTYPE, three.min.js, </html>"
+      skip_llm: true
+      template: |
+        <!DOCTYPE html>
+        <html>
+        <head><title>Rubik's Cube</title></head>
+        <body>
+        <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+        <script>
+        </script>
+        </body>
+        </html>
+    - step: "Create the THREE.Scene, PerspectiveCamera (fov 75, aspect window.innerWidth/window.innerHeight, near 0.1, far 1000), and WebGLRenderer with antialias:true. Append renderer.domElement to document.body. Set renderer size to window.innerWidth/innerHeight. Write ONLY the JavaScript, no HTML."
       test: "THREE.Scene, THREE.PerspectiveCamera, WebGLRenderer, document.body"
-    - step: "Add a THREE.AmbientLight (soft white) and a THREE.DirectionalLight (bright, positioned above-right). Add a requestAnimationFrame animation loop that calls renderer.render(scene, camera)."
+      diff_hint: js
+    - step: "Add AmbientLight (0x404040) and DirectionalLight (0xffffff, positioned at 5,10,7). Create an animate() function with requestAnimationFrame that calls renderer.render(scene, camera). Call animate(). Write ONLY the new JavaScript lines to ADD."
       test: "AmbientLight, DirectionalLight, requestAnimationFrame, renderer.render"
-    - step: "Create a cubeGroup (THREE.Group) added to the scene. Use three nested for-loops (x, y, z from -1 to 1) to create 26 cubies (skip when x===0 && y===0 && z===0). Each cubie is a THREE.Mesh with THREE.BoxGeometry. Position each cubie at (x, y, z) and add to cubeGroup."
+      diff_hint: js
+    - step: "Create a cubeGroup = new THREE.Group() and add it to the scene. Write three nested for-loops (x,y,z from -1 to 1), skip center (0,0,0). For each, create a THREE.Mesh with BoxGeometry(0.9,0.9,0.9), position at (x,y,z), add to cubeGroup. Write ONLY the new code."
       test: "THREE.Group, for, BoxGeometry, THREE.Mesh, cubeGroup"
-    - step: "Give each cubie 6 MeshLambertMaterial as an array (one per face). Color mapping: +x red (#ff0000), -x orange (#ff8c00), +y white (#ffffff), -y yellow (#ffff00), +z green (#00ff00), -z blue (#0000ff). Internal faces (where cubie is not on that edge) should be black (#111111)."
-      test: "MeshLambertMaterial, #ff0000, #ff8c00, #ffffff, #ffff00, #00ff00, #0000ff"
-    - step: "After creating each cubie, store its initial state in userData: cubie.userData.initialPosition = cubie.position.clone() and cubie.userData.initialQuaternion = cubie.quaternion.clone(). These are used later for the solve function."
+      diff_hint: js
+    - step: "Create an array of 6 MeshLambertMaterial for each cubie, one per face. Use new THREE.MeshLambertMaterial({ color: 0xff0000 }) syntax. Color mapping: index 0 (+x) red 0xff0000, index 1 (-x) orange 0xff8c00, index 2 (+y) white 0xffffff, index 3 (-y) yellow 0xffff00, index 4 (+z) green 0x00ff00, index 5 (-z) blue 0x0000ff. Pass this array as the material argument to THREE.Mesh. Write ONLY the material array creation code."
+      test: "MeshLambertMaterial, ff0000, ff8c00, ffffff, ffff00, 00ff00, 0000ff"
+      diff_hint: js
+    - step: "For each cubie's material array, check if the cubie is on the outer edge for each face direction. If x !== 1, set index 0 material color to 0x111111 (black). If x !== -1, index 1 is 0x111111. If y !== 1, index 2 is 0x111111. If y !== -1, index 3 is 0x111111. If z !== 1, index 4 is 0x111111. If z !== -1, index 5 is 0x111111. Write ONLY this conditional color override code."
+      test: "111111"
+      diff_hint: js
+    - step: "After creating each cubie mesh and positioning it, store: cubie.userData.initialPosition = cubie.position.clone() and cubie.userData.initialQuaternion = cubie.quaternion.clone(). Write ONLY these two lines."
       test: "initialPosition, initialQuaternion, .clone()"
-    - step: "Set up camera orbit variables: let theta = 0.8, phi = 0.6, radius = 7. Position the camera using spherical-to-cartesian conversion: camera.position.set(radius*Math.sin(phi)*Math.sin(theta), radius*Math.cos(phi), radius*Math.sin(phi)*Math.cos(theta)). Call camera.lookAt(cubeGroup.position)."
+      diff_hint: js
+    - step: "Add camera orbit: declare let theta=0.8, phi=0.6, radius=7. Set camera position using spherical coords: camera.position.set(radius*Math.sin(phi)*Math.sin(theta), radius*Math.cos(phi), radius*Math.sin(phi)*Math.cos(theta)). Call camera.lookAt(cubeGroup.position). Write ONLY this code block."
       test: "theta, phi, radius, Math.sin, Math.cos, camera.lookAt"
-    - step: "Add mousedown, mousemove, and mouseup event listeners on the renderer's domElement. On drag, update theta and phi based on mouse delta, then reposition the camera using the same spherical coordinate formula. Do NOT rotate cubeGroup for camera orbit."
+      diff_hint: js
+    - step: "Add mouse drag for camera orbit. Add mousedown, mousemove, mouseup event listeners on renderer.domElement. Track isDragging and previous mouse position. On drag, update theta/phi from delta, recalculate camera position with the same spherical formula, call camera.lookAt. Do NOT rotate cubeGroup. Write ONLY the event listener code."
       test: "mousedown, mousemove, mouseup, addEventListener"
-    - step: "Implement a rotateFace(axis, layer, direction) function. Select cubies from cubeGroup.children where Math.round(cubie.position[axis]) === layer. For each selected cubie: compute axis vector, call cubie.position.applyAxisAngle(axisVec, angle), then apply rotation to cubie.quaternion using premultiply with a new quaternion from setFromAxisAngle."
+      diff_hint: js
+    - step: "Implement function rotateFace(axis, layer, direction). Select cubies where Math.round(cubie.position[axis]) === layer. For each: create axisVec (THREE.Vector3), set angle = direction * Math.PI/2, call cubie.position.applyAxisAngle(axisVec, angle). Then: var q = new THREE.Quaternion(); q.setFromAxisAngle(axisVec, angle); cubie.quaternion.premultiply(q). Then snap: cubie.position.x=Math.round(cubie.position.x), same for y,z. Write ONLY this function."
       test: "rotateFace, Math.round, applyAxisAngle, premultiply, setFromAxisAngle"
-    - step: "Inside rotateFace, after applying the rotation to each cubie, snap positions to integers: cubie.position.x = Math.round(cubie.position.x), same for y and z. This prevents floating-point drift after multiple rotations."
-      test: "Math.round(cubie.position"
-    - step: "Add a keydown event listener. Map keys U/R/F/D/L/B to rotateFace calls with the correct axis and layer (e.g., U = y-axis, layer 1). When shift is held, reverse the direction for counter-clockwise rotation."
+      diff_hint: js
+    - step: "Add keydown event listener. Map keys: U calls rotateFace('y',1,1), D calls rotateFace('y',-1,-1), R calls rotateFace('x',1,1), L calls rotateFace('x',-1,-1), F calls rotateFace('z',1,1), B calls rotateFace('z',-1,-1). If shift held, negate direction. Write ONLY the keydown listener."
       test: "keydown, shiftKey"
-    - step: "Add an HTML controls div with: a Scramble button that calls a scramble() function performing 20 random rotateFace calls, a Solve button that calls a solve() function resetting every cubie to its userData.initialPosition and userData.initialQuaternion, and text instructions for keyboard controls."
+      diff_hint: js
+    - step: "Add HTML controls: a div with position:absolute, top:10px, left:10px. Add two buttons: 'Scramble' calling scramble(), 'Solve' calling solve(). Function scramble(): 20 random rotateFace calls. Function solve(): reset every cubie in cubeGroup.children to its userData.initialPosition and userData.initialQuaternion using .copy(). Write ONLY the HTML div and the two JS functions."
       test: "Scramble, Solve, button, scramble, solve, initialPosition"
+      diff_hint: mixed
 
 tester_checks:
   # === Checks moved from hardcoded tester.py ===
