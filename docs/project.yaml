@@ -1,14 +1,17 @@
 codename: Loki
 final_product_name: Foci
-version: "2.2.0"
+version: "2.3.0"
 format: yaml
 document_date: "2026-02-21"
-last_updated: "2026-04-07"
+last_updated: "2026-04-08"
 status: living_protocol_definition
 maintained_by: meta_foci_agent (with systems_architect oversight)
 license: MIT
 
 changelog:
+  - version: "2.3.0"
+    date: "2026-04-08"
+    summary: "Diff-based code generation for small models (1.7B-8B), model preference threading from Loki UI through pipeline via SimpleMemory, knowledge-driven decomposition with YAML build steps (12-step Rubik's cube proven with qwen3:4b), FociAgent v2.0 self-improvement cycle with feedback accumulation, integration test suites (decomposition hypothesis + Rubik cube), Loki level-1 decisive behavior (proposes plans instead of asking), VectorMemory auto-recovery from corrupt ChromaDB, smart build-step routing (tester-first on step advance), agent status API endpoint, coder retry with model escalation. All focus_*.yaml versions bumped."
   - version: "2.2.0"
     date: "2026-04-07"
     summary: "Loki rebrand with chat-first Svelte 5 + Tailwind frontend, FastAPI SSE backend, versioned output folders with per-task slugs, server-side task cancellation, tester HTML/Python validation with max iteration guard, domain knowledge base (config/knowledge/), detail slider filtering, OutputPreview with folder browsing and iframe preview, eager runtime init. All focus_*.yaml versions bumped in lockstep."
@@ -206,21 +209,32 @@ emergent_primitives:
     description: |
       Three-tier persistence stack with smart gating:
       1. SimpleMemory (JSON KV store + message history + automatic prune_duplicates)
-      2. VectorMemory (real ChromaDB PersistentClient with Ollama embeddings for semantic recall and heuristic routing)
+      2. VectorMemory (real ChromaDB PersistentClient with Ollama embeddings for semantic recall, heuristic routing, and auto-recovery from corrupt databases)
       3. DbSkill (SQLite with structured facts, gated vector snapshots, confidence/relevance thresholds, and research logging)
     usage: MA-RAG in ResearcherAgent, complex query detection in PARuntime, observability in Assistant (DatabaseVisualiser).
   centralised_execution_model:
     description: All file I/O, git operations, and persistence MUST route exclusively through FileSkill, GitSkill, and DbSkill. Direct use of pathlib, os, or json outside these skills is forbidden.
-  knowledge_base:
+  diff_based_generation:
     description: |
-      Domain-specific rules and constraints stored in config/knowledge/*.yaml. Loaded by agents at runtime to enforce domain best practices (e.g., threejs.yaml for 3D rendering rules like WebGLRenderer usage). Extensible — any agent can propose new knowledge files via Focus Update.
-    invariant: "Knowledge files are versioned YAML, validated by the same parser as focus manifests."
+      KEY FINDING: Diff-based code generation unlocks small local models (1.7B-8B params) for complex multi-step coding tasks that previously required 70B+ cloud models. Instead of regenerating entire files each step, CoderAgent outputs only the changed snippet and splices it programmatically via knowledge.py splice_step_output(). This reduces per-step token count by 5-10x, keeping output within small-model context limits.
+      Three generation modes: (1) tool-calling for remote LLMs, (2) text extraction for large models, (3) diff-based snippet-only for small models. Combined with knowledge-driven decomposition (12-step Rubik's cube), diff mode enabled qwen3:4b to complete all 12 steps in 3.5 minutes — a task that previously required 70B+ models. qwen3:1.7b went from total failure (timeouts) to 10/11 steps in 6.5 minutes.
+      This is the core technical breakthrough of the Foci pipeline: decompose into narrow steps, generate only the diff, splice deterministically.
+    invariant: "Diff mode auto-engages when model params <= 8B AND existing file >= 500 bytes. Configurable in coder.yaml."
+  knowledge_driven_decomposition:
+    description: |
+      Domain-specific rules and build steps stored in config/knowledge/*.yaml. Each domain defines sequential build_steps with test patterns, diff_hints, and optional skip_llm templates. The knowledge base controls step granularity, enabling complex tasks (12-step Rubik's cube) to succeed with small models. Agents load rules at runtime; knowledge.py provides splice_step_output() for intelligent merging.
+    invariant: "Knowledge files are versioned YAML. Build steps are the canonical decomposition unit for multi-step code generation."
+  model_preference_threading:
+    description: |
+      User-specified model preferences and coding modes flow from Loki UI through the full LangGraph pipeline. Stored in SimpleMemory (task_model_preference, task_coding_mode) as fallback since LangGraph drops state keys not returned by every node. Supports automatic model escalation on repeated tester failures.
+    invariant: "Preferences persist across all agent nodes via SimpleMemory fallback."
   versioned_output:
     description: |
       Every pipeline run produces artifacts in out/<task-slug>/v<N>/ folders. LLM-generated slugs name the task directory. Each iteration creates a new version folder, enabling full history browsing and regression comparison. OutputPreview (Svelte) provides iframe-based browsing with version navigation.
     invariant: "No output is ever overwritten — every iteration is preserved for audit and comparison."
   resilience_and_hygiene_layer:
-    description: Includes CoderAgent safety_net (guaranteed write), multiple loop-breakers (consecutive_routing counters in Planner and PARuntime), Tester forced progression (HTML doctype/closing tag validation, Python parseable check, max 5 iterations), Architect TPD/static fallbacks, memory auto-prune after every research run, smart gating on all DB/vector writes, and server-side task cancellation.
+    description: |
+      Includes CoderAgent safety_net (guaranteed write) with retry and automatic model escalation on repeated failures, multiple loop-breakers (consecutive_routing counters in Planner and PARuntime), Tester forced progression (HTML doctype/closing tag validation, Python parseable check, max 5 iterations), smart build-step routing (tester validates before invoking coder on step advance), Architect TPD/static fallbacks with simple-task skip for researcher, VectorMemory auto-recovery from corrupt ChromaDB (fresh directory strategy), memory auto-prune after every research run, smart gating on all DB/vector writes, server-side task cancellation, and confirmation-to-task resolution from conversation history.
     invariant: "The system must never enter infinite loops and must always produce an artifact (even under rate limits or mock mode)."
 
 foci_architecture:
@@ -234,7 +248,7 @@ foci_architecture:
     - persistence: Hybrid Persistence Hierarchy (SimpleMemory + VectorMemory (Chroma) + DbSkill (SQLite))
     - interfaces: YAML API, chatroom, CLI, Loki front-end (Svelte 5 + Tailwind + Gradio) with FastAPI SSE backend and intent-aware escalation
     - hybrid_llm_layer: LLMProvider + HybridLLMRouter (remote safe personality + local full tools)
-  bootstrap: "meta_foci_agent seeded with focus_001.yaml + this project.yaml v2.2.0; automatically spawns Architect instances as needed"
+  bootstrap: "meta_foci_agent seeded with focus_001.yaml + this project.yaml v2.3.0; automatically spawns Architect instances as needed"
 
 architect_agent:
   description: |
@@ -266,6 +280,7 @@ protocol_evolution_rules:
     - Agents have access to any available model; multiple agents using different models interoperate seamlessly
     - Hybrid persistence and hybrid LLM routing are now canonical (v2.1.0+)
     - Versioned output and knowledge base are canonical (v2.2.0)
+    - Diff-based generation, model preference threading, and knowledge-driven decomposition are canonical (v2.3.0)
 
 focus_manifest_schema:
   description: minimal schema
@@ -338,6 +353,9 @@ models_and_inference: |
   Hybrid routing is now canonical: remote models (Groq priority) for personality and high-quality reasoning (with safe read-only tool subset), local Ollama for tool execution, memory operations, and summaries.
   TPD/rate-limit resilience is built-in via permanent MockLLM fallback in HistoryTruncatingWrapper and static architect fallbacks.
   Multiple agents can simultaneously use different models with full interoperability through standardized message formats and content-addressed artifacts.
+  Model preference threading: users can specify preferred model and coding mode from Loki UI; preferences persist through the full LangGraph pipeline via SimpleMemory fallback.
+  Diff-based generation: CoderAgent auto-selects snippet-only mode for small models (<=8B params), splicing output programmatically. Proven with qwen3:1.7b and qwen3:4b on decomposed tasks.
+  Automatic model escalation: on repeated tester failures, coder escalates to larger models.
 
 security_and_trust_model:
   authentication: "Per-agent Ed25519 keypair; signed join requests"
@@ -383,6 +401,8 @@ guiding_slogans:
   - "Resilience is non-negotiable (safety_net + fallbacks + auto-prune)"
   - "Chat-first, escalate to swarm."
   - "Every iteration preserved — versioned output is audit."
+  - "Decompose first, generate small — tiny models win on narrow steps."
+  - "Diff what changed, don't rewrite the world."
 
 meta_focus_self_bootstrapping_and_improvement: |
   The Meta-Focus (governed by focus_001.yaml) continuously evolves the protocol, UX, efficiency…

@@ -1,7 +1,7 @@
 name: focus_002
-version: "0.1.3"
+version: "0.1.4"
 codename: architect_specialist
-last_updated: "2026-04-07"
+last_updated: "2026-04-08"
 author: systems_architect
 
 purpose: |
@@ -13,6 +13,7 @@ purpose: |
   remaining model- and blueprint-agnostic at all times.
   Now production-ready with ResearcherAgent delegation for complex domains (finance, APIs, real-time systems)
   and static fallbacks for GROQ TPD resilience. Implemented in architect.py v0.2.9+ with architect.yaml companion.
+  Now skips researcher delegation for simple tasks to reduce latency.
 
 inputs:
   - name: target_spec
