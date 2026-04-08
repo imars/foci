@@ -6,7 +6,7 @@
 </script>
 
 <div class="flex items-center gap-2 select-none">
-  <span class="text-[10px] text-[var(--text-muted)] uppercase tracking-wider w-12 text-right">
+  <span class="text-[8px] text-[var(--text-muted)] uppercase tracking-wider w-10 text-right">
     {labels[$detailLevel]}
   </span>
   <div class="relative flex items-center">

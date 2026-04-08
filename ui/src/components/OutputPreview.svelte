@@ -90,18 +90,18 @@
   <!-- Header tab — always visible, aligns with main header -->
   <button
     onclick={toggle}
-    class="flex items-center gap-2 px-4 py-2 border-b border-[var(--border)] bg-[var(--bg-secondary)] shrink-0 cursor-pointer transition-colors text-left hover:opacity-80"
+    class="flex items-center gap-2 px-4 py-2 border-b border-[var(--border)] bg-[var(--bg-secondary)] shrink-0 cursor-pointer transition-colors text-left hover:opacity-80 box-border"
     style="color: {$sidebarOpen ? proactivityColors[$proactivityLevel] : 'var(--text-muted)'}; opacity: {$sidebarOpen ? 0.5 : 1}"
   >
-    <span class="text-base font-bold whitespace-nowrap">Preview</span>
+    <span class="text-base font-bold whitespace-nowrap leading-none">Preview</span>
     {#if $sidebarOpen && $latestOutput}
-      <span class="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold bg-[var(--accent-dim)] text-[var(--accent)]">
+      <span class="inline-flex items-center px-1.5 rounded text-[10px] font-bold bg-[var(--accent-dim)] text-[var(--accent)] leading-none">
         v{$latestOutput.version}
       </span>
       <div class="flex-1"></div>
       <button
         onclick={(e) => { e.stopPropagation(); reload(); }}
-        class="p-1 text-[var(--text-muted)] hover:text-[var(--text-primary)] transition-colors"
+        class="text-[var(--text-muted)] hover:text-[var(--text-primary)] transition-colors leading-none"
         title="Reload preview"
       >
         &#8635;
