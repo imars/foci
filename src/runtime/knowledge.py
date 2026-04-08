@@ -80,6 +80,72 @@ def validate_step_test(content: str, test_string: str) -> list[str]:
     return issues
 
 
+def apply_template_step(step: dict) -> str:
+    """For skip_llm steps, apply the template directly. Returns the content."""
+    template = step.get("template", "")
+    return template.replace("{CODE}", "").strip() + "\n"
+
+
+def splice_step_output(existing_code: str, snippet: str, filename: str,
+                       diff_hint: str = None) -> str:
+    """Splice a code snippet into an existing file.
+
+    diff_hint controls splice strategy:
+      "js"    — insert before last </script>
+      "html"  — insert before first <script>
+      "mixed" — split HTML elements before <script>, JS before </script>
+      None    — auto-detect via regex (fallback)
+
+    Non-HTML files: append to end.
+    """
+    is_html = filename.endswith((".html", ".htm"))
+    if not is_html:
+        return existing_code.rstrip() + "\n\n" + snippet.strip() + "\n"
+
+    if diff_hint == "js" or (diff_hint is None and not _has_html_elements(snippet)):
+        # JS snippet — insert before last </script>
+        last_close = existing_code.rfind("</script>")
+        if last_close != -1:
+            return existing_code[:last_close] + "\n" + snippet.strip() + "\n" + existing_code[last_close:]
+        return existing_code.rstrip() + "\n" + snippet.strip() + "\n"
+
+    if diff_hint == "html":
+        # Pure HTML — insert before first <script
+        first_script = existing_code.find("<script")
+        if first_script != -1:
+            return existing_code[:first_script] + snippet.strip() + "\n" + existing_code[first_script:]
+        body_close = existing_code.rfind("</body>")
+        if body_close != -1:
+            return existing_code[:body_close] + snippet.strip() + "\n" + existing_code[body_close:]
+        return existing_code.rstrip() + "\n" + snippet.strip() + "\n"
+
+    # Mixed: split HTML elements before <script>, JS before </script>
+    html_parts = re.findall(
+        r'(<(?:div|button|span|p|h[1-6]|style)[\s\S]*?</(?:div|button|span|p|h[1-6]|style)>)',
+        snippet, re.DOTALL)
+    js_parts = re.findall(
+        r'(function\s+\w+[\s\S]*?)(?=function\s+\w+|\Z)', snippet)
+
+    result = existing_code
+    if html_parts:
+        first_script = result.find("<script")
+        if first_script != -1:
+            result = result[:first_script] + "\n".join(html_parts) + "\n" + result[first_script:]
+    if js_parts:
+        last_close = result.rfind("</script>")
+        if last_close != -1:
+            result = result[:last_close] + "\n".join(js_parts) + "\n" + result[last_close:]
+    if not html_parts and not js_parts:
+        last_close = result.rfind("</script>")
+        if last_close != -1:
+            result = result[:last_close] + snippet.strip() + "\n" + result[last_close:]
+    return result
+
+
+def _has_html_elements(snippet: str) -> bool:
+    return bool(re.search(r'<(div|button|span|p|h[1-6]|input|form|ul|ol)', snippet))
+
+
 def apply_tester_checks(content: str, query: str) -> list[str]:
     """Run knowledge-driven tester checks against file content.
     Returns list of issue strings (empty = all passed)."""

@@ -335,13 +335,22 @@ class PARuntime:
             print(f"💾 [VectorMemory] Indexed focus manifest: {manifest_name}")
 
         # Check knowledge for build_steps (test-based incremental coding)
-        from src.runtime.knowledge import get_build_steps
+        from src.runtime.knowledge import get_build_steps, apply_template_step
         build_steps = get_build_steps(latest_query)
         step_state = {}
         if build_steps:
+            # Skip any leading skip_llm template steps (apply them immediately)
+            start_idx = 0
+            for idx, bs in enumerate(build_steps):
+                if bs.get("skip_llm"):
+                    template_content = apply_template_step(bs)
+                    print(f"📋 [PA] Applied template step {idx + 1}: {bs['step'][:50]}... ({len(template_content)}B)")
+                    start_idx = idx + 1
+                else:
+                    break
             step_state["build_steps"] = build_steps
-            step_state["current_step_index"] = 0
-            step_state["current_step"] = build_steps[0]
+            step_state["current_step_index"] = start_idx
+            step_state["current_step"] = build_steps[start_idx] if start_idx < len(build_steps) else build_steps[-1]
             print(f"📋 [PA] Test-based build: {len(build_steps)} steps for this task")
 
         return {"messages": [AIMessage(content=response)], "next_role": _BOOTSTRAP["heuristic_routing"]["after_architect"], "llm_stats": updated_stats, "generated_manifest": manifest, "cycles": state["cycles"], **step_state}
@@ -397,14 +406,17 @@ class PARuntime:
             build_steps = state.get("build_steps") or []
             step_idx = state.get("current_step_index", 0)
             if build_steps and step_idx < len(build_steps) - 1:
-                # Advance to next build step — re-validate existing code
-                # against the new step before invoking the coder.
+                # Advance to next build step, skipping any skip_llm steps
                 next_step_idx = step_idx + 1
-                state["current_step_index"] = next_step_idx
-                state["current_step"] = build_steps[next_step_idx]
-                state["tester_attempts"] = 0  # reset for new step
-                next_role = "tester"
-                print(f"[PA] 📋 Step {step_idx + 1}/{len(build_steps)} passed → validating step {next_step_idx + 1}: {build_steps[next_step_idx]['step'][:60]}...")
+                while next_step_idx < len(build_steps) and build_steps[next_step_idx].get("skip_llm"):
+                    print(f"[PA] 📋 Skipping template step {next_step_idx + 1}")
+                    next_step_idx += 1
+                if next_step_idx < len(build_steps):
+                    state["current_step_index"] = next_step_idx
+                    state["current_step"] = build_steps[next_step_idx]
+                    state["tester_attempts"] = 0  # reset for new step
+                    next_role = "tester"
+                    print(f"[PA] 📋 Step {step_idx + 1}/{len(build_steps)} passed → validating step {next_step_idx + 1}: {build_steps[next_step_idx]['step'][:60]}...")
             else:
                 state["success"] = True
                 if build_steps:
