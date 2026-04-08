@@ -15,10 +15,11 @@ slow_reasoning_models:
 # Parameter size thresholds for tier classification (in billions)
 tiers:
   simple:
-    max_params_b: 2.0
-    description: "Small models for trivial tasks"
+    min_params_b: 1.5
+    max_params_b: 4.0
+    description: "Small fast models (1.5-4B) for trivial tasks like hello world"
   moderate:
-    min_params_b: 2.0
+    min_params_b: 3.0
     max_params_b: 8.0
     description: "Medium models for standard web apps and scripts"
   complex:
