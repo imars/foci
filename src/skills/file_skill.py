@@ -12,9 +12,11 @@ from typing import Optional, Any, Dict
 class FileSkill:
     """Singleton-style file utility (instantiate once per agent)."""
     def __init__(self):
-        self.out_dir = Path("out")
-        self.data_dir = Path("data")
-        print("📁 [FileSkill] Initialized — all file ops now centralised")
+        from src.config.slate import slate_out_dir, slate_data_dir, get_slate
+        self.out_dir = slate_out_dir()
+        self.data_dir = slate_data_dir()
+        slate_name = get_slate()
+        print(f"📁 [FileSkill] Initialized — slate '{slate_name}' | data={self.data_dir} out={self.out_dir}")
 
     def ensure_dir(self, directory: str = "out") -> Path:
         """Guaranteed directory creation (idempotent)."""
