@@ -1,0 +1,8 @@
+{
+  "model": "qwen3:1.7b",
+  "monolithic_steps_passed": 3,
+  "decomposed_steps_passed": 4,
+  "monolithic_success": false,
+  "decomposed_success": true,
+  "advantage": "decomposed"
+}
