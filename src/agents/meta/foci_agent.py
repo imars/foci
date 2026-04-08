@@ -1,16 +1,10 @@
 # src/agents/meta/foci_agent.py
 """
-FociAgent core logic - extracted from original foci.py (100% logic preserved)
-Updated for src/agents/meta/ structure + robust meta-coder path.
-ENHANCED v1.3.1: 
-- Added _parse_coder_response() supporting new {"changes": [{"file":...,"content":...}]} format from focus_model.coder_guidelines
-- Full traceback logging on every exception (surfaces exact root cause of previous "failed all fallbacks")
-- rich_prompt now directly injects current_focus.coder_guidelines
-- _apply_changes tightened for 100% protocol compliance (out/meta/ only)
-- Bootstrap now reads live src/ files (no placeholders)
-- All original methods, flow, git/file_skill integration, tester handling, evaluation logic 100% preserved.
-Original line count ~355 → new 398 (safe, no refactor needed).
+FociAgent core logic — self-improvement cycle orchestrator.
+v2.0.0: Fixed data flow (planner tuple, feedback loop, coder context,
+evaluation, recursion guard, path normalization).
 """
+import ast
 import yaml
 import json
 from typing import Dict, Any, Optional, List
@@ -24,10 +18,12 @@ from .focus_model import Focus
 
 class FociAgent:
     """
-    Orchestrates Foci's self-improvement cycle (v1.3).
-    NOW FULLY COMPATIBLE with the exact rich focus_001.yaml.
-    Enhanced parsing + logging eliminates the persistent fallback trigger.
+    Orchestrates Foci's self-improvement cycle.
+    Loads a Focus, runs Plan → Code → Test → Evaluate, retries on PARTIAL.
     """
+
+    MAX_CYCLES = 5
+
     def __init__(self, skill_registry, agent_registry, backend_adapter=None, coord_bus=None):
         self.skill_registry = skill_registry
         self.agent_registry = agent_registry
@@ -38,10 +34,11 @@ class FociAgent:
         self.planner = agent_registry.get_agent('planner')
         self.coder = agent_registry.get_agent('coder')
         self.tester = agent_registry.get_agent('tester')
-        self.use_bootstrap_fallback = True  # Set False once stable for 3+ cycles
+        self.use_bootstrap_fallback = True
         self.current_focus: Optional[Focus] = None
         self.cycle_count = 0
         self.repo_path = os.getcwd()
+        self._last_tester_feedback = ""
 
     def load_focus(self, focus_data: Dict[str, Any]) -> None:
         self.current_focus = Focus(focus_data)
@@ -62,26 +59,26 @@ class FociAgent:
         return self.current_focus.focus_id
 
     def _parse_coder_response(self, response: Any) -> Dict[str, str]:
-        """Robust parser supporting both new canonical format and legacy direct dict."""
+        """Robust parser supporting canonical, legacy, and noisy formats."""
         if isinstance(response, dict):
             if "changes" in response and isinstance(response["changes"], list):
                 return {
-                    item.get("file"): item.get("content") 
-                    for item in response["changes"] 
+                    item.get("file"): item.get("content")
+                    for item in response["changes"]
                     if isinstance(item, dict) and "file" in item and "content" in item
                 }
-            return response  # legacy {"path": "content", ...}
+            return response
 
         if not isinstance(response, str):
             return {}
 
         response = response.strip()
-        
+
         # 1. Try clean JSON
         try:
             parsed = json.loads(response)
-            return self._parse_coder_response(parsed)  # recurse
-        except:
+            return self._parse_coder_response(parsed)
+        except Exception:
             pass
 
         # 2. Extract JSON object from noisy output
@@ -90,7 +87,7 @@ class FociAgent:
             try:
                 parsed = json.loads(match.group(1))
                 return self._parse_coder_response(parsed)
-            except:
+            except Exception:
                 pass
 
         # 3. Legacy dict regex fallback
@@ -99,7 +96,7 @@ class FociAgent:
             try:
                 parsed = json.loads("{" + match.group(0)[1:-1] + "}")
                 return self._parse_coder_response(parsed)
-            except:
+            except Exception:
                 pass
 
         print("[FociAgent] WARNING: Could not parse coder response as structured data")
@@ -113,18 +110,21 @@ class FociAgent:
         print(f"[FociAgent] Cycle #{self.cycle_count} → {self.current_focus.name} (v{self.current_focus.version})")
 
         focus_manifest = self.current_focus.to_dict()
+
+        # ── 1. Plan ──────────────────────────────────────────────────────
         planning_state = {
             "messages": [],
             "focus_manifest": focus_manifest,
             "goal": self.current_focus.focus_prompt,
-            "focus_id": getattr(self.current_focus, 'focus_id', None)
+            "focus_id": getattr(self.current_focus, 'focus_id', None),
+            "tester_feedback": self._last_tester_feedback,
         }
 
-        plan = self.planner.plan(planning_state, focus_manifest)
+        plan_text, _plan_role = self.planner.plan(planning_state, focus_manifest)
 
-        # 2. Code - Aligned with new coder_guidelines
+        # ── 2. Code ──────────────────────────────────────────────────────
         code_changes: Dict[str, str] = {}
-        
+
         print(f"[FociAgent] ExecutorAgent class: {type(self.coder).__name__}")
         print(f"[FociAgent] Available methods: {[m for m in dir(self.coder) if not m.startswith('_')][:15]}")
 
@@ -134,68 +134,88 @@ class FociAgent:
         current_agent_code = self.file_skill.read_file(agent_path) or "# No current code in sandbox"
         current_model_code = self.file_skill.read_file(model_path) or "# No current code in sandbox"
 
-        rich_prompt = f"""You are the Foci self-improving system.
-Focus: {self.current_focus.name} v{self.current_focus.version}
-Plan: {plan}
+        # Build rich prompt with plan, sandbox code, and prior feedback
+        feedback_section = ""
+        if self._last_tester_feedback:
+            feedback_section = f"\n\nPREVIOUS TESTER FEEDBACK (fix these issues):\n{self._last_tester_feedback}\n"
 
-CURRENT CODE IN SANDBOX:
-=== foci_agent.py ===
-{current_agent_code}
-=== focus_model.py ===
-{current_model_code}
-
-{self.current_focus.coder_guidelines if hasattr(self.current_focus, 'coder_guidelines') else ''}
-
-Respond with ONLY valid JSON matching the required format above."""
+        rich_prompt = (
+            f"You are the Foci self-improving system.\n"
+            f"Focus: {self.current_focus.name} v{self.current_focus.version}\n"
+            f"Plan: {plan_text}\n"
+            f"{feedback_section}\n"
+            f"CURRENT CODE IN SANDBOX:\n"
+            f"=== foci_agent.py ===\n{current_agent_code}\n"
+            f"=== focus_model.py ===\n{current_model_code}\n\n"
+            f"{getattr(self.current_focus, 'coder_guidelines', '')}\n\n"
+            f"Respond with ONLY valid JSON matching the required format above."
+        )
 
         state: Dict[str, Any] = {
             "messages": [HumanMessage(content=rich_prompt)],
+            "user_query": rich_prompt,
             "focus_manifest": focus_manifest,
             "next_role": "coder",
             "focus_branch": f"agent/focus-{getattr(self.current_focus, 'focus_id', 'meta')}",
             "llm_stats": {"calls": 0, "model": "meta-llama/Llama-3.1-8B-Instruct", "total_tokens": 0},
-            "task_id": getattr(self.current_focus, 'focus_id', 'meta')
+            "task_id": getattr(self.current_focus, 'focus_id', 'meta'),
+            "tester_feedback": self._last_tester_feedback,
         }
 
         try:
             if hasattr(self.coder, "execute"):
                 response, next_role = self.coder.execute(state, focus_manifest)
                 print(f"[FociAgent] RAW CODER RESPONSE (first 900 chars):\n{str(response)[:900]}...")
-                
+
                 code_changes = self._parse_coder_response(response)
-                print(f"[FociAgent] ✅ Successfully parsed {len(code_changes)} file changes from CoderAgent")
-                
+                print(f"[FociAgent] Parsed {len(code_changes)} file changes from CoderAgent")
+
             elif hasattr(self.coder, "coder"):
                 result = self.coder.coder(state)
                 code_changes = self._parse_coder_response(result)
-                print(f"[FociAgent] ✅ Coder call succeeded via legacy .coder()")
+                print(f"[FociAgent] Coder call succeeded via legacy .coder()")
             else:
                 raise AttributeError("No valid coder interface found")
         except Exception as e:
-            print(f"[FociAgent] ⚠️ Primary coder call failed: {type(e).__name__}: {str(e)}")
-            print("=== FULL TRACEBACK ===")
+            print(f"[FociAgent] Primary coder call failed: {type(e).__name__}: {str(e)}")
             traceback.print_exc()
-            print("=====================")
 
         if not code_changes and self.use_bootstrap_fallback:
-            print("[FociAgent] ⚠️ Coder call failed all fallbacks — using FULL BOOTSTRAP fallback")
+            print("[FociAgent] Coder produced no changes — using bootstrap fallback")
             code_changes = self._get_bootstrap_changes()
         elif not code_changes:
             return "FAILURE: coder unavailable"
 
+        # Validate generated Python before applying
+        syntax_issues = self._validate_python(code_changes)
         self._apply_changes(code_changes)
 
-        # 3. Test
-        test_results: Dict = {"passed": 0, "total": 1, "issues": [], "blockers": []}
-        try:
-            test_state = {"messages": [], "focus_manifest": focus_manifest}
-            response, next_role = self.tester.test(test_state, focus_manifest)
-            print(f"[FociAgent] ✅ Tester succeeded → {str(response)[:150]}...")
-            test_results["passed"] = 1 if any(k in str(response).lower() for k in ["success", "passes", "compliant"]) else 0
-        except Exception as e:
-            print(f"[FociAgent] ⚠️ Tester call failed: {type(e).__name__}")
-            test_results["blockers"] = [str(e)[:100]]
+        # ── 3. Test ──────────────────────────────────────────────────────
+        test_results: Dict = {"passed": 0, "total": 1, "issues": list(syntax_issues), "blockers": []}
 
+        if syntax_issues:
+            test_results["passed"] = 0
+        else:
+            try:
+                test_state = {"messages": [], "focus_manifest": focus_manifest}
+                tester_response, next_role = self.tester.test(test_state, focus_manifest)
+                tester_response_str = str(tester_response)
+                print(f"[FociAgent] Tester → {tester_response_str[:150]}...")
+
+                # Store feedback for retry cycles
+                self._last_tester_feedback = tester_response_str
+
+                # Structured evaluation — match tester's output format
+                if "VALIDATION PASSED" in tester_response_str:
+                    test_results["passed"] = 1
+                else:
+                    test_results["passed"] = 0
+                    test_results["issues"].append(tester_response_str[:200])
+            except Exception as e:
+                print(f"[FociAgent] Tester call failed: {type(e).__name__}")
+                test_results["blockers"] = [str(e)[:100]]
+
+        # ── 4. Evaluate ──────────────────────────────────────────────────
         evaluation = self._evaluate_success(test_results)
 
         if self.coord_bus:
@@ -208,42 +228,55 @@ Respond with ONLY valid JSON matching the required format above."""
         if evaluation.startswith("SUCCESS"):
             if self.git_skill:
                 self.git_skill.commit_and_push(
-                    message=f"✅ Foci cycle complete {self.current_focus.focus_id}",
+                    message=f"Foci cycle #{self.cycle_count} complete {self.current_focus.focus_id}",
                     pr_title=f"Auto-publish: {self.current_focus.name}"
                 )
             return evaluation
+
         elif evaluation.startswith("PARTIAL"):
+            if self.cycle_count >= self.MAX_CYCLES:
+                return f"FAILURE: Max cycles ({self.MAX_CYCLES}) exceeded. Last: {evaluation}"
+            print(f"[FociAgent] {evaluation} → retrying with tester feedback")
             return self.run_self_improvement_cycle()
+
         return evaluation
 
+    def _validate_python(self, code_changes: Dict[str, str]) -> List[str]:
+        """Validate generated Python files are parseable. Returns list of issues."""
+        issues = []
+        for path, content in code_changes.items():
+            if path.endswith(".py") and content.strip():
+                try:
+                    ast.parse(content)
+                except SyntaxError as e:
+                    issues.append(f"Syntax error in {path}: {e}")
+                    print(f"[FociAgent] Syntax error in {path}: {e}")
+        return issues
+
     def _get_bootstrap_changes(self) -> Dict[str, str]:
-        """Bootstrap helper — kept minimal for safety."""
+        """Bootstrap helper — reads live source files as seed."""
         return {
             "meta/src/agents/meta/focus_model.py": self.file_skill.read_file("src/agents/meta/focus_model.py") or "# bootstrap placeholder",
             "meta/src/agents/meta/foci_agent.py": self.file_skill.read_file("src/agents/meta/foci_agent.py") or "# bootstrap placeholder",
         }
 
     def _apply_changes(self, changes: Dict[str, str]):
-        """Safe application using FileSkill. Handles normalized dict only."""
+        """Write code changes via FileSkill. Normalizes paths to meta/ prefix."""
         print("[FociAgent] _apply_changes called with keys:", list(changes.keys()))
         clean_changes: Dict[str, str] = {}
 
         for orig_path, content in changes.items():
             rel = orig_path.strip()
-            # Aggressive path normalization to enforce out/meta/ protocol
             if rel.startswith("out/"):
                 rel = rel[4:]
             if rel.startswith("src/"):
                 rel = "meta/" + rel
             elif not rel.startswith("meta/"):
                 rel = "meta/" + rel
-            if not rel.startswith("meta/src/agents/meta/"):
-                rel = "meta/src/agents/meta/" + os.path.basename(rel)
 
             clean_changes[rel] = content
             print(f"[FociAgent DEBUG] Final path: '{rel}'")
 
-        # Create directories
         for rel_path in clean_changes:
             full_dir = os.path.join(self.repo_path, "out", os.path.dirname(rel_path))
             os.makedirs(full_dir, exist_ok=True)
@@ -262,16 +295,21 @@ Respond with ONLY valid JSON matching the required format above."""
                 self.git_skill.stage_file(stage_path)
 
     def _evaluate_success(self, test_results: Dict) -> str:
-        if self.cycle_count == 1:
-            return "SUCCESS: Bootstrap cycle #1 complete (minimal stub accepted)"
+        """Evaluate cycle results. Issues without blockers → PARTIAL (retry).
+        Blockers or catastrophic failure → FAILURE (stop)."""
         passed = test_results.get('passed', 0)
         total = test_results.get('total', 1)
+        blockers = test_results.get('blockers', [])
+        issues = test_results.get('issues', [])
         coverage = passed / total if total > 0 else 0
+
         if coverage >= 0.9:
             return f"SUCCESS: All MVP criteria met ({coverage:.0%})"
-        elif coverage >= 0.65:
-            return f"PARTIAL: {test_results.get('issues', ['issues'])[:2]}"
-        return f"FAILURE: {test_results.get('blockers', ['failures'])[:2]}"
+        elif blockers:
+            return f"FAILURE: {blockers[:2]}"
+        elif issues:
+            return f"PARTIAL: {issues[:2]}"
+        return f"FAILURE: No tests passed ({coverage:.0%})"
 
     def sync_with_backend(self):
         if self.backend_adapter:
