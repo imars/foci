@@ -176,8 +176,8 @@ class ModelSelector:
             model=model_name,
             base_url=self.ollama_host,
             temperature=temperature,
-            timeout=300 if is_cloud else 120,
-            num_predict=8192 if is_cloud else 4096,
+            timeout=600 if is_cloud else 120,
+            num_predict=16384 if is_cloud else 4096,
         )
 
 
