@@ -312,16 +312,22 @@ class EventEmittingRuntime(PARuntime):
             last_action_result = None
 
             # Pipeline decision is LLM-driven — trust Loki's run_pipeline flag.
-            # At proactivity 2, also detect obvious build requests the LLM missed.
+            # Detect obvious build requests the LLM missed:
+            #   - At proactivity 2: any build keyword triggers pipeline
+            #   - At proactivity 1: confirmation + build keyword triggers pipeline
+            #     (e.g. "go ahead and build the app" contains both)
             _build_keywords = ("build", "create", "produce", "make", "implement",
                                "generate", "write", "develop", "code")
+            _lower = stripped.lower()
+            _has_build_kw = any(kw in _lower for kw in _build_keywords)
+            _has_confirmation = any(kw in _lower for kw in self._CONFIRMATION_WORDS)
             proactive_override = (
-                self._proactivity >= 2
-                and not action_plan.run_pipeline
-                and any(kw in stripped.lower() for kw in _build_keywords)
+                not action_plan.run_pipeline
+                and _has_build_kw
+                and (self._proactivity >= 2 or (self._proactivity >= 1 and _has_confirmation))
             )
             if proactive_override:
-                print(f"⬆️ [Loki] Proactivity override: detected build request at level 2 → run_pipeline=true")
+                print(f"⬆️ [Loki] Proactivity override: detected build request → run_pipeline=true")
 
             needs_pipeline = (
                 action_plan.run_pipeline
