@@ -16,8 +16,6 @@ from src.skills.file_skill import get_file_skill
 class DbSkill:
     """Singleton — smart & efficient."""
     _instance = None
-    DB_PATH = Path("out/data/research.db")
-    INDEX_PATH = Path("out/data/vector_index.pkl")
 
     def __new__(cls):
         if cls._instance is None:
@@ -29,8 +27,12 @@ class DbSkill:
         if getattr(self, "_initialized", False):
             return
         self._initialized = True
+        from src.config.slate import slate_out_dir
+        out = slate_out_dir()
+        self.DB_PATH = out / "data" / "research.db"
+        self.INDEX_PATH = out / "data" / "vector_index.pkl"
         self.file_skill = get_file_skill()
-        self.file_skill.ensure_dir("out/data")
+        self.file_skill.ensure_dir(str(out / "data"))
         self._init_db()
         self._load_or_create_index()
         print("✅ [DbSkill] Initialized — hybrid vector + smart gated persistence")
