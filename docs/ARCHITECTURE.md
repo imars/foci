@@ -40,7 +40,7 @@ Observability
 | Assistant | `src/agents/assistant/` | 0.2.3 | User-facing frontend (CLI + Gradio); level-1 proposes plans decisively |
 | Meta (Foci) | `src/agents/meta/` | 2.0.0 | Self-improvement cycle with feedback accumulation (max 5 cycles) |
 
-Each agent loads its configuration from a companion `.yaml` file. No hard-coded prompts.
+Most agents load configuration from a companion `.yaml` file (no hard-coded prompts). Executor and Meta agents are configured programmatically.
 
 ## Pipeline Flow
 
