@@ -5,12 +5,14 @@
   let { onsubmit = () => {}, onstop = () => {} } = $props();
 
   let inputValue = $state('');
+  let textareaEl = $state(null);
 
   function handleSubmit() {
     const trimmed = inputValue.trim();
     if (!trimmed || $isRunning) return;
     onsubmit(trimmed);
     inputValue = '';
+    resetHeight();
   }
 
   function handleKeydown(e) {
@@ -19,19 +21,33 @@
       handleSubmit();
     }
   }
+
+  function autoResize() {
+    if (!textareaEl) return;
+    textareaEl.style.height = 'auto';
+    textareaEl.style.height = Math.min(textareaEl.scrollHeight, 200) + 'px';
+  }
+
+  function resetHeight() {
+    if (!textareaEl) return;
+    textareaEl.style.height = 'auto';
+  }
 </script>
 
 <div class="border-t border-[var(--border)] bg-[var(--bg-secondary)] px-4 py-3">
-  <div class="flex items-center gap-3 max-w-full">
+  <div class="flex items-end gap-3 max-w-full">
     <div class="flex-1 relative">
-      <input
-        type="text"
+      <textarea
+        bind:this={textareaEl}
         bind:value={inputValue}
         onkeydown={handleKeydown}
+        oninput={autoResize}
         disabled={$isRunning}
         placeholder={$isRunning ? 'Working on it...' : 'What can I help with?'}
-        class="w-full bg-[var(--bg-input)] text-[var(--text-primary)] border border-[var(--border)] rounded-lg px-4 py-2.5 text-sm font-[var(--font-mono)] placeholder-[var(--text-muted)] focus:outline-none focus:border-[var(--accent)] disabled:opacity-50 transition-colors"
-      />
+        rows="1"
+        class="w-full bg-[var(--bg-input)] text-[var(--text-primary)] border border-[var(--border)] rounded-lg px-4 py-2.5 text-sm font-[var(--font-mono)] placeholder-[var(--text-muted)] focus:outline-none focus:border-[var(--accent)] disabled:opacity-50 transition-colors resize-none overflow-y-auto"
+        style="max-height: 200px;"
+      ></textarea>
       {#if $isRunning}
         <div class="absolute right-3 top-1/2 -translate-y-1/2">
           <div class="w-4 h-4 border-2 border-[var(--accent)] border-t-transparent rounded-full animate-spin"></div>
