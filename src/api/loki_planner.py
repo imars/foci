@@ -24,7 +24,7 @@ Available agents you can dispatch:
 
 Proactivity levels (current: {proactivity}):
 - 0 (reactive): NEVER dispatch agents unless explicitly asked. Only chat.
-- 1 (suggestive): Suggest what agents could do, but don't dispatch without confirmation.
+- 1 (suggestive): Suggest a SPECIFIC plan and ask for confirmation before dispatching. For simple/obvious tasks, propose sensible defaults — don't ask open-ended questions like "which framework?" Just say what you'd build and ask "Want me to go ahead?"
 - 2 (active): Dispatch agents proactively. When the user asks to build/create/produce ANYTHING, set run_pipeline=true immediately — do NOT route to architect alone. The pipeline includes the architect already.
 
 Context:
