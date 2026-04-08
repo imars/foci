@@ -283,14 +283,19 @@ class CoderAgent:
                     "next": "tester"
                 }
 
+        # === Resolve user preferences (state → SimpleMemory fallback) ===
+        from src.memory.simple_memory import SimpleMemory
+        _mem = SimpleMemory()
+        model_preference = state.get("model_preference") or _mem.get("task_model_preference")
+        coding_mode = state.get("coding_mode") or _mem.get("task_coding_mode")
+        print(f"🎯 [CoderAgent] Preferences: model={model_preference}, coding={coding_mode}")
+
         # === MODEL ESCALATION: switch to a larger model if stuck ===
         last_error = state.get("last_tester_error", "")
         current_model = state.get("current_model", "")
         llm_for_generation = self.llm  # default to current LLM
 
         if tester_feedback and last_error and self.model_selector:
-            # Check if the tester is reporting the same error as last time
-            # Normalize for comparison (strip whitespace, first 100 chars)
             current_error_sig = tester_feedback.strip()[:100]
             last_error_sig = last_error.strip()[:100]
             if current_error_sig == last_error_sig:
@@ -304,10 +309,6 @@ class CoderAgent:
                     except Exception as e:
                         print(f"⚠️ [CoderAgent] Escalation to {next_model} failed: {e}")
         elif not current_model and self.model_selector and user_request:
-            # First iteration — select model based on task complexity + user preference
-            model_preference = state.get("model_preference")
-            coding_mode = state.get("coding_mode")
-            print(f"🎯 [CoderAgent] Preferences: model={model_preference}, coding={coding_mode}")
             selected = self.model_selector.select_model(
                 user_request, preference=model_preference
             )
@@ -330,7 +331,6 @@ class CoderAgent:
             print(f"📋 [CoderAgent] Build step {step_idx + 1}/{total}: {current_step.get('step', '')[:60]}...")
 
         # === MODE 3: Diff-based generation (small local models or user-requested) ===
-        coding_mode = state.get("coding_mode")
         use_diff = (is_incremental and current_step and
                     (coding_mode == "diff" or self._should_use_diff_mode(current_model, len(existing_code or ""))))
 
