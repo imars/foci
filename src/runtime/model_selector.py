@@ -94,6 +94,17 @@ class ModelSelector:
         """Return models suitable for code generation (excludes slow reasoning models)."""
         return [m for m in self.discover_models() if not m.get("slow_reasoning", False)]
 
+    def get_model_params(self, model_name: str) -> float:
+        """Return parameter count in billions for a model. Cloud/remote → 100.0."""
+        if model_name in ("__openrouter__", "__groq__"):
+            return 100.0
+        if "cloud" in model_name:
+            return 100.0
+        for m in self.discover_models():
+            if m["name"] == model_name:
+                return m["params_b"]
+        return 0.0
+
     def select_model(self, query: str) -> str:
         """Select the best available model for a task."""
         models = self._usable_models()

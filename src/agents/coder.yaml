@@ -69,3 +69,16 @@ iteration:
     html_min_bytes: 200
     python_require_parseable: true
     python_min_bytes: 100
+
+# Diff-based generation: model outputs ONLY a code snippet, spliced in
+# programmatically. Drastically reduces per-step token count for small
+# local models (proven: 1.7B goes from TIMEOUT to 10/11 steps in 6.5min).
+diff_mode:
+  enabled: true
+  max_model_params_b: 8.0      # models below this threshold use diff mode
+  min_existing_bytes: 500       # only kick in when existing file is this large
+  prompt: |
+    /no_think
+    You are adding code to an existing file. Output ONLY the new code snippet to add.
+    Do NOT output the full file. Do NOT repeat existing code.
+    I will splice your output into the file automatically.

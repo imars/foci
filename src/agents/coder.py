@@ -1,6 +1,10 @@
 # src/agents/coder.py
 """
-CoderAgent — dual-mode incremental code generation (tool-calling + text extraction)
+CoderAgent — tri-mode incremental code generation:
+  1. Tool-calling (remote LLMs with structured output)
+  2. Text extraction — full-file regeneration (large local/cloud models)
+  3. Diff-based — snippet-only output, spliced programmatically (small local models)
+
 Loads prompt + config from sibling coder.yaml.
 Builds files incrementally: reads existing output, extends/fixes based on tester feedback.
 """
@@ -153,6 +157,97 @@ class CoderAgent:
             f"  {current_step.get('test', '')}\n"
         )
 
+    # === Diff-based generation (small local models) ===
+
+    def _should_use_diff_mode(self, model_name: str, existing_code_len: int) -> bool:
+        """Decide whether to use diff-based (snippet-only) generation.
+        Returns True when the model is small and the file is already large."""
+        diff_cfg = self.config.get("diff_mode", {})
+        if not diff_cfg.get("enabled", False):
+            return False
+        if not self.model_selector or not model_name:
+            return False
+        # Cloud/remote models are fast enough for full-file
+        if model_name.startswith("__") or "cloud" in model_name:
+            return False
+        max_params = diff_cfg.get("max_model_params_b", 8.0)
+        min_bytes = diff_cfg.get("min_existing_bytes", 500)
+        params_b = self.model_selector.get_model_params(model_name)
+        if params_b <= 0 or params_b >= max_params:
+            return False
+        if existing_code_len < min_bytes:
+            return False
+        return True
+
+    def _build_diff_prompt(self, user_request: str, target_filename: str,
+                           existing_code_len: int, tester_feedback: str,
+                           current_step: dict = None) -> str:
+        """Build a prompt that asks for ONLY the new code snippet."""
+        diff_cfg = self.config.get("diff_mode", {})
+        prompt_parts = [diff_cfg.get("prompt", "Output ONLY the new code snippet to add.")]
+        domain_rules = get_coder_rules(user_request)
+        if domain_rules:
+            prompt_parts.append(f"\n{domain_rules}")
+        step_ctx = self._step_context(current_step)
+        if step_ctx:
+            prompt_parts.append(step_ctx)
+        prompt_parts.append(f"\nTask: {user_request}")
+        prompt_parts.append(f"Target file: {target_filename} (current size: {existing_code_len} bytes)")
+        if tester_feedback:
+            prompt_parts.append(f"\nTESTER FEEDBACK: {tester_feedback}")
+        if current_step and current_step.get("test"):
+            prompt_parts.append(f"\nREQUIRED PATTERNS (must appear in your output):\n  {current_step['test']}")
+        prompt_parts.append(f"\nOutput ONLY the code snippet to add:")
+        return "\n".join(prompt_parts)
+
+    def _splice_snippet(self, existing_code: str, snippet: str, filename: str) -> str:
+        """Splice a code snippet into an existing file.
+        HTML: inserts JS before </script>, HTML elements before first <script>.
+        Python: appends to end of file."""
+        is_html = filename.endswith((".html", ".htm"))
+        if not is_html:
+            # Python / other: append
+            return existing_code.rstrip() + "\n\n" + snippet.strip() + "\n"
+
+        # Check if snippet contains HTML elements (divs, buttons, etc.)
+        has_html_elements = bool(re.search(r'<(div|button|span|p|h[1-6]|input|form|ul|ol)', snippet))
+        has_js = bool(re.search(r'function\s+\w+|var |let |const |document\.|addEventListener', snippet))
+
+        if has_html_elements and has_js:
+            # Mixed: split HTML elements before <script>, JS before </script>
+            html_parts = re.findall(r'(<(?:div|button|span|p|h[1-6]|style)[\s\S]*?</(?:div|button|span|p|h[1-6]|style)>)', snippet, re.DOTALL)
+            js_parts = re.findall(r'(function\s+\w+[\s\S]*?)(?=function\s+\w+|\Z)', snippet)
+            result = existing_code
+            if html_parts:
+                first_script = result.find("<script")
+                if first_script != -1:
+                    result = result[:first_script] + "\n".join(html_parts) + "\n" + result[first_script:]
+            if js_parts:
+                last_close = result.rfind("</script>")
+                if last_close != -1:
+                    result = result[:last_close] + "\n".join(js_parts) + "\n" + result[last_close:]
+            if not html_parts and not js_parts:
+                # Fallback: insert before </script>
+                last_close = result.rfind("</script>")
+                if last_close != -1:
+                    result = result[:last_close] + snippet + "\n" + result[last_close:]
+            return result
+        elif has_html_elements:
+            # Pure HTML: insert before first <script
+            first_script = existing_code.find("<script")
+            if first_script != -1:
+                return existing_code[:first_script] + snippet.strip() + "\n" + existing_code[first_script:]
+            # No script tag: insert before </body>
+            body_close = existing_code.rfind("</body>")
+            if body_close != -1:
+                return existing_code[:body_close] + snippet.strip() + "\n" + existing_code[body_close:]
+        # Default: JS snippet — insert before last </script>
+        last_close = existing_code.rfind("</script>")
+        if last_close != -1:
+            return existing_code[:last_close] + "\n" + snippet.strip() + "\n" + existing_code[last_close:]
+        # No </script> tag: append
+        return existing_code.rstrip() + "\n" + snippet.strip() + "\n"
+
     def _build_incremental_prompt(self, user_request: str, target_filename: str,
                                    existing_code: str, tester_feedback: str,
                                    current_step: dict = None) -> str:
@@ -270,6 +365,32 @@ class CoderAgent:
             step_idx = state.get("current_step_index", 0)
             total = len(state.get("build_steps", []))
             print(f"📋 [CoderAgent] Build step {step_idx + 1}/{total}: {current_step.get('step', '')[:60]}...")
+
+        # === MODE 3: Diff-based generation (small local models) ===
+        use_diff = (is_incremental and current_step and
+                    self._should_use_diff_mode(current_model, len(existing_code or "")))
+
+        if use_diff:
+            print(f"🧩 [CoderAgent] DIFF MODE: snippet-only generation for {target_filename} "
+                  f"(model={current_model}, file={len(existing_code)}B)")
+            diff_prompt = self._build_diff_prompt(
+                user_request, target_filename, len(existing_code),
+                tester_feedback, current_step
+            )
+            for diff_attempt in range(2):
+                try:
+                    diff_response = llm_for_generation.invoke(diff_prompt)
+                    snippet = _extract_code(diff_response.content.strip())
+                    if snippet and len(snippet.strip()) > 10:
+                        spliced = self._splice_snippet(existing_code, snippet, target_filename)
+                        is_valid, feedback = _validate_content(spliced, target_filename, self.config)
+                        if is_valid:
+                            print(f"✅ [CoderAgent] Diff mode succeeded: +{len(snippet)}B snippet → {len(spliced)}B total")
+                            return self._write_and_return(state, target_filename, spliced, current_model)
+                        print(f"⚠️ [CoderAgent] Diff splice invalid: {feedback}")
+                except Exception as e:
+                    print(f"⚠️ [CoderAgent] Diff attempt {diff_attempt + 1} failed: {e}")
+            print(f"⚠️ [CoderAgent] Diff mode failed, falling through to full-file mode")
 
         if is_incremental:
             print(f"🔧 [CoderAgent] INCREMENTAL BUILD: extending {target_filename} based on tester feedback")
