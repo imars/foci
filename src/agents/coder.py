@@ -44,10 +44,16 @@ def create_coder_chain(llm: BaseLanguageModel, tools: list[BaseTool]) -> Runnabl
     return prompt | llm_with_tools
 
 
+def _strip_think_blocks(text: str) -> str:
+    """Remove <think>...</think> blocks emitted by reasoning models."""
+    return re.sub(r"<think>.*?</think>\s*", "", text, flags=re.DOTALL)
+
+
 def _extract_code(text: str) -> str | None:
-    """Extract code from LLM response, stripping markdown fences."""
+    """Extract code from LLM response, stripping think blocks and markdown fences."""
     if not text:
         return None
+    text = _strip_think_blocks(text)
     blocks = re.findall(r"```\w*\s*\n?(.*?)```", text, re.DOTALL)
     if blocks:
         return blocks[0].strip()
