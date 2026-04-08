@@ -19,7 +19,10 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from src.runtime.knowledge import get_build_steps, validate_step_test, get_coder_rules, apply_tester_checks
+from src.runtime.knowledge import (
+    get_build_steps, validate_step_test, get_coder_rules,
+    apply_tester_checks, splice_step_output, apply_template_step,
+)
 from src.agents.tester import TesterAgent
 
 
@@ -41,69 +44,8 @@ def _chdir_to_project():
     os.chdir(old)
 
 
-# ---------------------------------------------------------------------------
-# Diff-based build steps — model outputs ONLY the new snippet
-# ---------------------------------------------------------------------------
-
-DIFF_STEPS = [
-    {
-        "instruction": "Create the HTML skeleton with three.js CDN.",
-        "template": """\
-<!DOCTYPE html>
-<html>
-<head><title>Rubik's Cube</title></head>
-<body>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
-<script>
-{CODE}
-</script>
-</body>
-</html>""",
-        "insert_at": "{CODE}",
-        "test": "DOCTYPE, three.min.js, </html>",
-        "skip_llm": True,  # Template is static, no LLM needed
-    },
-    {
-        "instruction": "Create the THREE.Scene, PerspectiveCamera, and WebGLRenderer. Append renderer to document.body. Set size to window dimensions. Write ONLY the JavaScript, no HTML.",
-        "test": "THREE.Scene, THREE.PerspectiveCamera, WebGLRenderer, document.body",
-    },
-    {
-        "instruction": "Add AmbientLight (0x404040) and DirectionalLight (0xffffff, positioned at 5,10,7). Create an animate() function with requestAnimationFrame that calls renderer.render(scene, camera). Call animate(). Write ONLY the new JavaScript lines to ADD.",
-        "test": "AmbientLight, DirectionalLight, requestAnimationFrame, renderer.render",
-    },
-    {
-        "instruction": "Create a cubeGroup = new THREE.Group() and add it to the scene. Write three nested for-loops (x,y,z from -1 to 1), skip center (0,0,0). For each, create a THREE.Mesh with BoxGeometry(0.9,0.9,0.9), position at (x,y,z), add to cubeGroup. Write ONLY the new code.",
-        "test": "THREE.Group, for, BoxGeometry, THREE.Mesh, cubeGroup",
-    },
-    {
-        "instruction": "Replace the material creation for each cubie. Create an array of 6 MeshLambertMaterial, one per face. Colors: index 0 (+x) red #ff0000, index 1 (-x) orange #ff8c00, index 2 (+y) white #ffffff, index 3 (-y) yellow #ffff00, index 4 (+z) green #00ff00, index 5 (-z) blue #0000ff. Internal faces (not on that edge) should be #111111. Write ONLY the material array creation code.",
-        "test": "MeshLambertMaterial, #ff0000, #ff8c00, #ffffff, #ffff00, #00ff00, #0000ff",
-    },
-    {
-        "instruction": "After creating each cubie mesh and positioning it, store: cubie.userData.initialPosition = cubie.position.clone() and cubie.userData.initialQuaternion = cubie.quaternion.clone(). Write ONLY these two lines.",
-        "test": "initialPosition, initialQuaternion, .clone()",
-    },
-    {
-        "instruction": "Add camera orbit: declare let theta=0.8, phi=0.6, radius=7. Set camera position using spherical coords: camera.position.set(radius*Math.sin(phi)*Math.sin(theta), radius*Math.cos(phi), radius*Math.sin(phi)*Math.cos(theta)). Call camera.lookAt(cubeGroup.position). Write ONLY this code block.",
-        "test": "theta, phi, radius, Math.sin, Math.cos, camera.lookAt",
-    },
-    {
-        "instruction": "Add mouse drag for camera orbit. Add mousedown, mousemove, mouseup event listeners on renderer.domElement. Track isDragging and previous mouse position. On drag, update theta/phi from delta, recalculate camera position with the same spherical formula, call camera.lookAt. Do NOT rotate cubeGroup. Write ONLY the event listener code.",
-        "test": "mousedown, mousemove, mouseup, addEventListener",
-    },
-    {
-        "instruction": "Implement function rotateFace(axis, layer, direction). Select cubies where Math.round(cubie.position[axis]) === layer. For each: create axisVec (THREE.Vector3), set angle = direction * Math.PI/2, call cubie.position.applyAxisAngle(axisVec, angle). Then: var q = new THREE.Quaternion(); q.setFromAxisAngle(axisVec, angle); cubie.quaternion.premultiply(q). Then snap: cubie.position.x=Math.round(cubie.position.x), same for y,z. Write ONLY this function.",
-        "test": "rotateFace, Math.round, applyAxisAngle, premultiply, setFromAxisAngle",
-    },
-    {
-        "instruction": "Add keydown event listener. Map keys: U calls rotateFace('y',1,1), D calls rotateFace('y',-1,-1), R calls rotateFace('x',1,1), L calls rotateFace('x',-1,-1), F calls rotateFace('z',1,1), B calls rotateFace('z',-1,-1). If shift held, negate direction. Write ONLY the keydown listener.",
-        "test": "keydown, shiftKey",
-    },
-    {
-        "instruction": "Add HTML controls: a div with position:absolute, top:10px, left:10px. Add two buttons: 'Scramble' calling scramble(), 'Solve' calling solve(). Function scramble(): 20 random rotateFace calls. Function solve(): reset every cubie in cubeGroup.children to its userData.initialPosition and userData.initialQuaternion using .copy(). Write ONLY the HTML div and the two JS functions.",
-        "test": "Scramble, Solve, button, scramble, solve, initialPosition",
-    },
-]
+# Build steps are loaded from config/knowledge/threejs.yaml via get_build_steps().
+# No hardcoded steps — the YAML is the single source of truth.
 
 
 # ---------------------------------------------------------------------------
@@ -198,6 +140,7 @@ def _print_step_report(result: RubikTestResult):
 
 # ---------------------------------------------------------------------------
 # APPROACH A: Diff-based generation (local small models)
+# Steps are loaded from config/knowledge/threejs.yaml — single source of truth.
 # ---------------------------------------------------------------------------
 
 DIFF_SYSTEM = """\
@@ -207,40 +150,12 @@ No explanations, no markdown fences, no full-file output.
 Output JUST the new code to add — nothing else."""
 
 
-def _splice_code(existing_html: str, snippet: str, marker: str = "// NEW_CODE_HERE") -> str:
-    """Insert snippet before the closing </script> tag."""
-    # Find last </script> and insert before it
-    last_script_close = existing_html.rfind("</script>")
-    if last_script_close == -1:
-        return existing_html
-    return existing_html[:last_script_close] + "\n" + snippet + "\n" + existing_html[last_script_close:]
-
-
-def _splice_html_controls(existing_html: str, snippet: str) -> str:
-    """Insert HTML controls div before <script> and JS before </script>."""
-    # Split snippet into HTML part and JS part
-    html_parts = re.findall(r'(<div[\s\S]*?</div>)', snippet, re.DOTALL)
-    js_parts = re.findall(r'function\s+\w+[\s\S]*?(?=function\s|\Z)', snippet)
-
-    result = existing_html
-    if html_parts:
-        # Insert HTML div before first <script
-        first_script = result.find("<script")
-        if first_script != -1:
-            result = result[:first_script] + "\n".join(html_parts) + "\n" + result[first_script:]
-
-    if js_parts:
-        result = _splice_code(result, "\n".join(js_parts))
-
-    # Fallback: just splice the whole snippet
-    if not html_parts and not js_parts:
-        result = _splice_code(result, snippet)
-
-    return result
-
-
 def _test_rubik_diffbased(model_name: str, results_dir: Path) -> RubikTestResult:
-    """Diff-based: model outputs ONLY the snippet, we splice it in."""
+    """Diff-based: model outputs ONLY the snippet, we splice it in.
+    Steps come from the knowledge YAML — no hardcoded step list."""
+    steps = get_build_steps(RUBIK_QUERY)
+    assert steps, "No build steps found for rubik query — check config/knowledge/threejs.yaml"
+
     llm = _get_ollama_llm(model_name, num_predict=2048)
     start = time.time()
 
@@ -248,22 +163,24 @@ def _test_rubik_diffbased(model_name: str, results_dir: Path) -> RubikTestResult
     step_results = []
     total_attempts = 0
 
-    for i, step in enumerate(DIFF_STEPS):
+    for i, step in enumerate(steps):
         passed = False
         attempts = 0
 
         if step.get("skip_llm"):
-            # Static template step
-            content = step["template"].replace("{CODE}", "")
+            # Static template step — no LLM needed
+            content = apply_template_step(step)
             passed = len(validate_step_test(content, step["test"])) == 0
             step_results.append(asdict(RubikStepResult(
                 step_index=i,
-                step_description=step["instruction"][:80],
+                step_description=step["step"][:80],
                 test_string=step["test"],
                 passed=passed,
                 content_bytes=len(content),
             )))
             continue
+
+        diff_hint = step.get("diff_hint")
 
         for attempt in range(2):  # 1 retry max
             attempts += 1
@@ -278,7 +195,7 @@ def _test_rubik_diffbased(model_name: str, results_dir: Path) -> RubikTestResult
             prompt += (
                 f"The current file is {len(content)} bytes of HTML/JS for a Rubik's cube.\n"
                 f"I will splice your output into the file automatically.\n\n"
-                f"TASK: {step['instruction']}\n\n"
+                f"TASK: {step['step']}\n\n"
                 f"REQUIRED PATTERNS (must appear in your output):\n  {step['test']}\n\n"
                 f"Output ONLY the code snippet:"
             )
@@ -293,11 +210,8 @@ def _test_rubik_diffbased(model_name: str, results_dir: Path) -> RubikTestResult
             if not snippet or len(snippet.strip()) < 10:
                 continue
 
-            # Splice into the growing file
-            if i == len(DIFF_STEPS) - 1:  # last step has HTML controls
-                candidate = _splice_html_controls(content, snippet)
-            else:
-                candidate = _splice_code(content, snippet)
+            # Splice into the growing file using shared splice logic
+            candidate = splice_step_output(content, snippet, "rubik.html", diff_hint=diff_hint)
 
             # Check step test against the FULL file
             issues = validate_step_test(candidate, step["test"])
@@ -318,7 +232,7 @@ def _test_rubik_diffbased(model_name: str, results_dir: Path) -> RubikTestResult
 
         step_results.append(asdict(RubikStepResult(
             step_index=i,
-            step_description=step["instruction"][:80],
+            step_description=step["step"][:80],
             test_string=step["test"],
             passed=passed,
             issues=validate_step_test(content, step["test"]) if not passed else [],
@@ -332,8 +246,8 @@ def _test_rubik_diffbased(model_name: str, results_dir: Path) -> RubikTestResult
     steps_passed = sum(1 for sr in step_results if sr["passed"])
     result = RubikTestResult(
         model=model_name, mode="diff-based",
-        success=steps_passed == len(DIFF_STEPS),
-        steps_passed=steps_passed, steps_total=len(DIFF_STEPS),
+        success=steps_passed == len(steps),
+        steps_passed=steps_passed, steps_total=len(steps),
         total_bytes=len(content), total_attempts=total_attempts,
         step_results=step_results, tester_issues=tester_issues,
         duration_seconds=round(duration, 2),
@@ -506,12 +420,13 @@ def _test_rubik_monolithic(model_name: str, steps: list, results_dir: Path) -> R
 class TestRubikKnowledge:
     def test_rubik_steps_load(self):
         steps = get_build_steps(RUBIK_QUERY)
-        assert len(steps) >= 12
+        assert len(steps) >= 12  # 12 steps (template + 10 LLM + 1 mixed)
 
     def test_each_step_has_test(self):
         steps = get_build_steps(RUBIK_QUERY)
         for i, step in enumerate(steps):
             assert "step" in step and "test" in step
+            assert len(step["test"].strip()) > 0, f"Step {i} has empty test"
 
     def test_domain_rules_loaded(self):
         rules = get_coder_rules(RUBIK_QUERY)
@@ -521,23 +436,14 @@ class TestRubikKnowledge:
         issues = apply_tester_checks("<html><script>var x=1;</script></html>", RUBIK_QUERY)
         assert len(issues) > 0
 
-    def test_diff_steps_cover_knowledge_tests(self):
-        """Verify our diff steps cover the same acceptance tests as the YAML steps."""
-        yaml_steps = get_build_steps(RUBIK_QUERY)
-        # Collect all test patterns from both
-        yaml_patterns = set()
-        for s in yaml_steps:
-            for p in s["test"].split(","):
-                yaml_patterns.add(p.strip())
-        diff_patterns = set()
-        for s in DIFF_STEPS:
-            for p in s["test"].split(","):
-                diff_patterns.add(p.strip())
-        # Diff steps should cover most YAML patterns
-        covered = yaml_patterns & diff_patterns
-        coverage = len(covered) / len(yaml_patterns) if yaml_patterns else 0
-        print(f"\n  Diff step coverage: {len(covered)}/{len(yaml_patterns)} ({coverage:.0%})")
-        assert coverage >= 0.7, f"Diff steps only cover {coverage:.0%} of YAML test patterns"
+    def test_template_step_exists(self):
+        """The first step should be a skip_llm template step."""
+        steps = get_build_steps(RUBIK_QUERY)
+        assert steps[0].get("skip_llm"), "First step should be skip_llm template"
+        assert "template" in steps[0], "Template step needs template field"
+        content = apply_template_step(steps[0])
+        assert "DOCTYPE" in content
+        assert "three.min.js" in content
 
 
 # ---------------------------------------------------------------------------

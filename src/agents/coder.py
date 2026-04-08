@@ -20,7 +20,7 @@ from pathlib import Path
 from src.memory.simple_memory import SimpleMemory
 from src.skills.file_skill import get_file_skill
 from src.skills.git_skill import git_status, git_commit
-from src.runtime.knowledge import get_coder_rules
+from src.runtime.knowledge import get_coder_rules, splice_step_output
 
 # === Load config & prompt from sibling YAML ===
 BOOTSTRAP_PATH = Path(__file__).parent / "coder.yaml"
@@ -200,53 +200,11 @@ class CoderAgent:
         prompt_parts.append(f"\nOutput ONLY the code snippet to add:")
         return "\n".join(prompt_parts)
 
-    def _splice_snippet(self, existing_code: str, snippet: str, filename: str) -> str:
+    def _splice_snippet(self, existing_code: str, snippet: str, filename: str,
+                        diff_hint: str = None) -> str:
         """Splice a code snippet into an existing file.
-        HTML: inserts JS before </script>, HTML elements before first <script>.
-        Python: appends to end of file."""
-        is_html = filename.endswith((".html", ".htm"))
-        if not is_html:
-            # Python / other: append
-            return existing_code.rstrip() + "\n\n" + snippet.strip() + "\n"
-
-        # Check if snippet contains HTML elements (divs, buttons, etc.)
-        has_html_elements = bool(re.search(r'<(div|button|span|p|h[1-6]|input|form|ul|ol)', snippet))
-        has_js = bool(re.search(r'function\s+\w+|var |let |const |document\.|addEventListener', snippet))
-
-        if has_html_elements and has_js:
-            # Mixed: split HTML elements before <script>, JS before </script>
-            html_parts = re.findall(r'(<(?:div|button|span|p|h[1-6]|style)[\s\S]*?</(?:div|button|span|p|h[1-6]|style)>)', snippet, re.DOTALL)
-            js_parts = re.findall(r'(function\s+\w+[\s\S]*?)(?=function\s+\w+|\Z)', snippet)
-            result = existing_code
-            if html_parts:
-                first_script = result.find("<script")
-                if first_script != -1:
-                    result = result[:first_script] + "\n".join(html_parts) + "\n" + result[first_script:]
-            if js_parts:
-                last_close = result.rfind("</script>")
-                if last_close != -1:
-                    result = result[:last_close] + "\n".join(js_parts) + "\n" + result[last_close:]
-            if not html_parts and not js_parts:
-                # Fallback: insert before </script>
-                last_close = result.rfind("</script>")
-                if last_close != -1:
-                    result = result[:last_close] + snippet + "\n" + result[last_close:]
-            return result
-        elif has_html_elements:
-            # Pure HTML: insert before first <script
-            first_script = existing_code.find("<script")
-            if first_script != -1:
-                return existing_code[:first_script] + snippet.strip() + "\n" + existing_code[first_script:]
-            # No script tag: insert before </body>
-            body_close = existing_code.rfind("</body>")
-            if body_close != -1:
-                return existing_code[:body_close] + snippet.strip() + "\n" + existing_code[body_close:]
-        # Default: JS snippet — insert before last </script>
-        last_close = existing_code.rfind("</script>")
-        if last_close != -1:
-            return existing_code[:last_close] + "\n" + snippet.strip() + "\n" + existing_code[last_close:]
-        # No </script> tag: append
-        return existing_code.rstrip() + "\n" + snippet.strip() + "\n"
+        Delegates to shared splice_step_output in knowledge.py."""
+        return splice_step_output(existing_code, snippet, filename, diff_hint=diff_hint)
 
     def _build_incremental_prompt(self, user_request: str, target_filename: str,
                                    existing_code: str, tester_feedback: str,
@@ -385,7 +343,8 @@ class CoderAgent:
                     diff_response = llm_for_generation.invoke(diff_prompt)
                     snippet = _extract_code(diff_response.content.strip())
                     if snippet and len(snippet.strip()) > 10:
-                        spliced = self._splice_snippet(existing_code, snippet, target_filename)
+                        diff_hint = current_step.get("diff_hint") if current_step else None
+                        spliced = self._splice_snippet(existing_code, snippet, target_filename, diff_hint=diff_hint)
                         is_valid, feedback = _validate_content(spliced, target_filename, self.config)
                         if is_valid:
                             print(f"✅ [CoderAgent] Diff mode succeeded: +{len(snippet)}B snippet → {len(spliced)}B total")
