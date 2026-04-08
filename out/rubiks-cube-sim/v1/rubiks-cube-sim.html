@@ -1,285 +1,217 @@
+<!-- rubiks-cube-sim.html -->
+
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
-    <title>Rubik's Cube Simulator</title>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Rubik's Cube Simulation</title>
     <style>
-        body { margin: 0; overflow: hidden; font-family: Arial, sans-serif; }
-        #controls { position: absolute; top: 10px; left: 10px; background: rgba(0,0,0,0.7); color: white; padding: 10px; border-radius: 5px; }
-        button { margin: 5px; padding: 8px 12px; background: #444; color: white; border: none; border-radius: 3px; cursor: pointer; }
-        button:hover { background: #666; }
+        .cube {
+            position: relative;
+            width: 200px;
+            height: 200px;
+            margin: 40px auto;
+            perspective: 400px;
+        }
+        
+        .face {
+            position: absolute;
+            width: 100%;
+            height: 100%;
+            border: 1px solid black;
+            backface-visibility: hidden;
+            transform-style: preserve-3d;
+            transition: transform 0.5s;
+        }
+        
+        .face.top {
+            transform: rotateX(90deg);
+        }
+        
+        .face.right {
+            transform: rotateY(90deg);
+        }
+        
+        .face.bottom {
+            transform: rotateX(-90deg);
+        }
+        
+        .face.left {
+            transform: rotateY(-90deg);
+        }
+        
+        .face.front {
+            transform: rotateX(0deg) rotateY(0deg);
+        }
+        
+        .face.back {
+            transform: rotateY(180deg);
+        }
+        
+        .piece {
+            position: absolute;
+            width: 50px;
+            height: 50px;
+            border: 1px solid black;
+            background-color: white;
+        }
+        
+        .piece.top {
+            left: 25px;
+            top: 25px;
+        }
+        
+        .piece.middle {
+            left: 25px;
+            top: 75px;
+        }
+        
+        .piece.bottom {
+            left: 25px;
+            top: 125px;
+        }
+        
+        .piece.right {
+            right: 25px;
+            top: 25px;
+        }
+        
+        .piece.middle-right {
+            right: 25px;
+            top: 75px;
+        }
+        
+        .piece.bottom-right {
+            right: 25px;
+            top: 125px;
+        }
+        
+        .piece.left {
+            left: 25px;
+            top: 25px;
+        }
+        
+        .piece.middle-left {
+            left: 25px;
+            top: 75px;
+        }
+        
+        .piece.bottom-left {
+            left: 25px;
+            top: 125px;
+        }
+        
+        .piece.front {
+            left: 25px;
+            top: 50px;
+        }
+        
+        .piece.front-mid {
+            left: 50px;
+            top: 50px;
+        }
+        
+        .piece.front-bottom {
+            left: 75px;
+            top: 50px;
+        }
+        
+        .piece.back {
+            left: 75px;
+            top: 50px;
+        }
+        
+        .piece.back-mid {
+            left: 50px;
+            top: 50px;
+        }
+        
+        .piece.back-top {
+            left: 25px;
+            top: 50px;
+        }
     </style>
 </head>
 <body>
-    <div id="controls">
-        <button id="scrambleBtn">Scramble</button>
-        <button id="solveBtn">Solve</button>
+    <div class="cube">
+        <div class="face top">
+            <div class="piece top"></div>
+            <div class="piece middle"></div>
+            <div class="piece bottom"></div>
+        </div>
+        <div class="face right">
+            <div class="piece right"></div>
+            <div class="piece middle-right"></div>
+            <div class="piece bottom-right"></div>
+        </div>
+        <div class="face bottom">
+            <div class="piece bottom"></div>
+            <div class="piece middle"></div>
+            <div class="piece top"></div>
+        </div>
+        <div class="face left">
+            <div class="piece left"></div>
+            <div class="piece middle-left"></div>
+            <div class="piece bottom-left"></div>
+        </div>
+        <div class="face front">
+            <div class="piece front"></div>
+            <div class="piece front-mid"></div>
+            <div class="piece front-bottom"></div>
+        </div>
+        <div class="face back">
+            <div class="piece back"></div>
+            <div class="piece back-mid"></div>
+            <div class="piece back-top"></div>
+        </div>
     </div>
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+
     <script>
-        let scene, camera, renderer;
-        let cubeGroup;
-        let cubies = [];
-        let isDragging = false;
-        let previousMousePosition = { x: 0, y: 0 };
-        let theta = 0;
-        let phi = 0;
-        const radius = 5;
-        let animationQueue = [];
-        let isAnimating = false;
+        // Get all the faces
+        const faces = document.querySelectorAll('.face');
 
-        const faceColors = [
-            new THREE.Color(0xff0000), // +x red
-            new THREE.Color(0xff8000), // -x orange
-            new THREE.Color(0xffffff), // +y white
-            new THREE.Color(0xffff00), // -y yellow
-            new THREE.Color(0x00ff00), // +z green
-            new THREE.Color(0x0000ff)  // -z blue
-        ];
+        // Get all the pieces
+        const pieces = document.querySelectorAll('.piece');
 
-        const materials = faceColors.map(color => new THREE.MeshLambertMaterial({ color: color }));
-
-        function init() {
-            scene = new THREE.Scene();
-            scene.background = new THREE.Color(0x222222);
-
-            camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
-            updateCameraPosition();
-
-            renderer = new THREE.WebGLRenderer({ antialias: true });
-            renderer.setSize(window.innerWidth, window.innerHeight);
-            document.body.appendChild(renderer.domElement);
-
-            const ambientLight = new THREE.AmbientLight(0xffffff, 0.4);
-            scene.add(ambientLight);
-
-            const directionalLight = new THREE.DirectionalLight(0xffffff, 0.6);
-            directionalLight.position.set(5, 10, 7);
-            scene.add(directionalLight);
-
-            cubeGroup = new THREE.Group();
-            scene.add(cubeGroup);
-
-            createCube();
-
-            renderer.domElement.addEventListener('mousedown', onMouseDown);
-            renderer.domElement.addEventListener('mousemove', onMouseMove);
-            renderer.domElement.addEventListener('mouseup', onMouseUp);
-            renderer.domElement.addEventListener('mouseleave', onMouseUp);
-            window.addEventListener('keydown', onKeyDown);
-            window.addEventListener('resize', onWindowResize);
-
-            document.getElementById('scrambleBtn').addEventListener('click', scramble);
-            document.getElementById('solveBtn').addEventListener('click', solve);
-
-            animate();
+        // Function to rotate a face
+        function rotateFace(face, angle) {
+            face.style.transform = `rotateX(${angle}deg) rotateY(0deg)`;
         }
 
-        function createCube() {
-            cubies = [];
-            for (let x = -1; x <= 1; x++) {
-                for (let y = -1; y <= 1; y++) {
-                    for (let z = -1; z <= 1; z++) {
-                        if (x === 0 && y === 0 && z === 0) continue;
+        // Function to rotate the cube
+        function rotateCube(axis, angle) {
+            // Remove all the classes
+            faces.forEach(face => face.classList.remove('rotating'));
 
-                        const geometry = new THREE.BoxGeometry(0.98, 0.98, 0.98);
-                        const materialsWithBlack = materials.map(mat => mat.clone());
-                        
-                        const cubie = new THREE.Mesh(geometry, materialsWithBlack);
-                        cubie.position.set(x, y, z);
-                        
-                        cubie.userData.initialPosition = cubie.position.clone();
-                        cubie.userData.initialQuaternion = cubie.quaternion.clone();
-                        
-                        cubeGroup.add(cubie);
-                        cubies.push(cubie);
-                    }
-                }
-            }
+            // Add the rotating class to the face that is being rotated
+            const face = document.querySelector(`.face.${axis}`);
+            face.classList.add('rotating');
+
+            // Rotate the face
+            rotateFace(face, angle);
         }
 
-        function updateCameraPosition() {
-            camera.position.x = radius * Math.sin(phi) * Math.cos(theta);
-            camera.position.y = radius * Math.cos(phi);
-            camera.position.z = radius * Math.sin(phi) * Math.sin(theta);
-            camera.lookAt(0, 0, 0);
-        }
+        // Add event listeners to the buttons
+        const rotateRightButton = document.createElement('button');
+        rotateRightButton.textContent = 'Rotate Right';
+        document.body.appendChild(rotateRightButton);
+        rotateRightButton.addEventListener('click', () => rotateCube('right', 90));
 
-        function onMouseDown(event) {
-            isDragging = true;
-            previousMousePosition = { x: event.clientX, y: event.clientY };
-        }
+        const rotateLeftButton = document.createElement('button');
+        rotateLeftButton.textContent = 'Rotate Left';
+        document.body.appendChild(rotateLeftButton);
+        rotateLeftButton.addEventListener('click', () => rotateCube('left', 90));
 
-        function onMouseMove(event) {
-            if (!isDragging) return;
+        const rotateFrontButton = document.createElement('button');
+        rotateFrontButton.textContent = 'Rotate Front';
+        document.body.appendChild(rotateFrontButton);
+        rotateFrontButton.addEventListener('click', () => rotateCube('front', 90));
 
-            const deltaX = event.clientX - previousMousePosition.x;
-            const deltaY = event.clientY - previousMousePosition.y;
-
-            theta += deltaX * 0.01;
-            phi += deltaY * 0.01;
-            phi = Math.max(0.1, Math.min(Math.PI - 0.1, phi));
-
-            updateCameraPosition();
-
-            previousMousePosition = { x: event.clientX, y: event.clientY };
-        }
-
-        function onMouseUp() {
-            isDragging = false;
-        }
-
-        function onKeyDown(event) {
-            if (isAnimating) return;
-
-            const key = event.key.toUpperCase();
-            const shift = event.shiftKey;
-            
-            const faceMap = {
-                'U': { axis: 'y', layer: 1, ccw: shift },
-                'D': { axis: 'y', layer: -1, ccw: !shift },
-                'R': { axis: 'x', layer: 1, ccw: shift },
-                'L': { axis: 'x', layer: -1, ccw: !shift },
-                'F': { axis: 'z', layer: 1, ccw: shift },
-                'B': { axis: 'z', layer: -1, ccw: !shift }
-            };
-
-            if (faceMap[key]) {
-                const { axis, layer, ccw } = faceMap[key];
-                rotateFace(axis, layer, ccw);
-            }
-        }
-
-        function rotateFace(axis, layer, ccw = false) {
-            if (isAnimating) return;
-            
-            const angle = (ccw ? 1 : -1) * Math.PI / 2;
-            const axisVec = new THREE.Vector3();
-            axisVec[axis] = 1;
-
-            const cubiesToRotate = cubies.filter(cubie => {
-                return Math.round(cubie.position[axis]) === layer;
-            });
-
-            animationQueue.push({
-                cubies: cubiesToRotate,
-                axis: axisVec,
-                angle: angle,
-                progress: 0,
-                duration: 300
-            });
-
-            if (!isAnimating) {
-                isAnimating = true;
-            }
-        }
-
-        function animateRotation() {
-            if (animationQueue.length === 0) {
-                isAnimating = false;
-                return;
-            }
-
-            const currentAnim = animationQueue[0];
-            const { cubies, axis, angle, duration } = currentAnim;
-            const deltaTime = 16;
-            
-            currentAnim.progress += deltaTime;
-            const t = Math.min(currentAnim.progress / duration, 1);
-            const currentAngle = angle * t;
-
-            const tempQuaternion = new THREE.Quaternion();
-            tempQuaternion.setFromAxisAngle(axis, currentAngle);
-
-            cubies.forEach(cubie => {
-                const initialPos = cubie.userData.initialPosition.clone();
-                const newPos = initialPos.applyAxisAngle(axis, currentAngle);
-                cubie.position.copy(newPos);
-                
-                const initialQuat = cubie.userData.initialQuaternion.clone();
-                cubie.quaternion.copy(initialQuat).premultiply(tempQuaternion);
-            });
-
-            if (t >= 1) {
-                finishRotation(currentAnim);
-                animationQueue.shift();
-            }
-        }
-
-        function finishRotation(anim) {
-            const { cubies, axis, angle } = anim;
-
-            cubies.forEach(cubie => {
-                const newPos = cubie.userData.initialPosition.clone().applyAxisAngle(axis, angle);
-                newPos.x = Math.round(newPos.x * 100) / 100;
-                newPos.y = Math.round(newPos.y * 100) / 100;
-                newPos.z = Math.round(newPos.z * 100) / 100;
-                cubie.position.copy(newPos);
-                
-                const q = new THREE.Quaternion();
-                q.setFromAxisAngle(axis, angle);
-                cubie.userData.initialQuaternion.premultiply(q);
-                cubie.quaternion.copy(cubie.userData.initialQuaternion);
-            });
-        }
-
-        function scramble() {
-            if (isAnimating) return;
-            
-            const moves = ['U', 'D', 'R', 'L', 'F', 'B'];
-            const numMoves = 20;
-
-            for (let i = 0; i < numMoves; i++) {
-                const move = moves[Math.floor(Math.random() * moves.length)];
-                const layer = move === 'U' || move === 'R' || move === 'F' ? 1 : -1;
-                const axis = move === 'U' || move === 'D' ? 'y' : (move === 'R' || move === 'L' ? 'x' : 'z');
-                const ccw = Math.random() > 0.5;
-
-                animationQueue.push({
-                    cubies: cubies.filter(cubie => Math.round(cubie.position[axis]) === layer),
-                    axis: new THREE.Vector3()[axis] = 1,
-                    angle: (ccw ? 1 : -1) * Math.PI / 2,
-                    progress: 0,
-                    duration: 100
-                });
-            }
-
-            if (!isAnimating) {
-                isAnimating = true;
-            }
-        }
-
-        function solve() {
-            if (isAnimating) return;
-            
-            cubies.forEach(cubie => {
-                cubie.userData.initialPosition = new THREE.Vector3(
-                    Math.round(cubie.position.x),
-                    Math.round(cubie.position.y),
-                    Math.round(cubie.position.z)
-                );
-                cubie.userData.initialQuaternion.identity();
-                cubie.position.copy(cubie.userData.initialPosition);
-                cubie.quaternion.copy(cubie.userData.initialQuaternion);
-            });
-        }
-
-        function onWindowResize() {
-            camera.aspect = window.innerWidth / window.innerHeight;
-            camera.updateProjectionMatrix();
-            renderer.setSize(window.innerWidth, window.innerHeight);
-        }
-
-        function animate() {
-            requestAnimationFrame(animate);
-            
-            if (isAnimating) {
-                animateRotation();
-            }
-            
-            renderer.render(scene, camera);
-        }
-
-        init();
+        const rotateBackButton = document.createElement('button');
+        rotateBackButton.textContent = 'Rotate Back';
+        document.body.appendChild(rotateBackButton);
+        rotateBackButton.addEventListener('click', () => rotateCube('back', 90));
     </script>
 </body>
 </html>
