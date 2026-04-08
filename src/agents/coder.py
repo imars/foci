@@ -306,6 +306,8 @@ class CoderAgent:
         elif not current_model and self.model_selector and user_request:
             # First iteration — select model based on task complexity + user preference
             model_preference = state.get("model_preference")
+            coding_mode = state.get("coding_mode")
+            print(f"🎯 [CoderAgent] Preferences: model={model_preference}, coding={coding_mode}")
             selected = self.model_selector.select_model(
                 user_request, preference=model_preference
             )

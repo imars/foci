@@ -246,6 +246,8 @@ class PARuntime:
             "target_filename": target_filename,
             "task_slug": task_slug,
             "output_version": 0,
+            "model_preference": None,
+            "coding_mode": None,
         }
         print(f"[PA] Starting task {task_id} → {task_slug}/ on branch {focus_branch} (loaded {len(saved_msgs)} messages)")
         return task_id, init_state
