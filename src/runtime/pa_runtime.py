@@ -246,9 +246,19 @@ class PARuntime:
             "target_filename": target_filename,
             "task_slug": task_slug,
             "output_version": 0,
+            "model_preference": None,
+            "coding_mode": None,
         }
         print(f"[PA] Starting task {task_id} → {task_slug}/ on branch {focus_branch} (loaded {len(saved_msgs)} messages)")
         return task_id, init_state
+
+    def _carry_preferences(self, state: AgentState, result: dict) -> dict:
+        """Forward user preferences (model_preference, coding_mode) through node results."""
+        for key in ("model_preference", "coding_mode"):
+            val = state.get(key)
+            if val:
+                result[key] = val
+        return result
 
     def _update_llm_stats(self, state: AgentState) -> Dict[str, Any]:
         current = state.get("llm_stats", {})
@@ -280,7 +290,7 @@ class PARuntime:
         updated_stats = self._update_llm_stats(state)
         state["cycles"] = state.get("cycles", 0) + 1
         self.vector_memory.add([latest_query], [{"type": "user_query", "cycle": state["cycles"]}])
-        return {"messages": [AIMessage(content=response)], "next_role": next_role, "llm_stats": updated_stats, "cycles": state["cycles"], "consecutive_routing": state.get("consecutive_routing", 0)}
+        return self._carry_preferences(state, {"messages": [AIMessage(content=response)], "next_role": next_role, "llm_stats": updated_stats, "cycles": state["cycles"], "consecutive_routing": state.get("consecutive_routing", 0)})
 
     def researcher_node(self, state: AgentState) -> Dict[str, Any]:
         print("[PA] 🔬 RESEARCHER invoked (full node)")
@@ -303,7 +313,7 @@ class PARuntime:
         self.memory.set("last_research_query", latest_query)
         self.memory.set("last_research_summary", summary[:500] if summary else "")
 
-        return {"messages": [AIMessage(content=response)], "next_role": _BOOTSTRAP["heuristic_routing"]["after_researcher"], "llm_stats": updated_stats, "research_report": report, "cycles": state["cycles"]}
+        return self._carry_preferences(state, {"messages": [AIMessage(content=response)], "next_role": _BOOTSTRAP["heuristic_routing"]["after_researcher"], "llm_stats": updated_stats, "research_report": report, "cycles": state["cycles"]})
 
     def architect_node(self, state: AgentState) -> Dict[str, Any]:
         print("[PA] 🧠 ARCHITECT invoked (full node)")
@@ -353,7 +363,7 @@ class PARuntime:
             step_state["current_step"] = build_steps[start_idx] if start_idx < len(build_steps) else build_steps[-1]
             print(f"📋 [PA] Test-based build: {len(build_steps)} steps for this task")
 
-        return {"messages": [AIMessage(content=response)], "next_role": _BOOTSTRAP["heuristic_routing"]["after_architect"], "llm_stats": updated_stats, "generated_manifest": manifest, "cycles": state["cycles"], **step_state}
+        return self._carry_preferences(state, {"messages": [AIMessage(content=response)], "next_role": _BOOTSTRAP["heuristic_routing"]["after_architect"], "llm_stats": updated_stats, "generated_manifest": manifest, "cycles": state["cycles"], **step_state})
 
     def coder_node(self, state: AgentState) -> Dict[str, Any]:
         print("[PA] 🎯 CODER invoked")
@@ -385,7 +395,7 @@ class PARuntime:
             coder_result["build_steps"] = state["build_steps"]
             coder_result["current_step_index"] = state.get("current_step_index", 0)
             coder_result["current_step"] = state.get("current_step")
-        return coder_result
+        return self._carry_preferences(state, coder_result)
 
     def tester_node(self, state: AgentState) -> Dict[str, Any]:
         print("[PA] 🧪 TESTER invoked")
@@ -447,7 +457,7 @@ class PARuntime:
             result["tester_feedback"] = tester_feedback
             error_line = tester_feedback.split("\n")[0].replace("TESTER FEEDBACK:", "").strip()
             result["last_tester_error"] = error_line
-        return result
+        return self._carry_preferences(state, result)
 
     def executor_node(self, state: AgentState) -> Dict[str, Any]:
         print("[PA] ⚙️ EXECUTOR invoked")
@@ -468,7 +478,7 @@ class PARuntime:
             print(f"[PA] ✅ File exists at {target_file} — forcing END")
             next_role = "END"
             state["success"] = True
-        return {"messages": [AIMessage(content=response)], "next_role": next_role, "llm_stats": updated_stats, "cycles": state["cycles"], "success": state["success"]}
+        return self._carry_preferences(state, {"messages": [AIMessage(content=response)], "next_role": next_role, "llm_stats": updated_stats, "cycles": state["cycles"], "success": state["success"]})
 
     def _guaranteed_focus_write(self, target_filename: str, user_query: str = "", task_slug: str = ""):
         target = self.out_dir / task_slug / target_filename if task_slug else self.out_dir / target_filename
