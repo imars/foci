@@ -194,6 +194,42 @@ class EventEmittingRuntime(PARuntime):
         if last_result:
             mem.set("loki_last_result", last_result[:1000])
 
+    # === Query resolution ===
+
+    # Short confirmation phrases that don't describe a task themselves.
+    _CONFIRMATION_WORDS = {
+        "go ahead", "yes", "do it", "please go ahead", "proceed", "start",
+        "begin", "continue", "let's do it", "let's go", "make it so",
+        "build it", "sure", "ok", "okay", "yep", "go for it", "ship it",
+        "sounds good", "let's build it", "please", "please do",
+        "you decide", "your choice", "whatever you think",
+    }
+
+    def _resolve_pipeline_query(self, current_msg: str,
+                                 conversation_history: list[dict]) -> str:
+        """If *current_msg* is just a confirmation, walk the conversation
+        history backwards to find the substantive user request that the
+        pipeline should actually build."""
+        normalised = current_msg.strip().rstrip(".!").lower()
+        # If the message has real substance (long enough or not a known
+        # confirmation), use it as-is.
+        if normalised not in self._CONFIRMATION_WORDS and len(normalised) > 30:
+            return current_msg
+
+        # Walk history backwards looking for the last substantive human message.
+        for msg in reversed(conversation_history):
+            if msg.get("role") != "human":
+                continue
+            candidate = msg.get("content", "").strip()
+            candidate_norm = candidate.rstrip(".!").lower()
+            if candidate_norm in self._CONFIRMATION_WORDS:
+                continue  # skip earlier confirmations too
+            if len(candidate) > 15:
+                return candidate
+
+        # Fallback: nothing better found, use original.
+        return current_msg
+
     # === Task lifecycle ===
 
     def _make_task_id(self, user_query: str) -> str:
@@ -294,12 +330,16 @@ class EventEmittingRuntime(PARuntime):
             )
 
             if needs_pipeline:
+                # Resolve the actual task: if the current message is just a
+                # confirmation ("go ahead", "yes", etc.), the real task is in
+                # the conversation history — use it instead.
+                pipeline_query = self._resolve_pipeline_query(stripped, history)
                 # Save context before delegating to pipeline
                 self._save_context(action_plan, stripped, action_plan.reply)
                 self._emit("agent_message", agent="loki",
                            content="Dispatching the full agent pipeline...")
-                await self._run_pipeline_on_bus(stripped, task_id, bus)
-                self._record_task(task_id, stripped, "complete",
+                await self._run_pipeline_on_bus(pipeline_query, task_id, bus)
+                self._record_task(task_id, pipeline_query, "complete",
                                   "loki \u2192 pipeline", task_start)
                 return task_id
 
