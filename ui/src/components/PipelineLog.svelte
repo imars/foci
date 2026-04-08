@@ -39,11 +39,13 @@
   const LEVEL1_AGENTS = new Set(['loki', 'user']);
   const LEVEL2_AGENTS = new Set(['system', 'coder']);
   const LEVEL3_AGENTS = new Set(['planner', 'researcher', 'architect', 'tester']);
+  const GROUPABLE_AGENTS = new Set(['planner', 'researcher', 'architect']);
 
   function getItemLevel(item) {
     if (item.type === 'user_turn') return 1;
     if (item.type === 'loki_turn') return 1;
     if (item.type === 'output_group') return 2;
+    if (item.type === 'agent_group') return 3;
     const t = item.event?.event_type;
     const agent = item.event?.agent || '';
     if (t === 'error' || t === 'task_complete') return 1;
@@ -57,12 +59,14 @@
     const items = [];
     const outputGroups = {};
     let currentLokiTurn = null;
+    let currentAgentGroup = null;
 
     for (let i = 0; i < eventList.length; i++) {
       const event = eventList[i];
 
       // User messages
       if (event.agent === 'user') {
+        currentAgentGroup = null;
         items.push({
           type: 'user_turn',
           message: event.content,
@@ -74,6 +78,7 @@
 
       // Group Loki events into turns
       if (event.agent === 'loki') {
+        currentAgentGroup = null;
         if (event.event_type === 'agent_start') {
           currentLokiTurn = {
             type: 'loki_turn',
@@ -97,6 +102,42 @@
           });
         }
         continue;
+      }
+
+      // Group planner/researcher/architect events
+      if (GROUPABLE_AGENTS.has(event.agent)) {
+        if (event.event_type === 'agent_start') {
+          currentAgentGroup = {
+            type: 'agent_group',
+            agent: event.agent,
+            status: event.content,
+            messages: [],
+            timestamp: event.timestamp,
+            key: `agentgroup-${i}`,
+          };
+          items.push(currentAgentGroup);
+        } else if (event.event_type === 'agent_message') {
+          if (currentAgentGroup && currentAgentGroup.agent === event.agent) {
+            currentAgentGroup.messages.push(event);
+          } else {
+            // Message without matching start — create a group for it
+            currentAgentGroup = {
+              type: 'agent_group',
+              agent: event.agent,
+              status: null,
+              messages: [event],
+              timestamp: event.timestamp,
+              key: `agentgroup-${i}`,
+            };
+            items.push(currentAgentGroup);
+          }
+        }
+        continue;
+      }
+
+      // Non-groupable agent — reset group tracking
+      if (!GROUPABLE_AGENTS.has(event.agent)) {
+        currentAgentGroup = null;
       }
 
       if (event.event_type === 'output_written') {
@@ -319,6 +360,37 @@
             </div>
           {/if}
         </div>
+
+      {:else if item.type === 'agent_group'}
+        <!-- Grouped agent block (planner/researcher/architect) -->
+        <button
+          class="w-full text-left flex items-center gap-2 pt-2 pb-0.5 cursor-pointer hover:bg-[var(--bg-tertiary)] rounded transition-colors"
+          onclick={() => toggle(item.key)}
+        >
+          <span class="text-[9px] text-[var(--text-muted)] shrink-0 w-2.5 chevron" class:rotate-90={isExpanded(item.key)}>&#9654;</span>
+          <AgentBadge agent={item.agent} small={true} />
+          {#if item.status}
+            <span class="text-xs text-[var(--text-muted)] truncate flex-1">{truncate(item.status)}</span>
+          {:else if item.messages.length > 0}
+            <span class="text-xs text-[var(--text-muted)] truncate flex-1">{truncate(item.messages[0].content)}</span>
+          {/if}
+          <div class="flex-1 h-px bg-[var(--border-light)]"></div>
+          <span class="text-[9px] text-[var(--text-muted)] tabular-nums">
+            {formatTime(item.timestamp)}
+          </span>
+        </button>
+        {#if isExpanded(item.key)}
+          <div class="pl-5 space-y-1 py-1" transition:slide={{ duration: 150 }}>
+            {#if item.status}
+              <div class="text-xs text-[var(--text-secondary)]">{item.status}</div>
+            {/if}
+            {#each item.messages as msg}
+              {#if msg.content}
+                <pre class="text-xs text-[var(--text-primary)] whitespace-pre-wrap break-words m-0 font-[var(--font-mono)]">{msg.content}</pre>
+              {/if}
+            {/each}
+          </div>
+        {/if}
 
       {:else if item.event.event_type === 'agent_start'}
         <!-- Agent separator — compact heading -->
