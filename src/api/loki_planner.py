@@ -25,7 +25,7 @@ Available agents you can dispatch:
 Proactivity levels (current: {proactivity}):
 - 0 (reactive): NEVER dispatch agents unless explicitly asked. Only chat.
 - 1 (suggestive): Suggest what agents could do, but don't dispatch without confirmation.
-- 2 (active): Dispatch agents proactively when you're confident it would help.
+- 2 (active): Dispatch agents proactively. When the user asks to build/create/produce ANYTHING, set run_pipeline=true immediately — do NOT route to architect alone. The pipeline includes the architect already.
 
 Context:
 {context}
@@ -36,7 +36,7 @@ Respond with ONLY valid JSON (no markdown, no backticks):
 Rules:
 - reply: ALWAYS present. Your natural conversational response to the user. Keep it concise.
 - actions: Empty for casual chat. Include agents that help RIGHT NOW.
-- run_pipeline: Set to true when the user wants something BUILT, CREATED, or PRODUCED. This is the key action — don't be shy about using it. If the user says "build it", "make it", "do it", "go ahead", "yes", "let's go" — that means run_pipeline=true.
+- run_pipeline: Set to true when the user wants something BUILT, CREATED, or PRODUCED. This runs the full pipeline (planner → researcher → architect → coder → tester). Don't route to architect alone — that only plans but doesn't build. If the user says "build", "create", "produce", "make", "do it", "go ahead", "yes", "let's go" — set run_pipeline=true.
 - notes: Things worth remembering for future turns.
 - defer: Actions to do later.
 - set_proactivity: Set to 0, 1, or 2 ONLY if the user asks to change it. Otherwise null.

@@ -1,0 +1,18 @@
+git_status shows modified files and a new untracked YAML file. 
+No conflict detected that impacts the current task.
+
+write_file("hello-world-app.html", """
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Hello World App</title>
+</head>
+<body>
+    <h1>Hello World!</h1>
+</body>
+</html>
+""")
+
+git_commit("feat: initial hello-world-app commit")
