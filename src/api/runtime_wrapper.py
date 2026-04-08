@@ -348,9 +348,19 @@ class EventEmittingRuntime(PARuntime):
                     elif any(kw in _lower for kw in ("cloud model", "use cloud", "remote model")):
                         model_pref = "cloud"
 
+                # Detect coding mode — LLM extraction + keyword fallback
+                coding_mode = action_plan.coding_mode
+                if not coding_mode:
+                    _lower = stripped.lower() if not model_pref else _lower
+                    if any(kw in _lower for kw in ("diff cod", "diff-based", "diff mode", "snippet mode")):
+                        coding_mode = "diff"
+                    elif any(kw in _lower for kw in ("full file", "full-file", "regenerate full")):
+                        coding_mode = "full"
+
                 await self._run_pipeline_on_bus(
                     pipeline_query, task_id, bus,
                     model_preference=model_pref,
+                    coding_mode=coding_mode,
                 )
                 self._record_task(task_id, pipeline_query, "complete",
                                   "loki \u2192 pipeline", task_start)
@@ -412,12 +422,16 @@ class EventEmittingRuntime(PARuntime):
 
     async def _run_pipeline_on_bus(self, query: str, task_id: str,
                                    bus: TaskEventBus,
-                                   model_preference: str = None) -> None:
+                                   model_preference: str = None,
+                                   coding_mode: str = None) -> None:
         """Run the full pipeline reusing an existing bus (for Loki delegation)."""
         _, init_state = self.add_task(query)
         if model_preference:
             init_state["model_preference"] = model_preference
             print(f"🎯 [Pipeline] Model preference: {model_preference}")
+        if coding_mode:
+            init_state["coding_mode"] = coding_mode
+            print(f"🎯 [Pipeline] Coding mode: {coding_mode}")
         # Keep using the existing bus — don't create a new one
         self._current_bus = bus
         self._current_task_id = task_id
