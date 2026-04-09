@@ -21,3 +21,30 @@ class PipelineEventData(BaseModel):
     content: str
     timestamp: float
     metadata: dict = {}
+
+
+# --- Session models ---
+
+class SessionCreate(BaseModel):
+    title: str = ""
+
+
+class SessionUpdate(BaseModel):
+    title: Optional[str] = None
+
+
+class SessionResponse(BaseModel):
+    id: str
+    index: int
+    title: str
+    created_at: float
+    updated_at: float
+
+
+class SessionDetail(SessionResponse):
+    events: list[dict] = []
+    task_ids: list[str] = []
+
+
+class SessionEventsBody(BaseModel):
+    events: list[dict] = []

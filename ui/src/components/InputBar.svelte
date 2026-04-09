@@ -1,11 +1,47 @@
 <script>
-  import { isRunning } from '../lib/stores.js';
+  import { isRunning, sessions, activeSessionId, sessionSidebarState } from '../lib/stores.js';
+  import { createSession, getGreekLetter } from '../lib/sessionManager.js';
 
   /** @type {(prompt: string) => void} */
   let { onsubmit = () => {}, onstop = () => {} } = $props();
 
   let inputValue = $state('');
   let textareaEl = $state(null);
+
+  // Session button long-press logic
+  let pressTimer = $state(null);
+  let longPressed = $state(false);
+
+  function handlePointerDown() {
+    longPressed = false;
+    pressTimer = setTimeout(() => {
+      longPressed = true;
+      createSession();
+    }, 500);
+  }
+
+  function handlePointerUp() {
+    clearTimeout(pressTimer);
+    if (!longPressed) {
+      sessionSidebarState.update(s => {
+        if (s === 'closed') return 'narrow';
+        if (s === 'narrow') return 'wide';
+        return 'closed';
+      });
+    }
+  }
+
+  function handlePointerLeave() {
+    clearTimeout(pressTimer);
+  }
+
+  // Current session's Greek letter
+  let currentLetter = $derived(() => {
+    const list = $sessions;
+    const id = $activeSessionId;
+    const session = list.find(s => s.id === id);
+    return session ? getGreekLetter(session.index) : 'α';
+  });
 
   function handleSubmit() {
     const trimmed = inputValue.trim();
@@ -36,6 +72,16 @@
 
 <div class="border-t border-[var(--border)] bg-[var(--bg-secondary)] px-4 py-3">
   <div class="flex items-end gap-3 max-w-full">
+    <!-- Session button -->
+    <button
+      onpointerdown={handlePointerDown}
+      onpointerup={handlePointerUp}
+      onpointerleave={handlePointerLeave}
+      class="w-9 h-9 shrink-0 flex items-center justify-center rounded-lg bg-[var(--bg-tertiary)] text-[var(--text-secondary)] hover:text-[var(--accent)] transition-colors select-none cursor-pointer"
+      style="font-family: 'Times New Roman', 'Georgia', serif; font-size: 1.125rem;"
+      title="Sessions (hold for new)"
+    >{currentLetter()}</button>
+
     <div class="flex-1 relative">
       <textarea
         bind:this={textareaEl}

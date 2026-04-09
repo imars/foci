@@ -1,10 +1,13 @@
 <script>
+  import { onMount } from 'svelte';
   import PipelineLog from './components/PipelineLog.svelte';
   import InputBar from './components/InputBar.svelte';
   import OutputPreview from './components/OutputPreview.svelte';
+  import SessionSidebar from './components/SessionSidebar.svelte';
   import DetailSlider from './components/DetailSlider.svelte';
   import { submitTask, streamEvents, cancelTask, sendMessage } from './lib/api.js';
-  import { events, currentTaskId, isRunning, latestOutput, sidebarOpen, proactivityLevel } from './lib/stores.js';
+  import { events, currentTaskId, isRunning, latestOutput, sidebarOpen, proactivityLevel, activeSessionId } from './lib/stores.js';
+  import { initSessions, autoTitle, setSseCloseCallback } from './lib/sessionManager.js';
 
   const proactivityLabels = ['reactive', 'suggestive', 'active'];
   const proactivityColors = ['var(--text-muted)', 'var(--warning)', 'var(--agent-loki)'];
@@ -23,7 +26,26 @@
 
   let sseController = $state(null);
 
+  // Register SSE close callback for session switching
+  $effect(() => {
+    setSseCloseCallback(() => {
+      if (sseController) {
+        sseController.close();
+        sseController = null;
+      }
+      isRunning.set(false);
+    });
+  });
+
+  // Initialize sessions on mount
+  onMount(() => {
+    initSessions();
+  });
+
   async function handleSubmit(prompt) {
+    // Auto-title session on first message
+    autoTitle($activeSessionId, prompt);
+
     // Show user's message in the chat
     events.update((prev) => [...prev, {
       event_type: 'agent_message',
@@ -120,6 +142,9 @@
 </script>
 
 <div class="flex h-screen w-screen overflow-hidden relative">
+  <!-- Session sidebar (LEFT) -->
+  <SessionSidebar />
+
   <!-- Main panel -->
   <div class="flex-1 flex flex-col min-w-0">
     <!-- Header -->
