@@ -382,6 +382,18 @@ class EventEmittingRuntime(PARuntime):
 
     # === Message interjection (user sends while pipeline runs) ===
 
+    _MODEL_SWITCH_PATTERNS = {
+        "cloud": ("cloud", "remote", "use cloud", "switch to cloud", "cloud model"),
+        "local": ("local", "use local", "switch to local", "local model", "run locally"),
+    }
+
+    def _detect_model_switch(self, msg_lower: str) -> str | None:
+        """Detect model preference change in user message. Returns 'cloud'/'local' or None."""
+        for pref, patterns in self._MODEL_SWITCH_PATTERNS.items():
+            if any(p in msg_lower for p in patterns):
+                return pref
+        return None
+
     async def send_message(self, task_id: str, message: str) -> str:
         """User sends a message during pipeline execution.
         Loki processes it immediately; if it's a cancel command,
@@ -397,6 +409,17 @@ class EventEmittingRuntime(PARuntime):
             if msg_lower in ("cancel", "stop", "abort"):
                 ctx.cancelled = True
                 return "Cancelling the pipeline."
+
+            # Detect model switch immediately — save to memory so the next
+            # coder invocation picks it up without waiting for Loki's LLM
+            model_pref = self._detect_model_switch(msg_lower)
+            if model_pref:
+                mem = self._get_memory()
+                mem.set("task_model_preference", model_pref)
+                reply = f"Switching to {model_pref} model. This will take effect on the next coder iteration."
+                self._emit_to_ctx(ctx, "agent_message", agent="loki", content=reply)
+                print(f"🎯 [Loki] Model preference set to '{model_pref}' via interjection")
+                return reply
 
             # Loki processes the interjection in parallel
             action_plan = await self._loki_think(message)
