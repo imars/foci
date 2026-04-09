@@ -106,16 +106,16 @@
         continue;
       }
 
-      // Once an output group exists, absorb coder/tester events into iteration logs
+      // Once a coder output group exists, absorb coder/tester events into iteration logs
       {
         const isIterationAgent = event.agent === 'coder' || event.agent === 'tester';
         const isIterationEvent = event.event_type === 'agent_start' || event.event_type === 'agent_message';
-        const groupSlugs = Object.keys(outputGroups);
+        const coderKeys = Object.keys(outputGroups).filter(k => k.endsWith(':coder'));
 
-        if (isIterationAgent && isIterationEvent && groupSlugs.length > 0) {
+        if (isIterationAgent && isIterationEvent && coderKeys.length > 0) {
           currentAgentGroup = null;
-          const latestSlug = groupSlugs[groupSlugs.length - 1];
-          outputGroups[latestSlug].iterationEvents.push(event);
+          const latestKey = coderKeys[coderKeys.length - 1];
+          outputGroups[latestKey].iterationEvents.push(event);
           continue;
         }
       }
@@ -160,8 +160,9 @@
 
       if (event.event_type === 'output_written') {
         const slug = event.metadata?.task_slug || 'unknown';
-        if (!outputGroups[slug]) {
-          const agent = event.agent || 'coder';
+        const agent = event.agent || 'coder';
+        const outputKey = `${slug}:${agent}`;
+        if (!outputGroups[outputKey]) {
           const groupKey = `output-${slug}-${agent}`;
           const group = {
             slug,
@@ -177,7 +178,7 @@
             iterationEvents: [],
             key: groupKey,
           };
-          outputGroups[slug] = group;
+          outputGroups[outputKey] = group;
           // Nest inside the matching agent_group if one is active
           if (currentAgentGroup && currentAgentGroup.agent === agent) {
             group.type = 'embedded_output';
@@ -187,7 +188,7 @@
             items.push(group);
           }
         } else {
-          outputGroups[slug].versions.push(event);
+          outputGroups[outputKey].versions.push(event);
         }
       } else {
         items.push({ type: 'event', event, key: `event-${i}` });
@@ -220,17 +221,33 @@
     }
   });
 
-  // Sync fold state with detail slider — expanding visible items, collapsing hidden ones
+  // Sync fold state with detail slider
+  // Ascending: auto-expand newly visible items
+  // Descending: collapse all expanded items
+  let prevDetailLevel = $state($detailLevel);
   $effect(() => {
     const level = $detailLevel;
+    const prev = untrack(() => prevDetailLevel);
     const items = untrack(() => displayItems);
-    const newExpanded = new Set();
-    for (const item of items) {
-      if (getItemLevel(item) <= level) {
-        newExpanded.add(item.key);
+    const currentExpanded = untrack(() => expanded);
+
+    let newExpanded;
+    if (level < prev) {
+      // Descending — fold everything
+      newExpanded = new Set();
+    } else {
+      // Ascending or initial — expand newly visible items, keep existing
+      newExpanded = new Set(currentExpanded);
+      for (const item of items) {
+        if (getItemLevel(item) <= level) {
+          newExpanded.add(item.key);
+        }
       }
     }
-    untrack(() => { expanded = newExpanded; });
+    untrack(() => {
+      expanded = newExpanded;
+      prevDetailLevel = level;
+    });
   });
 
   function formatTime(ts) {
