@@ -1,0 +1,42 @@
+# config/knowledge/pdf.yaml
+# Domain rules for PDF generation via Python scripts.
+
+name: pdf
+
+detect_keywords:
+  - "pdf"
+  - "document"
+  - "report"
+  - "magazine"
+  - "newsletter"
+  - "brochure"
+
+coder_rules:
+  - "Generate a Python script that produces a PDF file using fpdf2 (from fpdf import FPDF)."
+  - "NEVER use placeholder image URLs (via.placeholder.com, placehold.it, placekitten, etc.). They will fail."
+  - "For charts and graphs: generate them locally with matplotlib, save to a temp file, then embed in the PDF."
+  - "For decorative images: use matplotlib to draw shapes, gradients, or icons instead of downloading from URLs."
+  - "If the research provides real image URLs, wrap downloads in try/except and skip on failure — never crash."
+  - "Use fpdf2's multi_cell() for flowing text paragraphs. Use set_font('Helvetica', 'B', size) for headings."
+  - "The script must save the PDF to the current working directory with a descriptive filename."
+  - "Include a print() statement at the end confirming the output filename."
+  - "All text content should come from the research/task context — do not use lorem ipsum."
+
+tester_checks:
+  - pattern: "from fpdf import|import fpdf"
+    must_exist: true
+    only_when_query_has:
+      - "pdf"
+    error: "PDF script must use fpdf2. Add 'from fpdf import FPDF'."
+
+  - pattern: "placeholder\\.com|placehold\\.it|placekitten"
+    must_not_exist: true
+    only_when_query_has:
+      - "pdf"
+    error: "Do not use placeholder image URLs — they fail at runtime. Use matplotlib to generate charts locally."
+
+  - pattern: "\\.output\\(|save\\("
+    must_exist: true
+    only_when_query_has:
+      - "pdf"
+    error: "PDF script must save the file. Use pdf.output('filename.pdf')."
