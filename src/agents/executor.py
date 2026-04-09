@@ -117,9 +117,13 @@ class ExecutorAgent:
             final_message = result.get("messages", [])[-1].content if result.get("messages") else ""
             next_role = result.get("next", "tester")
 
-            # Propagate output_version from coder result back to state
+            # Propagate output_version and artifact info from coder result back to state
             if "output_version" in result:
                 state["output_version"] = result["output_version"]
+            if "produced_artifacts" in result:
+                state["produced_artifacts"] = result["produced_artifacts"]
+            if "source_code" in result:
+                state["source_code"] = result["source_code"]
 
             return final_message, next_role
             
