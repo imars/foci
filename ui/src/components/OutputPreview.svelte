@@ -65,14 +65,21 @@
   });
 
   // Derive all previewable outputs (latest version per slug)
+  // Skip validation and inline artifacts — only show files that can be previewed
   const allOutputs = $derived.by(() => {
     const bySlug = {};
     for (const e of $events) {
       if (e.event_type === 'output_written' && e.metadata) {
-        bySlug[e.metadata.task_slug] = {
+        const artType = e.metadata.artifact_type || 'file';
+        if (artType === 'validation') continue;  // Skip tester validation cards
+        const key = `${e.metadata.task_slug}-${e.agent || 'coder'}`;
+        bySlug[key] = {
           slug: e.metadata.task_slug,
           filename: e.metadata.filename,
           version: e.metadata.version,
+          artifactType: artType,
+          artifactContent: e.metadata.artifact_content || null,
+          agent: e.agent || 'coder',
         };
       }
     }
@@ -126,7 +133,14 @@
           class="w-full text-left shrink-0 rounded border border-[var(--border)] overflow-hidden hover:border-[var(--accent)] transition-colors bg-[var(--bg-primary)] opacity-50 hover:opacity-100"
         >
           <div class="w-full aspect-video overflow-hidden relative">
-            {#if output.filename?.endsWith('.pdf')}
+            {#if output.artifactType === 'yaml'}
+              <div class="absolute inset-0 flex items-center justify-center bg-[var(--bg-primary)]">
+                <div class="text-center">
+                  <div class="text-3xl opacity-40">📋</div>
+                  <div class="text-[9px] text-[var(--text-muted)] mt-1">{output.agent}</div>
+                </div>
+              </div>
+            {:else if output.filename?.endsWith('.pdf')}
               <div class="absolute inset-0 flex items-center justify-center bg-[var(--bg-primary)]">
                 <div class="text-center">
                   <div class="text-3xl opacity-40">📄</div>
@@ -158,7 +172,16 @@
     style="width: {$sidebarOpen ? 400 : 0}px"
   >
     <div class="w-[400px] h-full">
-      {#if previewUrl}
+      {#if $latestOutput?.artifactType === 'yaml' && $latestOutput?.artifactContent}
+        <div class="w-full h-full overflow-auto p-4 bg-[var(--bg-primary)]">
+          <div class="flex items-center gap-2 mb-3">
+            <span class="text-lg">📋</span>
+            <span class="text-sm font-bold text-[var(--text-primary)]">{$latestOutput.filename}</span>
+            <span class="text-[10px] px-1.5 py-0.5 rounded bg-[var(--accent-dim)] text-[var(--accent)] font-bold">{$latestOutput.agent}</span>
+          </div>
+          <pre class="text-[12px] text-[var(--text-secondary)] whitespace-pre-wrap break-words m-0 font-[var(--font-mono)]">{$latestOutput.artifactContent}</pre>
+        </div>
+      {:else if previewUrl}
         {#key iframeKey}
           {#if $latestOutput?.filename?.endsWith('.pdf')}
             <embed
