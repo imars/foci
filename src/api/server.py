@@ -30,7 +30,10 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse, FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from src.api.models import TaskSubmission, TaskResponse, MessageBody
+from src.api.models import (
+    TaskSubmission, TaskResponse, MessageBody,
+    SessionCreate, SessionUpdate, SessionResponse, SessionDetail, SessionEventsBody,
+)
 from src.api.events import get_bus, remove_bus
 from src.api.runtime_wrapper import EventEmittingRuntime
 
@@ -185,6 +188,67 @@ async def serve_output(path: str):
         ".csv": "text/csv",
     }
     return FileResponse(file_path, media_type=media_types.get(suffix, "application/octet-stream"))
+
+
+# --- Session API endpoints ---
+
+@app.get("/api/sessions", response_model=list[SessionResponse])
+async def list_sessions():
+    """List all sessions (lightweight, no events)."""
+    from src.memory.session_store import get_session_store
+    store = get_session_store()
+    return store.list()
+
+
+@app.post("/api/sessions", response_model=SessionDetail)
+async def create_session(body: SessionCreate):
+    """Create a new session."""
+    from src.memory.session_store import get_session_store
+    store = get_session_store()
+    session = store.create(title=body.title)
+    return session
+
+
+@app.get("/api/sessions/{session_id}", response_model=SessionDetail)
+async def get_session(session_id: str):
+    """Get a session with its events."""
+    from src.memory.session_store import get_session_store
+    store = get_session_store()
+    session = store.get(session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail=f"Session not found: {session_id}")
+    return session
+
+
+@app.patch("/api/sessions/{session_id}", response_model=SessionResponse)
+async def update_session(session_id: str, body: SessionUpdate):
+    """Update session title."""
+    from src.memory.session_store import get_session_store
+    store = get_session_store()
+    session = store.update(session_id, title=body.title)
+    if not session:
+        raise HTTPException(status_code=404, detail=f"Session not found: {session_id}")
+    return session
+
+
+@app.delete("/api/sessions/{session_id}")
+async def delete_session(session_id: str):
+    """Delete a session."""
+    from src.memory.session_store import get_session_store
+    store = get_session_store()
+    if not store.delete(session_id):
+        raise HTTPException(status_code=404, detail=f"Session not found: {session_id}")
+    return {"status": "deleted"}
+
+
+@app.post("/api/sessions/{session_id}/events")
+async def persist_session_events(session_id: str, body: SessionEventsBody):
+    """Persist events for a session (frontend is source of truth)."""
+    from src.memory.session_store import get_session_store
+    store = get_session_store()
+    if not store.append_events(session_id, body.events):
+        raise HTTPException(status_code=404, detail=f"Session not found: {session_id}")
+    return {"status": "ok", "count": len(body.events)}
 
 
 # --- Dashboard API endpoints ---

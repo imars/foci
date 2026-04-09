@@ -36,3 +36,17 @@ export const detailLevel = writable(3);
  * @type {import('svelte/store').Writable<number>}
  */
 export const proactivityLevel = writable(1);
+
+// --- Session management stores ---
+
+/** @type {import('svelte/store').Writable<Array<{id: string, index: number, title: string, created_at: number, updated_at: number}>>} */
+export const sessions = writable([]);
+
+/** @type {import('svelte/store').Writable<string|null>} */
+export const activeSessionId = writable(null);
+
+/**
+ * Session sidebar state: 'closed' | 'narrow' | 'wide'
+ * @type {import('svelte/store').Writable<string>}
+ */
+export const sessionSidebarState = writable('closed');
