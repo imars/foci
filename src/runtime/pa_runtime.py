@@ -94,6 +94,9 @@ class PARuntime:
     def _infer_extension(self, text: str) -> str:
         """Infer output file extension from task description keywords."""
         lower = text.lower()
+        # PDF requests need a Python script to generate the PDF — check first
+        if "pdf" in lower:
+            return ".py"
         web_keywords = ["web", "html", "website", "page", "browser", "canvas", "dom",
                         "three.js", "threejs", "webgl", "p5.js", "d3.js", "phaser",
                         "javascript", "js ", ".js", "simulation", "interactive"]
