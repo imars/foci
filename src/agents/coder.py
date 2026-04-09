@@ -485,6 +485,75 @@ class CoderAgent:
             "current_model": current_model,
         }
 
+    def _try_execute_script(self, script_path: str, working_dir: str) -> list:
+        """Execute a generated Python script to produce output artifacts (PDF, images, etc.).
+        Returns list of produced file paths. Respects proactivity level."""
+        import subprocess, os
+
+        # Check proactivity — level 0 skips execution
+        proactivity = 2  # default: auto-execute
+        try:
+            proactivity = int(self.memory.get("proactivity", 2))
+        except Exception:
+            pass
+        if proactivity < 1:
+            print(f"⏭️ [CoderAgent] Skipping execution (proactivity={proactivity})")
+            return []
+
+        # Snapshot files before execution
+        work_dir = Path(working_dir)
+        before = set(f.name for f in work_dir.iterdir() if f.is_file()) if work_dir.exists() else set()
+
+        print(f"▶️ [CoderAgent] Executing {script_path}...")
+        try:
+            import sys
+            proc = subprocess.run(
+                [sys.executable, script_path],
+                capture_output=True, text=True,
+                timeout=60,
+                cwd=str(work_dir),
+            )
+            if proc.returncode == 0:
+                print(f"  ✅ Script executed successfully")
+                if proc.stdout.strip():
+                    print(f"  stdout: {proc.stdout.strip()[:200]}")
+            else:
+                print(f"  ⚠️ Script exited with code {proc.returncode}")
+                if proc.stderr.strip():
+                    print(f"  stderr: {proc.stderr.strip()[:300]}")
+                return []
+        except subprocess.TimeoutExpired:
+            print(f"  ⚠️ Script timed out after 60s")
+            return []
+        except Exception as e:
+            print(f"  ⚠️ Execution error: {e}")
+            return []
+
+        # Diff files after execution to find produced artifacts
+        after = set(f.name for f in work_dir.iterdir() if f.is_file()) if work_dir.exists() else set()
+        new_files = after - before
+        artifacts = []
+        for name in sorted(new_files):
+            full_path = str(work_dir / name)
+            size = os.path.getsize(full_path)
+            print(f"  📄 Produced: {name} ({size} bytes)")
+            artifacts.append(full_path)
+
+        if not artifacts:
+            # Check if the script wrote to the current working directory instead
+            cwd_before = set(f.name for f in Path(".").iterdir() if f.is_file())
+            # Scripts often write to cwd — check for common output extensions
+            for ext in (".pdf", ".png", ".jpg", ".svg", ".csv", ".xlsx", ".html"):
+                for f in Path(".").glob(f"*{ext}"):
+                    if f.is_file() and f.stat().st_mtime > (os.path.getmtime(script_path) - 1):
+                        # Move artifact to working_dir
+                        dest = work_dir / f.name
+                        f.rename(dest)
+                        print(f"  📄 Produced (moved from cwd): {f.name} ({dest.stat().st_size} bytes)")
+                        artifacts.append(str(dest))
+
+        return artifacts
+
     def _write_and_return(self, state: AgentState, target_filename: str, content: str, current_model: str = "") -> dict:
         """Write content to versioned subfolder, commit, and return success."""
         task_slug = state.get("task_slug", "")
@@ -515,6 +584,13 @@ class CoderAgent:
                             suggested_fix=f"Manually install: pip install {' '.join(dep_result['failed'])}",
                             task_id=state.get("task_id", ""),
                         ))
+            # Auto-execute Python scripts to produce artifacts (PDF, images, etc.)
+            # Gated by proactivity: level 2 = auto, level 1 = run + report, level 0 = skip
+            exec_artifacts = []
+            _has_dep_failures = target_filename.endswith(".py") and dep_result.get("failed", [])
+            if target_filename.endswith(".py") and not _has_dep_failures:
+                exec_artifacts = self._try_execute_script(output_path, version_dir)
+
             # Update root symlink: out/{slug}/{file} → v{N}/{file}
             if task_slug:
                 root_link = Path(f"out/{task_slug}/{target_filename}")
@@ -523,9 +599,18 @@ class CoderAgent:
                     root_link.unlink()
                 root_link.symlink_to(relative_target)
                 print(f"🔗 [CoderAgent] {root_link} → {relative_target}")
+                # Also symlink any produced artifacts
+                for artifact in exec_artifacts:
+                    art_name = Path(artifact).name
+                    art_link = Path(f"out/{task_slug}/{art_name}")
+                    art_target = Path(f"v{version}/{art_name}")
+                    if art_link.is_symlink() or art_link.exists():
+                        art_link.unlink()
+                    art_link.symlink_to(art_target)
             git_commit(f"{self.config['commit_message_prefix']} {target_filename}")
-            print(f"✅ [CoderAgent] Wrote v{version}/{target_filename} → {output_path} ({len(content)} chars)")
-            summary = f"Handoff to tester: wrote {target_filename} v{version} ({len(content)} chars)."
+            artifacts_msg = f" → produced: {', '.join(Path(a).name for a in exec_artifacts)}" if exec_artifacts else ""
+            print(f"✅ [CoderAgent] Wrote v{version}/{target_filename} → {output_path} ({len(content)} chars){artifacts_msg}")
+            summary = f"Handoff to tester: wrote {target_filename} v{version} ({len(content)} chars).{artifacts_msg}"
         except Exception as e:
             print(f"❌ [CoderAgent] Write failed: {e}")
             summary = f"Handoff to tester: FAILED to write {target_filename}: {e}"
