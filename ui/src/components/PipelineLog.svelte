@@ -470,23 +470,33 @@
               {@const contentKey = `${out.key}-content`}
               {@const validationKey = `${out.key}-validation`}
               <div class="rounded-lg border border-[var(--border)] bg-[var(--bg-secondary)] overflow-hidden mx-2 mb-2">
-                {#if versions.length > 1}
+                {#if !isValidation}
                   <div class="flex items-center justify-center gap-3 px-3 py-1.5 border-b border-[var(--border-light)] bg-[var(--bg-primary)]">
-                    <button
-                      class="px-1.5 py-0.5 text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)] disabled:opacity-20 transition-colors"
-                      disabled={viewIdx === 0}
-                      onclick={(e) => { e.stopPropagation(); stepVersion(out.slug, versions, -1); }}
-                      title="Previous version"
-                    >&#9650;</button>
-                    <span class="text-xs text-[var(--text-secondary)] tabular-nums">
-                      v{viewEvent.metadata?.version} of {versions.length}
-                    </span>
-                    <button
-                      class="px-1.5 py-0.5 text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)] disabled:opacity-20 transition-colors"
-                      disabled={viewIdx === versions.length - 1}
-                      onclick={(e) => { e.stopPropagation(); stepVersion(out.slug, versions, 1); }}
-                      title="Next version"
-                    >&#9660;</button>
+                    {#if versions.length > 1}
+                      <button
+                        class="px-1.5 py-0.5 text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)] disabled:opacity-20 transition-colors"
+                        disabled={viewIdx === 0}
+                        onclick={(e) => { e.stopPropagation(); stepVersion(out.slug, versions, -1); }}
+                        title="Previous version"
+                      >&#9650;</button>
+                    {/if}
+                    <a
+                      href={getOutputUrl(`${viewEvent.metadata?.task_slug}/v${viewEvent.metadata?.version}/${out.filename}`)}
+                      target="_blank"
+                      class="text-xs text-[var(--accent)] tabular-nums hover:underline"
+                      title="Open in new tab"
+                      onclick={(e) => e.stopPropagation()}
+                    >
+                      {#if versions.length > 1}v{viewEvent.metadata?.version} of {versions.length}{:else}{out.filename}{/if} &#8599;
+                    </a>
+                    {#if versions.length > 1}
+                      <button
+                        class="px-1.5 py-0.5 text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)] disabled:opacity-20 transition-colors"
+                        disabled={viewIdx === versions.length - 1}
+                        onclick={(e) => { e.stopPropagation(); stepVersion(out.slug, versions, 1); }}
+                        title="Next version"
+                      >&#9660;</button>
+                    {/if}
                   </div>
                 {/if}
                 {#if isHtml}
@@ -505,11 +515,6 @@
                       <div class="text-sm text-[var(--text-primary)] font-medium">{out.filename}</div>
                       <div class="text-[10px] text-[var(--text-muted)]">PDF produced from {out.sourceFilename || 'script'}</div>
                     </div>
-                    <a
-                      href={getOutputUrl(`${viewEvent.metadata?.task_slug}/v${viewEvent.metadata?.version}/${out.filename}`)}
-                      target="_blank"
-                      class="px-2.5 py-1 text-xs font-bold rounded bg-[var(--accent-dim)] text-[var(--accent)] hover:bg-[var(--accent-dim)]/80 transition-colors"
-                    >Open</a>
                   </div>
                 {:else if isValidation}
                   <div class="flex items-center gap-2 px-3 py-2">
