@@ -100,6 +100,20 @@ class TesterAgent:
                 issues.append("References external styles.css — ALL CSS must be INLINE in <style> tags.")
         return issues
 
+    def _check_dependencies(self, content: str, filename: str) -> List[str]:
+        """Check for missing Python dependencies (safety net for coder's proactive install)."""
+        if not filename.endswith(".py"):
+            return []
+        try:
+            from src.skills.dependency_skill import get_dependency_skill
+            skill = get_dependency_skill()
+            modules = skill.scan_imports(content)
+            missing = skill.check_missing(modules)
+            return [f"Missing Python package: {m} (pip install {m})" for m in missing]
+        except Exception as e:
+            print(f"⚠️ [Tester] Dependency check error: {e}")
+            return []
+
     def _check_completeness(self, content: str, filename: str, user_query: str) -> List[str]:
         """Check functional completeness — generic checks + knowledge-driven domain checks.
         Domain-specific checks (three.js, Rubik's, etc.) live in config/knowledge/*.yaml."""
@@ -177,6 +191,7 @@ class TesterAgent:
         all_issues = []
         all_issues.extend(self._check_structural(content, target_filename, user_query))
         all_issues.extend(self._check_technology_match(content, target_filename, user_query))
+        all_issues.extend(self._check_dependencies(content, target_filename))
 
         # If in build-step mode, validate current step's test criteria
         current_step = state.get("current_step")

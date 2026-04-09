@@ -446,6 +446,14 @@ class CoderAgent:
             else:
                 version_dir = "out"
             output_path = self.file_skill.write_file(filename=target_filename, content=content, directory=version_dir)
+            # Auto-install missing dependencies for Python files
+            if target_filename.endswith(".py"):
+                from src.skills.dependency_skill import get_dependency_skill
+                dep_result = get_dependency_skill().resolve_and_install(content)
+                if dep_result["installed"]:
+                    print(f"📦 [CoderAgent] Installed: {dep_result['installed']}")
+                if dep_result["failed"]:
+                    print(f"⚠️ [CoderAgent] Failed to install: {dep_result['failed']}")
             # Update root symlink: out/{slug}/{file} → v{N}/{file}
             if task_slug:
                 root_link = Path(f"out/{task_slug}/{target_filename}")
