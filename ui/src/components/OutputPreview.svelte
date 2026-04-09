@@ -102,9 +102,15 @@
   >
     <span class="text-base font-bold whitespace-nowrap leading-none">Preview</span>
     {#if $sidebarOpen && $latestOutput}
-      <span class="inline-flex items-center px-1.5 rounded text-[10px] font-bold bg-[var(--accent-dim)] text-[var(--accent)] leading-none">
-        v{$latestOutput.version}
-      </span>
+      <a
+        href={previewUrl}
+        target="_blank"
+        class="inline-flex items-center px-1.5 rounded text-[10px] font-bold bg-[var(--accent-dim)] text-[var(--accent)] leading-none hover:underline"
+        title="Open in new tab"
+        onclick={(e) => e.stopPropagation()}
+      >
+        v{$latestOutput.version} &#8599;
+      </a>
       <div class="flex-1"></div>
       <button
         onclick={(e) => { e.stopPropagation(); reload(); }}
