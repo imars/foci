@@ -194,6 +194,16 @@ class TesterAgent:
         all_issues.extend(self._check_technology_match(content, target_filename, user_query))
         all_issues.extend(self._check_dependencies(content, target_filename))
 
+        # For Python scripts that should produce artifacts (PDF, etc.),
+        # check that execution succeeded and artifacts were produced
+        if target_filename.endswith(".py"):
+            last_msg = state.get("messages", [])[-1].content if state.get("messages") else ""
+            if "SCRIPT EXECUTION ERROR:" in last_msg:
+                error_text = last_msg.split("SCRIPT EXECUTION ERROR:", 1)[1].strip()[:300]
+                all_issues.insert(0, f"Script execution failed: {error_text}. Fix the Python code so it runs without errors.")
+            elif "pdf" in user_query.lower() and "produced:" not in last_msg:
+                all_issues.insert(0, "Script ran but did not produce a PDF file. Ensure the script saves a .pdf file to the current directory using pdf.output('filename.pdf').")
+
         # If in build-step mode, validate current step's test criteria
         current_step = state.get("current_step")
         if current_step and current_step.get("test"):

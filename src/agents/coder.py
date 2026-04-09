@@ -485,9 +485,10 @@ class CoderAgent:
             "current_model": current_model,
         }
 
-    def _try_execute_script(self, script_path: str, working_dir: str) -> list:
+    def _try_execute_script(self, script_path: str, working_dir: str) -> dict:
         """Execute a generated Python script to produce output artifacts (PDF, images, etc.).
-        Returns list of produced file paths. Respects proactivity level."""
+        Returns dict with 'artifacts' (list of paths) and 'error' (str or None).
+        Respects proactivity level."""
         import subprocess, os
 
         # Check proactivity — level 0 skips execution
@@ -498,13 +499,14 @@ class CoderAgent:
             pass
         if proactivity < 1:
             print(f"⏭️ [CoderAgent] Skipping execution (proactivity={proactivity})")
-            return []
+            return {"artifacts": [], "error": None}
 
         # Snapshot files before execution
         work_dir = Path(working_dir)
         before = set(f.name for f in work_dir.iterdir() if f.is_file()) if work_dir.exists() else set()
 
         print(f"▶️ [CoderAgent] Executing {script_path}...")
+        exec_error = None
         try:
             import sys
             proc = subprocess.run(
@@ -518,16 +520,16 @@ class CoderAgent:
                 if proc.stdout.strip():
                     print(f"  stdout: {proc.stdout.strip()[:200]}")
             else:
+                exec_error = proc.stderr.strip()[:500] or f"Script exited with code {proc.returncode}"
                 print(f"  ⚠️ Script exited with code {proc.returncode}")
                 if proc.stderr.strip():
                     print(f"  stderr: {proc.stderr.strip()[:300]}")
-                return []
         except subprocess.TimeoutExpired:
-            print(f"  ⚠️ Script timed out after 60s")
-            return []
+            exec_error = "Script timed out after 60s"
+            print(f"  ⚠️ {exec_error}")
         except Exception as e:
+            exec_error = str(e)
             print(f"  ⚠️ Execution error: {e}")
-            return []
 
         # Diff files after execution to find produced artifacts
         after = set(f.name for f in work_dir.iterdir() if f.is_file()) if work_dir.exists() else set()
@@ -541,8 +543,6 @@ class CoderAgent:
 
         if not artifacts:
             # Check if the script wrote to the current working directory instead
-            cwd_before = set(f.name for f in Path(".").iterdir() if f.is_file())
-            # Scripts often write to cwd — check for common output extensions
             for ext in (".pdf", ".png", ".jpg", ".svg", ".csv", ".xlsx", ".html"):
                 for f in Path(".").glob(f"*{ext}"):
                     if f.is_file() and f.stat().st_mtime > (os.path.getmtime(script_path) - 1):
@@ -552,7 +552,7 @@ class CoderAgent:
                         print(f"  📄 Produced (moved from cwd): {f.name} ({dest.stat().st_size} bytes)")
                         artifacts.append(str(dest))
 
-        return artifacts
+        return {"artifacts": artifacts, "error": exec_error}
 
     def _write_and_return(self, state: AgentState, target_filename: str, content: str, current_model: str = "") -> dict:
         """Write content to versioned subfolder, commit, and return success."""
@@ -586,10 +586,11 @@ class CoderAgent:
                         ))
             # Auto-execute Python scripts to produce artifacts (PDF, images, etc.)
             # Gated by proactivity: level 2 = auto, level 1 = run + report, level 0 = skip
-            exec_artifacts = []
+            exec_result = {"artifacts": [], "error": None}
             _has_dep_failures = target_filename.endswith(".py") and dep_result.get("failed", [])
             if target_filename.endswith(".py") and not _has_dep_failures:
-                exec_artifacts = self._try_execute_script(output_path, version_dir)
+                exec_result = self._try_execute_script(output_path, version_dir)
+            exec_artifacts = exec_result["artifacts"]
 
             # Update root symlink: out/{slug}/{file} → v{N}/{file}
             if task_slug:
@@ -610,8 +611,11 @@ class CoderAgent:
             git_commit(f"{self.config['commit_message_prefix']} {target_filename}")
             artifact_names = [Path(a).name for a in exec_artifacts]
             artifacts_msg = f" → produced: {', '.join(artifact_names)}" if artifact_names else ""
+            exec_error_msg = ""
+            if exec_result["error"]:
+                exec_error_msg = f"\nSCRIPT EXECUTION ERROR: {exec_result['error']}"
             print(f"✅ [CoderAgent] Wrote v{version}/{target_filename} → {output_path} ({len(content)} chars){artifacts_msg}")
-            summary = f"Handoff to tester: wrote {target_filename} v{version} ({len(content)} chars).{artifacts_msg}"
+            summary = f"Handoff to tester: wrote {target_filename} v{version} ({len(content)} chars).{artifacts_msg}{exec_error_msg}"
         except Exception as e:
             print(f"❌ [CoderAgent] Write failed: {e}")
             summary = f"Handoff to tester: FAILED to write {target_filename}: {e}"
