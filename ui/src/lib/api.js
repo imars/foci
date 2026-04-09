@@ -88,3 +88,57 @@ export async function cancelTask(taskId) {
 export function getOutputUrl(path) {
   return `${API_BASE}/output/${path}`;
 }
+
+// --- Session API ---
+
+/** @returns {Promise<Array<{id: string, index: number, title: string, created_at: number, updated_at: number}>>} */
+export async function fetchSessions() {
+  const res = await fetch(`${API_BASE}/sessions`);
+  if (!res.ok) throw new Error(`Failed to fetch sessions: ${res.status}`);
+  return res.json();
+}
+
+/** @param {string} [title] @returns {Promise<object>} */
+export async function createSessionApi(title = '') {
+  const res = await fetch(`${API_BASE}/sessions`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ title }),
+  });
+  if (!res.ok) throw new Error(`Failed to create session: ${res.status}`);
+  return res.json();
+}
+
+/** @param {string} sessionId @returns {Promise<object>} session with events */
+export async function fetchSession(sessionId) {
+  const res = await fetch(`${API_BASE}/sessions/${sessionId}`);
+  if (!res.ok) throw new Error(`Failed to fetch session: ${res.status}`);
+  return res.json();
+}
+
+/** @param {string} sessionId @param {{title?: string}} data */
+export async function updateSessionApi(sessionId, data) {
+  const res = await fetch(`${API_BASE}/sessions/${sessionId}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(data),
+  });
+  if (!res.ok) throw new Error(`Failed to update session: ${res.status}`);
+  return res.json();
+}
+
+/** @param {string} sessionId */
+export async function deleteSessionApi(sessionId) {
+  const res = await fetch(`${API_BASE}/sessions/${sessionId}`, { method: 'DELETE' });
+  if (!res.ok) throw new Error(`Failed to delete session: ${res.status}`);
+}
+
+/** @param {string} sessionId @param {Array<object>} events */
+export async function persistSessionEvents(sessionId, events) {
+  const res = await fetch(`${API_BASE}/sessions/${sessionId}/events`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ events }),
+  });
+  if (!res.ok) throw new Error(`Failed to persist events: ${res.status}`);
+}

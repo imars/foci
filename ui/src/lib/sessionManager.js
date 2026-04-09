@@ -1,0 +1,159 @@
+/**
+ * Session manager — handles multi-session lifecycle, switching, and persistence.
+ */
+import { get } from 'svelte/store';
+import {
+  sessions, activeSessionId,
+  events, currentTaskId, isRunning, latestOutput,
+} from './stores.js';
+import {
+  fetchSessions, createSessionApi, fetchSession,
+  updateSessionApi, persistSessionEvents,
+} from './api.js';
+
+const GREEK = ['α','β','γ','δ','ε','ζ','η','θ','ι','κ','λ','μ','ν','ξ','ο','π','ρ','σ','τ','υ','φ','χ','ψ','ω'];
+const SUBSCRIPT_DIGITS = ['₀','₁','₂','₃','₄','₅','₆','₇','₈','₉'];
+
+/**
+ * Map index to Greek letter. Wraps after 24 with subscript numbers.
+ * 0→α, 23→ω, 24→α₂, 47→ω₂, 48→α₃, etc.
+ */
+export function getGreekLetter(index) {
+  const letter = GREEK[index % 24];
+  const cycle = Math.floor(index / 24);
+  if (cycle === 0) return letter;
+  const sub = String(cycle + 1).split('').map(d => SUBSCRIPT_DIGITS[+d]).join('');
+  return letter + sub;
+}
+
+/** In-memory cache of session state keyed by session ID */
+const sessionCache = new Map();
+
+/** Reference to the active SSE controller (set by App.svelte) */
+let _sseCloseCallback = null;
+
+/** Register the SSE close callback so switchSession can disconnect */
+export function setSseCloseCallback(fn) {
+  _sseCloseCallback = fn;
+}
+
+/**
+ * Snapshot current global stores into the cache for the given session.
+ */
+function snapshotToCache(sessionId) {
+  sessionCache.set(sessionId, {
+    events: get(events),
+    currentTaskId: get(currentTaskId),
+    isRunning: get(isRunning),
+    latestOutput: get(latestOutput),
+  });
+}
+
+/**
+ * Restore global stores from cache (or from backend).
+ */
+async function restoreFromCache(sessionId) {
+  let cached = sessionCache.get(sessionId);
+  if (!cached) {
+    // Fetch from backend
+    try {
+      const detail = await fetchSession(sessionId);
+      cached = {
+        events: detail.events || [],
+        currentTaskId: null,
+        isRunning: false,
+        latestOutput: null,
+      };
+      sessionCache.set(sessionId, cached);
+    } catch {
+      cached = { events: [], currentTaskId: null, isRunning: false, latestOutput: null };
+    }
+  }
+  events.set(cached.events);
+  currentTaskId.set(cached.currentTaskId);
+  isRunning.set(cached.isRunning);
+  latestOutput.set(cached.latestOutput);
+}
+
+/**
+ * Initialize sessions on app mount. Fetches from backend, creates first session if needed.
+ */
+export async function initSessions() {
+  try {
+    const list = await fetchSessions();
+    if (list.length === 0) {
+      const session = await createSessionApi('');
+      sessions.set([session]);
+      activeSessionId.set(session.id);
+      return;
+    }
+    sessions.set(list);
+    // Restore the most recently updated session
+    const activeId = list[0].id;
+    activeSessionId.set(activeId);
+    // Load events for the active session
+    await restoreFromCache(activeId);
+  } catch (e) {
+    console.warn('[sessionManager] init failed, creating local session:', e);
+    // Fallback: work without backend sessions
+  }
+}
+
+/**
+ * Switch to a different session.
+ */
+export async function switchSession(sessionId) {
+  const currentId = get(activeSessionId);
+  if (currentId === sessionId) return;
+
+  // Snapshot outgoing session
+  if (currentId) {
+    snapshotToCache(currentId);
+    // Persist events to backend (fire-and-forget)
+    persistSessionEvents(currentId, get(events)).catch(() => {});
+  }
+
+  // Close active SSE
+  if (_sseCloseCallback) {
+    _sseCloseCallback();
+  }
+
+  // Restore incoming session
+  activeSessionId.set(sessionId);
+  await restoreFromCache(sessionId);
+}
+
+/**
+ * Create a new session and switch to it.
+ */
+export async function createSession() {
+  try {
+    const session = await createSessionApi('');
+    sessions.update(list => [session, ...list]);
+    await switchSession(session.id);
+    return session;
+  } catch (e) {
+    console.error('[sessionManager] createSession failed:', e);
+  }
+}
+
+/**
+ * Auto-title a session from the first user message.
+ */
+export async function autoTitle(sessionId, firstMessage) {
+  if (!sessionId) return;
+  // Check if session already has a title
+  const list = get(sessions);
+  const session = list.find(s => s.id === sessionId);
+  if (session && session.title) return;
+
+  const title = firstMessage.slice(0, 40).trim();
+  try {
+    await updateSessionApi(sessionId, { title });
+    sessions.update(list =>
+      list.map(s => s.id === sessionId ? { ...s, title } : s)
+    );
+  } catch {
+    // silent
+  }
+}
