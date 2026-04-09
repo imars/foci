@@ -63,12 +63,18 @@
         events.update((prev) => [...prev, event]);
 
         if (event.event_type === 'output_written' && event.metadata) {
-          latestOutput.set({
-            slug: event.metadata.task_slug,
-            filename: event.metadata.filename,
-            version: event.metadata.version,
-          });
-          sidebarOpen.set(true);
+          const artType = event.metadata.artifact_type || 'file';
+          if (artType !== 'validation') {  // Don't auto-open sidebar for validation results
+            latestOutput.set({
+              slug: event.metadata.task_slug,
+              filename: event.metadata.filename,
+              version: event.metadata.version,
+              artifactType: artType,
+              artifactContent: event.metadata.artifact_content || null,
+              agent: event.agent || 'coder',
+            });
+            sidebarOpen.set(true);
+          }
         }
 
         // Sync proactivity if Loki changed it

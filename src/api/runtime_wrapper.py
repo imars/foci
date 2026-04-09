@@ -159,6 +159,15 @@ class EventEmittingRuntime(PARuntime):
         msg = result.get("messages", [{}])[-1]
         self._emit("agent_message", agent="researcher",
                    content=getattr(msg, "content", str(msg)))
+        # Emit research report as artifact
+        report_yaml = result.get("researcher_artifact")
+        if report_yaml:
+            self._emit("output_written", agent="researcher",
+                       content="research_report.yaml",
+                       task_slug=state.get("task_slug", ""),
+                       filename="research_report.yaml",
+                       artifact_type="yaml",
+                       artifact_content=report_yaml[:2000])
         return result
 
     def architect_node(self, state: Dict[str, Any]) -> Dict[str, Any]:
@@ -174,6 +183,15 @@ class EventEmittingRuntime(PARuntime):
         self._emit("agent_message", agent="architect",
                    content=getattr(msg, "content", str(msg)),
                    build_steps=len(steps))
+        # Emit manifest as artifact
+        manifest_yaml = result.get("architect_artifact")
+        if manifest_yaml:
+            self._emit("output_written", agent="architect",
+                       content="focus_manifest.yaml",
+                       task_slug=state.get("task_slug", ""),
+                       filename="focus_manifest.yaml",
+                       artifact_type="yaml",
+                       artifact_content=manifest_yaml[:2000])
         return result
 
     def coder_node(self, state: Dict[str, Any]) -> Dict[str, Any]:
@@ -217,10 +235,20 @@ class EventEmittingRuntime(PARuntime):
                    attempt=state.get("tester_attempts", 0) + 1)
         result = super().tester_node(state)
         msg = result.get("messages", [{}])[-1]
+        msg_content = getattr(msg, "content", str(msg))
+        is_success = "VALIDATION PASSED" in msg_content
         self._emit("agent_message", agent="tester",
-                   content=getattr(msg, "content", str(msg)),
+                   content=msg_content,
                    success=result.get("success", False),
                    next_role=result.get("next_role", ""))
+        # Emit validation result as artifact
+        self._emit("output_written", agent="tester",
+                   content="validation",
+                   task_slug=state.get("task_slug", ""),
+                   filename="validation",
+                   artifact_type="validation",
+                   artifact_content=msg_content[:1000],
+                   success=is_success)
         return result
 
     def executor_node(self, state: Dict[str, Any]) -> Dict[str, Any]:
