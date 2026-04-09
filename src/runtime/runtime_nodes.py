@@ -63,9 +63,11 @@ def architect_node(runtime, state: AgentState) -> Dict[str, Any]:
     print("[PA] 🏗️ ARCHITECT invoked")
     messages = state.get("messages", [])
     target_spec = messages[-1].content if messages else str(state.get("focus_manifest", ""))
+    manifest_yaml = None
     try:
         result = runtime.architect.process(target_spec, command="upscale")
         generated = result.get("generated_focuses", [str(state.get("focus_manifest"))])[0]
+        manifest_yaml = generated if isinstance(generated, str) else yaml.dump(generated, default_flow_style=False)
         try:
             new_manifest = yaml.safe_load(generated) if isinstance(generated, str) else generated
             state["focus_manifest"] = new_manifest
@@ -85,15 +87,18 @@ def architect_node(runtime, state: AgentState) -> Dict[str, Any]:
         "llm_stats": updated_stats,
         "focus_manifest": state.get("focus_manifest"),
         "architect_calls": state.get("architect_calls", 0),
+        "architect_artifact": manifest_yaml,
     }
 
 def researcher_node(runtime, state: AgentState) -> Dict[str, Any]:
     print("[PA] 🔬 RESEARCHER invoked")
     messages = state.get("messages", [])
     query = messages[-1].content if messages else "Research current best practices"
+    report_yaml = None
     try:
         report = runtime.researcher.research(query)
-        response = f"RESEARCH REPORT:\n{yaml.dump(report, default_flow_style=False)[:400]}...\nHandoff to coder."
+        report_yaml = yaml.dump(report, default_flow_style=False)
+        response = f"RESEARCH REPORT:\n{report_yaml[:400]}...\nHandoff to coder."
         next_role = "coder"
     except Exception as e:
         print(f"⚠️ Researcher error: {e}")
@@ -104,6 +109,7 @@ def researcher_node(runtime, state: AgentState) -> Dict[str, Any]:
         "messages": [AIMessage(content=response)],
         "next_role": next_role,
         "llm_stats": updated_stats,
+        "researcher_artifact": report_yaml,
     }
 
 def coder_node(runtime, state: AgentState) -> Dict[str, Any]:
