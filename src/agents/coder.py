@@ -608,17 +608,21 @@ class CoderAgent:
                         art_link.unlink()
                     art_link.symlink_to(art_target)
             git_commit(f"{self.config['commit_message_prefix']} {target_filename}")
-            artifacts_msg = f" → produced: {', '.join(Path(a).name for a in exec_artifacts)}" if exec_artifacts else ""
+            artifact_names = [Path(a).name for a in exec_artifacts]
+            artifacts_msg = f" → produced: {', '.join(artifact_names)}" if artifact_names else ""
             print(f"✅ [CoderAgent] Wrote v{version}/{target_filename} → {output_path} ({len(content)} chars){artifacts_msg}")
             summary = f"Handoff to tester: wrote {target_filename} v{version} ({len(content)} chars).{artifacts_msg}"
         except Exception as e:
             print(f"❌ [CoderAgent] Write failed: {e}")
             summary = f"Handoff to tester: FAILED to write {target_filename}: {e}"
+            artifact_names = []
         self.memory.add_message(AIMessage(content=summary))
         result = {
             "messages": state.get("messages", []) + [AIMessage(content=summary)],
             "next": "tester",
             "output_version": version,
+            "produced_artifacts": artifact_names,
+            "source_code": content if target_filename.endswith(".py") else None,
         }
         if current_model:
             result["current_model"] = current_model
