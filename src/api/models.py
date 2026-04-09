@@ -11,6 +11,10 @@ class TaskResponse(BaseModel):
     task_id: str
 
 
+class MessageBody(BaseModel):
+    content: str
+
+
 class PipelineEventData(BaseModel):
     type: str  # agent_start, agent_message, output_written, task_complete, error
     agent: str

@@ -96,7 +96,7 @@ class CoderAgent:
     Reads existing file and extends it when tester provides feedback.
     Escalates to larger models when stuck on repeated errors."""
 
-    def __init__(self, llm=None, tools=None, model_selector=None):
+    def __init__(self, llm=None, tools=None, model_selector=None, signal_bus=None):
         self.llm = llm or get_llm()
         self.tools = tools or ALL_TOOLS
         self.memory = SimpleMemory()
@@ -104,6 +104,7 @@ class CoderAgent:
         self.file_skill = get_file_skill()
         self.config = _BOOTSTRAP
         self.model_selector = model_selector
+        self.signal_bus = signal_bus
         self.max_attempts = self.config.get("iteration", {}).get("max_attempts", 5)
         print(f"✅ [CoderAgent] v{self.config['version']} (tools: {len(self.tools)}, max_iter: {self.max_attempts})")
 
@@ -430,6 +431,18 @@ class CoderAgent:
 
         summary = f"Handoff to tester: FAILED to generate valid code for {target_filename}."
         print(f"❌ [CoderAgent] No valid content generated for {target_filename}")
+        if self.signal_bus:
+            from src.types.signals import AgentSignal
+            self.signal_bus.emit(AgentSignal(
+                signal_type="systemic_gap",
+                severity="medium",
+                source_agent="coder",
+                title=f"Code generation failed for {target_filename}",
+                description=f"All {max_gen_attempts} generation attempts failed for '{user_request[:80]}'. Model: {current_model or 'default'}.",
+                context={"filename": target_filename, "model": current_model, "user_request": user_request[:200]},
+                suggested_fix="Check model availability and escalation chain in config/model_selector.yaml",
+                task_id=state.get("task_id", ""),
+            ))
         return {
             "messages": state.get("messages", []) + [AIMessage(content=summary)],
             "next": "tester",
@@ -454,6 +467,18 @@ class CoderAgent:
                     print(f"📦 [CoderAgent] Installed: {dep_result['installed']}")
                 if dep_result["failed"]:
                     print(f"⚠️ [CoderAgent] Failed to install: {dep_result['failed']}")
+                    if self.signal_bus:
+                        from src.types.signals import AgentSignal
+                        self.signal_bus.emit(AgentSignal(
+                            signal_type="missing_dependency",
+                            severity="high",
+                            source_agent="coder",
+                            title=f"Failed to install: {', '.join(dep_result['failed'])}",
+                            description=f"CoderAgent generated code requiring {dep_result['failed']} but pip install failed.",
+                            context={"filename": target_filename, "failed_packages": dep_result["failed"]},
+                            suggested_fix=f"Manually install: pip install {' '.join(dep_result['failed'])}",
+                            task_id=state.get("task_id", ""),
+                        ))
             # Update root symlink: out/{slug}/{file} → v{N}/{file}
             if task_slug:
                 root_link = Path(f"out/{task_slug}/{target_filename}")
