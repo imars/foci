@@ -195,8 +195,13 @@ class TesterAgent:
         all_issues.extend(self._check_dependencies(content, target_filename))
 
         # For Python scripts that should produce artifacts (PDF, etc.),
-        # check that execution succeeded and artifacts were produced
-        if target_filename.endswith(".py"):
+        # check that execution succeeded and artifacts were produced.
+        # Skip ALL execution checks during intermediate build steps
+        # (script is incomplete until the final step adds main()).
+        build_steps = state.get("build_steps") or []
+        step_idx = state.get("current_step_index", 0)
+        is_final_step = not build_steps or step_idx >= len(build_steps) - 1
+        if target_filename.endswith(".py") and is_final_step:
             last_msg = state.get("messages", [])[-1].content if state.get("messages") else ""
             if "SCRIPT EXECUTION ERROR:" in last_msg:
                 error_text = last_msg.split("SCRIPT EXECUTION ERROR:", 1)[1].strip()[:300]
