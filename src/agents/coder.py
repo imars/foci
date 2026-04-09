@@ -112,7 +112,7 @@ def _check_ollama_model(model_name: str, host: str = "http://localhost:11434") -
                              "options": {"num_predict": 1}}).encode(),
             headers={"Content-Type": "application/json"},
         )
-        resp = urllib.request.urlopen(req, timeout=15)
+        resp = urllib.request.urlopen(req, timeout=10)
         return resp.status == 200
     except Exception:
         return False
@@ -586,10 +586,16 @@ class CoderAgent:
                         ))
             # Auto-execute Python scripts to produce artifacts (PDF, images, etc.)
             # Gated by proactivity: level 2 = auto, level 1 = run + report, level 0 = skip
+            # Skip execution for intermediate build steps (script is incomplete until final step)
             exec_result = {"artifacts": [], "error": None}
             _has_dep_failures = target_filename.endswith(".py") and dep_result.get("failed", [])
-            if target_filename.endswith(".py") and not _has_dep_failures:
+            build_steps = state.get("build_steps") or []
+            step_idx = state.get("current_step_index", 0)
+            is_final_step = not build_steps or step_idx >= len(build_steps) - 1
+            if target_filename.endswith(".py") and not _has_dep_failures and is_final_step:
                 exec_result = self._try_execute_script(output_path, version_dir)
+            elif not is_final_step:
+                print(f"⏭️ [CoderAgent] Skipping execution (build step {step_idx + 1}/{len(build_steps)}, not final)")
             exec_artifacts = exec_result["artifacts"]
 
             # Update root symlink: out/{slug}/{file} → v{N}/{file}
