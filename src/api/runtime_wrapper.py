@@ -192,11 +192,19 @@ class EventEmittingRuntime(PARuntime):
         self._emit("agent_message", agent="coder",
                    content=getattr(msg, "content", str(msg)))
         if new_version > prev_version:
+            target_fn = state.get("target_filename", "")
+            artifacts = result.get("produced_artifacts", [])
+            source_code = result.get("source_code")
+            # If script produced artifacts (PDF, etc.), show the artifact as primary output
+            primary_filename = artifacts[0] if artifacts else target_fn
             self._emit("output_written", agent="coder",
-                       content=state.get("target_filename", ""),
+                       content=primary_filename,
                        version=new_version,
                        task_slug=state.get("task_slug", ""),
-                       filename=state.get("target_filename", ""))
+                       filename=primary_filename,
+                       source_filename=target_fn if artifacts else None,
+                       source_code=source_code[:2000] if source_code else None,
+                       artifacts=artifacts)
         return result
 
     def tester_node(self, state: Dict[str, Any]) -> Dict[str, Any]:
