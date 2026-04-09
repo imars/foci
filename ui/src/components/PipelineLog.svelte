@@ -46,6 +46,7 @@
     if (item.type === 'loki_turn') return 1;
     if (item.type === 'output_group') return 2;
     if (item.type === 'agent_group' && item.output) return 2; // coder with output = prominent
+    if (item.type === 'agent_group' && item.agent === 'planner') return 4; // planner only at verbose
     if (item.type === 'agent_group') return 3;
     const t = item.event?.event_type;
     const agent = item.event?.agent || '';

@@ -26,7 +26,7 @@ export const sidebarOpen = writable(false);
  * 4 = Verbose (+ agent_message)
  * @type {import('svelte/store').Writable<number>}
  */
-export const detailLevel = writable(4);
+export const detailLevel = writable(3);
 
 /**
  * Loki proactivity level.
