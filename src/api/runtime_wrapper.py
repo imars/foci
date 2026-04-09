@@ -1,12 +1,30 @@
-"""EventEmittingRuntime — wraps PARuntime nodes with SSE event emission + Loki orchestration."""
+"""EventEmittingRuntime — wraps PARuntime nodes with SSE event emission + Loki orchestration.
+
+Phase 0 refactor: non-blocking Loki + per-task state isolation.
+- Pipeline runs in background (asyncio.create_task), user chat never blocks.
+- Per-task TaskContext replaces singleton _current_bus/_current_task_id.
+- Message interjection queue lets users send messages during pipeline execution.
+- Loki checks interjections between node transitions.
+"""
 import asyncio
 import hashlib
 import time
-from typing import Dict, Any, Optional
+import threading
+from dataclasses import dataclass, field
+from typing import Dict, Any, Optional, List
 
 from src.runtime.pa_runtime import PARuntime
 from src.api.events import PipelineEvent, TaskEventBus, create_bus, remove_bus, _buses
 from src.api.loki_planner import plan as loki_plan, LokiActionPlan
+
+
+@dataclass
+class TaskContext:
+    """Per-task isolation: each running pipeline gets its own bus, cancel flag, and message queue."""
+    bus: TaskEventBus
+    task_id: str
+    cancelled: bool = False
+    message_queue: asyncio.Queue = field(default_factory=asyncio.Queue)
 
 
 class EventEmittingRuntime(PARuntime):
@@ -15,15 +33,19 @@ class EventEmittingRuntime(PARuntime):
     Loki orchestrates all prompts: decides whether to chat, dispatch agents,
     or run the full pipeline. The !focus escape hatch bypasses Loki and
     dispatches the pipeline directly.
+
+    Phase 0: Non-blocking. Pipeline runs in background, Loki stays responsive.
     """
 
     def __init__(self, mode: str = "pa"):
         super().__init__(mode=mode)
-        self._current_bus: TaskEventBus | None = None
-        self._current_task_id: str | None = None
-        self._cancelled: bool = False
-        self._active_tasks: dict[str, TaskEventBus] = {}
+        # Per-task state (replaces old singleton _current_bus/_current_task_id)
+        self._task_contexts: Dict[str, TaskContext] = {}
         self._proactivity: int = 1  # 0=reactive, 1=suggestive, 2=active
+        # Thread-local storage for current task_id (used by node overrides)
+        self._thread_task_id: threading.local = threading.local()
+        # Lock for task context access
+        self._ctx_lock: threading.Lock = threading.Lock()
 
     @property
     def proactivity(self) -> int:
@@ -33,20 +55,53 @@ class EventEmittingRuntime(PARuntime):
     def proactivity(self, value: int) -> None:
         self._proactivity = max(0, min(2, value))
 
+    # === Backward-compatible properties for server.py ===
+    @property
+    def _active_tasks(self) -> dict:
+        """Backward compat: server.py checks this for cancel endpoint."""
+        return {tid: ctx.bus for tid, ctx in self._task_contexts.items()}
+
+    @property
+    def _current_task_id(self) -> Optional[str]:
+        """Backward compat: server.py reads this after submit_task."""
+        # Return most recently added task
+        if self._task_contexts:
+            return list(self._task_contexts.keys())[-1]
+        return None
+
     def cancel(self, task_id: Optional[str] = None) -> None:
         """Signal a running pipeline to stop at the next node transition."""
-        self._cancelled = True
+        with self._ctx_lock:
+            if task_id and task_id in self._task_contexts:
+                self._task_contexts[task_id].cancelled = True
+            else:
+                # Cancel all
+                for ctx in self._task_contexts.values():
+                    ctx.cancelled = True
+
+    def _get_current_ctx(self) -> Optional[TaskContext]:
+        """Get the TaskContext for the current thread's pipeline."""
+        tid = getattr(self._thread_task_id, "value", None)
+        if tid:
+            return self._task_contexts.get(tid)
+        # Fallback: if only one task running, use it
+        if len(self._task_contexts) == 1:
+            return next(iter(self._task_contexts.values()))
+        return None
 
     def _check_cancelled(self, state: Dict[str, Any]) -> bool:
-        if self._cancelled:
-            self._emit("error", agent="system", content="Pipeline cancelled by user.")
+        ctx = self._get_current_ctx()
+        if ctx and ctx.cancelled:
+            self._emit_to_ctx(ctx, "error", agent="system", content="Pipeline cancelled by user.")
             state["next_role"] = "END"
             return True
         return False
 
-    def _emit(self, event_type: str, agent: str = "", content: str = "", **metadata) -> None:
-        if self._current_bus:
-            self._current_bus.emit(PipelineEvent(
+    def _emit_to_ctx(self, ctx: TaskContext, event_type: str, agent: str = "",
+                     content: str = "", **metadata) -> None:
+        """Emit event to a specific task's bus."""
+        if ctx and ctx.bus:
+            ctx.bus.emit(PipelineEvent(
                 event_type=event_type,
                 agent=agent,
                 content=content,
@@ -54,9 +109,35 @@ class EventEmittingRuntime(PARuntime):
                 metadata=metadata,
             ))
 
+    def _emit(self, event_type: str, agent: str = "", content: str = "", **metadata) -> None:
+        """Emit to current thread's task bus (backward compat for node overrides)."""
+        ctx = self._get_current_ctx()
+        if ctx:
+            self._emit_to_ctx(ctx, event_type, agent, content, **metadata)
+
+    def _process_interjections(self, ctx: TaskContext) -> None:
+        """Check for user messages queued during pipeline execution."""
+        while not ctx.message_queue.empty():
+            try:
+                msg = ctx.message_queue.get_nowait()
+                msg_lower = msg.strip().lower()
+                if msg_lower in ("cancel", "stop", "abort"):
+                    ctx.cancelled = True
+                    self._emit_to_ctx(ctx, "agent_message", agent="loki",
+                                      content="Understood — cancelling the pipeline.")
+                else:
+                    # Acknowledge the message (Loki processes it separately)
+                    self._emit_to_ctx(ctx, "agent_message", agent="loki",
+                                      content=f"Noted while pipeline runs: \"{msg[:100]}\"")
+            except Exception:
+                break
+
     # === Node overrides — emit events around parent calls ===
 
     def planner_node(self, state: Dict[str, Any]) -> Dict[str, Any]:
+        ctx = self._get_current_ctx()
+        if ctx:
+            self._process_interjections(ctx)
         if self._check_cancelled(state):
             return {"messages": state.get("messages", []), "next_role": "END"}
         self._emit("agent_start", agent="planner")
@@ -68,6 +149,9 @@ class EventEmittingRuntime(PARuntime):
         return result
 
     def researcher_node(self, state: Dict[str, Any]) -> Dict[str, Any]:
+        ctx = self._get_current_ctx()
+        if ctx:
+            self._process_interjections(ctx)
         if self._check_cancelled(state):
             return {"messages": state.get("messages", []), "next_role": "END"}
         self._emit("agent_start", agent="researcher")
@@ -78,6 +162,9 @@ class EventEmittingRuntime(PARuntime):
         return result
 
     def architect_node(self, state: Dict[str, Any]) -> Dict[str, Any]:
+        ctx = self._get_current_ctx()
+        if ctx:
+            self._process_interjections(ctx)
         if self._check_cancelled(state):
             return {"messages": state.get("messages", []), "next_role": "END"}
         self._emit("agent_start", agent="architect")
@@ -90,6 +177,9 @@ class EventEmittingRuntime(PARuntime):
         return result
 
     def coder_node(self, state: Dict[str, Any]) -> Dict[str, Any]:
+        ctx = self._get_current_ctx()
+        if ctx:
+            self._process_interjections(ctx)
         if self._check_cancelled(state):
             return {"messages": state.get("messages", []), "next_role": "END", "output_version": state.get("output_version", 0)}
         self._emit("agent_start", agent="coder",
@@ -110,6 +200,9 @@ class EventEmittingRuntime(PARuntime):
         return result
 
     def tester_node(self, state: Dict[str, Any]) -> Dict[str, Any]:
+        ctx = self._get_current_ctx()
+        if ctx:
+            self._process_interjections(ctx)
         if self._check_cancelled(state):
             return {"messages": state.get("messages", []), "next_role": "END"}
         self._emit("agent_start", agent="tester",
@@ -123,6 +216,9 @@ class EventEmittingRuntime(PARuntime):
         return result
 
     def executor_node(self, state: Dict[str, Any]) -> Dict[str, Any]:
+        ctx = self._get_current_ctx()
+        if ctx:
+            self._process_interjections(ctx)
         if self._check_cancelled(state):
             return {"messages": state.get("messages", []), "next_role": "END"}
         self._emit("agent_start", agent="executor")
@@ -149,6 +245,12 @@ class EventEmittingRuntime(PARuntime):
             if focuses:
                 return str(focuses[0])[:2000]
             return str(result.get("decomposition_tree", "No manifest generated"))[:2000]
+        elif agent_name == "triage":
+            from src.agents.foci import FociAgent
+            from src.runtime.agent_spawner import get_spawner
+            foci_agent = FociAgent()
+            result = foci_agent.run_triage_cycle(spawner=get_spawner())
+            return f"Triage complete: {result}"
         else:
             return f"Agent '{agent_name}' requires the full pipeline. Use !focus to build."
 
@@ -230,27 +332,66 @@ class EventEmittingRuntime(PARuntime):
         # Fallback: nothing better found, use original.
         return current_msg
 
+    # === Loki thinking (extracted for reuse) ===
+
+    async def _loki_think(self, user_prompt: str) -> LokiActionPlan:
+        """Run Loki's LLM planning — fast, non-blocking."""
+        history, notes, deferred, last_result = self._load_context()
+        from src.runtime.llm_provider import LLMProvider
+        llm = LLMProvider().get_llm(remote=True)
+        return await asyncio.to_thread(
+            loki_plan, user_prompt, history, notes, deferred,
+            self._proactivity, llm, last_result,
+        )
+
+    # === Message interjection (user sends while pipeline runs) ===
+
+    async def send_message(self, task_id: str, message: str) -> str:
+        """User sends a message during pipeline execution.
+        Loki processes it immediately; if it's a cancel command,
+        the pipeline is signalled to stop."""
+        msg_lower = message.strip().lower()
+
+        # Check if there's a running pipeline for this task
+        ctx = self._task_contexts.get(task_id)
+        if ctx:
+            # Queue the message for the pipeline to check between nodes
+            await ctx.message_queue.put(message)
+
+            if msg_lower in ("cancel", "stop", "abort"):
+                ctx.cancelled = True
+                return "Cancelling the pipeline."
+
+            # Loki processes the interjection in parallel
+            action_plan = await self._loki_think(message)
+            self._emit_to_ctx(ctx, "agent_message", agent="loki",
+                              content=action_plan.reply)
+            return action_plan.reply
+
+        # No running pipeline — treat as a new task
+        await self.run_task(message)
+        return ""  # Reply is emitted via events
+
     # === Task lifecycle ===
 
     def _make_task_id(self, user_query: str) -> str:
         return hashlib.md5(f"{user_query}{time.time()}".encode()).hexdigest()[:12]
 
-    def _setup_bus(self, task_id: str) -> TaskEventBus:
-        """Create and register a bus for a task."""
+    def _setup_bus(self, task_id: str) -> TaskContext:
+        """Create and register a TaskContext with its own bus."""
         bus = create_bus("pending")
         remove_bus("pending")
         _buses[task_id] = bus
-        self._current_bus = bus
-        self._current_task_id = task_id
-        self._active_tasks[task_id] = bus
-        return bus
 
-    def _teardown_bus(self, task_id: str, bus: TaskEventBus) -> None:
-        bus.close()
-        self._active_tasks.pop(task_id, None)
-        if self._current_task_id == task_id:
-            self._current_bus = None
-            self._current_task_id = None
+        ctx = TaskContext(bus=bus, task_id=task_id)
+        with self._ctx_lock:
+            self._task_contexts[task_id] = ctx
+        return ctx
+
+    def _teardown_bus(self, task_id: str, ctx: TaskContext) -> None:
+        ctx.bus.close()
+        with self._ctx_lock:
+            self._task_contexts.pop(task_id, None)
 
     def _record_task(self, task_id: str, prompt: str, status: str,
                      agents: str, start_time: float) -> None:
@@ -271,8 +412,9 @@ class EventEmittingRuntime(PARuntime):
         mem.set("task_history", history[-200:])
 
     async def run_task(self, user_query: str) -> str:
-        """Loki-orchestrated task execution. Returns task_id."""
-        self._cancelled = False
+        """Loki-orchestrated task execution. Returns task_id.
+
+        Non-blocking: Loki replies immediately, pipeline runs in background."""
         stripped = user_query.strip()
 
         # ── !focus escape hatch: bypass Loki, run full pipeline ──
@@ -281,41 +423,32 @@ class EventEmittingRuntime(PARuntime):
 
         # ── Loki orchestration ──
         task_id = self._make_task_id(user_query)
-        bus = self._setup_bus(task_id)
+        ctx = self._setup_bus(task_id)
 
         task_start = time.time()
         agents_used = ["loki"]
 
         try:
-            self._emit("agent_start", agent="loki", content="Loki is thinking...")
+            self._emit_to_ctx(ctx, "agent_start", agent="loki", content="Loki is thinking...")
 
-            # Build context and plan
+            # Loki thinks (fast LLM call)
             history, notes, deferred, last_result = self._load_context()
-            from src.runtime.llm_provider import LLMProvider
-            llm = LLMProvider().get_llm(remote=True)
-            action_plan = await asyncio.to_thread(
-                loki_plan, stripped, history, notes, deferred,
-                self._proactivity, llm, last_result,
-            )
+            action_plan = await self._loki_think(stripped)
 
             # Apply proactivity change if requested
             if action_plan.set_proactivity is not None:
                 self.proactivity = action_plan.set_proactivity
-                self._emit("agent_message", agent="loki",
-                           content=f"Proactivity set to {self._proactivity}",
-                           proactivity=self._proactivity)
+                self._emit_to_ctx(ctx, "agent_message", agent="loki",
+                                  content=f"Proactivity set to {self._proactivity}",
+                                  proactivity=self._proactivity)
 
-            # Emit Loki's reply immediately
-            self._emit("agent_message", agent="loki", content=action_plan.reply)
+            # Emit Loki's reply IMMEDIATELY — user sees this right away
+            self._emit_to_ctx(ctx, "agent_message", agent="loki", content=action_plan.reply)
 
             # Execute actions (if any)
             last_action_result = None
 
-            # Pipeline decision is LLM-driven — trust Loki's run_pipeline flag.
-            # Detect obvious build requests the LLM missed:
-            #   - At proactivity 2: any build keyword triggers pipeline
-            #   - At proactivity 1: confirmation + build keyword triggers pipeline
-            #     (e.g. "go ahead and build the app" contains both)
+            # Pipeline decision
             _build_keywords = ("build", "create", "produce", "make", "implement",
                                "generate", "write", "develop", "code")
             _lower = stripped.lower()
@@ -336,125 +469,122 @@ class EventEmittingRuntime(PARuntime):
             )
 
             if needs_pipeline:
-                # Resolve the actual task: if the current message is just a
-                # confirmation ("go ahead", "yes", etc.), the real task is in
-                # the conversation history — use it instead.
                 pipeline_query = self._resolve_pipeline_query(stripped, history)
-                # Save context before delegating to pipeline
                 self._save_context(action_plan, stripped, action_plan.reply)
 
-                # Detect model preference — LLM extraction + keyword fallback
+                # Detect model preference
                 model_pref = action_plan.model_preference
                 if not model_pref:
-                    _lower = stripped.lower()
                     if any(kw in _lower for kw in ("local llm", "local model", "run locally", "use local", "offline")):
                         model_pref = "local"
                     elif any(kw in _lower for kw in ("cloud model", "use cloud", "remote model")):
                         model_pref = "cloud"
 
-                # Detect coding mode — LLM extraction + keyword fallback
+                # Detect coding mode
                 coding_mode = action_plan.coding_mode
                 if not coding_mode:
-                    _lower = stripped.lower() if not model_pref else _lower
                     if any(kw in _lower for kw in ("diff cod", "diff-based", "diff mode", "snippet mode")):
                         coding_mode = "diff"
                     elif any(kw in _lower for kw in ("full file", "full-file", "regenerate full")):
                         coding_mode = "full"
 
-                await self._run_pipeline_on_bus(
-                    pipeline_query, task_id, bus,
+                # Launch pipeline in BACKGROUND — don't block the user
+                asyncio.create_task(self._run_pipeline_background(
+                    pipeline_query, task_id, ctx, task_start,
                     model_preference=model_pref,
                     coding_mode=coding_mode,
-                )
-                self._record_task(task_id, pipeline_query, "complete",
-                                  "loki \u2192 pipeline", task_start)
-                return task_id
+                ))
+                return task_id  # Return immediately — user can keep chatting
 
+            # Non-pipeline actions (researcher, architect standalone)
             for action in action_plan.actions:
                 agent_name = action.get("agent", "")
                 agent_task = action.get("task", stripped)
                 agents_used.append(agent_name)
 
-                self._emit("agent_start", agent=agent_name,
-                           content=f"{agent_name.title()} working on: {agent_task[:80]}...")
+                self._emit_to_ctx(ctx, "agent_start", agent=agent_name,
+                                  content=f"{agent_name.title()} working on: {agent_task[:80]}...")
                 try:
                     result = await asyncio.to_thread(
                         self._execute_action, agent_name, agent_task)
-                    self._emit("agent_message", agent=agent_name, content=result)
+                    self._emit_to_ctx(ctx, "agent_message", agent=agent_name, content=result)
                     last_action_result = result
                 except Exception as e:
-                    self._emit("error", agent=agent_name, content=str(e))
+                    self._emit_to_ctx(ctx, "error", agent=agent_name, content=str(e))
 
             # Save context
             self._save_context(action_plan, stripped, action_plan.reply, last_action_result)
 
-            self._emit("task_complete", agent="system",
-                       content=action_plan.reply,
-                       success=True, task_id=task_id)
+            self._emit_to_ctx(ctx, "task_complete", agent="system",
+                              content=action_plan.reply,
+                              success=True, task_id=task_id)
             self._record_task(task_id, stripped, "complete",
-                              " \u2192 ".join(agents_used), task_start)
+                              " → ".join(agents_used), task_start)
         except Exception as e:
-            self._emit("error", agent="system", content=str(e))
+            self._emit_to_ctx(ctx, "error", agent="system", content=str(e))
             self._record_task(task_id, stripped, "failed",
-                              " \u2192 ".join(agents_used), task_start)
+                              " → ".join(agents_used), task_start)
         finally:
-            self._teardown_bus(task_id, bus)
+            # Only teardown if pipeline wasn't launched in background
+            if not needs_pipeline:
+                self._teardown_bus(task_id, ctx)
 
         return task_id
+
+    async def _run_pipeline_background(self, query: str, task_id: str,
+                                       ctx: TaskContext, task_start: float,
+                                       model_preference: str = None,
+                                       coding_mode: str = None) -> None:
+        """Run the full pipeline in background. User chat stays responsive."""
+        try:
+            _, init_state = self.add_task(query)
+            if model_preference:
+                init_state["model_preference"] = model_preference
+                self.memory.set("task_model_preference", model_preference)
+                print(f"🎯 [Pipeline] Model preference: {model_preference}")
+            if coding_mode:
+                init_state["coding_mode"] = coding_mode
+                self.memory.set("task_coding_mode", coding_mode)
+                print(f"🎯 [Pipeline] Coding mode: {coding_mode}")
+
+            self._emit_to_ctx(ctx, "agent_start", agent="system",
+                              content=f"Pipeline started: {query[:100]}")
+
+            # Set thread-local task_id so node overrides know which bus to use
+            def _run_with_context():
+                self._thread_task_id.value = task_id
+                return self.run(init_state)
+
+            result = await asyncio.to_thread(_run_with_context)
+
+            self._emit_to_ctx(ctx, "task_complete", agent="system",
+                              content=result.get("output_file", ""),
+                              success=result.get("success", False),
+                              task_id=task_id)
+            self._save_pipeline_result(result)
+            self._record_task(task_id, query, "complete",
+                              "loki → pipeline", task_start)
+        except Exception as e:
+            self._emit_to_ctx(ctx, "error", agent="system", content=str(e))
+            self._record_task(task_id, query, "failed",
+                              "loki → pipeline", task_start)
+        finally:
+            self._teardown_bus(task_id, ctx)
 
     async def _run_pipeline(self, query: str) -> str:
         """Run the full LangGraph pipeline with its own bus (for !focus)."""
         task_id, init_state = self.add_task(query)
-        bus = self._setup_bus(task_id)
+        ctx = self._setup_bus(task_id)
+        task_start = time.time()
 
-        self._emit("agent_start", agent="system",
-                   content=f"Task {task_id} started: {query[:100]}")
+        self._emit_to_ctx(ctx, "agent_start", agent="system",
+                          content=f"Task {task_id} started: {query[:100]}")
 
-        try:
-            result = await asyncio.to_thread(self.run, init_state)
-            self._emit("task_complete", agent="system",
-                       content=result.get("output_file", ""),
-                       success=result.get("success", False),
-                       task_id=task_id)
-            self._save_pipeline_result(result)
-        except Exception as e:
-            self._emit("error", agent="system", content=str(e))
-        finally:
-            self._teardown_bus(task_id, bus)
+        # Launch in background for !focus too
+        asyncio.create_task(self._run_pipeline_background(
+            query, task_id, ctx, task_start))
 
         return task_id
-
-    async def _run_pipeline_on_bus(self, query: str, task_id: str,
-                                   bus: TaskEventBus,
-                                   model_preference: str = None,
-                                   coding_mode: str = None) -> None:
-        """Run the full pipeline reusing an existing bus (for Loki delegation)."""
-        _, init_state = self.add_task(query)
-        if model_preference:
-            init_state["model_preference"] = model_preference
-            self.memory.set("task_model_preference", model_preference)
-            print(f"🎯 [Pipeline] Model preference: {model_preference}")
-        if coding_mode:
-            init_state["coding_mode"] = coding_mode
-            self.memory.set("task_coding_mode", coding_mode)
-            print(f"🎯 [Pipeline] Coding mode: {coding_mode}")
-        # Keep using the existing bus — don't create a new one
-        self._current_bus = bus
-        self._current_task_id = task_id
-
-        self._emit("agent_start", agent="system",
-                   content=f"Pipeline started: {query[:100]}")
-
-        try:
-            result = await asyncio.to_thread(self.run, init_state)
-            self._emit("task_complete", agent="system",
-                       content=result.get("output_file", ""),
-                       success=result.get("success", False),
-                       task_id=task_id)
-            self._save_pipeline_result(result)
-        except Exception as e:
-            self._emit("error", agent="system", content=str(e))
-        # Bus teardown is handled by the caller (run_task's finally block)
 
     def _save_pipeline_result(self, result: Dict[str, Any]) -> None:
         mem = self._get_memory()

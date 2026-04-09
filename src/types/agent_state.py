@@ -38,3 +38,4 @@ class AgentState(TypedDict):
     output_version: Optional[int]                    # Current output version (1, 2, 3...) — increments on each coder write
     model_preference: Optional[str]                  # User-requested model constraint: "local", "cloud", or specific model name
     coding_mode: Optional[str]                       # User-requested coding mode: "diff" (snippet-based) or "full" (full-file)
+    agent_signals: Optional[List[Dict[str, Any]]]    # Accumulated signals from self-policing agents

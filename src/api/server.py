@@ -30,7 +30,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse, FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from src.api.models import TaskSubmission, TaskResponse
+from src.api.models import TaskSubmission, TaskResponse, MessageBody
 from src.api.events import get_bus, remove_bus
 from src.api.runtime_wrapper import EventEmittingRuntime
 
@@ -103,6 +103,15 @@ async def cancel_task(task_id: str):
         runtime.cancel(task_id)
         return {"status": "cancelled"}
     raise HTTPException(status_code=404, detail=f"No running task: {task_id}")
+
+
+@app.post("/api/tasks/{task_id}/message")
+async def send_message(task_id: str, body: MessageBody):
+    """Send a message to Loki while a pipeline is running.
+    Loki processes it immediately; pipeline checks it between nodes."""
+    runtime = get_runtime()
+    reply = await runtime.send_message(task_id, body.content)
+    return {"reply": reply}
 
 
 @app.get("/api/settings/proactivity")

@@ -23,6 +23,7 @@ Available agents you can dispatch:
 - researcher: Deep research on topics, APIs, best practices, current events. Use when the user needs information gathering.
 - architect: Creates structured plans, specifications, and focus manifests. Use for planning, decomposition, or design tasks.
 - coder + tester + full pipeline: Writes code and builds applications. Set run_pipeline=true to dispatch the full build pipeline (planner → researcher → architect → coder → tester).
+- triage: Check open agent-detected GitHub issues, prioritize by severity and age, and spawn fix agents for auto-fixable issues. Use when asked about system health, open issues, or self-repair.
 
 Proactivity levels (current: {proactivity}):
 - 0 (reactive): NEVER dispatch agents unless explicitly asked. Only chat.
