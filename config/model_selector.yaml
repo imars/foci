@@ -52,6 +52,13 @@ complexity:
     - "canvas"
     - "animation"
     - "interactive"
+    - "pdf"
+    - "document"
+    - "report"
+    - "briefing"
+    - "newsletter"
+    - "magazine"
+    - "brochure"
   moderate:
     - "web app"
     - "dashboard"

@@ -21,6 +21,72 @@ coder_rules:
   - "The script must save the PDF to the current working directory with a descriptive filename."
   - "Include a print() statement at the end confirming the output filename."
   - "All text content should come from the research/task context — do not use lorem ipsum."
+  - "CRITICAL: fpdf2 with built-in fonts (Helvetica, Times, Courier) only supports latin-1 characters. Do NOT include Chinese, Japanese, Korean, emoji, or other non-Latin characters in any text. Sanitize all text before passing to cell() or multi_cell() with: text.encode('latin-1', 'replace').decode('latin-1')."
+
+build_steps:
+  pdf:
+    - step: "Create the Python script skeleton: imports (fpdf2, matplotlib, tempfile, os, datetime, numpy), a custom PDF class extending FPDF with header() and footer() methods. header() should set a bold title with set_font('Helvetica','B',24), set_text_color, and cell(). footer() should add page numbers. Add helper methods chapter_title() and chapter_body() that use set_font, set_fill_color, cell, and multi_cell for formatted sections."
+      test: "from fpdf import FPDF, matplotlib, class PDF, def header, def footer, chapter_title, chapter_body, multi_cell, encode('latin-1'"
+      skip_llm: true
+      template: |
+        import os
+        import tempfile
+        from datetime import datetime
+        from fpdf import FPDF
+        import matplotlib
+        matplotlib.use('Agg')
+        import matplotlib.pyplot as plt
+        import numpy as np
+
+        class PDF(FPDF):
+            def header(self):
+                self.set_font('Helvetica', 'B', 24)
+                self.set_text_color(25, 25, 112)
+                self.cell(0, 20, 'Technology Briefing', 0, 1, 'C')
+                self.set_font('Helvetica', 'I', 10)
+                self.set_text_color(100, 100, 100)
+                self.cell(0, 5, f"Generated {datetime.now().strftime('%B %d, %Y')}", 0, 1, 'C')
+                self.ln(5)
+
+            def footer(self):
+                self.set_y(-15)
+                self.set_font('Helvetica', 'I', 8)
+                self.set_text_color(128, 128, 128)
+                self.cell(0, 10, f'Page {self.page_no()}', 0, 0, 'C')
+
+            @staticmethod
+            def _safe(text):
+                """Sanitize text for latin-1 fonts (Helvetica/Times/Courier)."""
+                return text.encode('latin-1', 'replace').decode('latin-1')
+
+            def chapter_title(self, title):
+                self.set_font('Helvetica', 'B', 16)
+                self.set_fill_color(240, 240, 240)
+                self.set_text_color(25, 25, 112)
+                self.cell(0, 10, self._safe(title), 0, 1, 'L', 1)
+                self.ln(2)
+
+            def chapter_body(self, body):
+                self.set_font('Helvetica', '', 11)
+                self.set_text_color(50, 50, 50)
+                self.multi_cell(0, 5, self._safe(body))
+                self.ln()
+
+    - step: "Write 2-3 standalone functions that each create a matplotlib chart, save it to a temp PNG file, and return the file path. Each function should: create a figure with plt.subplots(), plot data relevant to the briefing topic (bar chart, timeline, pie chart, etc.), use professional colors, call plt.savefig(temp_file.name, dpi=150, bbox_inches='tight'), call plt.close(), and return the path. Use tempfile.NamedTemporaryFile(suffix='.png', delete=False). Do NOT use placeholder image URLs. Write ONLY these standalone chart functions."
+      test: "def create_, plt.savefig, NamedTemporaryFile, .png, plt.close"
+      diff_hint: py
+
+    - step: "Write a function add_executive_summary(pdf, chart_paths) that adds an executive summary page. It should call pdf.chapter_title('Executive Summary'), then pdf.chapter_body() with a substantive multi-paragraph overview of the briefing content. Embed one chart image using pdf.image(chart_paths[0], x=10, w=190) if available (wrap in try/except). All text must come from the research context, not lorem ipsum. Write ONLY this function."
+      test: "def add_executive_summary, chapter_title, chapter_body, pdf.image"
+      diff_hint: py
+
+    - step: "Write a function add_detailed_sections(pdf, chart_paths) that adds 3-5 content sections. Each section should use pdf.chapter_title() and pdf.chapter_body() with substantive paragraphs covering key findings, technical analysis, editorial insights, source references (formatted as 'Source: https://...'), and a final synopsis. Embed remaining chart images between sections using pdf.image(). Write ONLY this function."
+      test: "def add_detailed_sections, chapter_title, chapter_body"
+      diff_hint: py
+
+    - step: "Write the main() function that: (1) creates chart images by calling the chart functions and collecting paths in a list, (2) instantiates pdf = PDF(), calls pdf.add_page() and pdf.set_auto_page_break(auto=True, margin=15), (3) calls add_executive_summary(pdf, chart_paths), (4) calls add_detailed_sections(pdf, chart_paths), (5) saves with pdf.output(filename) using a descriptive filename, (6) cleans up temp chart files with os.unlink(), (7) prints the output filename. Add if __name__ == '__main__': main(). Write ONLY main() and the if-block."
+      test: "def main, pdf = PDF, add_page, .output, os.unlink, __name__, print"
+      diff_hint: py
 
 tester_checks:
   - pattern: "from fpdf import|import fpdf"
@@ -40,3 +106,4 @@ tester_checks:
     only_when_query_has:
       - "pdf"
     error: "PDF script must save the file. Use pdf.output('filename.pdf')."
+
