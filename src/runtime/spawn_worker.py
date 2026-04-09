@@ -34,8 +34,9 @@ def main():
             from src.agents.coder import CoderAgent
             from langchain_core.messages import HumanMessage
             from src.adapters.foci_backend_adapter import get_llm
+            from src.runtime.signal_bus import get_signal_bus
 
-            coder = CoderAgent(llm=get_llm())
+            coder = CoderAgent(llm=get_llm(), signal_bus=get_signal_bus())
             import asyncio
             coder_state = {
                 "messages": [HumanMessage(content=task)],
@@ -49,7 +50,8 @@ def main():
 
         elif agent == "tester":
             from src.agents.tester import TesterAgent
-            tester = TesterAgent()
+            from src.runtime.signal_bus import get_signal_bus
+            tester = TesterAgent(signal_bus=get_signal_bus())
             test_state = config.get("state", {})
             tester_result, next_role = tester.test(test_state, {})
             result["output"] = tester_result

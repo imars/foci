@@ -242,8 +242,8 @@ class TesterAgent:
 
 # Singleton
 _tester_instance = None
-def get_tester() -> TesterAgent:
+def get_tester(signal_bus=None) -> TesterAgent:
     global _tester_instance
     if _tester_instance is None:
-        _tester_instance = TesterAgent()
+        _tester_instance = TesterAgent(signal_bus=signal_bus)
     return _tester_instance
