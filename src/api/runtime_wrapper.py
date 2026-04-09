@@ -516,11 +516,11 @@ class EventEmittingRuntime(PARuntime):
             _has_confirmation = any(kw in _lower for kw in self._CONFIRMATION_WORDS)
             proactive_override = (
                 not action_plan.run_pipeline
-                and _has_build_kw
-                and (self._proactivity >= 2 or (self._proactivity >= 1 and _has_confirmation))
+                and self._proactivity >= 1
+                and (_has_build_kw or _has_confirmation)
             )
             if proactive_override:
-                print(f"⬆️ [Loki] Proactivity override: detected build request → run_pipeline=true")
+                print(f"⬆️ [Loki] Proactivity override: detected {'build request' if _has_build_kw else 'confirmation'} → run_pipeline=true")
 
             needs_pipeline = (
                 action_plan.run_pipeline
