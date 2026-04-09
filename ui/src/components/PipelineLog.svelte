@@ -118,8 +118,10 @@
         }
       }
 
-      // Group planner/researcher/architect/coder events into foldable blocks
-      if (GROUPABLE_AGENTS.has(event.agent)) {
+      // Group planner/researcher/architect/coder/tester start/message events into foldable blocks
+      // (output_written events must fall through to the output_group handler below)
+      if (GROUPABLE_AGENTS.has(event.agent) &&
+          (event.event_type === 'agent_start' || event.event_type === 'agent_message')) {
         if (event.event_type === 'agent_start') {
           currentAgentGroup = {
             type: 'agent_group',
@@ -130,7 +132,7 @@
             key: `agentgroup-${i}`,
           };
           items.push(currentAgentGroup);
-        } else if (event.event_type === 'agent_message') {
+        } else {
           if (currentAgentGroup && currentAgentGroup.agent === event.agent) {
             currentAgentGroup.messages.push(event);
           } else {
