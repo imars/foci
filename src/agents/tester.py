@@ -23,9 +23,10 @@ class TesterAgent:
     """Validates output files and provides incremental build guidance.
     Routes back to coder with specific next-step instructions."""
 
-    def __init__(self, llm=None):
+    def __init__(self, llm=None, signal_bus=None):
         print("🧪 [Tester] Initializing with validation config...")
         self.llm = llm
+        self.signal_bus = signal_bus
         self.file_skill = get_file_skill()
         self.config = _CONFIG
         self.max_iterations = self.config.get("validation", {}).get("max_iterations", 5)
@@ -219,6 +220,18 @@ class TesterAgent:
 
         if tester_attempts + 1 >= self.max_iterations:
             print(f"🔒 [Tester] Max iterations ({self.max_iterations}) — accepting best effort")
+            # Signal persistent validation failures as a knowledge gap
+            if self.signal_bus and len(all_issues) > 0:
+                from src.types.signals import AgentSignal
+                self.signal_bus.emit(AgentSignal(
+                    signal_type="knowledge_gap",
+                    severity="medium",
+                    source_agent="tester",
+                    title=f"Persistent validation failure: {target_filename}",
+                    description=f"After {self.max_iterations} iterations, {len(all_issues)} issue(s) remain unresolved: {next_issue}",
+                    context={"filename": target_filename, "issues": all_issues[:5], "user_query": user_query[:200]},
+                    suggested_fix="Review tester validation rules or add domain knowledge to config/knowledge/",
+                ))
             return f"VALIDATION FAILED (max iterations, {len(all_issues)} issues remain): {next_issue}\nASSIGNED_ROLE: END", "END"
 
         feedback = f"TESTER FEEDBACK: {next_issue}"
