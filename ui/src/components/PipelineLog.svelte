@@ -45,6 +45,7 @@
     if (item.type === 'user_turn') return 1;
     if (item.type === 'loki_turn') return 1;
     if (item.type === 'output_group') return 2;
+    if (item.type === 'agent_group' && item.output) return 2; // coder with output = prominent
     if (item.type === 'agent_group') return 3;
     const t = item.event?.event_type;
     const agent = item.event?.agent || '';
@@ -160,7 +161,6 @@
         const slug = event.metadata?.task_slug || 'unknown';
         if (!outputGroups[slug]) {
           const group = {
-            type: 'output_group',
             slug,
             filename: event.metadata?.filename || event.content,
             versions: [event],
@@ -168,7 +168,14 @@
             key: `output-${slug}`,
           };
           outputGroups[slug] = group;
-          items.push(group);
+          // Nest inside the coder agent_group if one is active
+          if (currentAgentGroup && currentAgentGroup.agent === 'coder') {
+            group.type = 'embedded_output';
+            currentAgentGroup.output = group;
+          } else {
+            group.type = 'output_group';
+            items.push(group);
+          }
         } else {
           outputGroups[slug].versions.push(event);
         }
@@ -368,33 +375,115 @@
         </div>
 
       {:else if item.type === 'agent_group'}
-        <!-- Grouped agent block (planner/researcher/architect) -->
+        <!-- Grouped agent block -->
         <button
           class="w-full text-left flex items-center gap-2 pt-2 pb-0.5 cursor-pointer hover:bg-[var(--bg-tertiary)] rounded transition-colors"
           onclick={() => toggle(item.key)}
         >
           <span class="text-[9px] text-[var(--text-muted)] shrink-0 w-2.5 chevron" class:rotate-90={isExpanded(item.key)}>&#9654;</span>
           <AgentBadge agent={item.agent} small={true} />
-          {#if item.status}
+          {#if item.output}
+            <span class="text-xs text-[var(--text-muted)] truncate flex-1">{item.output.filename}</span>
+            <div class="flex items-center gap-1">
+              {#if item.output.versions.length > 1}
+                <span class="text-[10px] text-[var(--text-muted)]">{item.output.versions.length} versions</span>
+              {/if}
+              <span class="inline-flex items-center px-2 py-0.5 rounded text-xs font-bold bg-[var(--accent-dim)] text-[var(--accent)]">
+                v{item.output.versions[item.output.versions.length - 1].metadata?.version || '?'}
+              </span>
+            </div>
+          {:else if item.status}
             <span class="text-xs text-[var(--text-muted)] truncate flex-1">{truncate(item.status)}</span>
+            <div class="flex-1 h-px bg-[var(--border-light)]"></div>
           {:else if item.messages.length > 0}
             <span class="text-xs text-[var(--text-muted)] truncate flex-1">{truncate(item.messages[0].content)}</span>
+            <div class="flex-1 h-px bg-[var(--border-light)]"></div>
           {/if}
-          <div class="flex-1 h-px bg-[var(--border-light)]"></div>
           <span class="text-[9px] text-[var(--text-muted)] tabular-nums">
             {formatTime(item.timestamp)}
           </span>
         </button>
         {#if isExpanded(item.key)}
-          <div class="pl-5 space-y-1 py-1" transition:slide={{ duration: 150 }}>
-            {#if item.status}
-              <div class="text-xs text-[var(--text-secondary)]">{item.status}</div>
+          <div transition:slide={{ duration: 150 }}>
+            {#if item.messages.length > 0 || item.status}
+              <div class="pl-5 space-y-1 py-1">
+                {#if item.status}
+                  <div class="text-xs text-[var(--text-secondary)]">{item.status}</div>
+                {/if}
+                {#each item.messages as msg}
+                  {#if msg.content}
+                    <pre class="text-xs text-[var(--text-primary)] whitespace-pre-wrap break-words m-0 font-[var(--font-mono)]">{msg.content}</pre>
+                  {/if}
+                {/each}
+              </div>
             {/if}
-            {#each item.messages as msg}
-              {#if msg.content}
-                <pre class="text-xs text-[var(--text-primary)] whitespace-pre-wrap break-words m-0 font-[var(--font-mono)]">{msg.content}</pre>
-              {/if}
-            {/each}
+            {#if item.output}
+              {@const out = item.output}
+              {@const versions = out.versions}
+              {@const viewIdx = getViewVersion(out.slug, versions)}
+              {@const viewEvent = versions[viewIdx]}
+              {@const isHtml = (out.filename || '').endsWith('.html')}
+              {@const iterEvents = out.iterationEvents || []}
+              {@const iterLogKey = `${out.key}-iter`}
+              <div class="rounded-lg border border-[var(--border)] bg-[var(--bg-secondary)] overflow-hidden mx-2 mb-2">
+                {#if versions.length > 1}
+                  <div class="flex items-center justify-center gap-3 px-3 py-1.5 border-b border-[var(--border-light)] bg-[var(--bg-primary)]">
+                    <button
+                      class="px-1.5 py-0.5 text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)] disabled:opacity-20 transition-colors"
+                      disabled={viewIdx === 0}
+                      onclick={(e) => { e.stopPropagation(); stepVersion(out.slug, versions, -1); }}
+                      title="Previous version"
+                    >&#9650;</button>
+                    <span class="text-xs text-[var(--text-secondary)] tabular-nums">
+                      v{viewEvent.metadata?.version} of {versions.length}
+                    </span>
+                    <button
+                      class="px-1.5 py-0.5 text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)] disabled:opacity-20 transition-colors"
+                      disabled={viewIdx === versions.length - 1}
+                      onclick={(e) => { e.stopPropagation(); stepVersion(out.slug, versions, 1); }}
+                      title="Next version"
+                    >&#9660;</button>
+                  </div>
+                {/if}
+                {#if isHtml}
+                  {#key viewIdx}
+                    <iframe
+                      src={getOutputUrl(`${viewEvent.metadata?.task_slug}/v${viewEvent.metadata?.version}/${out.filename}`)}
+                      class="w-full h-64 border-0 bg-white"
+                      sandbox="allow-scripts"
+                      title="Output v{viewEvent.metadata?.version}"
+                    ></iframe>
+                  {/key}
+                {:else}
+                  <div class="px-3 py-2 text-sm text-[var(--text-secondary)]">
+                    Output written: {out.filename} ({viewEvent.metadata?.version || '?'})
+                  </div>
+                {/if}
+                {#if iterEvents.length > 0}
+                  <div class="border-t border-[var(--border-light)]">
+                    <button
+                      class="w-full flex items-center gap-2 px-3 py-1.5 text-[10px] text-[var(--text-muted)] hover:bg-[var(--bg-tertiary)] transition-colors"
+                      onclick={(e) => { e.stopPropagation(); toggle(iterLogKey); }}
+                    >
+                      <span class="shrink-0 w-2 chevron" class:rotate-90={isExpanded(iterLogKey)}>&#9654;</span>
+                      <span>{iterEvents.filter(e => e.event_type === 'agent_message').length} iteration logs</span>
+                    </button>
+                    {#if isExpanded(iterLogKey)}
+                      <div class="px-3 pb-2 space-y-0.5" transition:slide={{ duration: 150 }}>
+                        {#each iterEvents as ie}
+                          {#if ie.event_type === 'agent_message' && ie.content}
+                            <div class="flex items-start gap-2 text-[11px]">
+                              <AgentBadge agent={ie.agent} small={true} />
+                              <span class="text-[var(--text-muted)] font-[var(--font-mono)] break-words">{truncate(ie.content, 120)}</span>
+                            </div>
+                          {/if}
+                        {/each}
+                      </div>
+                    {/if}
+                  </div>
+                {/if}
+              </div>
+            {/if}
           </div>
         {/if}
 
