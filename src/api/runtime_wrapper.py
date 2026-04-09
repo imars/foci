@@ -450,7 +450,8 @@ class EventEmittingRuntime(PARuntime):
 
             # Pipeline decision
             _build_keywords = ("build", "create", "produce", "make", "implement",
-                               "generate", "write", "develop", "code")
+                               "generate", "write", "develop", "code", "output",
+                               "pdf", "script", "app", "program", "file")
             _lower = stripped.lower()
             _has_build_kw = any(kw in _lower for kw in _build_keywords)
             _has_confirmation = any(kw in _lower for kw in self._CONFIRMATION_WORDS)
