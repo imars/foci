@@ -10,3 +10,19 @@ inference:
 runtime:
   output_filename: foci.py
   project_name: foci
+
+# GitHub integration (self-policing + triage)
+github:
+  auto_file_issues: true
+  triage_interval_minutes: 30
+  max_auto_fix_per_cycle: 3
+  labels:
+    detected: "agent-detected"
+    fixing: "auto-fix-in-progress"
+    fixed: "auto-fixed"
+
+# Agent spawner (hybrid in-process + subprocess)
+spawner:
+  max_in_process: 4
+  max_subprocess: 2
+  subprocess_timeout: 300

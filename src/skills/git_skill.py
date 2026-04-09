@@ -125,8 +125,34 @@ def commit_and_push(
 ) -> str:
     commit_result = git_commit(message, repo_path)
     if "Committed" in commit_result:
-        print(f"[GitSkill] Pushed to branch {branch} (GitHub PR stub)")
+        # Push to remote
+        repo_dir = normalize_repo_path(repo_path)
+        try:
+            repo = git.Repo(repo_dir, search_parent_directories=True)
+            current_branch = repo.active_branch.name
+            repo.git.push("origin", current_branch)
+            print(f"[GitSkill] Pushed to origin/{current_branch}")
+        except Exception as e:
+            print(f"⚠️ [GitSkill] Push failed: {e}")
+
+        # Create PR via GitHubSkill if title provided
         if pr_title:
-            print(f"[GitSkill] Suggested PR title: {pr_title}")
+            try:
+                from src.skills.github_skill import get_github_skill
+                gh = get_github_skill()
+                pr_result = gh.create_pr(
+                    title=pr_title,
+                    body=f"Auto-generated PR from Foci agent.\n\nCommit: {message}",
+                    head=current_branch,
+                    base="main",
+                )
+                if pr_result.get("ok"):
+                    print(f"[GitSkill] PR created: {pr_result.get('url')}")
+                    return commit_result + f"\n✅ Pushed + PR: {pr_result.get('url')}"
+                else:
+                    print(f"⚠️ [GitSkill] PR creation failed: {pr_result.get('error')}")
+            except Exception as e:
+                print(f"⚠️ [GitSkill] PR creation error: {e}")
+
         return commit_result + f"\n✅ Pushed to {branch}"
     return commit_result

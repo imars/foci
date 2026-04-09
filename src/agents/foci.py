@@ -289,3 +289,91 @@ print("[FociAgent] Bootstrap complete - ready for cycle #2")
     def sync_with_backend(self):
         if self.backend_adapter:
             self.backend_adapter.sync_focus(self.current_focus.to_dict() if self.current_focus else {})
+
+    # === Triage cycle: review and fix open GitHub issues ===
+
+    def run_triage_cycle(self, spawner=None) -> Dict[str, Any]:
+        """Periodic triage of open agent-detected GitHub issues.
+
+        1. Fetch open issues labeled 'agent-detected'
+        2. Score priority (severity × age)
+        3. For top issues: spawn fix agents or add triage comments
+        4. Return summary
+
+        Args:
+            spawner: AgentSpawner instance (or imports get_spawner)
+        """
+        try:
+            from src.skills.github_skill import get_github_skill
+            gh = get_github_skill()
+        except Exception as e:
+            return {"error": f"GitHubSkill not available: {e}"}
+
+        if not gh._gh_available:
+            return {"error": "gh CLI not available"}
+
+        if spawner is None:
+            try:
+                from src.runtime.agent_spawner import get_spawner
+                spawner = get_spawner()
+            except Exception:
+                pass
+
+        # 1. Fetch open agent-detected issues
+        issues = gh.list_issues(labels=["agent-detected"], state="open", limit=20)
+        if not issues:
+            print("✅ [Triage] No open agent-detected issues")
+            return {"triaged": 0, "results": []}
+
+        # 2. Score by severity and age
+        scored = self._score_issues(issues)
+
+        # 3. Process top 3
+        results = []
+        max_fixes = 3
+        for issue in scored[:max_fixes]:
+            number = issue.get("number", 0)
+            title = issue.get("title", "")
+            score = issue.get("_score", 0)
+
+            if spawner and self._is_auto_fixable(issue):
+                print(f"🔧 [Triage] Auto-fixing #{number}: {title} (score={score:.1f})")
+                spawn_id = spawner.spawn_git_agent(issue)
+                results.append({"issue": number, "action": "auto-fix", "spawn_id": spawn_id})
+            else:
+                print(f"📋 [Triage] Triaged #{number}: {title} (score={score:.1f}) — needs human review")
+                gh.add_comment(number,
+                    f"**Foci Triage:** Priority score {score:.1f}. "
+                    f"Auto-fix not attempted (requires human review or no spawner available).")
+                results.append({"issue": number, "action": "triaged"})
+
+        return {"triaged": len(results), "results": results}
+
+    def _score_issues(self, issues: List[Dict]) -> List[Dict]:
+        """Priority scoring: severity weight × age in hours (capped at 7 days)."""
+        import time
+        severity_weight = {"critical": 4, "high": 3, "medium": 2, "low": 1}
+
+        for issue in issues:
+            labels = [l.get("name", "") if isinstance(l, dict) else str(l)
+                      for l in issue.get("labels", [])]
+            sev = next((s for s in severity_weight if s in labels), "medium")
+
+            # Parse age from createdAt
+            created = issue.get("createdAt", "")
+            try:
+                from datetime import datetime
+                dt = datetime.fromisoformat(created.replace("Z", "+00:00"))
+                age_hours = (time.time() - dt.timestamp()) / 3600
+            except Exception:
+                age_hours = 24  # Default 1 day
+
+            issue["_score"] = severity_weight[sev] * min(age_hours, 168) / 24
+            issue["_severity"] = sev
+
+        return sorted(issues, key=lambda i: i.get("_score", 0), reverse=True)
+
+    def _is_auto_fixable(self, issue: Dict) -> bool:
+        """Heuristic: auto-fixable if the issue has a suggested fix section."""
+        body = issue.get("body", "")
+        return ("Suggested Fix" in body and "No suggestion provided" not in body)
