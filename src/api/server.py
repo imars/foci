@@ -181,6 +181,8 @@ async def serve_output(path: str):
         ".png": "image/png",
         ".jpg": "image/jpeg",
         ".svg": "image/svg+xml",
+        ".pdf": "application/pdf",
+        ".csv": "text/csv",
     }
     return FileResponse(file_path, media_type=media_types.get(suffix, "application/octet-stream"))
 

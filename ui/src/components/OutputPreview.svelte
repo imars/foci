@@ -126,14 +126,23 @@
           class="w-full text-left shrink-0 rounded border border-[var(--border)] overflow-hidden hover:border-[var(--accent)] transition-colors bg-[var(--bg-primary)] opacity-50 hover:opacity-100"
         >
           <div class="w-full aspect-video overflow-hidden relative">
-            <iframe
-              src={getOutputUrl(`${output.slug}/${output.filename}`) + `?v=${output.version}`}
-              class="absolute top-0 left-0 w-[400%] h-[400%] border-0 bg-white pointer-events-none"
-              style="transform: scale(0.25); transform-origin: top left;"
-              sandbox="allow-scripts"
-              title="Preview thumbnail: {output.slug}"
-              tabindex="-1"
-            ></iframe>
+            {#if output.filename?.endsWith('.pdf')}
+              <div class="absolute inset-0 flex items-center justify-center bg-[var(--bg-primary)]">
+                <div class="text-center">
+                  <div class="text-3xl opacity-40">📄</div>
+                  <div class="text-[9px] text-[var(--text-muted)] mt-1">PDF</div>
+                </div>
+              </div>
+            {:else}
+              <iframe
+                src={getOutputUrl(`${output.slug}/${output.filename}`) + `?v=${output.version}`}
+                class="absolute top-0 left-0 w-[400%] h-[400%] border-0 bg-white pointer-events-none"
+                style="transform: scale(0.25); transform-origin: top left;"
+                sandbox="allow-scripts"
+                title="Preview thumbnail: {output.slug}"
+                tabindex="-1"
+              ></iframe>
+            {/if}
           </div>
           <div class="px-2 py-1 text-[10px] text-[var(--text-muted)] truncate">
             {output.slug} <span class="text-[var(--accent)]">v{output.version}</span>
@@ -151,12 +160,21 @@
     <div class="w-[400px] h-full">
       {#if previewUrl}
         {#key iframeKey}
-          <iframe
-            src={previewUrl}
-            class="w-full h-full border-0 bg-white"
-            sandbox="allow-scripts"
-            title="Latest output preview"
-          ></iframe>
+          {#if $latestOutput?.filename?.endsWith('.pdf')}
+            <embed
+              src={previewUrl}
+              type="application/pdf"
+              class="w-full h-full border-0"
+              title="PDF preview"
+            />
+          {:else}
+            <iframe
+              src={previewUrl}
+              class="w-full h-full border-0 bg-white"
+              sandbox="allow-scripts"
+              title="Latest output preview"
+            ></iframe>
+          {/if}
         {/key}
       {:else}
         <div class="flex items-center justify-center h-full text-[var(--text-muted)] text-sm">
