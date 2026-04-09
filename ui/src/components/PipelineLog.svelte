@@ -37,7 +37,7 @@
    * 4 = Verbose:  + tester messages
    */
   const LEVEL1_AGENTS = new Set(['loki', 'user']);
-  const LEVEL2_AGENTS = new Set(['system', 'coder']);
+  const LEVEL2_AGENTS = new Set(['coder']);
   const LEVEL3_AGENTS = new Set(['planner', 'researcher', 'architect', 'tester']);
   const GROUPABLE_AGENTS = new Set(['planner', 'researcher', 'architect', 'coder', 'tester']);
 
@@ -54,6 +54,7 @@
     if (LEVEL1_AGENTS.has(agent)) return 1;
     if (LEVEL2_AGENTS.has(agent)) return 2;
     if (LEVEL3_AGENTS.has(agent)) return 3;
+    if (agent === 'system') return 4; // system messages verbose-only (task_complete already level 1)
     return 4;
   }
 
@@ -161,6 +162,16 @@
       if (event.event_type === 'output_written') {
         const slug = event.metadata?.task_slug || 'unknown';
         const agent = event.agent || 'coder';
+        // Nest tester validation inside the coder's output group
+        const isValidation = event.metadata?.artifact_type === 'validation';
+        const coderKey = `${slug}:coder`;
+        if (isValidation && outputGroups[coderKey]) {
+          outputGroups[coderKey].validation = {
+            success: event.metadata?.success,
+            content: event.metadata?.artifact_content || null,
+          };
+          continue;
+        }
         const outputKey = `${slug}:${agent}`;
         if (!outputGroups[outputKey]) {
           const groupKey = `output-${slug}-${agent}`;
@@ -457,6 +468,7 @@
               {@const iterLogKey = `${out.key}-iter`}
               {@const sourceKey = `${out.key}-source`}
               {@const contentKey = `${out.key}-content`}
+              {@const validationKey = `${out.key}-validation`}
               <div class="rounded-lg border border-[var(--border)] bg-[var(--bg-secondary)] overflow-hidden mx-2 mb-2">
                 {#if versions.length > 1}
                   <div class="flex items-center justify-center gap-3 px-3 py-1.5 border-b border-[var(--border-light)] bg-[var(--bg-primary)]">
@@ -560,6 +572,22 @@
                     {#if isExpanded(sourceKey)}
                       <div class="px-3 pb-2" transition:slide={{ duration: 150 }}>
                         <pre class="text-[11px] text-[var(--text-secondary)] whitespace-pre-wrap break-words m-0 font-[var(--font-mono)] max-h-48 overflow-y-auto bg-[var(--bg-primary)] rounded p-2">{out.sourceCode}</pre>
+                      </div>
+                    {/if}
+                  </div>
+                {/if}
+                {#if out.validation}
+                  <div class="border-t border-[var(--border-light)]">
+                    <button
+                      class="w-full flex items-center gap-2 px-3 py-1.5 text-[10px] text-[var(--text-muted)] hover:bg-[var(--bg-tertiary)] transition-colors"
+                      onclick={(e) => { e.stopPropagation(); toggle(validationKey); }}
+                    >
+                      <span class="shrink-0 w-2 chevron" class:rotate-90={isExpanded(validationKey)}>&#9654;</span>
+                      <span>{out.validation.success ? '✅' : '⚠️'} Validation {out.validation.success ? 'passed' : 'issues'}</span>
+                    </button>
+                    {#if isExpanded(validationKey)}
+                      <div class="px-3 pb-2" transition:slide={{ duration: 150 }}>
+                        <pre class="text-[11px] text-[var(--text-secondary)] whitespace-pre-wrap break-words m-0 font-[var(--font-mono)] max-h-36 overflow-y-auto bg-[var(--bg-primary)] rounded p-2">{out.validation.content}</pre>
                       </div>
                     {/if}
                   </div>
