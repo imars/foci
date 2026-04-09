@@ -324,7 +324,9 @@ class PARuntime:
         self.memory.set("last_research_query", latest_query)
         self.memory.set("last_research_summary", summary[:500] if summary else "")
 
-        return self._carry_preferences(state, {"messages": [AIMessage(content=response)], "next_role": _BOOTSTRAP["heuristic_routing"]["after_researcher"], "llm_stats": updated_stats, "research_report": report, "cycles": state["cycles"]})
+        # Include researcher_artifact YAML so runtime_wrapper can emit it for UI drill-down
+        report_yaml = yaml.dump(report, default_flow_style=False)
+        return self._carry_preferences(state, {"messages": [AIMessage(content=response)], "next_role": _BOOTSTRAP["heuristic_routing"]["after_researcher"], "llm_stats": updated_stats, "research_report": report, "researcher_artifact": report_yaml, "cycles": state["cycles"]})
 
     def architect_node(self, state: AgentState) -> Dict[str, Any]:
         print("[PA] 🧠 ARCHITECT invoked (full node)")
@@ -374,7 +376,9 @@ class PARuntime:
             step_state["current_step"] = build_steps[start_idx] if start_idx < len(build_steps) else build_steps[-1]
             print(f"📋 [PA] Test-based build: {len(build_steps)} steps for this task")
 
-        return self._carry_preferences(state, {"messages": [AIMessage(content=response)], "next_role": _BOOTSTRAP["heuristic_routing"]["after_architect"], "llm_stats": updated_stats, "generated_manifest": manifest, "cycles": state["cycles"], **step_state})
+        # Include architect_artifact YAML so runtime_wrapper can emit it for UI drill-down
+        manifest_yaml = yaml.dump(manifest, default_flow_style=False)
+        return self._carry_preferences(state, {"messages": [AIMessage(content=response)], "next_role": _BOOTSTRAP["heuristic_routing"]["after_architect"], "llm_stats": updated_stats, "generated_manifest": manifest, "architect_artifact": manifest_yaml, "cycles": state["cycles"], **step_state})
 
     def coder_node(self, state: AgentState) -> Dict[str, Any]:
         print("[PA] 🎯 CODER invoked")
@@ -400,7 +404,7 @@ class PARuntime:
             )
             print(f"💾 [VectorMemory] Indexed code output for: {user_query[:60]}")
         # Use the version set by CoderAgent (propagated via executor), not a separate increment
-        coder_result = {"messages": [AIMessage(content=response)], "next_role": next_role, "llm_stats": updated_stats, "cycles": state["cycles"], "output_version": state.get("output_version", 0)}
+        coder_result = {"messages": [AIMessage(content=response)], "next_role": next_role, "llm_stats": updated_stats, "cycles": state["cycles"], "output_version": state.get("output_version", 0), "produced_artifacts": state.get("produced_artifacts", []), "source_code": state.get("source_code")}
         # Pass through build step state
         if state.get("build_steps"):
             coder_result["build_steps"] = state["build_steps"]
