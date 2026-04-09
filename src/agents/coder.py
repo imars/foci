@@ -90,6 +90,34 @@ def _validate_content(content: str, filename: str, config: dict) -> tuple[bool, 
     return True, ""
 
 
+def _safe_invoke(llm, prompt, timeout_seconds: int = 150):
+    """Invoke an LLM with a hard timeout. Returns response or raises TimeoutError."""
+    import concurrent.futures
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(llm.invoke, prompt)
+        try:
+            return future.result(timeout=timeout_seconds)
+        except concurrent.futures.TimeoutError:
+            future.cancel()
+            raise TimeoutError(f"LLM invoke timed out after {timeout_seconds}s")
+
+
+def _check_ollama_model(model_name: str, host: str = "http://localhost:11434") -> bool:
+    """Quick check if an Ollama model is responsive (not just listed but loadable)."""
+    import urllib.request, json
+    try:
+        req = urllib.request.Request(
+            f"{host}/api/generate",
+            data=json.dumps({"model": model_name, "prompt": "hi", "stream": False,
+                             "options": {"num_predict": 1}}).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        resp = urllib.request.urlopen(req, timeout=15)
+        return resp.status == 200
+    except Exception:
+        return False
+
+
 class CoderAgent:
     """Dual-mode CoderAgent with incremental builds and model escalation.
     Tries tool-calling (remote LLMs), falls back to text extraction (local models).
@@ -320,6 +348,14 @@ class CoderAgent:
                 user_request, preference=model_preference
             )
             if selected:
+                # Health check: verify Ollama model is responsive before committing
+                if selected not in ("__openrouter__", "__groq__") and "cloud" not in selected:
+                    if not _check_ollama_model(selected):
+                        print(f"⚠️ [CoderAgent] Model {selected} not responsive — escalating")
+                        escalated = self.model_selector.escalate(selected)
+                        if escalated:
+                            selected = escalated
+                            print(f"⬆️ [CoderAgent] Health-check escalated to {selected}")
                 try:
                     llm_for_generation = self.model_selector.get_llm(selected)
                     current_model = selected
@@ -350,7 +386,7 @@ class CoderAgent:
             )
             for diff_attempt in range(2):
                 try:
-                    diff_response = llm_for_generation.invoke(diff_prompt)
+                    diff_response = _safe_invoke(llm_for_generation, diff_prompt)
                     snippet = _extract_code(diff_response.content.strip())
                     if snippet and len(snippet.strip()) > 10:
                         diff_hint = current_step.get("diff_hint") if current_step else None
@@ -387,7 +423,7 @@ class CoderAgent:
 
         for attempt in range(max_gen_attempts):
             try:
-                retry_response = llm_for_generation.invoke(prompt)
+                retry_response = _safe_invoke(llm_for_generation, prompt)
                 raw = retry_response.content.strip()
                 content = _extract_code(raw)
                 if content:

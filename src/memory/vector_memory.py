@@ -27,7 +27,16 @@ class VectorMemory:
         )
 
         self.client, self.collection = self._init_collection(collection_name)
-        print(f"✅ [VectorMemory] Real ChromaDB ready — collection '{collection_name}' with {self.collection.count()} entries | model: {embedding_model}")
+        try:
+            entry_count = self.collection.count()
+        except Exception as e:
+            print(f"⚠️ [VectorMemory] collection.count() failed ({e}) — wiping corrupt DB")
+            import shutil
+            shutil.rmtree(self.data_dir, ignore_errors=True)
+            self.data_dir.mkdir(parents=True, exist_ok=True)
+            self.client, self.collection = self._init_collection(collection_name)
+            entry_count = 0
+        print(f"✅ [VectorMemory] Real ChromaDB ready — collection '{collection_name}' with {entry_count} entries | model: {embedding_model}")
 
     def _init_collection(self, collection_name: str):
         """Initialize ChromaDB, auto-recovering from corrupt/incompatible databases."""
