@@ -39,7 +39,7 @@
   const LEVEL1_AGENTS = new Set(['loki', 'user']);
   const LEVEL2_AGENTS = new Set(['system', 'coder']);
   const LEVEL3_AGENTS = new Set(['planner', 'researcher', 'architect', 'tester']);
-  const GROUPABLE_AGENTS = new Set(['planner', 'researcher', 'architect', 'coder']);
+  const GROUPABLE_AGENTS = new Set(['planner', 'researcher', 'architect', 'coder', 'tester']);
 
   function getItemLevel(item) {
     if (item.type === 'user_turn') return 1;
