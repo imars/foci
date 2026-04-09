@@ -47,13 +47,16 @@ Rules:
 - coding_mode: Extract if the user specifies a coding approach. Set to "diff" if they say "diff coding", "diff-based", "diff mode", "snippet mode", "incremental coding". Set to "full" if they say "full file", "full-file mode", "regenerate full". Otherwise null. NOTE: "diff coding" is our own snippet-based code generation mode — do NOT dispatch a researcher to investigate it.
 
 IMPORTANT — when to set run_pipeline=true:
-- User explicitly asks to build/create/produce something
+- User explicitly asks to build/create/produce/output/generate something
+- User wants a FILE produced (PDF, script, app, report, document, etc.) — this ALWAYS requires the full pipeline
 - User confirms a plan ("yes", "go ahead", "do it", "let's build it", "make it so")
 - User says they want to proceed ("proceed", "start", "begin", "continue", "let's do it")
 - User says they want to proceed after a discussion about what to build
 - User delegates a decision to you ("you decide", "you pick", "your choice", "whatever you think is best", "it's a simple task")
 - An architect manifest already exists and the user wants to move forward
 - User references an existing system/project to build upon or update
+- Research was already done in a prior turn and user now wants the actual output — set run_pipeline=true, don't re-research
+DO NOT dispatch researcher alone when the user wants a FILE produced — researcher can't write files. Use the full pipeline.
 DO NOT keep asking for confirmation when the user has clearly expressed intent to build. ACT.
 If the user has asked more than once, they are frustrated — STOP ASKING and set run_pipeline=true.
 When the user delegates a choice to you, MAKE the choice and act on it — don't ask back.

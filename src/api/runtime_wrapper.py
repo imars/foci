@@ -450,7 +450,8 @@ class EventEmittingRuntime(PARuntime):
 
             # Pipeline decision
             _build_keywords = ("build", "create", "produce", "make", "implement",
-                               "generate", "write", "develop", "code")
+                               "generate", "write", "develop", "code", "output",
+                               "pdf", "script", "app", "program", "file")
             _lower = stripped.lower()
             _has_build_kw = any(kw in _lower for kw in _build_keywords)
             _has_confirmation = any(kw in _lower for kw in self._CONFIRMATION_WORDS)
@@ -537,6 +538,13 @@ class EventEmittingRuntime(PARuntime):
                                        coding_mode: str = None) -> None:
         """Run the full pipeline in background. User chat stays responsive."""
         try:
+            # Inject prior research context into the query so the planner
+            # can skip the researcher when results already exist
+            mem = self._get_memory()
+            last_result = mem.get("loki_last_result", None)
+            if last_result and len(last_result) > 50:
+                query = f"{query}\n\nPRIOR RESEARCH (already gathered — use this, skip re-researching):\n{last_result[:800]}"
+
             _, init_state = self.add_task(query)
             if model_preference:
                 init_state["model_preference"] = model_preference
