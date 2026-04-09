@@ -2,12 +2,12 @@
 """SessionStore — persistent session management for Loki multi-session chat."""
 import time
 import uuid
-from typing import Optional
+from typing import Dict, List, Optional
 from src.skills.file_skill import get_file_skill
 
 
 class SessionStore:
-    _instance: Optional["SessionStore"] = None
+    _instance = None  # type: Optional[SessionStore]
 
     def __new__(cls):
         if cls._instance is None:
@@ -28,16 +28,19 @@ class SessionStore:
             self.file_skill.write_json(self._filename, {"next_index": 0, "sessions": {}}, self._data_dir)
         print(f"[SessionStore] initialized at {self._data_dir}/{self._filename}")
 
-    def _load(self) -> dict:
+    def _load(self):
+        # type: () -> dict
         data = self.file_skill.read_json(self._filename, self._data_dir)
         if not data or "sessions" not in data:
             return {"next_index": 0, "sessions": {}}
         return data
 
-    def _save(self, data: dict):
+    def _save(self, data):
+        # type: (dict) -> None
         self.file_skill.write_json(self._filename, data, self._data_dir)
 
-    def create(self, title: str = "") -> dict:
+    def create(self, title=""):
+        # type: (str) -> dict
         data = self._load()
         session_id = str(uuid.uuid4())[:8]
         now = time.time()
@@ -56,11 +59,13 @@ class SessionStore:
         self._save(data)
         return session
 
-    def get(self, session_id: str) -> dict | None:
+    def get(self, session_id):
+        # type: (str) -> Optional[dict]
         data = self._load()
         return data["sessions"].get(session_id)
 
-    def list(self) -> list[dict]:
+    def list(self):
+        # type: () -> List[dict]
         data = self._load()
         sessions = list(data["sessions"].values())
         sessions.sort(key=lambda s: s["updated_at"], reverse=True)
@@ -70,7 +75,8 @@ class SessionStore:
             for s in sessions
         ]
 
-    def update(self, session_id: str, title: str | None = None) -> dict | None:
+    def update(self, session_id, title=None):
+        # type: (str, Optional[str]) -> Optional[dict]
         data = self._load()
         session = data["sessions"].get(session_id)
         if not session:
@@ -81,7 +87,8 @@ class SessionStore:
         self._save(data)
         return session
 
-    def delete(self, session_id: str) -> bool:
+    def delete(self, session_id):
+        # type: (str) -> bool
         data = self._load()
         if session_id not in data["sessions"]:
             return False
@@ -89,7 +96,8 @@ class SessionStore:
         self._save(data)
         return True
 
-    def append_events(self, session_id: str, events: list[dict]) -> bool:
+    def append_events(self, session_id, events):
+        # type: (str, List[dict]) -> bool
         data = self._load()
         session = data["sessions"].get(session_id)
         if not session:
@@ -99,7 +107,8 @@ class SessionStore:
         self._save(data)
         return True
 
-    def add_task_id(self, session_id: str, task_id: str):
+    def add_task_id(self, session_id, task_id):
+        # type: (str, str) -> None
         data = self._load()
         session = data["sessions"].get(session_id)
         if session and task_id not in session["task_ids"]:
@@ -108,10 +117,11 @@ class SessionStore:
             self._save(data)
 
 
-_store_instance: Optional[SessionStore] = None
+_store_instance = None  # type: Optional[SessionStore]
 
 
-def get_session_store() -> SessionStore:
+def get_session_store():
+    # type: () -> SessionStore
     global _store_instance
     if _store_instance is None:
         _store_instance = SessionStore()
