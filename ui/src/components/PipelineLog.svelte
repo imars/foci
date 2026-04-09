@@ -160,19 +160,25 @@
       if (event.event_type === 'output_written') {
         const slug = event.metadata?.task_slug || 'unknown';
         if (!outputGroups[slug]) {
+          const agent = event.agent || 'coder';
+          const groupKey = `output-${slug}-${agent}`;
           const group = {
             slug,
+            agent,
             filename: event.metadata?.filename || event.content,
+            artifactType: event.metadata?.artifact_type || 'file',
+            artifactContent: event.metadata?.artifact_content || null,
             sourceFilename: event.metadata?.source_filename || null,
             sourceCode: event.metadata?.source_code || null,
             artifacts: event.metadata?.artifacts || [],
+            success: event.metadata?.success,
             versions: [event],
             iterationEvents: [],
-            key: `output-${slug}`,
+            key: groupKey,
           };
           outputGroups[slug] = group;
-          // Nest inside the coder agent_group if one is active
-          if (currentAgentGroup && currentAgentGroup.agent === 'coder') {
+          // Nest inside the matching agent_group if one is active
+          if (currentAgentGroup && currentAgentGroup.agent === agent) {
             group.type = 'embedded_output';
             currentAgentGroup.output = group;
           } else {
@@ -427,9 +433,12 @@
               {@const viewEvent = versions[viewIdx]}
               {@const isHtml = (out.filename || '').endsWith('.html')}
               {@const isPdf = (out.filename || '').endsWith('.pdf')}
+              {@const isYaml = out.artifactType === 'yaml'}
+              {@const isValidation = out.artifactType === 'validation'}
               {@const iterEvents = out.iterationEvents || []}
               {@const iterLogKey = `${out.key}-iter`}
               {@const sourceKey = `${out.key}-source`}
+              {@const contentKey = `${out.key}-content`}
               <div class="rounded-lg border border-[var(--border)] bg-[var(--bg-secondary)] overflow-hidden mx-2 mb-2">
                 {#if versions.length > 1}
                   <div class="flex items-center justify-center gap-3 px-3 py-1.5 border-b border-[var(--border-light)] bg-[var(--bg-primary)]">
@@ -472,6 +481,50 @@
                       class="px-2.5 py-1 text-xs font-bold rounded bg-[var(--accent-dim)] text-[var(--accent)] hover:bg-[var(--accent-dim)]/80 transition-colors"
                     >Open</a>
                   </div>
+                {:else if isValidation}
+                  <div class="flex items-center gap-2 px-3 py-2">
+                    <span class="text-lg">{out.success ? '✅' : '⚠️'}</span>
+                    <span class="text-xs font-bold" style="color: {out.success ? 'var(--success, #3fb950)' : 'var(--warning, #d29922)'}">
+                      {out.success ? 'Passed' : 'Issues found'}
+                    </span>
+                  </div>
+                  {#if out.artifactContent}
+                    <div class="border-t border-[var(--border-light)]">
+                      <button
+                        class="w-full flex items-center gap-2 px-3 py-1.5 text-[10px] text-[var(--text-muted)] hover:bg-[var(--bg-tertiary)] transition-colors"
+                        onclick={(e) => { e.stopPropagation(); toggle(contentKey); }}
+                      >
+                        <span class="shrink-0 w-2 chevron" class:rotate-90={isExpanded(contentKey)}>&#9654;</span>
+                        <span>Validation details</span>
+                      </button>
+                      {#if isExpanded(contentKey)}
+                        <div class="px-3 pb-2" transition:slide={{ duration: 150 }}>
+                          <pre class="text-[11px] text-[var(--text-secondary)] whitespace-pre-wrap break-words m-0 font-[var(--font-mono)] max-h-36 overflow-y-auto bg-[var(--bg-primary)] rounded p-2">{out.artifactContent}</pre>
+                        </div>
+                      {/if}
+                    </div>
+                  {/if}
+                {:else if isYaml}
+                  <div class="flex items-center gap-2 px-3 py-2">
+                    <span class="text-lg">📋</span>
+                    <span class="text-xs text-[var(--text-primary)] font-medium">{out.filename}</span>
+                  </div>
+                  {#if out.artifactContent}
+                    <div class="border-t border-[var(--border-light)]">
+                      <button
+                        class="w-full flex items-center gap-2 px-3 py-1.5 text-[10px] text-[var(--text-muted)] hover:bg-[var(--bg-tertiary)] transition-colors"
+                        onclick={(e) => { e.stopPropagation(); toggle(contentKey); }}
+                      >
+                        <span class="shrink-0 w-2 chevron" class:rotate-90={isExpanded(contentKey)}>&#9654;</span>
+                        <span>View content</span>
+                      </button>
+                      {#if isExpanded(contentKey)}
+                        <div class="px-3 pb-2" transition:slide={{ duration: 150 }}>
+                          <pre class="text-[11px] text-[var(--text-secondary)] whitespace-pre-wrap break-words m-0 font-[var(--font-mono)] max-h-48 overflow-y-auto bg-[var(--bg-primary)] rounded p-2">{out.artifactContent}</pre>
+                        </div>
+                      {/if}
+                    </div>
+                  {/if}
                 {:else}
                   <div class="px-3 py-2 text-sm text-[var(--text-secondary)]">
                     Output written: {out.filename} ({viewEvent.metadata?.version || '?'})
