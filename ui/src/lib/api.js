@@ -54,6 +54,25 @@ export function streamEvents(taskId, onEvent) {
 }
 
 /**
+ * Send a message to Loki while a pipeline is running.
+ * @param {string} taskId
+ * @param {string} content
+ * @returns {Promise<string>} Loki's reply
+ */
+export async function sendMessage(taskId, content) {
+  const res = await fetch(`${API_BASE}/tasks/${taskId}/message`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ content }),
+  });
+  if (!res.ok) {
+    throw new Error(`Message failed: ${res.status}`);
+  }
+  const data = await res.json();
+  return data.reply || '';
+}
+
+/**
  * Cancel a running pipeline task.
  * @param {string} taskId
  */

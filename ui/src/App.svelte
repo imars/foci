@@ -3,7 +3,7 @@
   import InputBar from './components/InputBar.svelte';
   import OutputPreview from './components/OutputPreview.svelte';
   import DetailSlider from './components/DetailSlider.svelte';
-  import { submitTask, streamEvents, cancelTask } from './lib/api.js';
+  import { submitTask, streamEvents, cancelTask, sendMessage } from './lib/api.js';
   import { events, currentTaskId, isRunning, latestOutput, sidebarOpen, proactivityLevel } from './lib/stores.js';
 
   const proactivityLabels = ['reactive', 'suggestive', 'active'];
@@ -24,9 +24,6 @@
   let sseController = $state(null);
 
   async function handleSubmit(prompt) {
-    // Keep conversation history — don't clear events between turns
-    isRunning.set(true);
-
     // Show user's message in the chat
     events.update((prev) => [...prev, {
       event_type: 'agent_message',
@@ -35,6 +32,28 @@
       timestamp: Date.now() / 1000,
       metadata: {},
     }]);
+
+    // If pipeline is running, send as interjection — don't start a new task
+    if ($isRunning) {
+      let currentId;
+      currentTaskId.subscribe((v) => currentId = v)();
+      if (currentId) {
+        try {
+          await sendMessage(currentId, prompt);
+          // Reply arrives via SSE events — no need to handle here
+        } catch (err) {
+          events.update((prev) => [...prev, {
+            event_type: 'error', agent: 'system',
+            content: `Message failed: ${err.message}`,
+            timestamp: Date.now() / 1000, metadata: {},
+          }]);
+        }
+      }
+      return;
+    }
+
+    // No pipeline running — start a new task
+    isRunning.set(true);
 
     try {
       const taskId = await submitTask(prompt);
