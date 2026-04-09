@@ -9,7 +9,7 @@
 
   function handleSubmit() {
     const trimmed = inputValue.trim();
-    if (!trimmed || $isRunning) return;
+    if (!trimmed) return;
     onsubmit(trimmed);
     inputValue = '';
     resetHeight();
@@ -42,10 +42,9 @@
         bind:value={inputValue}
         onkeydown={handleKeydown}
         oninput={autoResize}
-        disabled={$isRunning}
-        placeholder={$isRunning ? 'Working on it...' : 'What can I help with?'}
+        placeholder={$isRunning ? 'Message Loki while agents work...' : 'What can I help with?'}
         rows="1"
-        class="w-full bg-[var(--bg-input)] text-[var(--text-primary)] border border-[var(--border)] rounded-lg px-4 py-2.5 text-sm font-[var(--font-mono)] placeholder-[var(--text-muted)] focus:outline-none focus:border-[var(--accent)] disabled:opacity-50 transition-colors resize-none overflow-y-auto"
+        class="w-full bg-[var(--bg-input)] text-[var(--text-primary)] border border-[var(--border)] rounded-lg px-4 py-2.5 text-sm font-[var(--font-mono)] placeholder-[var(--text-muted)] focus:outline-none focus:border-[var(--accent)] transition-colors resize-none overflow-y-auto"
         style="max-height: 200px;"
       ></textarea>
       {#if $isRunning}
@@ -55,6 +54,13 @@
       {/if}
     </div>
     {#if $isRunning}
+      <button
+        onclick={handleSubmit}
+        disabled={!inputValue.trim()}
+        class="px-4 py-2.5 bg-[var(--accent-dim)] text-[var(--accent)] text-sm font-bold rounded-lg hover:bg-[var(--accent-dim)]/80 disabled:opacity-30 disabled:cursor-not-allowed transition-opacity shrink-0"
+      >
+        Send
+      </button>
       <button
         onclick={onstop}
         class="px-4 py-2.5 bg-[var(--error)]/20 text-[var(--error)] text-sm font-bold rounded-lg hover:bg-[var(--error)]/30 transition-opacity shrink-0"
