@@ -8,6 +8,7 @@ CoderAgent — tri-mode incremental code generation:
 Loads prompt + config from sibling coder.yaml.
 Builds files incrementally: reads existing output, extends/fixes based on tester feedback.
 """
+import asyncio
 from src.types.agent_state import AgentState
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.language_models import BaseLanguageModel
@@ -90,7 +91,7 @@ def _validate_content(content: str, filename: str, config: dict) -> tuple[bool, 
     return True, ""
 
 
-def _safe_invoke(llm, prompt, timeout_seconds: int = 150):
+def _safe_invoke(llm, prompt, timeout_seconds: int = 60):
     """Invoke an LLM with a hard timeout. Returns response or raises TimeoutError."""
     import concurrent.futures
     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
@@ -290,7 +291,12 @@ class CoderAgent:
         response = None
         tool_executed = False
         try:
-            response = await self.chain.ainvoke({"messages": messages})
+            response = await asyncio.wait_for(
+                self.chain.ainvoke({"messages": messages}),
+                timeout=60
+            )
+        except asyncio.TimeoutError:
+            print(f"⚠️ [CoderAgent] Chain LLM timed out after 60s — will use model_selector")
         except Exception as chain_err:
             print(f"⚠️ [CoderAgent] Chain LLM failed: {chain_err} — will use model_selector")
 
