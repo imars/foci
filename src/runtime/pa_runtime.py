@@ -63,8 +63,13 @@ class PARuntime:
         self.mode = mode
         self.llm_provider = LLMProvider(config)
         self.model_selector = get_model_selector()
-        self.planner, self.executor = self.llm_provider.recreate_agents(model_selector=self.model_selector)
-        self.tester = TesterAgent(llm=self.llm_provider.llm)
+        # Initialize signal bus for agent self-policing
+        from src.runtime.signal_bus import get_signal_bus, create_github_issue_handler
+        self.signal_bus = get_signal_bus()
+        self.signal_bus.on_signal(create_github_issue_handler())
+        self.planner, self.executor = self.llm_provider.recreate_agents(
+            model_selector=self.model_selector, signal_bus=self.signal_bus)
+        self.tester = TesterAgent(llm=self.llm_provider.llm, signal_bus=self.signal_bus)
         self.researcher = ResearcherAgent({}, self.llm_provider, self.llm_provider.llm)
         self.architect = ArchitectAgent({}, self.llm_provider, self.llm_provider.llm)
         self.vector_memory = get_vector_memory()
