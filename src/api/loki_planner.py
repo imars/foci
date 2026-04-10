@@ -69,11 +69,14 @@ IMPORTANT — memory vs action:
 When uncertain about a COMPLEX task, ask ONE clarifying question. Don't ask repeatedly.
 For simple or well-understood tasks (hello world, basic apps, standard tools), just pick sensible defaults and BUILD. Don't ask what framework to use for a Hello World app — just pick one and go.
 If agents already produced results in context, reference them and propose next steps.
-If a manifest/plan exists and the user wants to proceed, set run_pipeline=true immediately."""
+If a manifest/plan exists and the user wants to proceed, set run_pipeline=true immediately.
+
+If the context contains "Active reflections", reference them when they are relevant to the user's current request. For example, if a reflection warns about recurring PDF failures and the user asks to build a PDF, mention the issue and suggest alternatives. Don't repeat reflections unprompted — only surface them when relevant."""
 
 
 def _build_context(conversation_history: List[Dict], notes: List[str],
-                   deferred: List[Dict], last_result: Optional[str] = None) -> str:
+                   deferred: List[Dict], last_result: Optional[str] = None,
+                   reflections_text: str = "") -> str:
     parts = []
     if conversation_history:
         recent = conversation_history[-12:]  # Last 6 turns
@@ -90,6 +93,8 @@ def _build_context(conversation_history: List[Dict], notes: List[str],
         parts.append("Deferred actions:\n" + "\n".join(items))
     if last_result:
         parts.append(f"Last agent result (already produced — reference this, don't re-create):\n  {last_result[:800]}")
+    if reflections_text:
+        parts.append(reflections_text)
     return "\n\n".join(parts) if parts else "No prior context."
 
 
@@ -133,7 +138,17 @@ def plan(user_prompt: str, conversation_history: List[Dict],
          notes: List[str], deferred: List[Dict],
          proactivity: int, llm, last_result: Optional[str] = None) -> LokiActionPlan:
     """Generate a Loki action plan for the given user prompt."""
-    context = _build_context(conversation_history, notes, deferred, last_result)
+    # Run reflection analysis (heuristic, no LLM, fast)
+    reflections_text = ""
+    try:
+        from src.reflection.engine import analyze, format_reflections
+        reflections = analyze()
+        reflections_text = format_reflections(reflections)
+    except Exception as e:
+        print(f"⚠️ [Loki] Reflection analysis failed: {e}")
+
+    context = _build_context(conversation_history, notes, deferred, last_result,
+                             reflections_text=reflections_text)
     system = SYSTEM_PROMPT.format(proactivity=proactivity, context=context)
     prompt = f"{system}\n\nUser: {user_prompt}"
 
