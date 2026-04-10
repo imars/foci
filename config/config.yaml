@@ -1,6 +1,6 @@
 # config/config.yaml
 # Foci config — engine selection for LLM backend
-# Supported engines: anthropic, groq, openrouter, ollama, huggingface
+# Supported engines: anthropic, groq, cerebras, mistral, google, nvidia, openrouter, deepinfra, huggingface, cloudflare, ollama
 inference:
   engine: anthropic
   model: claude-sonnet-4-20250514

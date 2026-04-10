@@ -1,9 +1,8 @@
 # src/adapters/foci_backend_adapter.py
-"""Foci Backend Adapter — Ollama/OpenRouter/HuggingFace + Swarm + LangChain layer
-UPDATED v4.2: Fixed for model_priority.yaml (no Python module needed).
-Now loads the YAML directly with yaml.safe_load and respects priority_groq etc.
-Explicit Groq support + automatic base_url/api_key for Groq key.
-This eliminates the ModuleNotFoundError and 401 Invalid API Key.
+"""Foci Backend Adapter — Multi-provider LLM + Swarm + LangChain layer
+UPDATED v5.0: Added Mistral, NVIDIA NIM, DeepInfra, Cloudflare Workers AI providers.
+Full fallback chain: Groq → Anthropic → Cerebras → Mistral → Google → NVIDIA → OpenRouter → DeepInfra → HF → Cloudflare → Ollama
+All new providers use OpenAI-compatible endpoints via ChatOpenAI.
 """
 from openai import OpenAI
 from swarm import Swarm, Agent
@@ -43,6 +42,24 @@ if MODEL_PRIORITY_PATH.exists():
     elif engine == "anthropic":
         model = priority_data.get("priority_anthropic", [model])[0]
         print(f"   → Overrode model to priority_anthropic[0]: {model}")
+    elif engine == "cerebras":
+        model = priority_data.get("priority_cerebras", [model])[0]
+        print(f"   → Overrode model to priority_cerebras[0]: {model}")
+    elif engine == "mistral":
+        model = priority_data.get("priority_mistral", [model])[0]
+        print(f"   → Overrode model to priority_mistral[0]: {model}")
+    elif engine == "google":
+        model = priority_data.get("priority_google", [model])[0]
+        print(f"   → Overrode model to priority_google[0]: {model}")
+    elif engine == "nvidia":
+        model = priority_data.get("priority_nvidia", [model])[0]
+        print(f"   → Overrode model to priority_nvidia[0]: {model}")
+    elif engine == "deepinfra":
+        model = priority_data.get("priority_deepinfra", [model])[0]
+        print(f"   → Overrode model to priority_deepinfra[0]: {model}")
+    elif engine == "cloudflare":
+        model = priority_data.get("priority_cloudflare", [model])[0]
+        print(f"   → Overrode model to priority_cloudflare[0]: {model}")
     elif engine == "ollama" or "ollama" in str(base_url).lower():
         model = priority_data.get("priority_ollama", [model])[0]
         print(f"   → Overrode model to priority_ollama[0]: {model}")
@@ -61,10 +78,36 @@ except ImportError:
 api_key = os.getenv("ANTHROPIC_API_KEY") or os.getenv("GROQ_API_KEY") or os.getenv("OPENROUTER_API_KEY") or inference.get('api_key') or ""
 hf_token = os.getenv("HUGGINGFACEHUB_API_TOKEN") or ""
 
-# ── GROQ EXPLICIT SUPPORT ─────────────────────────────────────────────
+# ── ENGINE-SPECIFIC BASE URL OVERRIDES ─────────────────────────────────────
 if engine == "groq":
     base_url = "https://api.groq.com/openai/v1"
-    print(f"🚀 GROQ ENGINE FORCED — using {model} with your Groq key")
+    api_key = os.getenv("GROQ_API_KEY") or api_key
+    print(f"🚀 GROQ ENGINE — using {model}")
+elif engine == "cerebras":
+    base_url = "https://api.cerebras.ai/v1"
+    api_key = os.getenv("CEREBRAS_API_KEY") or api_key
+    print(f"🚀 CEREBRAS ENGINE — using {model}")
+elif engine == "mistral":
+    base_url = "https://api.mistral.ai/v1"
+    api_key = os.getenv("MISTRAL_API_KEY") or api_key
+    print(f"🚀 MISTRAL ENGINE — using {model}")
+elif engine == "google":
+    base_url = "https://generativelanguage.googleapis.com/v1beta/openai/"
+    api_key = os.getenv("GOOGLE_API_KEY") or api_key
+    print(f"🚀 GOOGLE GEMINI ENGINE — using {model}")
+elif engine == "nvidia":
+    base_url = "https://integrate.api.nvidia.com/v1"
+    api_key = os.getenv("NVIDIA_API_KEY") or api_key
+    print(f"🚀 NVIDIA NIM ENGINE — using {model}")
+elif engine == "deepinfra":
+    base_url = "https://api.deepinfra.com/v1/openai"
+    api_key = os.getenv("DEEPINFRA_API_KEY") or api_key
+    print(f"🚀 DEEPINFRA ENGINE — using {model}")
+elif engine == "cloudflare":
+    cf_account = os.getenv("CLOUDFLARE_ACCOUNT_ID", "").strip()
+    base_url = f"https://api.cloudflare.com/client/v4/accounts/{cf_account}/ai/v1"
+    api_key = os.getenv("CLOUDFLARE_API_KEY") or api_key
+    print(f"🚀 CLOUDFLARE ENGINE — using {model}")
 
 # ── MODEL SANITY CHECK ───────────────────────────────────────────
 print("\n" + "="*80)
@@ -74,11 +117,12 @@ print(f"   Model  : {model}")
 print(f"   API Key length : {len(api_key)} chars (Groq/OpenRouter)")
 print("="*80 + "\n")
 
-if base_url and engine in ('groq', 'openrouter', 'ollama'):
+_openai_compat_engines = ('groq', 'openrouter', 'ollama', 'cerebras', 'mistral', 'google', 'nvidia', 'deepinfra', 'cloudflare')
+if base_url and engine in _openai_compat_engines:
     os.environ['OPENAI_BASE_URL'] = base_url
     os.environ['OPENAI_API_KEY'] = api_key
 
-if engine in ('groq', 'openrouter', 'ollama') and base_url:
+if engine in _openai_compat_engines and base_url:
     ollama_client = OpenAI(base_url=base_url, api_key=api_key)
 else:
     ollama_client = None
@@ -125,6 +169,51 @@ def _try_openrouter(m, temperature):
     print(f"✅ REAL LLM: ChatOpenAI/OpenRouter ({m})")
     return ChatOpenAI(model=m, openai_api_base="https://openrouter.ai/api/v1", openai_api_key=key, temperature=temperature)
 
+def _try_cerebras(m, temperature):
+    """Try Cerebras backend (OpenAI-compatible, 2600+ tok/s)."""
+    from langchain_openai import ChatOpenAI
+    key = os.getenv("CEREBRAS_API_KEY", "").strip()
+    if not key:
+        return None
+    print(f"✅ REAL LLM: ChatOpenAI/Cerebras ({m})")
+    return ChatOpenAI(model=m, openai_api_base="https://api.cerebras.ai/v1", openai_api_key=key, temperature=temperature, max_tokens=4096)
+
+def _try_mistral(m, temperature):
+    """Try Mistral backend (OpenAI-compatible, 1B tokens/month free)."""
+    from langchain_openai import ChatOpenAI
+    key = os.getenv("MISTRAL_API_KEY", "").strip()
+    if not key:
+        return None
+    print(f"✅ REAL LLM: ChatOpenAI/Mistral ({m})")
+    return ChatOpenAI(model=m, openai_api_base="https://api.mistral.ai/v1", openai_api_key=key, temperature=temperature, max_tokens=4096, model_kwargs={"max_completion_tokens": None})
+
+def _try_google(m, temperature):
+    """Try Google Gemini backend (OpenAI-compatible)."""
+    from langchain_openai import ChatOpenAI
+    key = os.getenv("GOOGLE_API_KEY", "").strip()
+    if not key:
+        return None
+    print(f"✅ REAL LLM: ChatOpenAI/Google Gemini ({m})")
+    return ChatOpenAI(model=m, openai_api_base="https://generativelanguage.googleapis.com/v1beta/openai/", openai_api_key=key, temperature=temperature, max_tokens=4096)
+
+def _try_nvidia(m, temperature):
+    """Try NVIDIA NIM backend (OpenAI-compatible, 1000 free credits)."""
+    from langchain_openai import ChatOpenAI
+    key = os.getenv("NVIDIA_API_KEY", "").strip()
+    if not key:
+        return None
+    print(f"✅ REAL LLM: ChatOpenAI/NVIDIA NIM ({m})")
+    return ChatOpenAI(model=m, openai_api_base="https://integrate.api.nvidia.com/v1", openai_api_key=key, temperature=temperature, max_tokens=4096)
+
+def _try_deepinfra(m, temperature):
+    """Try DeepInfra backend (OpenAI-compatible, free credits)."""
+    from langchain_openai import ChatOpenAI
+    key = os.getenv("DEEPINFRA_API_KEY", "").strip()
+    if not key:
+        return None
+    print(f"✅ REAL LLM: ChatOpenAI/DeepInfra ({m})")
+    return ChatOpenAI(model=m, openai_api_base="https://api.deepinfra.com/v1/openai", openai_api_key=key, temperature=temperature, max_tokens=4096)
+
 def _try_huggingface(m, temperature):
     """Try HuggingFace backend."""
     token = os.getenv("HUGGINGFACEHUB_API_TOKEN", "").strip() or os.getenv("HF_TOKEN", "").strip()
@@ -140,6 +229,16 @@ def _try_huggingface(m, temperature):
     llm = ChatHuggingFace(llm=endpoint) if "llama" in str(m).lower() else endpoint
     print(f"✅ REAL LLM: HuggingFace ({m})")
     return llm
+
+def _try_cloudflare(m, temperature):
+    """Try Cloudflare Workers AI backend (OpenAI-compatible, 10K neurons/day free)."""
+    from langchain_openai import ChatOpenAI
+    key = os.getenv("CLOUDFLARE_API_KEY", "").strip()
+    account_id = os.getenv("CLOUDFLARE_ACCOUNT_ID", "").strip()
+    if not key or not account_id:
+        return None
+    print(f"✅ REAL LLM: ChatOpenAI/Cloudflare ({m})")
+    return ChatOpenAI(model=m, openai_api_base=f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1", openai_api_key=key, temperature=temperature, max_tokens=2048)
 
 def _try_ollama(m, temperature, url=None):
     """Try local Ollama backend. Cycles through fallback_local models if the requested model isn't available."""
@@ -174,11 +273,17 @@ def _try_ollama(m, temperature, url=None):
 
 # ── Fallback chain: maps engine name → (try_fn, default_model) ──
 _FALLBACK_CHAIN = [
-    ("anthropic", _try_anthropic, "claude-sonnet-4-20250514"),
-    ("groq",      _try_groq,      "llama-3.3-70b-versatile"),
-    ("openrouter", _try_openrouter, "nvidia/nemotron-nano-9b-v2:free"),
+    ("groq",        _try_groq,        "llama-3.3-70b-versatile"),
+    ("anthropic",   _try_anthropic,   "claude-sonnet-4-20250514"),
+    ("cerebras",    _try_cerebras,    "llama-3.3-70b"),
+    ("mistral",     _try_mistral,     "mistral-small-latest"),
+    ("google",      _try_google,      "gemini-2.5-flash"),
+    ("nvidia",      _try_nvidia,      "nvidia/llama-3.3-70b-instruct"),
+    ("openrouter",  _try_openrouter,  "nvidia/nemotron-nano-9b-v2:free"),
+    ("deepinfra",   _try_deepinfra,   "meta-llama/Llama-3.3-70B-Instruct"),
     ("huggingface", _try_huggingface, "meta-llama/Llama-3.3-70B-Instruct"),
-    ("ollama",    _try_ollama,     "llama3.2:latest"),
+    ("cloudflare",  _try_cloudflare,  "@cf/meta/llama-3.2-3b-instruct"),
+    ("ollama",      _try_ollama,      "llama3.2:latest"),
 ]
 
 def get_llm(temperature: float = 0.0):
