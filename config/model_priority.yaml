@@ -1,8 +1,8 @@
 # config/model_priority.yaml
-# Centralized model priority lists for Foci (2026-03-08 update)
-# Primary model changed to **larger remote Groq model** for strong reasoning, native structured Pydantic output,
-# and higher-quality ResearcherAgent reports (no more fallback on HF 8B).
-# Groq free tier is extremely generous for our usage.
+# Centralized model priority lists for Foci (2026-04-10 update)
+# Added: Mistral, NVIDIA NIM, DeepInfra, Cloudflare Workers AI providers
+# Updated: Groq (Llama 4 Scout, Qwen3), Cerebras (70B/235B models)
+# Fallback order: Groq → Anthropic → Cerebras → Mistral → Google Gemini → NVIDIA NIM → OpenRouter → DeepInfra → HuggingFace → Cloudflare → Local Ollama → Mock
 
 priority_anthropic:
   - claude-sonnet-4-20250514           # Primary: fast, strong reasoning + tool-calling
@@ -10,17 +10,36 @@ priority_anthropic:
   - claude-3-haiku-20250307            # Speed-optimized
 
 priority_groq:
-  - llama-3.3-70b-versatile          # ← NEW PRIMARY: 70B, fastest reasoning, perfect structured output + tool-calling
+  - llama-3.3-70b-versatile          # PRIMARY: 70B, fastest reasoning, perfect structured output + tool-calling
+  - llama-4-scout-17b-16e-instruct   # Llama 4 Scout — fast MoE, strong instruction following
+  - qwen-qwq-32b                     # Qwen3 32B reasoning model
   - llama-3.1-70b-versatile          # Strong long-context fallback
   - qwen2.5-72b-instruct             # Excellent structured output & agent performance
   - gemma2-27b-it                    # Very fast, great for planning/coding
   - mixtral-8x7b-32768               # Reliable fallback
 
 priority_cerebras:
-  - llama3.1-8b                      # Fast 8B, 30 RPM, 1M tokens/day free (verified working)
+  - llama-3.3-70b                    # 70B, 2600+ tok/s, 30 RPM free
+  - qwen-3-235b                      # 235B MoE, massive reasoning
+  - gpt-oss-120b                     # 120B open GPT
+  - llama3.1-8b                      # Fast 8B fallback
+
+priority_mistral:
+  - mistral-small-latest             # Fast, good quality, 1B tokens/month free
+  - mistral-large-latest             # Strongest Mistral model
+  - open-mixtral-8x22b               # MoE, 64K context
+  - open-mixtral-8x7b                # Reliable MoE fallback
+  - open-mistral-7b                  # Fastest, smallest
 
 priority_google:
-  - gemini-2.5-flash                 # Free tier: 15 RPM, 1000 RPD
+  - gemini-2.5-flash                 # Free tier: 10 RPM, 250 RPD
+  - gemini-2.5-flash-lite            # Free tier: 15 RPM, 1000 RPD
+
+priority_nvidia:
+  - nvidia/llama-3.3-70b-instruct    # Solid 70B on NIM
+  - nvidia/nemotron-3-super-120b-a12b # 120B MoE, strong reasoning
+  - nvidia/llama-3.1-405b-instruct   # 405B, strongest open model
+  - deepseek-ai/deepseek-r1          # DeepSeek R1 on NIM
 
 priority_openrouter:
   # Tier 1: Best code quality (large models, strong instruction following)
@@ -39,6 +58,12 @@ priority_openrouter:
   - google/gemma-3-27b-it:free                     # Google 27B
   - google/gemma-3-12b-it:free                     # Google 12B
 
+priority_deepinfra:
+  - meta-llama/Llama-4-Scout-17B-16E-Instruct  # Llama 4 Scout
+  - meta-llama/Llama-3.3-70B-Instruct          # Solid 70B
+  - Qwen/Qwen3-235B-A22B                       # 235B MoE
+  - deepseek-ai/DeepSeek-V3-0324               # DeepSeek V3
+
 priority_huggingface:
   - meta-llama/Llama-3.3-70B-Instruct  # 70B HF fallback (when Groq unavailable)
   - NousResearch/Hermes-3-Llama-3.1-8B     # Kept for speed (old default)
@@ -47,6 +72,10 @@ priority_huggingface:
   - meta-llama/Llama-3.1-8B-Instruct
   - microsoft/Phi-4-mini-instruct
   - google/gemma-2-9b-it
+
+priority_cloudflare:
+  - "@cf/meta/llama-3.2-3b-instruct"        # Llama 3.2 3B, edge-fast
+  - "@cf/mistral/mistral-7b-instruct-v0.2"  # Mistral 7B on edge
 
 priority_ollama:
   - deepseek-v3.1:671b-cloud      # Cloud-hosted DeepSeek V3.1 via Ollama — strong reasoning + code gen
@@ -66,12 +95,73 @@ fallback_local:
   - qwen2:0.5b                    # Ultra-lofi: 0.3GB, ~150 tok/s
   - llama3.2:1b                   # Lofi: 1B params, ~0.7GB
 
+# Provider endpoints and rate limits (for reference)
+provider_info:
+  groq:
+    base_url: "https://api.groq.com/openai/v1"
+    env_key: GROQ_API_KEY
+    free_tier: "14,400 RPD (8B), varies by model"
+    openai_compatible: true
+  anthropic:
+    env_key: ANTHROPIC_API_KEY
+    free_tier: "none (paid)"
+    openai_compatible: false
+  cerebras:
+    base_url: "https://api.cerebras.ai/v1"
+    env_key: CEREBRAS_API_KEY
+    free_tier: "30 RPM, 1M tokens/day"
+    openai_compatible: true
+  mistral:
+    base_url: "https://api.mistral.ai/v1"
+    env_key: MISTRAL_API_KEY
+    free_tier: "1B tokens/month (Experiment plan, data training opt-in)"
+    openai_compatible: true
+  google:
+    base_url: "https://generativelanguage.googleapis.com/v1beta/openai/"
+    env_key: GOOGLE_API_KEY
+    free_tier: "10-15 RPM, 250-1000 RPD"
+    openai_compatible: true
+  nvidia:
+    base_url: "https://integrate.api.nvidia.com/v1"
+    env_key: NVIDIA_API_KEY
+    free_tier: "1000 credits on signup, ~40 RPM"
+    openai_compatible: true
+  openrouter:
+    base_url: "https://openrouter.ai/api/v1"
+    env_key: OPENROUTER_API_KEY
+    free_tier: "~20 RPM, 200 RPD on :free models"
+    openai_compatible: true
+  deepinfra:
+    base_url: "https://api.deepinfra.com/v1/openai"
+    env_key: DEEPINFRA_API_KEY
+    free_tier: "signup credits, very cheap after"
+    openai_compatible: true
+  huggingface:
+    env_key: HF_TOKEN
+    free_tier: "monthly credits"
+    openai_compatible: false
+  cloudflare:
+    base_url: "https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT_ID}/ai/v1"
+    env_key: CLOUDFLARE_API_KEY
+    extra_env: CLOUDFLARE_ACCOUNT_ID
+    free_tier: "10,000 neurons/day"
+    openai_compatible: true
+  ollama:
+    base_url: "http://localhost:11434"
+    env_key: OLLAMA_HOST
+    free_tier: "unlimited (local)"
+    openai_compatible: true
+
 notes: |
-  2026-03-08 UPDATE: Switched primary to Groq llama-3.3-70b-versatile (larger 70B model).
-  This gives native structured Pydantic output in ResearcherAgent (confidence 85+), richer CoT/evidence_chain,
-  and eliminates the HF fallback/NotImplementedError.
-  RECOMMENDATION: Set inference.engine: groq (or openrouter) in your config/config.yaml
-  and make sure GROQ_API_KEY is in .env. The adapter will now respect this order.
+  2026-04-10 UPDATE: Added Mistral, NVIDIA NIM, DeepInfra, Cloudflare Workers AI.
+  Updated Groq with Llama 4 Scout and Qwen3 32B.
+  Updated Cerebras with 70B, 235B, and GPT-OSS 120B models.
+  Added Gemini Flash-Lite to Google.
+  Full fallback chain: Groq → Anthropic → Cerebras → Mistral → Google → NVIDIA → OpenRouter → DeepInfra → HF → Cloudflare → Ollama → Mock
+
+# Parallel racing configuration
+race_count: 3              # Number of providers to race simultaneously on rate-limit fallback
+race_timeout: 30           # Seconds before racing gives up and falls to sequential fallback
 
 # Default model for LLMProvider (used immediately by pa_runtime/llm_provider)
 model: llama-3.3-70b-versatile
