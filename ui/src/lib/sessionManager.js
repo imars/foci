@@ -5,6 +5,7 @@ import { get } from 'svelte/store';
 import {
   sessions, activeSessionId,
   events, currentTaskId, isRunning, latestOutput,
+  sessionStates, detailLevel, proactivityLevel,
 } from './stores.js';
 import {
   fetchSessions, createSessionApi, fetchSession,
@@ -38,16 +39,33 @@ export function setSseCloseCallback(fn) {
 }
 
 /**
+ * Update the reactive sessionStates store for a given session.
+ * @param {string} sessionId
+ * @param {{isRunning?: boolean, needsAttention?: boolean}} patch
+ */
+export function updateSessionState(sessionId, patch) {
+  sessionStates.update(prev => ({
+    ...prev,
+    [sessionId]: { ...(prev[sessionId] || { isRunning: false, needsAttention: false }), ...patch },
+  }));
+}
+
+/**
  * Snapshot current global stores into the cache for the given session.
  */
 function snapshotToCache(sessionId) {
+  const running = get(isRunning);
   sessionCache.set(sessionId, {
     events: get(events),
     currentTaskId: get(currentTaskId),
-    isRunning: get(isRunning),
+    isRunning: running,
     latestOutput: get(latestOutput),
     eventCursor: get(events).filter(e => e.agent !== 'user').length,
+    detailLevel: get(detailLevel),
+    proactivityLevel: get(proactivityLevel),
   });
+  // Keep sessionStates in sync for background sessions
+  updateSessionState(sessionId, { isRunning: running });
 }
 
 /**
@@ -75,6 +93,11 @@ async function restoreFromCache(sessionId) {
   events.set(cached.events);
   currentTaskId.set(cached.currentTaskId);
   latestOutput.set(cached.latestOutput);
+  detailLevel.set(cached.detailLevel ?? 3);
+  proactivityLevel.set(cached.proactivityLevel ?? 1);
+
+  // Clear attention when user switches to this session
+  updateSessionState(sessionId, { needsAttention: false });
 
   // If session had a running task, check if it's still active and reconnect SSE
   if (cached.isRunning && cached.currentTaskId) {
@@ -179,6 +202,11 @@ export async function deleteSession(sessionId) {
 
     // Remove from local cache
     sessionCache.delete(sessionId);
+    sessionStates.update(prev => {
+      const next = { ...prev };
+      delete next[sessionId];
+      return next;
+    });
 
     // Remove from sessions store and determine fallback
     const list = get(sessions);
