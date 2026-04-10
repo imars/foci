@@ -142,17 +142,19 @@
   style="color: var(--text-muted); opacity: {badgeOpacity}"
   title={$sidebarOpen === 'closed' ? 'Show thumbnails' : $sidebarOpen === 'thumbnail' ? 'Open preview' : 'Close preview'}
 >
-  <span class="text-base font-bold whitespace-nowrap leading-none">Preview</span>
   {#if $sidebarOpen === 'open' && $latestOutput}
     <a
       href={previewUrl}
       target="_blank"
-      class="ml-2 inline-flex items-center px-1.5 rounded text-[10px] font-bold bg-[var(--accent-dim)] text-[var(--accent)] leading-none hover:underline"
+      class="mr-2 inline-flex items-center px-1.5 rounded text-[10px] font-bold bg-[var(--accent-dim)] text-[var(--accent)] leading-none hover:underline"
       title="Open in new tab"
       onclick={(e) => e.stopPropagation()}
     >
       v{$latestOutput.version} &#8599;
     </a>
+  {/if}
+  <span class="text-base font-bold whitespace-nowrap leading-none">Preview</span>
+  {#if $sidebarOpen === 'open' && $latestOutput}
     <div class="flex-1"></div>
     <button
       onclick={(e) => { e.stopPropagation(); reload(); }}

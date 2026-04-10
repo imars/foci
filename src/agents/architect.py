@@ -16,6 +16,7 @@ import yaml
 from datetime import datetime
 from pathlib import Path
 from langchain_core.messages import SystemMessage, HumanMessage
+from src.utils.llm_utils import safe_invoke
 
 # === Load fallbacks & prompts from sibling YAML (robust, relative path) ===
 BOOTSTRAP_PATH = Path(__file__).parent / "architect.yaml"
@@ -93,7 +94,7 @@ class ArchitectAgent:
                             return item
         return {}
 
-    def process(self, target_spec: str, command: str = "upscale", context: Optional[Dict] = None) -> Dict[str, Any]:
+    def process(self, target_spec: str, command: str = "upscale", context: Optional[Dict] = None, research_report: Optional[Dict] = None) -> Dict[str, Any]:
         """
         Main entry point per focus_002.yaml v0.1.2 workflow (upscale command per project.yaml v2.0.5 migration).
         Returns {'generated_focuses': [list of complete YAML strings], 'decomposition_tree': dict or None}
@@ -106,7 +107,7 @@ class ArchitectAgent:
         if command in ["upscale", "generate", "refine"] and self.llm is not None:
             try:
                 print("🧠 [Architect] Generating rich focus manifest with real LLM...")
-                manifests = [self._llm_upscale_target(target_spec, analysis)]
+                manifests = [self._llm_upscale_target(target_spec, analysis, research_report=research_report)]
             except Exception as e:
                 err = str(e).lower()
                 if any(x in err for x in ["429", "rate limit", "tokens per day", "tpd", "quota"]):
@@ -197,16 +198,19 @@ class ArchitectAgent:
 
         return content
 
-    def _llm_upscale_target(self, target_spec: str, analysis: Dict) -> Dict:
+    def _llm_upscale_target(self, target_spec: str, analysis: Dict, research_report: Optional[Dict] = None) -> Dict:
         """LLM-powered upscale with ResearcherAgent delegation (with full tool access + persistent logging)."""
         system_prompt = self.prompts["llm_upscale_system"].replace("{{ target_spec }}", target_spec)
 
-        # Researcher delegation — skip for simple tasks, delegate for moderate/complex
+        # Researcher delegation — skip for simple tasks, reuse prior report, or delegate
         _simple_keywords = ("hello world", "hello", "print", "script", "cli", "test", "example")
         is_simple = any(kw in target_spec.lower() for kw in _simple_keywords)
         if is_simple:
             print(f"⚡ [Architect] Simple task detected — using lightweight prompt, skipping researcher")
             system_prompt = self.prompts.get("llm_upscale_simple", system_prompt).replace("{{ target_spec }}", target_spec)
+        elif research_report:
+            print(f"📋 [Architect] Using pre-computed research report (skipping redundant researcher call)")
+            system_prompt += f"\n\n=== RESEARCH REPORT (from pipeline) ===\n{yaml.dump(research_report, default_flow_style=False)}\n=== END RESEARCH REPORT ===\n"
         elif self.researcher:
             print(f"🔬 [Architect] Delegating deep research to ResearcherAgent (with tools)...")
             research_report = self.researcher.research(f"Best current practices, APIs, tools, rate limits and implementation details for: {target_spec}")
@@ -218,7 +222,7 @@ class ArchitectAgent:
                 SystemMessage(content=system_prompt),
                 HumanMessage(content="Respond with ONLY valid YAML following the gold standard example exactly (use | block scalars). Never output code or mock messages.")
             ]
-            response = self.llm.invoke(messages)
+            response = safe_invoke(self.llm, messages, timeout_seconds=90)
             raw_content = response.content.strip()
             print(f"[Architect] Raw LLM response length: {len(raw_content)} chars (first 300: {raw_content[:300]!r})")
 

@@ -20,6 +20,7 @@ from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.output_parsers import PydanticOutputParser
 
 from src.adapters.foci_backend_adapter import get_llm
+from src.utils.llm_utils import safe_invoke
 from src.skills.file_skill import get_file_skill
 from src.skills.db_skill import get_db_skill
 from src.memory.simple_memory import memory
@@ -94,7 +95,7 @@ class ResearcherAgent:
 
             # Groq-native json_object mode
             chain = groq_structured_prompt | clean_llm.bind(response_format={"type": "json_object"})
-            response = chain.invoke({})
+            response = safe_invoke(chain, {}, timeout_seconds=90)
 
             raw_response_content = response.content.strip()
             print(f"[DEBUG GROQ JSON] Raw response length: {len(raw_response_content)} chars")
@@ -123,7 +124,7 @@ class ResearcherAgent:
                     "IMPORTANT: Output ONLY valid YAML matching this exact structure. "
                     "No extra text, no explanations, no NEXT_STEP messages."
                 )
-                response = clean_llm.invoke([SystemMessage(content=self.system_prompt), HumanMessage(content=fallback_prompt)])
+                response = safe_invoke(clean_llm, [SystemMessage(content=self.system_prompt), HumanMessage(content=fallback_prompt)], timeout_seconds=90)
                 content = response.content.strip()
                 if "```yaml" in content:
                     content = content.split("```yaml", 1)[1].split("```", 1)[0].strip()
