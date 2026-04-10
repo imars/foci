@@ -5,8 +5,8 @@
   import OutputPreview from './components/OutputPreview.svelte';
   import SessionSidebar from './components/SessionSidebar.svelte';
   import { submitTask, streamEvents, cancelTask, sendMessage } from './lib/api.js';
-  import { events, currentTaskId, isRunning, latestOutput, sidebarOpen, proactivityLevel, activeSessionId } from './lib/stores.js';
-  import { initSessions, autoTitle, setSseCloseCallback, setSseReconnectCallback } from './lib/sessionManager.js';
+  import { events, currentTaskId, isRunning, latestOutput, sidebarOpen, proactivityLevel, activeSessionId, sessionStates } from './lib/stores.js';
+  import { initSessions, autoTitle, setSseCloseCallback, setSseReconnectCallback, updateSessionState } from './lib/sessionManager.js';
 
   const proactivityLabels = ['reactive', 'suggestive', 'active'];
   const proactivityColors = ['var(--text-muted)', 'var(--warning)', 'var(--agent-loki)'];
@@ -112,10 +112,12 @@
 
     // No pipeline running — start a new task
     isRunning.set(true);
+    updateSessionState($activeSessionId, { isRunning: true });
 
     try {
       const taskId = await submitTask(prompt, $activeSessionId);
       currentTaskId.set(taskId);
+      const startSessionId = $activeSessionId;
 
       sseController = streamEvents(taskId, (event) => {
         events.update((prev) => [...prev, event]);
@@ -143,6 +145,11 @@
         if (event.event_type === 'task_complete' || event.event_type === 'error') {
           isRunning.set(false);
           sseController = null;
+          updateSessionState(startSessionId, { isRunning: false });
+          // If user switched away, flag attention
+          if ($activeSessionId !== startSessionId) {
+            updateSessionState(startSessionId, { needsAttention: true });
+          }
         }
       });
     } catch (err) {
@@ -174,6 +181,7 @@
       sseController = null;
     }
     isRunning.set(false);
+    updateSessionState($activeSessionId, { isRunning: false });
   }
 </script>
 
@@ -195,11 +203,6 @@
         <span class="text-[9px] text-[var(--text-muted)]">— your foci agent</span>
       </div>
       <div class="flex items-center gap-3">
-        <a
-          href="/dashboard"
-          target="_blank"
-          class="text-[8px] text-[var(--text-muted)] hover:text-[var(--accent)] transition-colors uppercase tracking-wider"
-        >Dash</a>
       </div>
       <div></div>
     </header>
