@@ -150,6 +150,37 @@
     return Object.values(bySlug);
   });
 
+  // Auto-select latest output when panel shows empty but outputs exist
+  $effect(() => {
+    if (!$latestOutput && allOutputs.length > 0) {
+      untrack(() => latestOutput.set(allOutputs[allOutputs.length - 1]));
+    }
+  });
+
+  // Current index in allOutputs for swipe navigation
+  const currentIndex = $derived(
+    $latestOutput
+      ? allOutputs.findIndex(o => o.slug === $latestOutput.slug && o.agent === $latestOutput.agent)
+      : -1
+  );
+
+  function navigateOutput(delta) {
+    if (allOutputs.length === 0) return;
+    let idx = currentIndex + delta;
+    if (idx < 0) idx = allOutputs.length - 1;
+    if (idx >= allOutputs.length) idx = 0;
+    latestOutput.set(allOutputs[idx]);
+  }
+
+  // Wheel handler for open view mode — swipe between artifacts
+  function handleWheel(e) {
+    if ($sidebarOpen !== 'open' || $panelMode !== 'view') return;
+    if (allOutputs.length <= 1) return;
+    e.preventDefault();
+    if (e.deltaY > 30) navigateOutput(1);
+    else if (e.deltaY < -30) navigateOutput(-1);
+  }
+
   const previewUrl = $derived(
     $latestOutput
       ? getOutputUrl(
@@ -273,7 +304,15 @@
         <DashPanel thumbnail={false} />
       </div>
     {:else}
-      <div class="flex-1 overflow-hidden" style="width: {panelWidth}px">
+      <div class="flex-1 overflow-hidden relative" style="width: {panelWidth}px" onwheel={handleWheel}>
+        <!-- Navigation indicator -->
+        {#if allOutputs.length > 1}
+          <div class="absolute bottom-3 left-1/2 -translate-x-1/2 z-10 flex items-center gap-2 px-3 py-1.5 rounded-full bg-[var(--bg-secondary)]cc border border-[var(--border)]">
+            <button onclick={() => navigateOutput(-1)} class="text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer text-sm leading-none">&larr;</button>
+            <span class="text-[9px] text-[var(--text-muted)] font-[var(--font-mono)]">{currentIndex + 1} / {allOutputs.length}</span>
+            <button onclick={() => navigateOutput(1)} class="text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer text-sm leading-none">&rarr;</button>
+          </div>
+        {/if}
         {#if $latestOutput?.artifactType === 'yaml' && $latestOutput?.artifactContent}
           <div class="w-full h-full overflow-auto p-4 bg-[var(--bg-primary)]">
             <div class="flex items-center gap-2 mb-3">
