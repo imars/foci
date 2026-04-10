@@ -37,9 +37,12 @@
     clearTimeout(pressTimer);
   }
 
-  // View/Dash button: click toggles mode + opens thumbnail; long-press opens full
+  // View/Dash button: click toggles mode + opens thumbnail;
+  // long-press toggles full/closed; double-tap toggles full/closed
   let panelPressTimer = null;
   let panelLongPressed = false;
+  let panelLastTap = 0;
+  const DOUBLE_TAP_MS = 300;
 
   function handlePanelPointerDown() {
     panelLongPressed = false;
@@ -51,9 +54,21 @@
 
   function handlePanelPointerUp() {
     clearTimeout(panelPressTimer);
-    if (!panelLongPressed) {
-      panelMode.update(m => m === 'view' ? 'dash' : 'view');
-      if ($sidebarOpen === 'closed') sidebarOpen.set('thumbnail');
+    if (panelLongPressed) return;
+
+    const now = Date.now();
+    if (now - panelLastTap < DOUBLE_TAP_MS) {
+      // Double-tap: toggle full/closed
+      panelLastTap = 0;
+      sidebarOpen.set($sidebarOpen === 'closed' ? 'open' : 'closed');
+    } else {
+      // Single tap — defer to detect double-tap
+      panelLastTap = now;
+      setTimeout(() => {
+        if (panelLastTap !== now) return; // was consumed by double-tap
+        panelMode.update(m => m === 'view' ? 'dash' : 'view');
+        if ($sidebarOpen === 'closed') sidebarOpen.set('thumbnail');
+      }, DOUBLE_TAP_MS);
     }
   }
 
