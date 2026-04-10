@@ -3,6 +3,7 @@
 ALL file I/O (mkdir, read, write, JSON, migration) goes through src.skills.file_skill.py.
 Slate support: paths derived from src.config.slate at init time.
 """
+import threading
 from pathlib import Path
 from typing import Any, Optional
 from src.skills.file_skill import get_file_skill
@@ -21,6 +22,7 @@ class SimpleMemory:
         if getattr(self, "_initialized", False):
             return
         self._initialized = True
+        self._lock = threading.Lock()
         from src.config.slate import slate_data_dir
         data_dir = slate_data_dir()
         self._data_dir = str(data_dir)
@@ -45,30 +47,32 @@ class SimpleMemory:
             print(f"✅ Migration complete — {len(data)} messages moved")
 
     def set(self, key: str, data: Any):
-        try:
-            mem = self.file_skill.read_json(self._filename, self._data_dir)
-            mem[str(key)] = data
-            self.file_skill.write_json(self._filename, mem, self._data_dir)
+        with self._lock:
+            try:
+                mem = self.file_skill.read_json(self._filename, self._data_dir)
+                mem[str(key)] = data
+                self.file_skill.write_json(self._filename, mem, self._data_dir)
 
-            if key == "messages":
-                print(f"💾 [SimpleMemory] Saved {len(data)} messages to memory.json")
-            elif key == "llm_stats":
-                print(f"💾 [SimpleMemory] Saved LLM stats: {data.get('calls', 0)} calls")
-        except Exception as e:
-            print(f"❌ [SimpleMemory] Save failed for {key}: {e}")
-            self.file_skill.write_json(self._filename, {str(key): data}, self._data_dir)
+                if key == "messages":
+                    print(f"💾 [SimpleMemory] Saved {len(data)} messages to memory.json")
+                elif key == "llm_stats":
+                    print(f"💾 [SimpleMemory] Saved LLM stats: {data.get('calls', 0)} calls")
+            except Exception as e:
+                print(f"❌ [SimpleMemory] Save failed for {key}: {e}")
+                self.file_skill.write_json(self._filename, {str(key): data}, self._data_dir)
 
     def get(self, key: str, default: Any = None) -> Any:
-        try:
-            mem = self.file_skill.read_json(self._filename, self._data_dir)
-            value = mem.get(str(key), default)
-            if key == "messages" and isinstance(value, list):
-                print(f"📖 [SimpleMemory] Loaded {len(value)} messages")
-            elif key == "llm_stats":
-                print(f"📖 [SimpleMemory] Loaded LLM stats: {value.get('calls', 0)} calls")
-            return value
-        except Exception:
-            return default
+        with self._lock:
+            try:
+                mem = self.file_skill.read_json(self._filename, self._data_dir)
+                value = mem.get(str(key), default)
+                if key == "messages" and isinstance(value, list):
+                    print(f"📖 [SimpleMemory] Loaded {len(value)} messages")
+                elif key == "llm_stats":
+                    print(f"📖 [SimpleMemory] Loaded LLM stats: {value.get('calls', 0)} calls")
+                return value
+            except Exception:
+                return default
 
     def add_message(self, message: Any):
         try:
