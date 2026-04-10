@@ -75,26 +75,13 @@ async def startup_init():
 async def submit_task(body: TaskSubmission, background_tasks: BackgroundTasks):
     """Submit a new pipeline task. Returns task_id immediately; stream events via SSE."""
     runtime = get_runtime()
-    # Run the task in the background so we return the task_id immediately
-    task_id_future: asyncio.Future[str] = asyncio.get_running_loop().create_future()
-
-    async def _run():
-        task_id = await runtime.run_task(body.prompt)
-        task_id_future.set_result(task_id)
-
-    asyncio.create_task(_run())
-    # Wait briefly for task_id to be assigned (add_task is fast, run is slow)
-    await asyncio.sleep(0.1)
-
-    # The task_id is available from the runtime after add_task completes
-    task_id = runtime._current_task_id
-    if not task_id:
-        # Fallback: wait a bit longer
-        await asyncio.sleep(0.5)
-        task_id = runtime._current_task_id
+    # run_task() creates the task_id and bus synchronously, then launches
+    # the pipeline in background via asyncio.create_task — so the await
+    # resolves as soon as Loki's fast LLM call completes, not when the
+    # pipeline finishes.
+    task_id = await runtime.run_task(body.prompt)
     if not task_id:
         raise HTTPException(status_code=500, detail="Failed to start task")
-
     return TaskResponse(task_id=task_id)
 
 
