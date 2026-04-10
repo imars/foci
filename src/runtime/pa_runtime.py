@@ -92,58 +92,25 @@ class PARuntime:
         print(f"[PARuntime] Configured default output filename → {self.default_filename} (project: {self.project_name})")
         print(f"✅ [PARuntime] Initialized in {mode.upper()} mode with REAL ChromaDB + hybrid semantic routing")
 
-    # Language keyword → extension mapping (checked before defaulting to .py)
-    _LANG_EXTENSIONS = {
-        ".lisp": ["lisp", "common lisp", "clisp", "sbcl"],
-        ".scm": ["scheme", "racket", "guile"],
-        ".clj": ["clojure"],
-        ".rb": ["ruby"],
-        ".rs": ["rust", "cargo"],
-        ".go": ["golang", " go "],
-        ".java": ["java ", "javac"],
-        ".c": [" c program", " c code", "write a c ", "in c,"],
-        ".cpp": ["c++", "cpp"],
-        ".ps1": ["powershell"],
-        ".sh": ["bash", "shell script", "zsh", "sh script"],
-        ".lua": ["lua "],
-        ".pl": ["perl "],
-        ".r": [" r program", " r script", "rstudio"],
-        ".swift": ["swift "],
-        ".kt": ["kotlin"],
-        ".ts": ["typescript"],
-        ".hs": ["haskell"],
-        ".ex": ["elixir"],
-        ".erl": ["erlang"],
-        ".ml": ["ocaml"],
-        ".zig": ["zig "],
-        ".cs": ["c#", "csharp", "c sharp", ".net", "dotnet"],
-        ".fs": ["f#", "fsharp"],
-        ".scala": ["scala "],
-        ".jl": ["julia "],
-        ".dart": ["dart ", "flutter"],
-        ".v": ["vlang"],
-        ".nim": ["nim "],
-        ".groovy": ["groovy"],
-    }
-
     def _infer_extension(self, text: str) -> str:
-        """Infer output file extension from task description keywords."""
+        """Infer output file extension from task description keywords.
+        Language map loaded from pa_runtime.yaml (lang_extensions)."""
         lower = text.lower()
         # PDF requests need a Python script to generate the PDF — check first
         if "pdf" in lower:
             return ".py"
         # Check for explicit language keywords BEFORE web/game heuristics
         # (e.g., "Ruby web scraper" should be .rb, not .html)
-        for ext, keywords in self._LANG_EXTENSIONS.items():
+        lang_ext = _BOOTSTRAP.get("lang_extensions", {})
+        for ext, keywords in lang_ext.items():
             if any(kw in lower for kw in keywords):
                 return ext
-        web_keywords = ["web", "html", "website", "page", "browser", "canvas", "dom",
-                        "three.js", "threejs", "webgl", "p5.js", "d3.js", "phaser",
-                        "javascript", "js ", ".js", "simulation", "interactive"]
-        game_web_keywords = ["game", "tetris", "bingo", "racing", "3d", "cube"]
+        web_keywords = _BOOTSTRAP.get("web_keywords", [])
+        game_web_keywords = _BOOTSTRAP.get("game_web_keywords", [])
+        game_web_exclusions = _BOOTSTRAP.get("game_web_exclusions", [])
         if any(kw in lower for kw in web_keywords):
             return ".html"
-        if any(kw in lower for kw in game_web_keywords) and not any(kw in lower for kw in ["pygame", "tkinter", "unity"]):
+        if any(kw in lower for kw in game_web_keywords) and not any(kw in lower for kw in game_web_exclusions):
             return ".html"
         return ".py"
 
