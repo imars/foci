@@ -103,7 +103,8 @@ class PARuntime:
         ".java": ["java ", "javac"],
         ".c": [" c program", " c code", "write a c ", "in c,"],
         ".cpp": ["c++", "cpp"],
-        ".sh": ["bash", "shell script", "zsh"],
+        ".ps1": ["powershell"],
+        ".sh": ["bash", "shell script", "zsh", "sh script"],
         ".lua": ["lua "],
         ".pl": ["perl "],
         ".r": [" r program", " r script", "rstudio"],
@@ -115,6 +116,14 @@ class PARuntime:
         ".erl": ["erlang"],
         ".ml": ["ocaml"],
         ".zig": ["zig "],
+        ".cs": ["c#", "csharp", "c sharp", ".net", "dotnet"],
+        ".fs": ["f#", "fsharp"],
+        ".scala": ["scala "],
+        ".jl": ["julia "],
+        ".dart": ["dart ", "flutter"],
+        ".v": ["vlang"],
+        ".nim": ["nim "],
+        ".groovy": ["groovy"],
     }
 
     def _infer_extension(self, text: str) -> str:

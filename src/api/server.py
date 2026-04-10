@@ -193,7 +193,10 @@ async def serve_output(path: str):
         ".pl": "text/plain", ".r": "text/plain", ".swift": "text/plain",
         ".kt": "text/plain", ".ts": "text/plain", ".hs": "text/plain",
         ".ex": "text/plain", ".erl": "text/plain", ".ml": "text/plain",
-        ".zig": "text/plain", ".txt": "text/plain", ".md": "text/markdown",
+        ".zig": "text/plain", ".cs": "text/plain", ".fs": "text/plain",
+        ".scala": "text/plain", ".jl": "text/plain", ".dart": "text/plain",
+        ".v": "text/plain", ".nim": "text/plain", ".groovy": "text/plain",
+        ".ps1": "text/plain", ".txt": "text/plain", ".md": "text/markdown",
     }
     return FileResponse(file_path, media_type=media_types.get(suffix, "application/octet-stream"))
 
