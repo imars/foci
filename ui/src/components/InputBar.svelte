@@ -1,5 +1,5 @@
 <script>
-  import { isRunning, sessions, activeSessionId, sessionSidebarState, panelMode } from '../lib/stores.js';
+  import { isRunning, sessions, activeSessionId, sessionSidebarState, panelMode, sidebarOpen } from '../lib/stores.js';
   import { createSession, getGreekLetter } from '../lib/sessionManager.js';
   import DetailSlider from './DetailSlider.svelte';
 
@@ -35,6 +35,30 @@
 
   function handlePointerLeave() {
     clearTimeout(pressTimer);
+  }
+
+  // View/Dash button: click toggles mode + opens thumbnail; long-press opens full
+  let panelPressTimer = null;
+  let panelLongPressed = false;
+
+  function handlePanelPointerDown() {
+    panelLongPressed = false;
+    panelPressTimer = setTimeout(() => {
+      panelLongPressed = true;
+      sidebarOpen.set('open');
+    }, 500);
+  }
+
+  function handlePanelPointerUp() {
+    clearTimeout(panelPressTimer);
+    if (!panelLongPressed) {
+      panelMode.update(m => m === 'view' ? 'dash' : 'view');
+      if ($sidebarOpen === 'closed') sidebarOpen.set('thumbnail');
+    }
+  }
+
+  function handlePanelPointerLeave() {
+    clearTimeout(panelPressTimer);
   }
 
   // Current session's Greek letter
@@ -102,12 +126,14 @@
       title="Sessions (hold for new)"
     >{currentLetter()}</button>
 
-    <!-- View / Dash toggle -->
+    <!-- View / Dash toggle (click: toggle mode + open thumbnail if closed; long-press: open full) -->
     <button
-      onclick={() => panelMode.update(m => m === 'view' ? 'dash' : 'view')}
+      onpointerdown={handlePanelPointerDown}
+      onpointerup={handlePanelPointerUp}
+      onpointerleave={handlePanelPointerLeave}
       class="w-9 h-9 shrink-0 flex items-center justify-center rounded-lg bg-[var(--bg-tertiary)] text-[10px] font-bold transition-colors select-none cursor-pointer"
       style="color: {$panelMode === 'dash' ? 'var(--warning)' : 'var(--text-muted)'}"
-      title="{$panelMode === 'dash' ? 'Switch to View' : 'Switch to Dash'}"
+      title="{$panelMode === 'dash' ? 'Switch to View' : 'Switch to Dash'} (hold to expand)"
     >{$panelMode === 'dash' ? 'D' : 'V'}</button>
 
     <div class="flex-1 relative">
