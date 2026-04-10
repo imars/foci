@@ -44,3 +44,44 @@ vector_db:
 safety:
   guaranteed_write: true
   fallback_filename: "hello_foci.py"
+
+# Language keyword → extension mapping for output file inference.
+# Checked in order before web/game heuristics. First match wins.
+# Keys are file extensions, values are keyword lists matched against the query.
+lang_extensions:
+  .lisp: [lisp, common lisp, clisp, sbcl]
+  .scm: [scheme, racket, guile]
+  .clj: [clojure]
+  .rb: [ruby]
+  .rs: [rust, cargo]
+  .go: [golang, " go "]
+  .java: ["java ", javac]
+  .c: [" c program", " c code", "write a c ", "in c,"]
+  .cpp: [c++, cpp]
+  .ps1: [powershell]
+  .sh: [bash, shell script, zsh, sh script]
+  .lua: ["lua "]
+  .pl: ["perl "]
+  .r: [" r program", " r script", rstudio]
+  .swift: ["swift "]
+  .kt: [kotlin]
+  .ts: [typescript]
+  .hs: [haskell]
+  .ex: [elixir]
+  .erl: [erlang]
+  .ml: [ocaml]
+  .zig: ["zig "]
+  .cs: ["c#", csharp, c sharp, .net, dotnet]
+  .fs: ["f#", fsharp]
+  .scala: ["scala "]
+  .jl: ["julia "]
+  .dart: ["dart ", flutter]
+  .v: [vlang]
+  .nim: ["nim "]
+  .groovy: [groovy]
+
+web_keywords: [web, html, website, page, browser, canvas, dom,
+  three.js, threejs, webgl, p5.js, d3.js, phaser,
+  javascript, "js ", .js, simulation, interactive]
+game_web_keywords: [game, tetris, bingo, racing, 3d, cube]
+game_web_exclusions: [pygame, tkinter, unity]
