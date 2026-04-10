@@ -471,6 +471,7 @@
               {@const validationKey = `${out.key}-validation`}
               <div class="rounded-lg border border-[var(--border)] bg-[var(--bg-secondary)] overflow-hidden mx-2 mb-2">
                 {#if !isValidation}
+                  {@const hasVersion = viewEvent.metadata?.version != null}
                   <div class="flex items-center justify-center gap-3 px-3 py-1.5 border-b border-[var(--border-light)] bg-[var(--bg-primary)]">
                     {#if versions.length > 1}
                       <button
@@ -480,15 +481,19 @@
                         title="Previous version"
                       >&#9650;</button>
                     {/if}
-                    <a
-                      href={getOutputUrl(`${viewEvent.metadata?.task_slug}/v${viewEvent.metadata?.version}/${out.filename}`)}
-                      target="_blank"
-                      class="text-xs text-[var(--accent)] tabular-nums hover:underline"
-                      title="Open in new tab"
-                      onclick={(e) => e.stopPropagation()}
-                    >
-                      {#if versions.length > 1}v{viewEvent.metadata?.version} of {versions.length}{:else}{out.filename}{/if} &#8599;
-                    </a>
+                    {#if hasVersion}
+                      <a
+                        href={getOutputUrl(`${viewEvent.metadata?.task_slug}/v${viewEvent.metadata?.version}/${out.filename}`)}
+                        target="_blank"
+                        class="text-xs text-[var(--accent)] tabular-nums hover:underline"
+                        title="Open in new tab"
+                        onclick={(e) => e.stopPropagation()}
+                      >
+                        {#if versions.length > 1}v{viewEvent.metadata?.version} of {versions.length}{:else}{out.filename}{/if} &#8599;
+                      </a>
+                    {:else}
+                      <span class="text-xs text-[var(--text-muted)] tabular-nums">{out.filename}</span>
+                    {/if}
                     {#if versions.length > 1}
                       <button
                         class="px-1.5 py-0.5 text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)] disabled:opacity-20 transition-colors"
