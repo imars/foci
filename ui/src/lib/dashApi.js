@@ -30,3 +30,30 @@ export async function fetchTaskHistory() {
   if (!res.ok) throw new Error(`Task history: ${res.status}`);
   return res.json();
 }
+
+/**
+ * @returns {Promise<{signals: Array, summary: {total: number, systemic: number, by_severity: object, by_type: object, by_agent: object}}>}
+ */
+export async function fetchSignals(since = 0, limit = 50) {
+  const res = await fetch(`${API_BASE}/signals?since=${since}&limit=${limit}`);
+  if (!res.ok) throw new Error(`Signals: ${res.status}`);
+  return res.json();
+}
+
+/**
+ * @returns {Promise<{timestamp: number, cpu: object|null, disk: object|null, memory: object|null, spawner: object|null, active_tasks: number, proactivity: number}>}
+ */
+export async function fetchSystemHealth() {
+  const res = await fetch(`${API_BASE}/system/health`);
+  if (!res.ok) throw new Error(`System health: ${res.status}`);
+  return res.json();
+}
+
+/**
+ * @returns {Promise<{agents: Array<{name: string, key: string, role: string, color: string, status: string, tasks: number, failed: number, avg_duration_s: number, signals: number, critical_signals: number}>}>}
+ */
+export async function fetchAgentDetail() {
+  const res = await fetch(`${API_BASE}/agents/detail`);
+  if (!res.ok) throw new Error(`Agent detail: ${res.status}`);
+  return res.json();
+}

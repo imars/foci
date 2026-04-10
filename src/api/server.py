@@ -20,6 +20,7 @@ if _project_root not in sys.path or sys.path[0] != _project_root:
 
 import asyncio
 import json
+import time
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -122,7 +123,7 @@ async def get_proactivity():
 
 @app.post("/api/settings/proactivity")
 async def set_proactivity(body: dict):
-    """Set Loki's proactivity level (0=reactive, 1=suggestive, 2=active)."""
+    """Set Loki's proactivity level (0=reactive, 1=suggestive, 2=active, 3=root)."""
     runtime = get_runtime()
     level = body.get("level", 1)
     runtime.proactivity = int(level)
@@ -261,6 +262,175 @@ async def persist_session_events(session_id: str, body: SessionEventsBody):
     if not store.append_events(session_id, body.events):
         raise HTTPException(status_code=404, detail=f"Session not found: {session_id}")
     return {"status": "ok", "count": len(body.events)}
+
+
+# --- Root Mode API endpoints ---
+
+@app.get("/api/signals")
+async def get_signals(since: float = 0, severity: str = None,
+                      systemic_only: bool = False, limit: int = 100):
+    """Query signal bus for agent signals (root mode observability)."""
+    from src.runtime.signal_bus import get_signal_bus
+    bus = get_signal_bus()
+    return {
+        "signals": bus.to_dict_list(since=since, limit=limit,
+                                     severity=severity,
+                                     systemic_only=systemic_only),
+        "summary": bus.get_summary(),
+    }
+
+
+@app.get("/api/system/health")
+async def get_system_health():
+    """Return system metrics for root mode dashboard."""
+    import shutil
+
+    health = {"timestamp": time.time()}
+
+    # CPU load
+    try:
+        load = os.getloadavg()
+        cpu_count = os.cpu_count() or 1
+        health["cpu"] = {
+            "load_1m": round(load[0], 2),
+            "load_5m": round(load[1], 2),
+            "load_15m": round(load[2], 2),
+            "cores": cpu_count,
+            "utilization_pct": round((load[0] / cpu_count) * 100, 0),
+        }
+    except (OSError, AttributeError):
+        health["cpu"] = None
+
+    # Disk
+    try:
+        usage = shutil.disk_usage("/")
+        health["disk"] = {
+            "total_gb": round(usage.total / (1024**3), 1),
+            "free_gb": round(usage.free / (1024**3), 1),
+            "used_pct": round(((usage.total - usage.free) / usage.total) * 100, 0),
+        }
+    except Exception:
+        health["disk"] = None
+
+    # Memory (macOS vm_stat)
+    try:
+        import subprocess
+        result = subprocess.run(["vm_stat"], capture_output=True, text=True, timeout=5)
+        if result.returncode == 0:
+            page_size = 16384
+            free_pages = active_pages = inactive_pages = wired_pages = 0
+            for line in result.stdout.split("\n"):
+                if "page size" in line.lower():
+                    try:
+                        page_size = int(''.join(c for c in line if c.isdigit()))
+                    except ValueError:
+                        pass
+                if "Pages free:" in line:
+                    free_pages = int(line.split(":")[1].strip().rstrip("."))
+                elif "Pages active:" in line:
+                    active_pages = int(line.split(":")[1].strip().rstrip("."))
+                elif "Pages inactive:" in line:
+                    inactive_pages = int(line.split(":")[1].strip().rstrip("."))
+                elif "Pages wired" in line:
+                    wired_pages = int(line.split(":")[1].strip().rstrip("."))
+            total_pages = free_pages + active_pages + inactive_pages + wired_pages
+            if total_pages > 0:
+                health["memory"] = {
+                    "used_pct": round(((active_pages + wired_pages) / total_pages) * 100, 0),
+                    "available_gb": round((free_pages + inactive_pages) * page_size / (1024**3), 1),
+                }
+            else:
+                health["memory"] = None
+        else:
+            health["memory"] = None
+    except Exception:
+        health["memory"] = None
+
+    # Spawner state
+    try:
+        from src.runtime.agent_spawner import get_spawner
+        spawner = get_spawner()
+        health["spawner"] = {
+            "active": len(spawner._active) if hasattr(spawner, '_active') else 0,
+            "max_in_process": getattr(spawner, 'max_in_process', 4),
+            "max_subprocess": getattr(spawner, 'max_subprocess', 2),
+        }
+    except Exception:
+        health["spawner"] = None
+
+    # Active pipeline tasks
+    runtime = get_runtime()
+    health["active_tasks"] = len(runtime._active_tasks)
+    health["proactivity"] = runtime.proactivity
+
+    return health
+
+
+@app.get("/api/agents/detail")
+async def get_agents_detail():
+    """Per-agent detailed status with timing and signal data."""
+    runtime = get_runtime()
+    from src.memory.simple_memory import memory
+    from src.runtime.signal_bus import get_signal_bus
+
+    agent_names = ["loki", "planner", "researcher", "architect", "coder", "tester", "executor"]
+    agent_colors = {
+        "loki": "#d29922", "planner": "#58a6ff", "researcher": "#bc8cff",
+        "architect": "#f78166", "coder": "#3fb950", "tester": "#f85149",
+        "executor": "#f0883e",
+    }
+    agent_roles = {
+        "loki": "Orchestrator", "planner": "Coordinator", "researcher": "Deep Research",
+        "architect": "Focus Design", "coder": "Code Gen", "tester": "Validation",
+        "executor": "Execution",
+    }
+
+    task_history = memory.get("task_history", [])
+    signal_bus = get_signal_bus()
+    all_signals = signal_bus.get_signals()
+    has_active = bool(runtime._active_tasks)
+
+    agents = []
+    for name in agent_names:
+        # Task participation
+        tasks_involved = [t for t in task_history
+                          if name in t.get("agents", "").lower()]
+        task_count = len(tasks_involved)
+        failed_count = sum(1 for t in tasks_involved
+                          if t.get("status") == "failed")
+
+        # Timing
+        durations = []
+        for t in tasks_involved:
+            try:
+                parts = t.get("time", "").split(":")
+                if len(parts) == 3:
+                    durations.append(int(parts[0])*3600 + int(parts[1])*60 + int(parts[2]))
+            except (ValueError, IndexError):
+                pass
+        avg_dur = (sum(durations) / len(durations)) if durations else 0
+
+        # Signals from this agent
+        agent_signals = [s for s in all_signals if s.source_agent == name]
+        signal_count = len(agent_signals)
+        critical_signals = sum(1 for s in agent_signals
+                              if s.severity in ("critical", "high"))
+
+        agents.append({
+            "name": name.title(),
+            "key": name,
+            "role": agent_roles.get(name, "Agent"),
+            "color": agent_colors.get(name, "#8b949e"),
+            "status": "busy" if has_active else "idle",
+            "tasks": task_count,
+            "failed": failed_count,
+            "avg_duration_s": round(avg_dur, 1),
+            "signals": signal_count,
+            "critical_signals": critical_signals,
+            "lastActive": "now" if has_active else "idle",
+        })
+
+    return {"agents": agents}
 
 
 # --- Dashboard API endpoints ---

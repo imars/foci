@@ -1,6 +1,7 @@
 <script>
   import { onMount } from 'svelte';
-  import { fetchAgentStatus, fetchMemoryStats, fetchTaskHistory } from '../lib/dashApi.js';
+  import { proactivityLevel } from '../lib/stores.js';
+  import { fetchAgentStatus, fetchMemoryStats, fetchTaskHistory, fetchSignals, fetchSystemHealth, fetchAgentDetail } from '../lib/dashApi.js';
 
   /** @type {{ thumbnail: boolean }} */
   let { thumbnail = false } = $props();
@@ -9,8 +10,15 @@
   let memory = $state({ conversations: 0, loki_notes: 0, vector_entries: 0, last_result: null });
   let tasks = $state([]);
 
+  // Root mode data
+  let signals = $state({ signals: [], summary: { total: 0, systemic: 0, by_severity: {}, by_type: {}, by_agent: {} } });
+  let health = $state(null);
+  let agentDetail = $state([]);
+  let isRoot = $derived($proactivityLevel >= 3);
+
   // Status dot color mapping
   const statusColors = { idle: 'var(--success)', busy: 'var(--warning)', error: 'var(--error)' };
+  const severityColors = { critical: '#f85149', high: '#f0883e', medium: '#d29922', low: '#8b949e' };
 
   async function refreshAgents() {
     try { agents = (await fetchAgentStatus()).agents || []; } catch { /* silent */ }
@@ -21,6 +29,15 @@
   async function refreshTasks() {
     try { tasks = (await fetchTaskHistory()).tasks || []; } catch { /* silent */ }
   }
+  async function refreshSignals() {
+    try { signals = await fetchSignals(); } catch { /* silent */ }
+  }
+  async function refreshHealth() {
+    try { health = await fetchSystemHealth(); } catch { /* silent */ }
+  }
+  async function refreshAgentDetail() {
+    try { agentDetail = (await fetchAgentDetail()).agents || []; } catch { /* silent */ }
+  }
 
   onMount(() => {
     refreshAgents();
@@ -29,7 +46,35 @@
     const i1 = setInterval(refreshAgents, 3000);
     const i2 = setInterval(refreshMemory, 10000);
     const i3 = setInterval(refreshTasks, 5000);
-    return () => { clearInterval(i1); clearInterval(i2); clearInterval(i3); };
+
+    // Root mode polling
+    let i4, i5, i6;
+    const startRootPolling = () => {
+      refreshSignals();
+      refreshHealth();
+      refreshAgentDetail();
+      i4 = setInterval(refreshSignals, 5000);
+      i5 = setInterval(refreshHealth, 8000);
+      i6 = setInterval(refreshAgentDetail, 5000);
+    };
+    const stopRootPolling = () => {
+      clearInterval(i4); clearInterval(i5); clearInterval(i6);
+    };
+
+    // Start root polling if already in root mode
+    if ($proactivityLevel >= 3) startRootPolling();
+
+    // React to proactivity changes
+    const unsub = proactivityLevel.subscribe(level => {
+      if (level >= 3) startRootPolling();
+      else stopRootPolling();
+    });
+
+    return () => {
+      clearInterval(i1); clearInterval(i2); clearInterval(i3);
+      stopRootPolling();
+      unsub();
+    };
   });
 
   // Agent initial letter for thumbnails
@@ -37,6 +82,12 @@
 
   // Running tasks for thumbnail view
   const runningTasks = $derived(tasks.filter(t => t.status === 'running'));
+
+  function formatTimestamp(ts) {
+    if (!ts) return '';
+    const d = new Date(ts * 1000);
+    return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  }
 </script>
 
 {#if thumbnail}
@@ -58,6 +109,19 @@
       {/each}
     </div>
 
+    <!-- Root mode mini indicators -->
+    {#if isRoot}
+      <div class="flex items-center gap-1.5 px-1">
+        <span class="text-[7px] font-bold uppercase text-[#f97583]">ROOT</span>
+        {#if signals.summary.total > 0}
+          <span class="text-[7px] text-[var(--text-muted)]">{signals.summary.total} sig</span>
+        {/if}
+        {#if health?.cpu}
+          <span class="text-[7px] text-[var(--text-muted)]">{health.cpu.utilization_pct}%</span>
+        {/if}
+      </div>
+    {/if}
+
     <!-- Active tasks -->
     {#if runningTasks.length > 0}
       <div class="flex flex-col gap-1">
@@ -77,28 +141,156 @@
   <!-- Full dashboard view -->
   <div class="flex flex-col gap-4 p-4 h-full overflow-y-auto">
 
-    <!-- Agent Status -->
-    <section>
-      <div class="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)] mb-2">Agent Status</div>
-      <div class="grid grid-cols-2 gap-2">
-        {#each agents as agent}
-          <div class="bg-[var(--bg-primary)] border border-[var(--border)] rounded-lg p-3 flex flex-col gap-1 hover:border-[var(--accent)] transition-colors">
-            <div class="flex items-center justify-between">
-              <span class="text-xs font-semibold" style="color: {agent.color}">{agent.name}</span>
-              <span
-                class="w-2 h-2 rounded-full {agent.status === 'busy' ? 'dash-pulse' : ''}"
-                style="background: {statusColors[agent.status] || 'var(--text-muted)'}; box-shadow: 0 0 6px {statusColors[agent.status] || 'transparent'}60"
-              ></span>
-            </div>
-            <div class="text-[10px] text-[var(--text-muted)]">{agent.role}</div>
-            <div class="text-[10px] text-[var(--accent)]">{agent.tasks} tasks &middot; {agent.lastActive}</div>
-          </div>
-        {/each}
-        {#if agents.length === 0}
-          <div class="col-span-2 text-xs text-[var(--text-muted)] text-center py-4 opacity-50">Waiting for agent data...</div>
-        {/if}
+    <!-- Root mode banner -->
+    {#if isRoot}
+      <div class="flex items-center gap-2 px-3 py-2 rounded-lg bg-[#f9758310] border border-[#f9758340]">
+        <span class="text-xs font-bold text-[#f97583] uppercase tracking-wider">Root Mode</span>
+        <span class="text-[10px] text-[var(--text-muted)]">Full observability active</span>
       </div>
-    </section>
+    {/if}
+
+    <!-- System Health (root mode only) -->
+    {#if isRoot && health}
+      <section>
+        <div class="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)] mb-2">System Health</div>
+        <div class="grid grid-cols-3 gap-2">
+          <!-- CPU -->
+          <div class="bg-[var(--bg-primary)] border border-[var(--border)] rounded-lg p-3 text-center">
+            {#if health.cpu}
+              {@const pct = health.cpu.utilization_pct}
+              <div class="text-xl font-bold" style="color: {pct > 80 ? '#f85149' : pct > 50 ? '#d29922' : 'var(--success)'}">{pct}%</div>
+              <div class="text-[9px] text-[var(--text-muted)] mt-1">CPU ({health.cpu.cores} cores)</div>
+            {:else}
+              <div class="text-sm text-[var(--text-muted)]">--</div>
+              <div class="text-[9px] text-[var(--text-muted)] mt-1">CPU</div>
+            {/if}
+          </div>
+          <!-- Memory -->
+          <div class="bg-[var(--bg-primary)] border border-[var(--border)] rounded-lg p-3 text-center">
+            {#if health.memory}
+              {@const pct = health.memory.used_pct}
+              <div class="text-xl font-bold" style="color: {pct > 80 ? '#f85149' : pct > 60 ? '#d29922' : 'var(--success)'}">{pct}%</div>
+              <div class="text-[9px] text-[var(--text-muted)] mt-1">Memory ({health.memory.available_gb}GB free)</div>
+            {:else}
+              <div class="text-sm text-[var(--text-muted)]">--</div>
+              <div class="text-[9px] text-[var(--text-muted)] mt-1">Memory</div>
+            {/if}
+          </div>
+          <!-- Disk -->
+          <div class="bg-[var(--bg-primary)] border border-[var(--border)] rounded-lg p-3 text-center">
+            {#if health.disk}
+              {@const pct = health.disk.used_pct}
+              <div class="text-xl font-bold" style="color: {pct > 90 ? '#f85149' : pct > 75 ? '#d29922' : 'var(--success)'}">{pct}%</div>
+              <div class="text-[9px] text-[var(--text-muted)] mt-1">Disk ({health.disk.free_gb}GB free)</div>
+            {:else}
+              <div class="text-sm text-[var(--text-muted)]">--</div>
+              <div class="text-[9px] text-[var(--text-muted)] mt-1">Disk</div>
+            {/if}
+          </div>
+        </div>
+        <!-- Spawner -->
+        {#if health.spawner}
+          <div class="mt-2 bg-[var(--bg-primary)] border border-[var(--border)] rounded-lg p-2 flex items-center gap-3">
+            <span class="text-[10px] text-[var(--text-muted)]">Spawner:</span>
+            <span class="text-[10px] text-[var(--accent)]">{health.spawner.active} active</span>
+            <span class="text-[10px] text-[var(--text-muted)]">/ {health.spawner.max_in_process} in-proc, {health.spawner.max_subprocess} subprocess</span>
+          </div>
+        {/if}
+      </section>
+    {/if}
+
+    <!-- Agent Detail (root mode) or Agent Status (standard) -->
+    {#if isRoot && agentDetail.length > 0}
+      <section>
+        <div class="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)] mb-2">Agent Detail</div>
+        <div class="grid grid-cols-2 gap-2">
+          {#each agentDetail as agent}
+            <div class="bg-[var(--bg-primary)] border border-[var(--border)] rounded-lg p-3 flex flex-col gap-1 hover:border-[var(--accent)] transition-colors">
+              <div class="flex items-center justify-between">
+                <span class="text-xs font-semibold" style="color: {agent.color}">{agent.name}</span>
+                <div class="flex items-center gap-1.5">
+                  {#if agent.critical_signals > 0}
+                    <span class="w-2 h-2 rounded-full bg-[#f85149]" title="{agent.critical_signals} critical signals"></span>
+                  {/if}
+                  <span
+                    class="w-2 h-2 rounded-full {agent.status === 'busy' ? 'dash-pulse' : ''}"
+                    style="background: {statusColors[agent.status] || 'var(--text-muted)'}; box-shadow: 0 0 6px {statusColors[agent.status] || 'transparent'}60"
+                  ></span>
+                </div>
+              </div>
+              <div class="text-[10px] text-[var(--text-muted)]">{agent.role}</div>
+              <div class="text-[10px] text-[var(--accent)]">{agent.tasks} tasks &middot; {agent.failed} failed</div>
+              <div class="text-[9px] text-[var(--text-muted)]">
+                avg {agent.avg_duration_s}s &middot; {agent.signals} signals
+              </div>
+            </div>
+          {/each}
+        </div>
+      </section>
+    {:else}
+      <!-- Standard Agent Status -->
+      <section>
+        <div class="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)] mb-2">Agent Status</div>
+        <div class="grid grid-cols-2 gap-2">
+          {#each agents as agent}
+            <div class="bg-[var(--bg-primary)] border border-[var(--border)] rounded-lg p-3 flex flex-col gap-1 hover:border-[var(--accent)] transition-colors">
+              <div class="flex items-center justify-between">
+                <span class="text-xs font-semibold" style="color: {agent.color}">{agent.name}</span>
+                <span
+                  class="w-2 h-2 rounded-full {agent.status === 'busy' ? 'dash-pulse' : ''}"
+                  style="background: {statusColors[agent.status] || 'var(--text-muted)'}; box-shadow: 0 0 6px {statusColors[agent.status] || 'transparent'}60"
+                ></span>
+              </div>
+              <div class="text-[10px] text-[var(--text-muted)]">{agent.role}</div>
+              <div class="text-[10px] text-[var(--accent)]">{agent.tasks} tasks &middot; {agent.lastActive}</div>
+            </div>
+          {/each}
+          {#if agents.length === 0}
+            <div class="col-span-2 text-xs text-[var(--text-muted)] text-center py-4 opacity-50">Waiting for agent data...</div>
+          {/if}
+        </div>
+      </section>
+    {/if}
+
+    <!-- Signal Feed (root mode only) -->
+    {#if isRoot}
+      <section>
+        <div class="flex items-center justify-between mb-2">
+          <div class="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">Signal Feed</div>
+          {#if signals.summary.total > 0}
+            <div class="flex items-center gap-2">
+              {#each Object.entries(signals.summary.by_severity) as [sev, count]}
+                <span class="text-[9px] font-semibold px-1.5 py-0.5 rounded-full"
+                  style="background: {severityColors[sev] || '#8b949e'}20; color: {severityColors[sev] || '#8b949e'}"
+                >{sev}: {count}</span>
+              {/each}
+            </div>
+          {/if}
+        </div>
+        {#if signals.signals.length > 0}
+          <div class="overflow-y-auto max-h-48 border border-[var(--border)] rounded-lg">
+            {#each signals.signals as sig}
+              <div class="flex items-start gap-2 px-2 py-1.5 border-b border-[var(--border-light)] hover:bg-[var(--bg-tertiary)]">
+                <span class="w-2 h-2 rounded-full mt-1 shrink-0"
+                  style="background: {severityColors[sig.severity] || '#8b949e'}"
+                ></span>
+                <div class="flex-1 min-w-0">
+                  <div class="text-[10px] text-[var(--text-primary)] truncate">{sig.title}</div>
+                  <div class="text-[9px] text-[var(--text-muted)]">
+                    {sig.source_agent} &middot; {sig.signal_type} &middot; {formatTimestamp(sig.timestamp)}
+                  </div>
+                </div>
+                <span class="text-[8px] font-bold uppercase shrink-0"
+                  style="color: {severityColors[sig.severity] || '#8b949e'}"
+                >{sig.severity}</span>
+              </div>
+            {/each}
+          </div>
+        {:else}
+          <div class="text-xs text-[var(--text-muted)] text-center py-4 opacity-50 border border-[var(--border)] rounded-lg">No signals</div>
+        {/if}
+      </section>
+    {/if}
 
     <!-- Memory Inspector -->
     <section>

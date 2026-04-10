@@ -54,7 +54,7 @@ class EventEmittingRuntime(PARuntime):
 
     @proactivity.setter
     def proactivity(self, value: int) -> None:
-        self._proactivity = max(0, min(2, value))
+        self._proactivity = max(0, min(3, value))
 
     # === Backward-compatible properties for server.py ===
     @property
@@ -278,6 +278,19 @@ class EventEmittingRuntime(PARuntime):
             if focuses:
                 return str(focuses[0])[:2000]
             return str(result.get("decomposition_tree", "No manifest generated"))[:2000]
+        elif agent_name == "analyst":
+            from src.agents.analyst import AnalystAgent
+            analyst = AnalystAgent(signal_bus=self.signal_bus, llm=provider.llm)
+            scope = "full"
+            if "signal" in task.lower():
+                scope = "signals"
+            elif "task" in task.lower() or "history" in task.lower():
+                scope = "tasks"
+            elif "system" in task.lower() or "cpu" in task.lower() or "memory" in task.lower():
+                scope = "system"
+            elif "reflect" in task.lower() or "pattern" in task.lower():
+                scope = "reflections"
+            return analyst.analyze(query=task, scope=scope)
         elif agent_name == "triage":
             from src.agents.foci import FociAgent
             from src.runtime.agent_spawner import get_spawner
