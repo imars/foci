@@ -4,7 +4,6 @@
   import InputBar from './components/InputBar.svelte';
   import OutputPreview from './components/OutputPreview.svelte';
   import SessionSidebar from './components/SessionSidebar.svelte';
-  import DetailSlider from './components/DetailSlider.svelte';
   import { submitTask, streamEvents, cancelTask, sendMessage } from './lib/api.js';
   import { events, currentTaskId, isRunning, latestOutput, sidebarOpen, proactivityLevel, activeSessionId } from './lib/stores.js';
   import { initSessions, autoTitle, setSseCloseCallback, setSseReconnectCallback } from './lib/sessionManager.js';
@@ -201,7 +200,6 @@
           target="_blank"
           class="text-[8px] text-[var(--text-muted)] hover:text-[var(--accent)] transition-colors uppercase tracking-wider"
         >Dash</a>
-        <DetailSlider />
       </div>
       <div></div>
     </header>
