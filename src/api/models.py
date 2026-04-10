@@ -5,6 +5,7 @@ from typing import Optional
 
 class TaskSubmission(BaseModel):
     prompt: str
+    session_id: Optional[str] = None
 
 
 class TaskResponse(BaseModel):

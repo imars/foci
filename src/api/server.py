@@ -79,7 +79,7 @@ async def submit_task(body: TaskSubmission, background_tasks: BackgroundTasks):
     # the pipeline in background via asyncio.create_task — so the await
     # resolves as soon as Loki's fast LLM call completes, not when the
     # pipeline finishes.
-    task_id = await runtime.run_task(body.prompt)
+    task_id = await runtime.run_task(body.prompt, session_id=body.session_id)
     if not task_id:
         raise HTTPException(status_code=500, detail="Failed to start task")
     return TaskResponse(task_id=task_id)
@@ -104,6 +104,15 @@ async def send_message(task_id: str, body: MessageBody):
     return {"reply": reply}
 
 
+@app.get("/api/tasks/{task_id}/status")
+async def task_status(task_id: str):
+    """Check whether a task is still active (bus exists and not closed)."""
+    bus = get_bus(task_id)
+    if not bus:
+        return {"active": False, "event_count": 0}
+    return {"active": not bus.is_closed, "event_count": bus.event_count}
+
+
 @app.get("/api/settings/proactivity")
 async def get_proactivity():
     """Get Loki's current proactivity level."""
@@ -121,21 +130,24 @@ async def set_proactivity(body: dict):
 
 
 @app.get("/api/tasks/{task_id}/events")
-async def stream_events(task_id: str):
-    """SSE endpoint streaming pipeline events for a task."""
+async def stream_events(task_id: str, cursor: int = 0):
+    """SSE endpoint streaming pipeline events for a task.
+
+    Supports reconnection: pass ?cursor=N to replay from event N.
+    The bus is NOT removed on SSE disconnect — the pipeline's
+    _teardown_bus handles cleanup when the task truly finishes.
+    """
     bus = get_bus(task_id)
     if not bus:
         raise HTTPException(status_code=404, detail=f"No active task: {task_id}")
 
     async def event_generator():
-        try:
-            async for event in bus.iterate():
-                yield event.to_sse()
-                # Flush keepalive between slow events
-            # Final newline
-            yield "data: {\"event_type\": \"stream_end\"}\n\n"
-        finally:
-            remove_bus(task_id)
+        idx = cursor
+        async for event in bus.iterate(from_cursor=idx):
+            idx += 1
+            yield event.to_sse()
+        # Final newline
+        yield "data: {\"event_type\": \"stream_end\"}\n\n"
 
     return StreamingResponse(
         event_generator(),
