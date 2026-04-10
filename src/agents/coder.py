@@ -51,6 +51,20 @@ def _strip_think_blocks(text: str) -> str:
     return re.sub(r"<think>.*?</think>\s*", "", text, flags=re.DOTALL)
 
 
+def _sanitize_cjk(text: str) -> str:
+    """Replace fullwidth ASCII variants that deepseek-v3 sometimes emits in code.
+    Maps U+FF01..U+FF5E back to their ASCII equivalents (U+0021..U+007E).
+    This fixes issues like fullwidth '(' (U+FF08) appearing instead of '('."""
+    result = []
+    for ch in text:
+        cp = ord(ch)
+        if 0xFF01 <= cp <= 0xFF5E:
+            result.append(chr(cp - 0xFEE0))
+        else:
+            result.append(ch)
+    return ''.join(result)
+
+
 def _extract_code(text: str) -> str | None:
     """Extract code from LLM response, stripping think blocks and markdown fences."""
     if not text:
@@ -58,10 +72,10 @@ def _extract_code(text: str) -> str | None:
     text = _strip_think_blocks(text)
     blocks = re.findall(r"```\w*\s*\n?(.*?)```", text, re.DOTALL)
     if blocks:
-        return blocks[0].strip()
+        return _sanitize_cjk(blocks[0].strip())
     cleaned = re.sub(r"^```\w*\s*\n?", "", text.strip())
     cleaned = re.sub(r"\n?```\s*$", "", cleaned).strip()
-    return cleaned if cleaned else None
+    return _sanitize_cjk(cleaned) if cleaned else None
 
 
 def _validate_content(content: str, filename: str, config: dict) -> tuple[bool, str]:
@@ -446,7 +460,20 @@ class CoderAgent:
                         print(f"⚠️ [CoderAgent] Escalation failed: {e}")
 
         # All attempts exhausted — write best content if we have any (better than nothing)
+        # But for Python files, don't overwrite valid code with syntax-broken code
         if best_content and len(best_content) > (len(existing_code or "") if is_incremental else 0):
+            if target_filename.endswith(".py"):
+                try:
+                    import ast
+                    ast.parse(best_content)
+                except SyntaxError:
+                    if is_incremental and existing_code:
+                        print(f"⚠️ [CoderAgent] Best content has syntax errors — keeping existing valid file")
+                        return {
+                            "messages": state.get("messages", []) + [AIMessage(content=f"Handoff to tester: code generation produced syntax errors. Existing {target_filename} preserved.")],
+                            "next": "tester",
+                            "current_model": current_model,
+                        }
             print(f"⚠️ [CoderAgent] Writing best available content ({best_content_len} bytes) despite validation failure")
             return self._write_and_return(state, target_filename, best_content, current_model)
 
