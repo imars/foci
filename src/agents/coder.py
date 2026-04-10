@@ -10,6 +10,7 @@ Builds files incrementally: reads existing output, extends/fixes based on tester
 """
 import asyncio
 from src.types.agent_state import AgentState
+from src.utils.llm_utils import safe_invoke
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.language_models import BaseLanguageModel
 from langchain_core.tools import BaseTool
@@ -92,15 +93,8 @@ def _validate_content(content: str, filename: str, config: dict) -> tuple[bool, 
 
 
 def _safe_invoke(llm, prompt, timeout_seconds: int = 60):
-    """Invoke an LLM with a hard timeout. Returns response or raises TimeoutError."""
-    import concurrent.futures
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-        future = pool.submit(llm.invoke, prompt)
-        try:
-            return future.result(timeout=timeout_seconds)
-        except concurrent.futures.TimeoutError:
-            future.cancel()
-            raise TimeoutError(f"LLM invoke timed out after {timeout_seconds}s")
+    """Backward-compat wrapper — delegates to shared safe_invoke."""
+    return safe_invoke(llm, prompt, timeout_seconds=timeout_seconds)
 
 
 def _check_ollama_model(model_name: str, host: str = "http://localhost:11434") -> bool:
