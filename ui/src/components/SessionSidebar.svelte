@@ -1,5 +1,5 @@
 <script>
-  import { sessions, activeSessionId, sessionSidebarState } from '../lib/stores.js';
+  import { sessions, activeSessionId, sessionSidebarState, sessionStates } from '../lib/stores.js';
   import { switchSession, createSession, deleteSession, getGreekLetter } from '../lib/sessionManager.js';
 
   const widths = { closed: 0, narrow: 40, wide: 200 };
@@ -66,12 +66,15 @@
       {#each $sessions as session (session.id)}
         {@const isActive = session.id === $activeSessionId}
         {@const isArmed = session.id === deleteArmedId}
+        {@const sState = $sessionStates[session.id]}
+        {@const isSessionRunning = sState?.isRunning && !isActive}
+        {@const needsAttention = sState?.needsAttention && !isActive}
         <button
           onpointerdown={() => onPointerDown(session.id)}
           onpointerup={() => onPointerUp(session.id)}
           onpointerleave={onPointerLeave}
           oncontextmenu={(e) => e.preventDefault()}
-          class="w-full flex items-center gap-2 px-2 py-2 transition-colors duration-200 cursor-pointer
+          class="w-full flex items-center gap-2 px-2 py-2 transition-colors duration-200 cursor-pointer relative
                  {isArmed
                    ? 'bg-red-900/30 border-l-2 border-red-500'
                    : isActive
@@ -80,9 +83,12 @@
           title={isArmed ? 'Click to delete' : session.title || `Session ${getGreekLetter(session.index)}`}
         >
           <span
-            class="w-8 text-center text-lg shrink-0 select-none"
+            class="w-8 text-center text-lg shrink-0 select-none {isSessionRunning ? 'session-pulse' : ''}"
             style="font-family: 'Times New Roman', 'Georgia', serif; color: {isArmed ? '#f85149' : isActive ? 'var(--accent)' : 'var(--text-secondary)'}"
           >{isArmed ? '×' : getGreekLetter(session.index)}</span>
+          {#if needsAttention}
+            <span class="attention-dot"></span>
+          {/if}
           {#if isWide}
             <span class="text-xs truncate {isArmed ? 'text-red-400' : isActive ? 'text-[var(--text-primary)]' : 'text-[var(--text-secondary)]'}">
               {isArmed ? 'Click to delete' : session.title || 'New session'}

@@ -18,6 +18,9 @@ export const latestOutput = writable(null);
 /** Preview panel state: 'closed' | 'thumbnail' | 'open' */
 export const sidebarOpen = writable('closed');
 
+/** Right panel mode: 'view' (output preview) | 'dash' (integrated dashboard) */
+export const panelMode = writable('view');
+
 /**
  * Detail level for pipeline log filtering.
  * 1 = Critical (errors + task_complete)
@@ -36,6 +39,13 @@ export const detailLevel = writable(3);
  * @type {import('svelte/store').Writable<number>}
  */
 export const proactivityLevel = writable(1);
+
+/**
+ * Per-session UI state (visible across sessions, e.g. sidebar indicators).
+ * Shape: { [sessionId]: { isRunning: boolean, needsAttention: boolean } }
+ * @type {import('svelte/store').Writable<Record<string, {isRunning: boolean, needsAttention: boolean}>>}
+ */
+export const sessionStates = writable({});
 
 // --- Session management stores ---
 

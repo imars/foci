@@ -1,7 +1,8 @@
 <script>
   import { untrack } from 'svelte';
-  import { events, latestOutput, sidebarOpen } from '../lib/stores.js';
+  import { events, latestOutput, sidebarOpen, panelMode } from '../lib/stores.js';
   import { getOutputUrl } from '../lib/api.js';
+  import DashPanel from './DashPanel.svelte';
 
   let iframeKey = $state(0);
   let prevVersion = null;
@@ -139,14 +140,14 @@
   );
 </script>
 
-<!-- Floating "Preview" badge — stationary at top-right -->
+<!-- Floating badge — stationary at top-right -->
 <button
   onclick={toggle}
   class="fixed top-0 right-0 z-10 flex items-center min-h-[41px] px-4 py-2 bg-[var(--bg-secondary)] border-b border-[var(--border)] cursor-pointer transition-opacity duration-200 hover:opacity-100 box-border"
   style="color: var(--text-muted); opacity: {badgeOpacity}"
-  title={$sidebarOpen === 'closed' ? 'Show thumbnails' : $sidebarOpen === 'thumbnail' ? 'Open preview' : 'Close preview'}
+  title={$sidebarOpen === 'closed' ? 'Show thumbnails' : $sidebarOpen === 'thumbnail' ? 'Expand panel' : 'Close panel'}
 >
-  {#if $sidebarOpen === 'open' && $latestOutput}
+  {#if $sidebarOpen === 'open' && $panelMode === 'view' && $latestOutput}
     <a
       href={previewUrl}
       target="_blank"
@@ -157,8 +158,8 @@
       v{$latestOutput.version} &#8599;
     </a>
   {/if}
-  <span class="text-base font-bold whitespace-nowrap leading-none">Preview</span>
-  {#if $sidebarOpen === 'open' && $latestOutput}
+  <span class="text-base font-bold whitespace-nowrap leading-none">{$panelMode === 'dash' ? 'Dash' : 'View'}</span>
+  {#if $sidebarOpen === 'open' && $panelMode === 'view' && $latestOutput}
     <div class="flex-1"></div>
     <button
       onclick={(e) => { e.stopPropagation(); reload(); }}
@@ -188,95 +189,105 @@
     ></div>
   {/if}
 
-  <!-- Thumbnail gallery (thumbnail state) -->
-  {#if $sidebarOpen === 'thumbnail' && allOutputs.length > 0}
-    <div
-      bind:this={galleryEl}
-      class="flex-1 overflow-y-auto flex flex-col gap-2 p-2 cursor-grab"
-      class:cursor-grabbing={isDragging}
-      style="scrollbar-width: none;"
-      onpointerdown={startDrag}
-      onpointermove={onDrag}
-      onpointerup={endDrag}
-    >
-      {#each allOutputs as output}
-        <button
-          onclick={() => selectOutput(output)}
-          class="w-full text-left shrink-0 rounded border border-[var(--border)] overflow-hidden hover:border-[var(--accent)] transition-colors bg-[var(--bg-primary)] opacity-50 hover:opacity-100"
-        >
-          <div class="w-full aspect-video overflow-hidden relative">
-            {#if output.artifactType === 'yaml'}
-              <div class="absolute inset-0 flex items-center justify-center bg-[var(--bg-primary)]">
-                <div class="text-center">
-                  <div class="text-3xl opacity-40">📋</div>
-                  <div class="text-[9px] text-[var(--text-muted)] mt-1">{output.agent}</div>
+  <!-- Thumbnail state -->
+  {#if $sidebarOpen === 'thumbnail'}
+    {#if $panelMode === 'dash'}
+      <DashPanel thumbnail={true} />
+    {:else if allOutputs.length > 0}
+      <div
+        bind:this={galleryEl}
+        class="flex-1 overflow-y-auto flex flex-col gap-2 p-2 cursor-grab"
+        class:cursor-grabbing={isDragging}
+        style="scrollbar-width: none;"
+        onpointerdown={startDrag}
+        onpointermove={onDrag}
+        onpointerup={endDrag}
+      >
+        {#each allOutputs as output}
+          <button
+            onclick={() => selectOutput(output)}
+            class="w-full text-left shrink-0 rounded border border-[var(--border)] overflow-hidden hover:border-[var(--accent)] transition-colors bg-[var(--bg-primary)] opacity-50 hover:opacity-100"
+          >
+            <div class="w-full aspect-video overflow-hidden relative">
+              {#if output.artifactType === 'yaml'}
+                <div class="absolute inset-0 flex items-center justify-center bg-[var(--bg-primary)]">
+                  <div class="text-center">
+                    <div class="text-3xl opacity-40">📋</div>
+                    <div class="text-[9px] text-[var(--text-muted)] mt-1">{output.agent}</div>
+                  </div>
                 </div>
-              </div>
-            {:else if output.filename?.endsWith('.pdf')}
-              <div class="absolute inset-0 flex items-center justify-center bg-[var(--bg-primary)]">
-                <div class="text-center">
-                  <div class="text-3xl opacity-40">📄</div>
-                  <div class="text-[9px] text-[var(--text-muted)] mt-1">PDF</div>
+              {:else if output.filename?.endsWith('.pdf')}
+                <div class="absolute inset-0 flex items-center justify-center bg-[var(--bg-primary)]">
+                  <div class="text-center">
+                    <div class="text-3xl opacity-40">📄</div>
+                    <div class="text-[9px] text-[var(--text-muted)] mt-1">PDF</div>
+                  </div>
                 </div>
-              </div>
-            {:else}
-              <iframe
-                src={getOutputUrl(`${output.slug}/${output.filename}`) + `?v=${output.version}`}
-                class="absolute top-0 left-0 w-[400%] h-[400%] border-0 bg-white pointer-events-none"
-                style="transform: scale(0.25); transform-origin: top left;"
-                sandbox="allow-scripts"
-                title="Preview thumbnail: {output.slug}"
-                tabindex="-1"
-              ></iframe>
-            {/if}
-          </div>
-          <div class="px-2 py-1 text-[10px] text-[var(--text-muted)] truncate">
-            {output.slug} <span class="text-[var(--accent)]">v{output.version}</span>
-          </div>
-        </button>
-      {/each}
-    </div>
+              {:else}
+                <iframe
+                  src={getOutputUrl(`${output.slug}/${output.filename}`) + `?v=${output.version}`}
+                  class="absolute top-0 left-0 w-[400%] h-[400%] border-0 bg-white pointer-events-none"
+                  style="transform: scale(0.25); transform-origin: top left;"
+                  sandbox="allow-scripts"
+                  title="Preview thumbnail: {output.slug}"
+                  tabindex="-1"
+                ></iframe>
+              {/if}
+            </div>
+            <div class="px-2 py-1 text-[10px] text-[var(--text-muted)] truncate">
+              {output.slug} <span class="text-[var(--accent)]">v{output.version}</span>
+            </div>
+          </button>
+        {/each}
+      </div>
+    {/if}
   {/if}
 
-  <!-- Full preview (open state) -->
+  <!-- Full panel (open state) -->
   {#if $sidebarOpen === 'open'}
-    <div class="flex-1 overflow-hidden" style="width: {panelWidth}px">
-      {#if $latestOutput?.artifactType === 'yaml' && $latestOutput?.artifactContent}
-        <div class="w-full h-full overflow-auto p-4 bg-[var(--bg-primary)]">
-          <div class="flex items-center gap-2 mb-3">
-            <span class="text-lg">📋</span>
-            <span class="text-sm font-bold text-[var(--text-primary)]">{$latestOutput.filename}</span>
-            <span class="text-[10px] px-1.5 py-0.5 rounded bg-[var(--accent-dim)] text-[var(--accent)] font-bold">{$latestOutput.agent}</span>
+    {#if $panelMode === 'dash'}
+      <div class="flex-1 overflow-hidden" style="width: {panelWidth}px">
+        <DashPanel thumbnail={false} />
+      </div>
+    {:else}
+      <div class="flex-1 overflow-hidden" style="width: {panelWidth}px">
+        {#if $latestOutput?.artifactType === 'yaml' && $latestOutput?.artifactContent}
+          <div class="w-full h-full overflow-auto p-4 bg-[var(--bg-primary)]">
+            <div class="flex items-center gap-2 mb-3">
+              <span class="text-lg">📋</span>
+              <span class="text-sm font-bold text-[var(--text-primary)]">{$latestOutput.filename}</span>
+              <span class="text-[10px] px-1.5 py-0.5 rounded bg-[var(--accent-dim)] text-[var(--accent)] font-bold">{$latestOutput.agent}</span>
+            </div>
+            <pre class="text-[12px] text-[var(--text-secondary)] whitespace-pre-wrap break-words m-0 font-[var(--font-mono)]">{$latestOutput.artifactContent}</pre>
           </div>
-          <pre class="text-[12px] text-[var(--text-secondary)] whitespace-pre-wrap break-words m-0 font-[var(--font-mono)]">{$latestOutput.artifactContent}</pre>
-        </div>
-      {:else if previewUrl}
-        {#key iframeKey}
-          {#if $latestOutput?.filename?.endsWith('.pdf')}
-            <embed
-              src={previewUrl}
-              type="application/pdf"
-              class="w-full h-full border-0"
-              title="PDF preview"
-            />
-          {:else}
-            <iframe
-              src={previewUrl}
-              class="w-full h-full border-0 bg-white"
-              sandbox="allow-scripts"
-              title="Latest output preview"
-            ></iframe>
-          {/if}
-        {/key}
-      {:else}
-        <div class="flex items-center justify-center h-full text-[var(--text-muted)] text-sm">
-          <div class="text-center space-y-2">
-            <div class="text-2xl opacity-30">&#9114;</div>
-            <p>No output yet</p>
+        {:else if previewUrl}
+          {#key iframeKey}
+            {#if $latestOutput?.filename?.endsWith('.pdf')}
+              <embed
+                src={previewUrl}
+                type="application/pdf"
+                class="w-full h-full border-0"
+                title="PDF preview"
+              />
+            {:else}
+              <iframe
+                src={previewUrl}
+                class="w-full h-full border-0 bg-white"
+                sandbox="allow-scripts"
+                title="Latest output preview"
+              ></iframe>
+            {/if}
+          {/key}
+        {:else}
+          <div class="flex items-center justify-center h-full text-[var(--text-muted)] text-sm">
+            <div class="text-center space-y-2">
+              <div class="text-2xl opacity-30">&#9114;</div>
+              <p>No output yet</p>
+            </div>
           </div>
-        </div>
-      {/if}
-    </div>
+        {/if}
+      </div>
+    {/if}
   {/if}
 </div>
 
