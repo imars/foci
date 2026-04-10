@@ -88,6 +88,20 @@ class ExecutorAgent:
         # Include tester feedback if this is a refinement iteration
         tester_feedback = state.get("tester_feedback", "")
         task_msg = f"USER REQUEST: {user_query}\nFocus Manifest: {focus_manifest}\nTarget filename: {target_filename}\nWrite the complete code for this request."
+
+        # Inject research findings so coder has real content for reports/PDFs
+        research = state.get("research_report")
+        if research and isinstance(research, dict):
+            summary = research.get("summary", "")
+            findings = research.get("key_findings", [])
+            sources = research.get("sources", [])
+            research_block = f"\n\nRESEARCH FINDINGS (use this content in the generated code):\nSummary: {summary}"
+            if findings:
+                research_block += "\nKey Findings:\n" + "\n".join(f"  - {f}" for f in findings[:10])
+            if sources:
+                research_block += "\nSources:\n" + "\n".join(f"  - {s}" for s in sources[:10])
+            task_msg += research_block
+
         if tester_feedback:
             # Extract just the feedback text, stripping any "TESTER FEEDBACK:" prefix and "ASSIGNED_ROLE:" suffix
             clean_feedback = tester_feedback
@@ -106,6 +120,7 @@ class ExecutorAgent:
             "build_steps": state.get("build_steps"),
             "current_step_index": state.get("current_step_index"),
             "current_step": state.get("current_step"),
+            "research_report": state.get("research_report"),
             "model_preference": state.get("model_preference"),
             "coding_mode": state.get("coding_mode"),
             "current_model": state.get("current_model", ""),

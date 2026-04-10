@@ -51,6 +51,64 @@ def _strip_think_blocks(text: str) -> str:
     return re.sub(r"<think>.*?</think>\s*", "", text, flags=re.DOTALL)
 
 
+def _sanitize_cjk(text: str) -> str:
+    """Remove non-ASCII characters that deepseek-v3 sometimes emits in code.
+    Handles fullwidth ASCII variants (U+FF01..U+FF5E → ASCII) and strips
+    CJK ideographs that corrupt variable names and syntax.
+    Preserves non-ASCII inside string literals (single/double/triple quoted)."""
+    lines = text.split('\n')
+    cleaned = []
+    for line in lines:
+        # Find string literal regions so we can preserve non-ASCII in them
+        protected = set()  # character indices inside string literals
+        i = 0
+        while i < len(line):
+            # Check for triple-quoted strings
+            for q in ('"""', "'''"):
+                if line[i:i+3] == q:
+                    end = line.find(q, i + 3)
+                    if end == -1:
+                        protected.update(range(i, len(line)))
+                        i = len(line)
+                    else:
+                        protected.update(range(i, end + 3))
+                        i = end + 3
+                    break
+            else:
+                # Check for single/double quoted strings
+                if line[i] in ('"', "'"):
+                    quote = line[i]
+                    j = i + 1
+                    while j < len(line):
+                        if line[j] == '\\':
+                            j += 2
+                            continue
+                        if line[j] == quote:
+                            j += 1
+                            break
+                        j += 1
+                    protected.update(range(i, j))
+                    i = j
+                elif line[i] == '#':
+                    # Comment — preserve everything after #
+                    protected.update(range(i, len(line)))
+                    i = len(line)
+                else:
+                    i += 1
+        # Now sanitize: keep non-ASCII only if inside a string literal or comment
+        result = []
+        for idx, ch in enumerate(line):
+            cp = ord(ch)
+            if 0xFF01 <= cp <= 0xFF5E:
+                result.append(chr(cp - 0xFEE0))  # fullwidth → ASCII
+            elif cp > 0x7F and idx not in protected:
+                pass  # strip CJK/emoji outside strings
+            else:
+                result.append(ch)
+        cleaned.append(''.join(result))
+    return '\n'.join(cleaned)
+
+
 def _extract_code(text: str) -> str | None:
     """Extract code from LLM response, stripping think blocks and markdown fences."""
     if not text:
@@ -58,10 +116,10 @@ def _extract_code(text: str) -> str | None:
     text = _strip_think_blocks(text)
     blocks = re.findall(r"```\w*\s*\n?(.*?)```", text, re.DOTALL)
     if blocks:
-        return blocks[0].strip()
+        return _sanitize_cjk(blocks[0].strip())
     cleaned = re.sub(r"^```\w*\s*\n?", "", text.strip())
     cleaned = re.sub(r"\n?```\s*$", "", cleaned).strip()
-    return cleaned if cleaned else None
+    return _sanitize_cjk(cleaned) if cleaned else None
 
 
 def _validate_content(content: str, filename: str, config: dict) -> tuple[bool, str]:
@@ -94,7 +152,7 @@ def _validate_content(content: str, filename: str, config: dict) -> tuple[bool, 
     return True, ""
 
 
-def _safe_invoke(llm, prompt, timeout_seconds: int = 60):
+def _safe_invoke(llm, prompt, timeout_seconds: int = 120):
     """Backward-compat wrapper — delegates to shared safe_invoke."""
     return safe_invoke(llm, prompt, timeout_seconds=timeout_seconds)
 
@@ -281,10 +339,10 @@ class CoderAgent:
         try:
             response = await asyncio.wait_for(
                 self.chain.ainvoke({"messages": messages}),
-                timeout=60
+                timeout=120
             )
         except asyncio.TimeoutError:
-            print(f"⚠️ [CoderAgent] Chain LLM timed out after 60s — will use model_selector")
+            print(f"⚠️ [CoderAgent] Chain LLM timed out after 120s — will use model_selector")
         except Exception as chain_err:
             print(f"⚠️ [CoderAgent] Chain LLM failed: {chain_err} — will use model_selector")
 
@@ -446,7 +504,20 @@ class CoderAgent:
                         print(f"⚠️ [CoderAgent] Escalation failed: {e}")
 
         # All attempts exhausted — write best content if we have any (better than nothing)
+        # But for Python files, don't overwrite valid code with syntax-broken code
         if best_content and len(best_content) > (len(existing_code or "") if is_incremental else 0):
+            if target_filename.endswith(".py"):
+                try:
+                    import ast
+                    ast.parse(best_content)
+                except SyntaxError:
+                    if is_incremental and existing_code:
+                        print(f"⚠️ [CoderAgent] Best content has syntax errors — keeping existing valid file")
+                        return {
+                            "messages": state.get("messages", []) + [AIMessage(content=f"Handoff to tester: code generation produced syntax errors. Existing {target_filename} preserved.")],
+                            "next": "tester",
+                            "current_model": current_model,
+                        }
             print(f"⚠️ [CoderAgent] Writing best available content ({best_content_len} bytes) despite validation failure")
             return self._write_and_return(state, target_filename, best_content, current_model)
 
