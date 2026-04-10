@@ -1,12 +1,14 @@
 <script>
   import { isRunning, sessions, activeSessionId, sessionSidebarState } from '../lib/stores.js';
   import { createSession, getGreekLetter } from '../lib/sessionManager.js';
+  import DetailSlider from './DetailSlider.svelte';
 
   /** @type {(prompt: string) => void} */
   let { onsubmit = () => {}, onstop = () => {} } = $props();
 
   let inputValue = $state('');
   let textareaEl = $state(null);
+  let expanded = $state(false);
 
   // Session button long-press logic
   let pressTimer = $state(null);
@@ -68,9 +70,27 @@
     if (!textareaEl) return;
     textareaEl.style.height = 'auto';
   }
+
+  function handleDblClick() {
+    expanded = !expanded;
+  }
 </script>
 
-<div class="border-t border-[var(--border)] bg-[var(--bg-secondary)] px-4 py-3">
+<div
+  class="border-t border-[var(--border)] bg-[var(--bg-secondary)] px-4 py-3"
+  ondblclick={handleDblClick}
+>
+  <!-- Expandable tray — slides up above input row -->
+  <div
+    class="overflow-hidden transition-[max-height] duration-200 ease-in-out"
+    style="max-height: {expanded ? '41px' : '0px'}"
+  >
+    <div class="flex items-center gap-3 pb-3">
+      <DetailSlider />
+    </div>
+  </div>
+
+  <!-- Input row (unchanged position) -->
   <div class="flex items-end gap-3 max-w-full">
     <!-- Session button -->
     <button
