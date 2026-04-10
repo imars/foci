@@ -80,10 +80,12 @@ def _validate_content(content: str, filename: str, config: dict) -> tuple[bool, 
             return False, "HTML is truncated — missing </html> closing tag."
         return True, ""
 
+    is_python = filename.endswith(".py")
     min_bytes = val_cfg.get("python_min_bytes", 100)
     if len(content) < min_bytes:
-        return False, f"Python is too short ({len(content)} bytes, need {min_bytes}+)."
-    if val_cfg.get("python_require_parseable", True):
+        lang = Path(filename).suffix.lstrip('.') or 'code'
+        return False, f"{lang} file is too short ({len(content)} bytes, need {min_bytes}+)."
+    if is_python and val_cfg.get("python_require_parseable", True):
         try:
             import ast
             ast.parse(content)
