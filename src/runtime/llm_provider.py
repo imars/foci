@@ -69,7 +69,11 @@ def _make_provider_llm(name: str, api_key: str, base_url: str, model: str, extra
                 return None
             url = url.replace("{account}", account_id)
         max_tok = 2048 if name == "cloudflare" else 4096
-        return ChatOpenAI(model=model, openai_api_base=url, openai_api_key=api_key, temperature=0.7, max_tokens=max_tok)
+        extra_kwargs = {}
+        # Mistral rejects the max_completion_tokens param that newer langchain-openai sends
+        if name == "mistral":
+            extra_kwargs["model_kwargs"] = {"max_completion_tokens": None}
+        return ChatOpenAI(model=model, openai_api_base=url, openai_api_key=api_key, temperature=0.7, max_tokens=max_tok, **extra_kwargs)
     except Exception as e:
         print(f"   ↳ Failed to construct {name} LLM: {e}")
         return None
@@ -541,6 +545,7 @@ class LLMProvider:
                     openai_api_key=mistral_key,
                     temperature=0.7,
                     max_tokens=4096,
+                    model_kwargs={"max_completion_tokens": None},
                 )
                 print(f"✅ REMOTE LLM ready → Mistral ({_mi_model})")
             except Exception as e:
