@@ -293,41 +293,46 @@ class EventEmittingRuntime(PARuntime):
         from src.memory.simple_memory import memory
         return memory
 
-    def _load_context(self):
+    def _ctx_key(self, base: str, session_id: Optional[str] = None) -> str:
+        """Namespace a memory key by session_id to isolate concurrent sessions."""
+        return f"{base}:{session_id}" if session_id else base
+
+    def _load_context(self, session_id: Optional[str] = None):
         mem = self._get_memory()
         return (
-            mem.get("loki_history", [])[-12:],  # Last 6 turns (Loki-only)
-            mem.get("loki_notes", []),
-            mem.get("loki_deferred", []),
-            mem.get("loki_last_result", None),
+            mem.get(self._ctx_key("loki_history", session_id), [])[-12:],
+            mem.get(self._ctx_key("loki_notes", session_id), []),
+            mem.get(self._ctx_key("loki_deferred", session_id), []),
+            mem.get(self._ctx_key("loki_last_result", session_id), None),
         )
 
     def _save_context(self, plan: LokiActionPlan, user_prompt: str, reply: str,
-                      last_result: Optional[str] = None) -> None:
+                      last_result: Optional[str] = None,
+                      session_id: Optional[str] = None) -> None:
         mem = self._get_memory()
         # Save conversation turn to Loki's own history (separate from pipeline messages)
-        history = mem.get("loki_history", [])
+        history = mem.get(self._ctx_key("loki_history", session_id), [])
         history.extend([
             {"role": "human", "content": user_prompt},
             {"role": "assistant", "content": reply},
         ])
-        mem.set("loki_history", history[-100:])
+        mem.set(self._ctx_key("loki_history", session_id), history[-100:])
 
         # Save notes
         if plan.notes:
-            notes = mem.get("loki_notes", [])
+            notes = mem.get(self._ctx_key("loki_notes", session_id), [])
             notes.extend(plan.notes)
-            mem.set("loki_notes", notes[-50:])
+            mem.set(self._ctx_key("loki_notes", session_id), notes[-50:])
 
         # Save deferred actions
         if plan.defer:
-            deferred = mem.get("loki_deferred", [])
+            deferred = mem.get(self._ctx_key("loki_deferred", session_id), [])
             deferred.extend(plan.defer)
-            mem.set("loki_deferred", deferred[-20:])
+            mem.set(self._ctx_key("loki_deferred", session_id), deferred[-20:])
 
         # Save last result for context
         if last_result:
-            mem.set("loki_last_result", last_result[:1000])
+            mem.set(self._ctx_key("loki_last_result", session_id), last_result[:1000])
 
     # === Query resolution ===
 
@@ -367,9 +372,9 @@ class EventEmittingRuntime(PARuntime):
 
     # === Loki thinking (extracted for reuse) ===
 
-    async def _loki_think(self, user_prompt: str) -> LokiActionPlan:
+    async def _loki_think(self, user_prompt: str, session_id: Optional[str] = None) -> LokiActionPlan:
         """Run Loki's LLM planning — fast, non-blocking."""
-        history, notes, deferred, last_result = self._load_context()
+        history, notes, deferred, last_result = self._load_context(session_id)
         from src.runtime.llm_provider import LLMProvider
         llm = LLMProvider().get_llm(remote=True)
         return await asyncio.to_thread(
@@ -419,7 +424,7 @@ class EventEmittingRuntime(PARuntime):
                 return reply
 
             # Loki processes the interjection in parallel
-            action_plan = await self._loki_think(message)
+            action_plan = await self._loki_think(message, session_id=ctx.session_id)
             self._emit_to_ctx(ctx, "agent_message", agent="loki",
                               content=action_plan.reply)
             return action_plan.reply
@@ -509,8 +514,8 @@ class EventEmittingRuntime(PARuntime):
             self._emit_to_ctx(ctx, "agent_start", agent="loki", content="Loki is thinking...")
 
             # Loki thinks (fast LLM call)
-            history, notes, deferred, last_result = self._load_context()
-            action_plan = await self._loki_think(stripped)
+            history, notes, deferred, last_result = self._load_context(session_id)
+            action_plan = await self._loki_think(stripped, session_id=session_id)
 
             # Apply proactivity change if requested
             if action_plan.set_proactivity is not None:
@@ -548,7 +553,8 @@ class EventEmittingRuntime(PARuntime):
 
             if needs_pipeline:
                 pipeline_query = self._resolve_pipeline_query(stripped, history)
-                self._save_context(action_plan, stripped, action_plan.reply)
+                self._save_context(action_plan, stripped, action_plan.reply,
+                                  session_id=session_id)
 
                 # Detect model preference
                 model_pref = action_plan.model_preference
@@ -591,7 +597,8 @@ class EventEmittingRuntime(PARuntime):
                     self._emit_to_ctx(ctx, "error", agent=agent_name, content=str(e))
 
             # Save context
-            self._save_context(action_plan, stripped, action_plan.reply, last_action_result)
+            self._save_context(action_plan, stripped, action_plan.reply, last_action_result,
+                              session_id=session_id)
 
             self._emit_to_ctx(ctx, "task_complete", agent="system",
                               content=action_plan.reply,
@@ -622,7 +629,7 @@ class EventEmittingRuntime(PARuntime):
 
             # Inject prior research context so the planner can skip re-researching
             mem = self._get_memory()
-            last_result = mem.get("loki_last_result", None)
+            last_result = mem.get(self._ctx_key("loki_last_result", ctx.session_id), None)
             if last_result and len(last_result) > 50:
                 from langchain_core.messages import HumanMessage
                 research_note = f"PRIOR RESEARCH (already gathered — use this, skip re-researching):\n{last_result[:800]}"
@@ -651,7 +658,7 @@ class EventEmittingRuntime(PARuntime):
                               content=result.get("output_file", ""),
                               success=result.get("success", False),
                               task_id=task_id)
-            self._save_pipeline_result(result)
+            self._save_pipeline_result(result, session_id=ctx.session_id)
         except BaseException as e:
             status = "failed"
             self._emit_to_ctx(ctx, "error", agent="system", content=str(e))
@@ -675,8 +682,9 @@ class EventEmittingRuntime(PARuntime):
 
         return task_id
 
-    def _save_pipeline_result(self, result: Dict[str, Any]) -> None:
+    def _save_pipeline_result(self, result: Dict[str, Any],
+                              session_id: Optional[str] = None) -> None:
         mem = self._get_memory()
-        mem.set("loki_last_result",
+        mem.set(self._ctx_key("loki_last_result", session_id),
                 f"Pipeline completed: {result.get('output_file', 'unknown')}, "
                 f"success={result.get('success', False)}")
