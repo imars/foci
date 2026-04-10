@@ -185,7 +185,7 @@ def _try_mistral(m, temperature):
     if not key:
         return None
     print(f"✅ REAL LLM: ChatOpenAI/Mistral ({m})")
-    return ChatOpenAI(model=m, openai_api_base="https://api.mistral.ai/v1", openai_api_key=key, temperature=temperature, max_tokens=4096)
+    return ChatOpenAI(model=m, openai_api_base="https://api.mistral.ai/v1", openai_api_key=key, temperature=temperature, max_tokens=4096, model_kwargs={"max_completion_tokens": None})
 
 def _try_google(m, temperature):
     """Try Google Gemini backend (OpenAI-compatible)."""
