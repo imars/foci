@@ -72,7 +72,7 @@ class PARuntime:
             model_selector=self.model_selector, signal_bus=self.signal_bus)
         self.tester = TesterAgent(llm=self.llm_provider.llm, signal_bus=self.signal_bus)
         self.researcher = ResearcherAgent({}, self.llm_provider, self.llm_provider.llm)
-        self.architect = ArchitectAgent({}, self.llm_provider, self.llm_provider.llm)
+        self.architect = ArchitectAgent({}, self.llm_provider, self.llm_provider.llm, mode=self.mode)
         self.vector_memory = get_vector_memory()
         self.graph = self._build_graph()
         self.out_dir = Path("out").resolve()
@@ -432,33 +432,41 @@ class PARuntime:
         build_steps = get_build_steps(latest_query)
         step_state = {}
         if build_steps:
-            # Skip any leading skip_llm template steps (apply them immediately)
+            # Apply any leading skip_llm template steps: write their content to disk
+            # so the coder has a real file to build upon incrementally.
             start_idx = 0
-            accumulated_template = ""
+            target_filename = state.get("target_filename", "output.html")
+            task_slug = state.get("task_slug", "")
             for idx, bs in enumerate(build_steps):
                 if bs.get("skip_llm"):
                     template_content = apply_template_step(bs)
-                    accumulated_template += template_content + "\n"
-                    print(f"📋 [PA] Applied template step {idx + 1}: {bs['step'][:50]}... ({len(template_content)}B)")
+                    # Write template to versioned output directory
+                    version_dir = f"out/{task_slug}/v1" if task_slug else "out"
+                    try:
+                        from src.skills.file_skill import get_file_skill
+                        fs = get_file_skill()
+                        output_path = fs.write_file(filename=target_filename, content=template_content, directory=version_dir)
+                        print(f"📋 [PA] Wrote template step {idx + 1} to {output_path}: {bs['step'][:50]}... ({len(template_content)}B)")
+                        # Set output_version so coder knows a v1 file exists
+                        step_state["output_version"] = 1
+                    except Exception as e:
+                        print(f"⚠️ [PA] Failed to write template step {idx + 1}: {e}")
                     start_idx = idx + 1
                 else:
                     break
-            # Write accumulated template to output file so coder can build on it
-            if accumulated_template.strip():
-                target_filename = state.get("target_filename", self.default_filename)
-                task_slug = state.get("task_slug", "")
-                if task_slug:
-                    template_dir = self.out_dir / task_slug
-                else:
-                    template_dir = self.out_dir
-                template_dir.mkdir(parents=True, exist_ok=True)
-                template_path = template_dir / target_filename
-                template_path.write_text(accumulated_template.strip() + "\n", encoding="utf-8")
-                print(f"📋 [PA] Template skeleton written → {template_path} ({len(accumulated_template)}B)")
             step_state["build_steps"] = build_steps
             step_state["current_step_index"] = start_idx
             step_state["current_step"] = build_steps[start_idx] if start_idx < len(build_steps) else build_steps[-1]
             print(f"📋 [PA] Test-based build: {len(build_steps)} steps for this task")
+
+        # Dynamically raise max_cycles if build_steps require more headroom.
+        # Each step needs ~3 cycles (validate→code→validate), plus initial overhead.
+        if step_state.get("build_steps"):
+            n_steps = len(step_state["build_steps"])
+            needed = state.get("cycles", 0) + 3 * n_steps + 5  # current + 3 per step + buffer
+            if needed > self.max_cycles:
+                print(f"📋 [PA] Raising max_cycles {self.max_cycles} → {needed} for {n_steps}-step build")
+                self.max_cycles = needed
 
         # Include architect_artifact YAML so runtime_wrapper can emit it for UI drill-down
         manifest_yaml = yaml.dump(manifest, default_flow_style=False)
@@ -488,7 +496,7 @@ class PARuntime:
             )
             print(f"💾 [VectorMemory] Indexed code output for: {user_query[:60]}")
         # Use the version set by CoderAgent (propagated via executor), not a separate increment
-        coder_result = {"messages": [AIMessage(content=response)], "next_role": next_role, "llm_stats": updated_stats, "cycles": state["cycles"], "output_version": state.get("output_version", 0), "produced_artifacts": state.get("produced_artifacts", []), "source_code": state.get("source_code")}
+        coder_result = {"messages": [AIMessage(content=response)], "next_role": next_role, "llm_stats": updated_stats, "cycles": state["cycles"], "output_version": state.get("output_version", 0), "produced_artifacts": state.get("produced_artifacts", []), "source_code": state.get("source_code"), "current_model": state.get("current_model", "")}
         # Pass through build step state
         if state.get("build_steps"):
             coder_result["build_steps"] = state["build_steps"]
@@ -543,6 +551,7 @@ class PARuntime:
             "cycles": state["cycles"],
             "tester_attempts": state["tester_attempts"],
             "success": state.get("success", False),
+            "current_model": state.get("current_model", ""),
         }
         # Pass through build step + version state
         if state.get("output_version") is not None:

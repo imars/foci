@@ -185,13 +185,10 @@ class ModelSelector:
         return "qwen3:4b"
 
     def escalate(self, current_model: str) -> Optional[str]:
-        """Find the next larger model after current_model. Returns None if at the top."""
+        """Find the next larger model after current_model. Returns None if at the top.
+        Uses get_model_params() to handle cloud/remote sentinels (__openrouter__, __groq__, *cloud*)."""
         models = self._usable_models()
-        current_params = 0.0
-        for m in models:
-            if m["name"] == current_model:
-                current_params = m["params_b"]
-                break
+        current_params = self.get_model_params(current_model)
 
         # Find the next usable model that's strictly larger
         for m in models:

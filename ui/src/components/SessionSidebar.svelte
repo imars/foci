@@ -1,5 +1,5 @@
 <script>
-  import { sessions, activeSessionId, sessionSidebarState, sessionStates } from '../lib/stores.js';
+  import { sessions, activeSessionId, sessionSidebarState, sessionStates, isRunning } from '../lib/stores.js';
   import { switchSession, createSession, deleteSession, getGreekLetter } from '../lib/sessionManager.js';
 
   const widths = { closed: 0, narrow: 40, wide: 200 };
@@ -67,7 +67,7 @@
         {@const isActive = session.id === $activeSessionId}
         {@const isArmed = session.id === deleteArmedId}
         {@const sState = $sessionStates[session.id]}
-        {@const isSessionRunning = sState?.isRunning && !isActive}
+        {@const isSessionRunning = isActive ? $isRunning : sState?.isRunning}
         {@const needsAttention = sState?.needsAttention && !isActive}
         <button
           onpointerdown={() => onPointerDown(session.id)}
