@@ -185,6 +185,15 @@ async def serve_output(path: str):
         ".svg": "image/svg+xml",
         ".pdf": "application/pdf",
         ".csv": "text/csv",
+        # Code files — serve as text so browsers display them
+        ".lisp": "text/plain", ".scm": "text/plain", ".clj": "text/plain",
+        ".rb": "text/plain", ".rs": "text/plain", ".go": "text/plain",
+        ".java": "text/plain", ".c": "text/plain", ".cpp": "text/plain",
+        ".h": "text/plain", ".sh": "text/plain", ".lua": "text/plain",
+        ".pl": "text/plain", ".r": "text/plain", ".swift": "text/plain",
+        ".kt": "text/plain", ".ts": "text/plain", ".hs": "text/plain",
+        ".ex": "text/plain", ".erl": "text/plain", ".ml": "text/plain",
+        ".zig": "text/plain", ".txt": "text/plain", ".md": "text/markdown",
     }
     return FileResponse(file_path, media_type=media_types.get(suffix, "application/octet-stream"))
 
