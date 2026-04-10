@@ -275,7 +275,7 @@ def _try_ollama(m, temperature, url=None):
 _FALLBACK_CHAIN = [
     ("groq",        _try_groq,        "llama-3.3-70b-versatile"),
     ("anthropic",   _try_anthropic,   "claude-sonnet-4-20250514"),
-    ("cerebras",    _try_cerebras,    "llama-3.3-70b"),
+    ("cerebras",    _try_cerebras,    "llama3.1-8b"),
     ("mistral",     _try_mistral,     "mistral-small-latest"),
     ("google",      _try_google,      "gemini-2.5-flash"),
     ("nvidia",      _try_nvidia,      "nvidia/llama-3.3-70b-instruct"),
