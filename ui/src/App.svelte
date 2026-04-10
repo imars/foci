@@ -9,18 +9,54 @@
   import { initSessions, autoTitle, setSseCloseCallback, setSseReconnectCallback, updateSessionState } from './lib/sessionManager.js';
 
   const proactivityLabels = ['reactive', 'suggestive', 'active', 'root'];
-  const proactivityColors = ['var(--text-muted)', 'var(--warning)', 'var(--agent-loki)', '#f97583'];
+  const proactivityColors = ['var(--text-muted)', 'var(--warning)', 'var(--agent-loki)', '#ff2222'];
 
-  async function cycleProactivity() {
-    const next = ($proactivityLevel + 1) % 4;
-    proactivityLevel.set(next);
+  async function setProactivity(level) {
+    proactivityLevel.set(level);
     try {
       await fetch('/api/settings/proactivity', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ level: next }),
+        body: JSON.stringify({ level }),
       });
     } catch (e) { /* silent */ }
+  }
+
+  // Click cycles 0→1→2→0 (root excluded from normal cycling)
+  function cycleProactivity() {
+    if ($proactivityLevel === 3) {
+      // Exit root mode back to active
+      setProactivity(2);
+    } else {
+      setProactivity(($proactivityLevel + 1) % 3);
+    }
+  }
+
+  // Long-press at level 2 activates root mode
+  let lokiPressTimer = null;
+  let lokiLongPressed = false;
+
+  function handleLokiPointerDown() {
+    lokiLongPressed = false;
+    lokiPressTimer = setTimeout(() => {
+      lokiLongPressed = true;
+      if ($proactivityLevel === 2) {
+        setProactivity(3);
+      } else if ($proactivityLevel === 3) {
+        setProactivity(2);
+      }
+    }, 800);
+  }
+
+  function handleLokiPointerUp() {
+    clearTimeout(lokiPressTimer);
+    if (!lokiLongPressed) {
+      cycleProactivity();
+    }
+  }
+
+  function handleLokiPointerLeave() {
+    clearTimeout(lokiPressTimer);
   }
 
   let sseController = $state(null);
@@ -195,10 +231,12 @@
     <header class="grid grid-cols-[1fr_auto_1fr] items-center px-4 py-2 min-h-[41px] border-b border-[var(--border)] bg-[var(--bg-secondary)] shrink-0">
       <div class="flex items-center gap-2 whitespace-nowrap overflow-hidden">
         <button
-          onclick={cycleProactivity}
-          class="text-base font-bold transition-colors cursor-pointer hover:opacity-80"
+          onpointerdown={handleLokiPointerDown}
+          onpointerup={handleLokiPointerUp}
+          onpointerleave={handleLokiPointerLeave}
+          class="text-base font-bold transition-colors cursor-pointer hover:opacity-80 select-none {$proactivityLevel === 3 ? 'root-glow' : ''}"
           style="color: {proactivityColors[$proactivityLevel]}"
-          title="{proactivityLabels[$proactivityLevel]} — click to cycle"
+          title="{proactivityLabels[$proactivityLevel]}{$proactivityLevel === 2 ? ' — hold for root' : $proactivityLevel === 3 ? ' — hold to exit root' : ' — click to cycle'}"
         >Loki</button>
         <span class="text-[9px] text-[var(--text-muted)]">— your foci agent</span>
       </div>
