@@ -632,7 +632,7 @@ class CoderAgent:
             "next": "tester",
             "output_version": version,
             "produced_artifacts": artifact_names,
-            "source_code": content if target_filename.endswith(".py") else None,
+            "source_code": content if not target_filename.endswith((".html", ".htm")) else None,
         }
         if current_model:
             result["current_model"] = current_model
