@@ -1,5 +1,5 @@
 <script>
-  import { isRunning, sessions, activeSessionId, sessionSidebarState } from '../lib/stores.js';
+  import { isRunning, sessions, activeSessionId, sessionSidebarState, panelMode } from '../lib/stores.js';
   import { createSession, getGreekLetter } from '../lib/sessionManager.js';
   import DetailSlider from './DetailSlider.svelte';
 
@@ -101,6 +101,14 @@
       style="font-family: 'Times New Roman', 'Georgia', serif; font-size: 1.125rem;"
       title="Sessions (hold for new)"
     >{currentLetter()}</button>
+
+    <!-- View / Dash toggle -->
+    <button
+      onclick={() => panelMode.update(m => m === 'view' ? 'dash' : 'view')}
+      class="w-9 h-9 shrink-0 flex items-center justify-center rounded-lg bg-[var(--bg-tertiary)] text-[10px] font-bold transition-colors select-none cursor-pointer"
+      style="color: {$panelMode === 'dash' ? 'var(--warning)' : 'var(--text-muted)'}"
+      title="{$panelMode === 'dash' ? 'Switch to View' : 'Switch to Dash'}"
+    >{$panelMode === 'dash' ? 'D' : 'V'}</button>
 
     <div class="flex-1 relative">
       <textarea
