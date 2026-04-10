@@ -50,10 +50,11 @@ except ImportError:
 
 
 class ArchitectAgent:
-    def __init__(self, project_context: Dict[str, Any], llm_provider=None, llm=None, skill_registry=None):
+    def __init__(self, project_context: Dict[str, Any], llm_provider=None, llm=None, skill_registry=None, mode: str = "pa"):
         """Initialize with current project context + optional real LLMProvider / llm (for smart generation).
-        Blueprint-agnostic per project.yaml v2.0.5 and focus_002 v0.1.2."""
+        mode: 'foci' for self-improvement (includes meta-focus schemas), 'pa' for clean user tasks."""
         self.context = project_context or {}
+        self.mode = mode
         self.master_blueprints = self._internalize_blueprints()
         self.schema = self._extract_focus_schema()
         self.validator = YamlValidator()
@@ -64,7 +65,7 @@ class ArchitectAgent:
         self.prompts = _BOOTSTRAP["prompt_templates"]
         self.is_mock_llm = self.llm and "Mock" in str(type(self.llm).__name__)
         self.researcher = ResearcherAgent(project_context, llm_provider, llm, skill_registry) if ResearcherAgent else None
-        print(f"✅ [ArchitectAgent] Initialized (LLM-powered: {'YES' if self.llm else 'smart-static'} | MockLLM: {self.is_mock_llm} | Researcher+tools ready: {bool(self.researcher)})")
+        print(f"✅ [ArchitectAgent] Initialized (mode={mode} | LLM-powered: {'YES' if self.llm else 'smart-static'} | MockLLM: {self.is_mock_llm} | Researcher+tools ready: {bool(self.researcher)})")
 
     def _internalize_blueprints(self) -> Dict[str, Any]:
         """Blueprint-agnostic internalization: scan context for any master blueprint manifests.
@@ -200,7 +201,12 @@ class ArchitectAgent:
 
     def _llm_upscale_target(self, target_spec: str, analysis: Dict, research_report: Optional[Dict] = None) -> Dict:
         """LLM-powered upscale with ResearcherAgent delegation (with full tool access + persistent logging)."""
-        system_prompt = self.prompts["llm_upscale_system"].replace("{{ target_spec }}", target_spec)
+        # Select prompt based on mode: foci mode gets meta-focus framing, user tasks get clean context
+        if self.mode == "foci":
+            prompt_key = "llm_upscale_system"
+        else:
+            prompt_key = "llm_upscale_user" if "llm_upscale_user" in self.prompts else "llm_upscale_system"
+        system_prompt = self.prompts[prompt_key].replace("{{ target_spec }}", target_spec)
 
         # Researcher delegation — skip for simple tasks, reuse prior report, or delegate
         _simple_keywords = ("hello world", "hello", "print", "script", "cli", "test", "example")
@@ -302,7 +308,7 @@ class ArchitectAgent:
                     "Respect all parent safety_constraints",
                     "No direct file writes outside out/"
                 ],
-                "dependencies": ["focus_001", "focus_002", "focus_003"]
+                "dependencies": ["focus_001", "focus_002", "focus_003"] if self.mode == "foci" else []
             }
             subfoci.append(focus_dict)
         return subfoci

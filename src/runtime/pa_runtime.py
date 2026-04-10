@@ -72,7 +72,7 @@ class PARuntime:
             model_selector=self.model_selector, signal_bus=self.signal_bus)
         self.tester = TesterAgent(llm=self.llm_provider.llm, signal_bus=self.signal_bus)
         self.researcher = ResearcherAgent({}, self.llm_provider, self.llm_provider.llm)
-        self.architect = ArchitectAgent({}, self.llm_provider, self.llm_provider.llm)
+        self.architect = ArchitectAgent({}, self.llm_provider, self.llm_provider.llm, mode=self.mode)
         self.vector_memory = get_vector_memory()
         self.graph = self._build_graph()
         self.out_dir = Path("out").resolve()
