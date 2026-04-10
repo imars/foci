@@ -16,7 +16,8 @@ export const isRunning = writable(false);
 export const latestOutput = writable(null);
 
 /** @type {import('svelte/store').Writable<boolean>} */
-export const sidebarOpen = writable(false);
+/** Preview panel state: 'closed' | 'thumbnail' | 'open' */
+export const sidebarOpen = writable('closed');
 
 /**
  * Detail level for pipeline log filtering.
