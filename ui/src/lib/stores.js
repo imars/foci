@@ -36,6 +36,7 @@ export const detailLevel = writable(3);
  * 0 = Reactive (only act when asked)
  * 1 = Suggestive (suggest but don't auto-act)
  * 2 = Active (proactively dispatch agents)
+ * 3 = Root (full observability + auto-analyst)
  * @type {import('svelte/store').Writable<number>}
  */
 export const proactivityLevel = writable(1);

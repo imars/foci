@@ -56,6 +56,40 @@ class SignalBus:
         with self._lock:
             return sum(1 for s in self._signals if s.is_systemic())
 
+    def to_dict_list(self, since: float = 0, limit: int = 100,
+                     severity: Optional[str] = None,
+                     systemic_only: bool = False) -> list:
+        """Serialize signals to dicts for API responses."""
+        signals = self.get_signals(since=since, severity=severity,
+                                   systemic_only=systemic_only)
+        return [
+            {
+                "signal_type": s.signal_type,
+                "severity": s.severity,
+                "source_agent": s.source_agent,
+                "title": s.title,
+                "description": s.description[:200],
+                "suggested_fix": s.suggested_fix[:200] if s.suggested_fix else "",
+                "task_id": s.task_id,
+                "timestamp": s.timestamp,
+                "systemic": s.is_systemic(),
+            }
+            for s in signals[-limit:]
+        ]
+
+    def get_summary(self) -> dict:
+        """Return counts by type and severity for dashboard display."""
+        from collections import Counter
+        with self._lock:
+            signals = list(self._signals)
+        return {
+            "total": len(signals),
+            "systemic": sum(1 for s in signals if s.is_systemic()),
+            "by_severity": dict(Counter(s.severity for s in signals)),
+            "by_type": dict(Counter(s.signal_type for s in signals)),
+            "by_agent": dict(Counter(s.source_agent for s in signals)),
+        }
+
     def clear(self) -> None:
         """Reset signals (e.g., after triage cycle)."""
         with self._lock:

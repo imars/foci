@@ -8,11 +8,11 @@
   import { events, currentTaskId, isRunning, latestOutput, sidebarOpen, proactivityLevel, activeSessionId, sessionStates } from './lib/stores.js';
   import { initSessions, autoTitle, setSseCloseCallback, setSseReconnectCallback, updateSessionState } from './lib/sessionManager.js';
 
-  const proactivityLabels = ['reactive', 'suggestive', 'active'];
-  const proactivityColors = ['var(--text-muted)', 'var(--warning)', 'var(--agent-loki)'];
+  const proactivityLabels = ['reactive', 'suggestive', 'active', 'root'];
+  const proactivityColors = ['var(--text-muted)', 'var(--warning)', 'var(--agent-loki)', '#f97583'];
 
   async function cycleProactivity() {
-    const next = ($proactivityLevel + 1) % 3;
+    const next = ($proactivityLevel + 1) % 4;
     proactivityLevel.set(next);
     try {
       await fetch('/api/settings/proactivity', {
