@@ -1,8 +1,8 @@
 <script>
   import { proactivityLevel } from '../lib/stores.js';
 
-  const labels = ['Reactive', 'Suggestive', 'Active'];
-  const dotCount = 3;
+  const labels = ['Reactive', 'Suggestive', 'Active', 'Root'];
+  const dotCount = 4;
 
   async function syncToBackend(level) {
     proactivityLevel.set(level);
@@ -26,7 +26,7 @@
     <div class="slider-track">
       <div
         class="slider-fill"
-        style="width: {($proactivityLevel / (dotCount - 1)) * 100}%"
+        style="width: {($proactivityLevel / (dotCount - 1)) * 100}%; background: {$proactivityLevel >= 3 ? '#f97583' : 'var(--agent-loki)'}"
       ></div>
     </div>
     <div class="slider-dots">
@@ -34,6 +34,7 @@
         <button
           class="slider-dot"
           class:active={i <= $proactivityLevel}
+          class:root={i <= $proactivityLevel && $proactivityLevel >= 3}
           onclick={() => syncToBackend(i)}
           title={labels[i]}
         ></button>
@@ -42,7 +43,7 @@
     <input
       type="range"
       min="0"
-      max="2"
+      max="3"
       step="1"
       value={$proactivityLevel}
       oninput={(e) => syncToBackend(parseInt(e.target.value))}
@@ -64,13 +65,13 @@
     height: 100%;
     background: var(--agent-loki);
     border-radius: 1px;
-    transition: width 0.2s ease;
+    transition: width 0.2s ease, background 0.2s ease;
   }
   .slider-dots {
     position: relative;
     display: flex;
     justify-content: space-between;
-    width: 44px;
+    width: 60px;
     z-index: 1;
   }
   .slider-dot {
@@ -86,13 +87,16 @@
   .slider-dot.active {
     background: var(--agent-loki);
   }
+  .slider-dot.root {
+    background: #f97583;
+  }
   .slider-dot:hover {
     transform: scale(1.3);
   }
   .slider-input {
     position: absolute;
     left: 0;
-    width: 44px;
+    width: 60px;
     height: 20px;
     opacity: 0;
     cursor: pointer;
