@@ -108,7 +108,7 @@ def _validate_content(content: str, filename: str, config: dict) -> tuple[bool, 
     return True, ""
 
 
-def _safe_invoke(llm, prompt, timeout_seconds: int = 60):
+def _safe_invoke(llm, prompt, timeout_seconds: int = 120):
     """Backward-compat wrapper — delegates to shared safe_invoke."""
     return safe_invoke(llm, prompt, timeout_seconds=timeout_seconds)
 
@@ -295,10 +295,10 @@ class CoderAgent:
         try:
             response = await asyncio.wait_for(
                 self.chain.ainvoke({"messages": messages}),
-                timeout=60
+                timeout=120
             )
         except asyncio.TimeoutError:
-            print(f"⚠️ [CoderAgent] Chain LLM timed out after 60s — will use model_selector")
+            print(f"⚠️ [CoderAgent] Chain LLM timed out after 120s — will use model_selector")
         except Exception as chain_err:
             print(f"⚠️ [CoderAgent] Chain LLM failed: {chain_err} — will use model_selector")
 
