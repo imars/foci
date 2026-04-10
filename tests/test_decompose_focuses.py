@@ -153,11 +153,11 @@ class TestDecomposeSubfocusesMocked:
         assert len(tree["children"]) == len(result["generated_focuses"])
 
     def test_subfocuses_have_dependencies(self, focus_001_data):
-        """Each sub-focus declares dependencies."""
+        """Each sub-focus declares dependencies (only in foci mode)."""
         from src.agents.architect import ArchitectAgent
 
         context = {"master_blueprints": {"focus_001": focus_001_data}, "focus_001": focus_001_data}
-        architect = ArchitectAgent(context, llm=None)
+        architect = ArchitectAgent(context, llm=None, mode="foci")
 
         result = architect.process(
             focus_001_data.get("purpose", str(focus_001_data)),
