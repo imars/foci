@@ -28,6 +28,27 @@
     });
   }
 
+  // Badge long-press: toggle View/Dash mode
+  let badgePressTimer = null;
+  let badgeLongPressed = false;
+
+  function handleBadgePointerDown() {
+    badgeLongPressed = false;
+    badgePressTimer = setTimeout(() => {
+      badgeLongPressed = true;
+      panelMode.update(m => m === 'view' ? 'dash' : 'view');
+    }, 500);
+  }
+
+  function handleBadgePointerUp() {
+    clearTimeout(badgePressTimer);
+    if (!badgeLongPressed) toggle();
+  }
+
+  function handleBadgePointerLeave() {
+    clearTimeout(badgePressTimer);
+  }
+
   function reload() {
     iframeKey++;
   }
@@ -142,10 +163,12 @@
 
 <!-- Floating badge — stationary at top-right -->
 <button
-  onclick={toggle}
+  onpointerdown={handleBadgePointerDown}
+  onpointerup={handleBadgePointerUp}
+  onpointerleave={handleBadgePointerLeave}
   class="fixed top-0 right-0 z-10 flex items-center min-h-[41px] px-4 py-2 bg-[var(--bg-secondary)] border-b border-[var(--border)] cursor-pointer transition-opacity duration-200 hover:opacity-100 box-border"
   style="color: var(--text-muted); opacity: {badgeOpacity}"
-  title={$sidebarOpen === 'closed' ? 'Show thumbnails' : $sidebarOpen === 'thumbnail' ? 'Expand panel' : 'Close panel'}
+  title="{$sidebarOpen === 'closed' ? 'Show thumbnails' : $sidebarOpen === 'thumbnail' ? 'Expand panel' : 'Close panel'} (hold to switch mode)"
 >
   {#if $sidebarOpen === 'open' && $panelMode === 'view' && $latestOutput}
     <a
