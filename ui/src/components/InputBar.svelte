@@ -45,7 +45,7 @@
     panelLongPressed = false;
     panelPressTimer = setTimeout(() => {
       panelLongPressed = true;
-      sidebarOpen.set('open');
+      sidebarOpen.set($sidebarOpen === 'closed' ? 'open' : 'closed');
     }, 500);
   }
 
