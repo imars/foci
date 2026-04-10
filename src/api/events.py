@@ -24,27 +24,75 @@ _SENTINEL = PipelineEvent(event_type="_sentinel")
 
 
 class TaskEventBus:
-    """Thread-safe event bus bridging sync pipeline execution to async SSE."""
+    """Thread-safe event bus bridging sync pipeline execution to async SSE.
+
+    Supports SSE reconnection: all emitted events are buffered in a list.
+    Each iterate() call reads from its own cursor position in the buffer,
+    so multiple/reconnecting SSE readers don't interfere with each other.
+    """
 
     def __init__(self, loop: asyncio.AbstractEventLoop):
         self.loop = loop
-        self.queue: asyncio.Queue[PipelineEvent] = asyncio.Queue()
+        self._buffer: list[PipelineEvent] = []
+        self._waiters: list[asyncio.Event] = []
+        self._closed = False
 
     def emit(self, event: PipelineEvent) -> None:
         """Thread-safe emit — callable from the sync graph.invoke() thread."""
-        self.loop.call_soon_threadsafe(self.queue.put_nowait, event)
+        self.loop.call_soon_threadsafe(self._emit_internal, event)
+
+    def _emit_internal(self, event: PipelineEvent) -> None:
+        """Must run on the event loop thread."""
+        self._buffer.append(event)
+        self._wake_all()
+
+    def _wake_all(self) -> None:
+        """Wake all waiting iterate() coroutines."""
+        for w in self._waiters:
+            w.set()
 
     def close(self) -> None:
         """Signal end of stream."""
-        self.emit(_SENTINEL)
+        self._closed = True
+        # Wake up all waiting readers
+        self.loop.call_soon_threadsafe(self._wake_all)
 
-    async def iterate(self) -> AsyncIterator[PipelineEvent]:
-        """Async generator that yields events until sentinel."""
-        while True:
-            event = await self.queue.get()
-            if event.event_type == "_sentinel":
-                break
-            yield event
+    @property
+    def is_closed(self) -> bool:
+        return self._closed
+
+    @property
+    def event_count(self) -> int:
+        return len(self._buffer)
+
+    async def iterate(self, from_cursor: int = 0) -> AsyncIterator[PipelineEvent]:
+        """Async generator that yields events until the bus is closed.
+
+        Each reader maintains its own cursor into the shared buffer,
+        so SSE disconnect/reconnect works safely with no event loss.
+
+        Args:
+            from_cursor: start reading from this index in the buffer.
+        """
+        pos = from_cursor
+        waiter = asyncio.Event()
+        self._waiters.append(waiter)
+        try:
+            while True:
+                # Yield any buffered events we haven't read yet
+                while pos < len(self._buffer):
+                    yield self._buffer[pos]
+                    pos += 1
+
+                # If closed after draining buffer, done
+                if self._closed:
+                    return
+
+                # Wait for new events or close signal
+                waiter.clear()
+                await waiter.wait()
+        finally:
+            self._waiters.remove(waiter)
 
 
 # Module-level registry: task_id → bus

@@ -7,13 +7,16 @@ const API_BASE = '/api';
 /**
  * Submit a new pipeline task.
  * @param {string} prompt
+ * @param {string} [sessionId] - optional session to associate this task with
  * @returns {Promise<string>} task_id
  */
-export async function submitTask(prompt) {
+export async function submitTask(prompt, sessionId) {
+  const body = { prompt };
+  if (sessionId) body.session_id = sessionId;
   const res = await fetch(`${API_BASE}/tasks`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ prompt }),
+    body: JSON.stringify(body),
   });
   if (!res.ok) {
     const detail = await res.text();
@@ -24,13 +27,17 @@ export async function submitTask(prompt) {
 }
 
 /**
- * Stream pipeline events via SSE.
+ * Stream pipeline events via SSE. Supports cursor-based reconnection.
  * @param {string} taskId
  * @param {(event: object) => void} onEvent
+ * @param {number} [cursor=0] - resume from this event index (for reconnection)
  * @returns {{ close: () => void }} controller to stop listening
  */
-export function streamEvents(taskId, onEvent) {
-  const source = new EventSource(`${API_BASE}/tasks/${taskId}/events`);
+export function streamEvents(taskId, onEvent, cursor = 0) {
+  const url = cursor > 0
+    ? `${API_BASE}/tasks/${taskId}/events?cursor=${cursor}`
+    : `${API_BASE}/tasks/${taskId}/events`;
+  const source = new EventSource(url);
 
   source.onmessage = (e) => {
     try {
@@ -51,6 +58,21 @@ export function streamEvents(taskId, onEvent) {
   };
 
   return { close: () => source.close() };
+}
+
+/**
+ * Check if a task is still active on the server.
+ * @param {string} taskId
+ * @returns {Promise<{active: boolean, event_count: number}>}
+ */
+export async function checkTaskStatus(taskId) {
+  try {
+    const res = await fetch(`${API_BASE}/tasks/${taskId}/status`);
+    if (!res.ok) return { active: false, event_count: 0 };
+    return res.json();
+  } catch {
+    return { active: false, event_count: 0 };
+  }
 }
 
 /**
