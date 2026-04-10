@@ -15,7 +15,6 @@ export const isRunning = writable(false);
  */
 export const latestOutput = writable(null);
 
-/** @type {import('svelte/store').Writable<boolean>} */
 /** Preview panel state: 'closed' | 'thumbnail' | 'open' */
 export const sidebarOpen = writable('closed');
 
