@@ -89,3 +89,26 @@ body {
   background: var(--warning);
   animation: attention-glow 2s ease-in-out infinite;
 }
+
+/* Root mode — dangerous red glow on Loki title */
+@keyframes root-glow-pulse {
+  0%, 100% {
+    text-shadow:
+      0 0 4px #ff2222,
+      0 0 12px #ff222288,
+      0 0 24px #ff222244;
+    filter: brightness(1);
+  }
+  50% {
+    text-shadow:
+      0 0 8px #ff4444,
+      0 0 20px #ff2222aa,
+      0 0 40px #ff222266,
+      0 0 60px #ff000033;
+    filter: brightness(1.3);
+  }
+}
+.root-glow {
+  animation: root-glow-pulse 2s ease-in-out infinite;
+  letter-spacing: 0.05em;
+}
