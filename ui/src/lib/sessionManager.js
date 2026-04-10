@@ -8,7 +8,7 @@ import {
 } from './stores.js';
 import {
   fetchSessions, createSessionApi, fetchSession,
-  updateSessionApi, persistSessionEvents, checkTaskStatus, streamEvents,
+  updateSessionApi, deleteSessionApi, persistSessionEvents, checkTaskStatus, streamEvents,
 } from './api.js';
 
 const GREEK = ['α','β','γ','δ','ε','ζ','η','θ','ι','κ','λ','μ','ν','ξ','ο','π','ρ','σ','τ','υ','φ','χ','ψ','ω'];
@@ -167,6 +167,43 @@ export async function createSession() {
     return session;
   } catch (e) {
     console.error('[sessionManager] createSession failed:', e);
+  }
+}
+
+/**
+ * Delete a session. If it was active, switch to the nearest remaining session.
+ */
+export async function deleteSession(sessionId) {
+  try {
+    await deleteSessionApi(sessionId);
+
+    // Remove from local cache
+    sessionCache.delete(sessionId);
+
+    // Remove from sessions store and determine fallback
+    const list = get(sessions);
+    const idx = list.findIndex(s => s.id === sessionId);
+    const updated = list.filter(s => s.id !== sessionId);
+    sessions.set(updated);
+
+    // If we deleted the active session, switch to nearest neighbor
+    if (get(activeSessionId) === sessionId) {
+      if (updated.length === 0) {
+        // No sessions left — create a fresh one
+        const fresh = await createSessionApi('');
+        sessions.set([fresh]);
+        activeSessionId.set(fresh.id);
+        events.set([]);
+        currentTaskId.set(null);
+        isRunning.set(false);
+        latestOutput.set(null);
+      } else {
+        const nextIdx = Math.min(idx, updated.length - 1);
+        await switchSession(updated[nextIdx].id);
+      }
+    }
+  } catch (e) {
+    console.error('[sessionManager] deleteSession failed:', e);
   }
 }
 
