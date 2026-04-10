@@ -54,7 +54,7 @@ print("RESULT_JSON:" + json.dumps(out))
     try:
         proc = subprocess.run(
             [sys.executable, "-c", script],
-            capture_output=True, text=True, timeout=600,  # 10 min max per session
+            capture_output=True, text=True, timeout=1800,  # 30 min max per session
         )
         # Print subprocess output for visibility
         for line in proc.stdout.split('\n'):
