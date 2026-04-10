@@ -130,7 +130,11 @@
 
   const previewUrl = $derived(
     $latestOutput
-      ? getOutputUrl(`${$latestOutput.slug}/${$latestOutput.filename}`) + `?v=${iframeKey}`
+      ? getOutputUrl(
+          $latestOutput.version
+            ? `${$latestOutput.slug}/v${$latestOutput.version}/${$latestOutput.filename}`
+            : `${$latestOutput.slug}/${$latestOutput.filename}`
+        ) + `?v=${iframeKey}`
       : null
   );
 </script>
