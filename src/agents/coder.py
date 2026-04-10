@@ -21,7 +21,7 @@ import yaml
 from pathlib import Path
 from src.memory.simple_memory import SimpleMemory
 from src.skills.file_skill import get_file_skill
-from src.skills.git_skill import git_status, git_commit
+from src.skills.git_skill import git_commit
 from src.runtime.knowledge import get_coder_rules, splice_step_output
 
 # === Load config & prompt from sibling YAML ===
@@ -138,8 +138,6 @@ class CoderAgent:
         ctx = {"target_filename": "foci.py", "user_request": "", "tester_feedback": ""}
         for msg in reversed(messages):
             if not isinstance(msg, HumanMessage):
-                continue
-            if msg.content.startswith("Current git_status:"):
                 continue
             if "Target filename:" in msg.content:
                 match = re.search(r"Target filename:\s*([^\n]+)", msg.content)
@@ -271,12 +269,6 @@ class CoderAgent:
 
     async def code(self, state: AgentState) -> dict:
         messages = list(state.get("messages", []))
-
-        # Add git status context
-        try:
-            messages.append(HumanMessage(content=f"Current git_status:\n{git_status()}"))
-        except Exception:
-            messages.append(HumanMessage(content="Current git_status: unavailable"))
 
         ctx = self._parse_task_context(messages)
         target_filename = ctx["target_filename"]
