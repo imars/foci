@@ -23,6 +23,7 @@ class TaskContext:
     """Per-task isolation: each running pipeline gets its own bus, cancel flag, and message queue."""
     bus: TaskEventBus
     task_id: str
+    session_id: Optional[str] = None
     cancelled: bool = False
     message_queue: asyncio.Queue = field(default_factory=asyncio.Queue)
 
@@ -432,10 +433,10 @@ class EventEmittingRuntime(PARuntime):
     def _make_task_id(self, user_query: str) -> str:
         return hashlib.md5(f"{user_query}{time.time()}".encode()).hexdigest()[:12]
 
-    def _setup_bus(self, task_id: str) -> TaskContext:
+    def _setup_bus(self, task_id: str, session_id: Optional[str] = None) -> TaskContext:
         """Create and register a TaskContext with its own bus."""
         bus = create_bus(task_id)
-        ctx = TaskContext(bus=bus, task_id=task_id)
+        ctx = TaskContext(bus=bus, task_id=task_id, session_id=session_id)
         with self._ctx_lock:
             self._task_contexts[task_id] = ctx
         return ctx
@@ -444,6 +445,16 @@ class EventEmittingRuntime(PARuntime):
         ctx.bus.close()
         with self._ctx_lock:
             self._task_contexts.pop(task_id, None)
+        # Schedule bus removal after a delay so reconnecting SSE clients
+        # can still read the final events before the bus is cleaned up.
+        async def _delayed_remove():
+            await asyncio.sleep(30)
+            remove_bus(task_id)
+        try:
+            asyncio.get_running_loop().create_task(_delayed_remove())
+        except RuntimeError:
+            # No event loop (e.g., during shutdown) — remove immediately
+            remove_bus(task_id)
 
     def _record_task(self, task_id: str, prompt: str, status: str,
                      agents: str, start_time: float) -> None:
@@ -468,7 +479,7 @@ class EventEmittingRuntime(PARuntime):
         except Exception as e:
             print(f"❌ [TaskHistory] Failed to record {task_id[:8]}: {e}")
 
-    async def run_task(self, user_query: str) -> str:
+    async def run_task(self, user_query: str, session_id: Optional[str] = None) -> str:
         """Loki-orchestrated task execution. Returns task_id.
 
         Non-blocking: Loki replies immediately, pipeline runs in background."""
@@ -480,7 +491,16 @@ class EventEmittingRuntime(PARuntime):
 
         # ── Loki orchestration ──
         task_id = self._make_task_id(user_query)
-        ctx = self._setup_bus(task_id)
+        ctx = self._setup_bus(task_id, session_id=session_id)
+
+        # Associate task with session if provided
+        if session_id:
+            try:
+                from src.memory.session_store import get_session_store
+                store = get_session_store()
+                store.add_task_id(session_id, task_id)
+            except Exception:
+                pass  # Don't block task on session bookkeeping
 
         task_start = time.time()
         agents_used = ["loki"]

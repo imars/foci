@@ -7,7 +7,7 @@
   import DetailSlider from './components/DetailSlider.svelte';
   import { submitTask, streamEvents, cancelTask, sendMessage } from './lib/api.js';
   import { events, currentTaskId, isRunning, latestOutput, sidebarOpen, proactivityLevel, activeSessionId } from './lib/stores.js';
-  import { initSessions, autoTitle, setSseCloseCallback } from './lib/sessionManager.js';
+  import { initSessions, autoTitle, setSseCloseCallback, setSseReconnectCallback } from './lib/sessionManager.js';
 
   const proactivityLabels = ['reactive', 'suggestive', 'active'];
   const proactivityColors = ['var(--text-muted)', 'var(--warning)', 'var(--agent-loki)'];
@@ -28,12 +28,49 @@
 
   // Register SSE close callback for session switching
   $effect(() => {
-    setSseCloseCallback(() => {
+    setSseCloseCallback((opts) => {
       if (sseController) {
         sseController.close();
         sseController = null;
       }
-      isRunning.set(false);
+      // When switching sessions, preserve running state (snapshot already captured it).
+      // Only reset isRunning when not preserving (e.g., user explicitly stops).
+      if (!opts?.preserveRunningState) {
+        isRunning.set(false);
+      }
+    });
+  });
+
+  // Register SSE reconnect callback for session switching back to a running task
+  $effect(() => {
+    setSseReconnectCallback((taskId, cursor) => {
+      sseController = streamEvents(taskId, (event) => {
+        events.update((prev) => [...prev, event]);
+
+        if (event.event_type === 'output_written' && event.metadata) {
+          const artType = event.metadata.artifact_type || 'file';
+          if (artType !== 'validation') {
+            latestOutput.set({
+              slug: event.metadata.task_slug,
+              filename: event.metadata.filename,
+              version: event.metadata.version,
+              artifactType: artType,
+              artifactContent: event.metadata.artifact_content || null,
+              agent: event.agent || 'coder',
+            });
+            sidebarOpen.set(true);
+          }
+        }
+
+        if (event.metadata?.proactivity !== undefined) {
+          proactivityLevel.set(event.metadata.proactivity);
+        }
+
+        if (event.event_type === 'task_complete' || event.event_type === 'error') {
+          isRunning.set(false);
+          sseController = null;
+        }
+      }, cursor);
     });
   });
 
@@ -78,7 +115,7 @@
     isRunning.set(true);
 
     try {
-      const taskId = await submitTask(prompt);
+      const taskId = await submitTask(prompt, $activeSessionId);
       currentTaskId.set(taskId);
 
       sseController = streamEvents(taskId, (event) => {

@@ -8,7 +8,7 @@ import {
 } from './stores.js';
 import {
   fetchSessions, createSessionApi, fetchSession,
-  updateSessionApi, persistSessionEvents,
+  updateSessionApi, persistSessionEvents, checkTaskStatus, streamEvents,
 } from './api.js';
 
 const GREEK = ['α','β','γ','δ','ε','ζ','η','θ','ι','κ','λ','μ','ν','ξ','ο','π','ρ','σ','τ','υ','φ','χ','ψ','ω'];
@@ -46,11 +46,13 @@ function snapshotToCache(sessionId) {
     currentTaskId: get(currentTaskId),
     isRunning: get(isRunning),
     latestOutput: get(latestOutput),
+    eventCursor: get(events).filter(e => e.agent !== 'user').length,
   });
 }
 
 /**
  * Restore global stores from cache (or from backend).
+ * If the session had an active task, reconnects the SSE stream.
  */
 async function restoreFromCache(sessionId) {
   let cached = sessionCache.get(sessionId);
@@ -63,16 +65,45 @@ async function restoreFromCache(sessionId) {
         currentTaskId: null,
         isRunning: false,
         latestOutput: null,
+        eventCursor: 0,
       };
       sessionCache.set(sessionId, cached);
     } catch {
-      cached = { events: [], currentTaskId: null, isRunning: false, latestOutput: null };
+      cached = { events: [], currentTaskId: null, isRunning: false, latestOutput: null, eventCursor: 0 };
     }
   }
   events.set(cached.events);
   currentTaskId.set(cached.currentTaskId);
-  isRunning.set(cached.isRunning);
   latestOutput.set(cached.latestOutput);
+
+  // If session had a running task, check if it's still active and reconnect SSE
+  if (cached.isRunning && cached.currentTaskId) {
+    const status = await checkTaskStatus(cached.currentTaskId);
+    if (status.active || status.event_count > (cached.eventCursor || 0)) {
+      // Task is still running or has new events — reconnect SSE
+      isRunning.set(true);
+      const cursor = cached.eventCursor || 0;
+      _reconnectSSE(cached.currentTaskId, cursor);
+    } else {
+      // Task finished while we were away
+      isRunning.set(false);
+    }
+  } else {
+    isRunning.set(cached.isRunning);
+  }
+}
+
+/** Callback for App.svelte to register its SSE reconnection handler */
+let _sseReconnectCallback = null;
+
+export function setSseReconnectCallback(fn) {
+  _sseReconnectCallback = fn;
+}
+
+function _reconnectSSE(taskId, cursor) {
+  if (_sseReconnectCallback) {
+    _sseReconnectCallback(taskId, cursor);
+  }
 }
 
 /**
@@ -106,16 +137,18 @@ export async function switchSession(sessionId) {
   const currentId = get(activeSessionId);
   if (currentId === sessionId) return;
 
-  // Snapshot outgoing session
+  // Snapshot outgoing session BEFORE closing SSE (preserves isRunning=true)
   if (currentId) {
     snapshotToCache(currentId);
     // Persist events to backend (fire-and-forget)
     persistSessionEvents(currentId, get(events)).catch(() => {});
   }
 
-  // Close active SSE
+  // Close active SSE stream (but don't change isRunning —
+  // the snapshot already captured the true state, and the backend
+  // keeps the bus alive for reconnection)
   if (_sseCloseCallback) {
-    _sseCloseCallback();
+    _sseCloseCallback({ preserveRunningState: true });
   }
 
   // Restore incoming session
