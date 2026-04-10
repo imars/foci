@@ -434,13 +434,27 @@ class PARuntime:
         if build_steps:
             # Skip any leading skip_llm template steps (apply them immediately)
             start_idx = 0
+            accumulated_template = ""
             for idx, bs in enumerate(build_steps):
                 if bs.get("skip_llm"):
                     template_content = apply_template_step(bs)
+                    accumulated_template += template_content + "\n"
                     print(f"📋 [PA] Applied template step {idx + 1}: {bs['step'][:50]}... ({len(template_content)}B)")
                     start_idx = idx + 1
                 else:
                     break
+            # Write accumulated template to output file so coder can build on it
+            if accumulated_template.strip():
+                target_filename = state.get("target_filename", self.default_filename)
+                task_slug = state.get("task_slug", "")
+                if task_slug:
+                    template_dir = self.out_dir / task_slug
+                else:
+                    template_dir = self.out_dir
+                template_dir.mkdir(parents=True, exist_ok=True)
+                template_path = template_dir / target_filename
+                template_path.write_text(accumulated_template.strip() + "\n", encoding="utf-8")
+                print(f"📋 [PA] Template skeleton written → {template_path} ({len(accumulated_template)}B)")
             step_state["build_steps"] = build_steps
             step_state["current_step_index"] = start_idx
             step_state["current_step"] = build_steps[start_idx] if start_idx < len(build_steps) else build_steps[-1]
