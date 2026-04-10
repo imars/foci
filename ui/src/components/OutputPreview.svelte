@@ -1,33 +1,56 @@
 <script>
   import { untrack } from 'svelte';
-  import { events, latestOutput, sidebarOpen, proactivityLevel } from '../lib/stores.js';
+  import { events, latestOutput, sidebarOpen } from '../lib/stores.js';
   import { getOutputUrl } from '../lib/api.js';
-
-  const proactivityColors = ['var(--text-muted)', 'var(--warning)', 'var(--agent-loki)'];
 
   let iframeKey = $state(0);
   let prevVersion = null;
+
+  // Resize state
+  let panelWidth = $state(400);
+  let isResizing = $state(false);
+  const MIN_WIDTH = 400;
+
+  // Drag-to-scroll state for thumbnail gallery
   let galleryEl = $state(null);
   let isDragging = $state(false);
+  let pendingDrag = false;
   let dragStartY = 0;
   let scrollStartY = 0;
+
+  // Three-state cycle: closed → thumbnail → open → closed
+  function toggle() {
+    sidebarOpen.update((v) => {
+      if (v === 'closed') return 'thumbnail';
+      if (v === 'thumbnail') return 'open';
+      return 'closed';
+    });
+  }
 
   function reload() {
     iframeKey++;
   }
 
-  function toggle() {
-    sidebarOpen.update((v) => !v);
-  }
-
   function selectOutput(output) {
     latestOutput.set(output);
-    sidebarOpen.set(true);
+    sidebarOpen.set('open');
   }
 
-  // Drag-to-scroll handlers
-  let pendingDrag = false;
+  // Badge opacity per state
+  const badgeOpacity = $derived(
+    $sidebarOpen === 'closed' ? 0.3
+    : $sidebarOpen === 'thumbnail' ? 0.6
+    : 0.9
+  );
 
+  // Panel width per state
+  const currentWidth = $derived(
+    $sidebarOpen === 'closed' ? 0
+    : $sidebarOpen === 'thumbnail' ? 100
+    : panelWidth
+  );
+
+  // Drag-to-scroll handlers
   function startDrag(e) {
     pendingDrag = true;
     isDragging = false;
@@ -55,6 +78,26 @@
     isDragging = false;
   }
 
+  // Resize handlers
+  function startResize(e) {
+    isResizing = true;
+    e.preventDefault();
+    const startX = e.clientX;
+    const startW = panelWidth;
+
+    function onMove(ev) {
+      // Dragging left increases width (panel is on the right)
+      panelWidth = Math.max(MIN_WIDTH, startW + (startX - ev.clientX));
+    }
+    function onUp() {
+      isResizing = false;
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+    }
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  }
+
   // Auto-reload when version changes
   $effect(() => {
     const v = $latestOutput?.version;
@@ -65,13 +108,12 @@
   });
 
   // Derive all previewable outputs (latest version per slug)
-  // Skip validation and inline artifacts — only show files that can be previewed
   const allOutputs = $derived.by(() => {
     const bySlug = {};
     for (const e of $events) {
       if (e.event_type === 'output_written' && e.metadata) {
         const artType = e.metadata.artifact_type || 'file';
-        if (artType === 'validation') continue;  // Skip tester validation cards
+        if (artType === 'validation') continue;
         const key = `${e.metadata.task_slug}-${e.agent || 'coder'}`;
         bySlug[key] = {
           slug: e.metadata.task_slug,
@@ -93,42 +135,60 @@
   );
 </script>
 
-<div class="flex flex-col shrink-0 border-l border-[var(--border)] relative">
-  <!-- Header tab — always visible, aligns with main header -->
-  <button
-    onclick={toggle}
-    class="flex items-center gap-2 px-4 py-2 border-b border-[var(--border)] bg-[var(--bg-secondary)] shrink-0 cursor-pointer transition-colors text-left hover:opacity-80 box-border"
-    style="color: {$sidebarOpen ? proactivityColors[$proactivityLevel] : 'var(--text-muted)'}; opacity: {$sidebarOpen ? 0.5 : 1}"
-  >
-    <span class="text-base font-bold whitespace-nowrap leading-none">Preview</span>
-    {#if $sidebarOpen && $latestOutput}
-      <a
-        href={previewUrl}
-        target="_blank"
-        class="inline-flex items-center px-1.5 rounded text-[10px] font-bold bg-[var(--accent-dim)] text-[var(--accent)] leading-none hover:underline"
-        title="Open in new tab"
-        onclick={(e) => e.stopPropagation()}
-      >
-        v{$latestOutput.version} &#8599;
-      </a>
-      <div class="flex-1"></div>
-      <button
-        onclick={(e) => { e.stopPropagation(); reload(); }}
-        class="text-[var(--text-muted)] hover:text-[var(--text-primary)] transition-colors leading-none"
-        title="Reload preview"
-      >
-        &#8635;
-      </button>
-    {/if}
-  </button>
+<!-- Floating "Preview" badge — stationary at top-right -->
+<button
+  onclick={toggle}
+  class="fixed top-0 right-0 z-10 flex items-center min-h-[41px] px-4 py-2 bg-[var(--bg-secondary)] border-b border-[var(--border)] cursor-pointer transition-opacity duration-200 hover:opacity-100 box-border"
+  style="color: var(--text-muted); opacity: {badgeOpacity}"
+  title={$sidebarOpen === 'closed' ? 'Show thumbnails' : $sidebarOpen === 'thumbnail' ? 'Open preview' : 'Close preview'}
+>
+  <span class="text-base font-bold whitespace-nowrap leading-none">Preview</span>
+  {#if $sidebarOpen === 'open' && $latestOutput}
+    <a
+      href={previewUrl}
+      target="_blank"
+      class="ml-2 inline-flex items-center px-1.5 rounded text-[10px] font-bold bg-[var(--accent-dim)] text-[var(--accent)] leading-none hover:underline"
+      title="Open in new tab"
+      onclick={(e) => e.stopPropagation()}
+    >
+      v{$latestOutput.version} &#8599;
+    </a>
+    <div class="flex-1"></div>
+    <button
+      onclick={(e) => { e.stopPropagation(); reload(); }}
+      class="ml-2 text-[var(--text-muted)] hover:text-[var(--text-primary)] transition-colors leading-none"
+      title="Reload preview"
+    >
+      &#8635;
+    </button>
+  {/if}
+</button>
 
-  <!-- Thumbnail gallery — visible when panel is closed -->
-  {#if allOutputs.length > 0}
+<!-- Panel body -->
+<div
+  class="flex flex-col shrink-0 relative transition-[width] duration-300 ease-in-out overflow-hidden"
+  class:border-l={$sidebarOpen !== 'closed'}
+  style="width: {currentWidth}px; border-color: var(--border)"
+>
+  <!-- Header spacer to align with 41px header row -->
+  <div class="min-h-[41px] shrink-0 border-b border-[var(--border)] bg-[var(--bg-secondary)]"></div>
+
+  <!-- Resize handle (open state only) -->
+  {#if $sidebarOpen === 'open'}
+    <div
+      class="absolute top-0 left-0 w-1 h-full cursor-col-resize z-20 hover:bg-[var(--accent)] transition-colors"
+      style="opacity: {isResizing ? 0.5 : 0}"
+      onpointerdown={startResize}
+    ></div>
+  {/if}
+
+  <!-- Thumbnail gallery (thumbnail state) -->
+  {#if $sidebarOpen === 'thumbnail' && allOutputs.length > 0}
     <div
       bind:this={galleryEl}
-      class="absolute top-[41px] left-0 right-0 bottom-0 overflow-y-auto flex flex-col gap-2 p-2 cursor-grab"
+      class="flex-1 overflow-y-auto flex flex-col gap-2 p-2 cursor-grab"
       class:cursor-grabbing={isDragging}
-      style="opacity: {$sidebarOpen ? 0 : 1}; pointer-events: {$sidebarOpen ? 'none' : 'auto'}; transition: opacity 0.2s ease; scrollbar-width: none;"
+      style="scrollbar-width: none;"
       onpointerdown={startDrag}
       onpointermove={onDrag}
       onpointerup={endDrag}
@@ -172,12 +232,9 @@
     </div>
   {/if}
 
-  <!-- Sliding panel body -->
-  <div
-    class="flex-1 overflow-hidden transition-[width] duration-300 ease-in-out"
-    style="width: {$sidebarOpen ? 400 : 0}px"
-  >
-    <div class="w-[400px] h-full">
+  <!-- Full preview (open state) -->
+  {#if $sidebarOpen === 'open'}
+    <div class="flex-1 overflow-hidden" style="width: {panelWidth}px">
       {#if $latestOutput?.artifactType === 'yaml' && $latestOutput?.artifactContent}
         <div class="w-full h-full overflow-auto p-4 bg-[var(--bg-primary)]">
           <div class="flex items-center gap-2 mb-3">
@@ -214,11 +271,10 @@
         </div>
       {/if}
     </div>
-  </div>
+  {/if}
 </div>
 
 <style>
-  /* Hide scrollbar for gallery */
   .cursor-grab::-webkit-scrollbar {
     display: none;
   }
