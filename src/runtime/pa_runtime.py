@@ -92,12 +92,42 @@ class PARuntime:
         print(f"[PARuntime] Configured default output filename → {self.default_filename} (project: {self.project_name})")
         print(f"✅ [PARuntime] Initialized in {mode.upper()} mode with REAL ChromaDB + hybrid semantic routing")
 
+    # Language keyword → extension mapping (checked before defaulting to .py)
+    _LANG_EXTENSIONS = {
+        ".lisp": ["lisp", "common lisp", "clisp", "sbcl"],
+        ".scm": ["scheme", "racket", "guile"],
+        ".clj": ["clojure"],
+        ".rb": ["ruby"],
+        ".rs": ["rust", "cargo"],
+        ".go": ["golang", " go "],
+        ".java": ["java ", "javac"],
+        ".c": [" c program", " c code", "write a c ", "in c,"],
+        ".cpp": ["c++", "cpp"],
+        ".sh": ["bash", "shell script", "zsh"],
+        ".lua": ["lua "],
+        ".pl": ["perl "],
+        ".r": [" r program", " r script", "rstudio"],
+        ".swift": ["swift "],
+        ".kt": ["kotlin"],
+        ".ts": ["typescript"],
+        ".hs": ["haskell"],
+        ".ex": ["elixir"],
+        ".erl": ["erlang"],
+        ".ml": ["ocaml"],
+        ".zig": ["zig "],
+    }
+
     def _infer_extension(self, text: str) -> str:
         """Infer output file extension from task description keywords."""
         lower = text.lower()
         # PDF requests need a Python script to generate the PDF — check first
         if "pdf" in lower:
             return ".py"
+        # Check for explicit language keywords BEFORE web/game heuristics
+        # (e.g., "Ruby web scraper" should be .rb, not .html)
+        for ext, keywords in self._LANG_EXTENSIONS.items():
+            if any(kw in lower for kw in keywords):
+                return ext
         web_keywords = ["web", "html", "website", "page", "browser", "canvas", "dom",
                         "three.js", "threejs", "webgl", "p5.js", "d3.js", "phaser",
                         "javascript", "js ", ".js", "simulation", "interactive"]

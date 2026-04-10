@@ -47,17 +47,20 @@ class TesterAgent:
         # model preamble doesn't cause false positives (e.g. DOCTYPE check).
         content = re.sub(r"<think>.*?</think>\s*", "", content, flags=re.DOTALL)
 
+        is_python = filename.endswith(".py")
+
         if is_html:
             if html_cfg.get("require_doctype", True) and "<!DOCTYPE" not in content.upper()[:50]:
                 issues.append("Missing <!DOCTYPE html> at the start.")
             if html_cfg.get("require_closing_html", True) and "</html>" not in content:
                 issues.append("HTML is truncated — missing </html>. Output the COMPLETE file.")
-        else:
+        elif is_python:
             if py_cfg.get("require_parseable", True):
                 try:
                     ast.parse(content)
                 except SyntaxError as e:
                     issues.append(f"Python syntax error at line {e.lineno}: {e.msg}.")
+        # Non-Python, non-HTML files: no language-specific structural checks
         return issues
 
     # Phrases that are confirmations, not task descriptions. If user_query
@@ -141,9 +144,11 @@ class TesterAgent:
             knowledge_issues = apply_tester_checks(content, user_query)
             issues.extend(knowledge_issues)
         else:
+            # Apply min_bytes check to all code files (language-agnostic)
             min_bytes = self.config.get("validation", {}).get("python", {}).get("min_bytes", 100)
             if len(content) < min_bytes:
-                issues.append(f"File is only {len(content)} bytes — need {min_bytes}+ for a real implementation.")
+                lang = Path(filename).suffix.lstrip('.') or 'code'
+                issues.append(f"File is only {len(content)} bytes — need {min_bytes}+ for a real {lang} implementation.")
 
         return issues
 
