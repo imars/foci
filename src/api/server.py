@@ -363,7 +363,33 @@ async def get_system_health():
     health["active_tasks"] = len(runtime._active_tasks)
     health["proactivity"] = runtime.proactivity
 
+    # Reflection count (heuristic, no LLM, fast)
+    try:
+        from src.reflection.engine import analyze as reflection_analyze
+        reflections = reflection_analyze()
+        health["reflections"] = len(reflections)
+    except Exception:
+        health["reflections"] = 0
+
     return health
+
+
+@app.post("/api/analyst/run")
+async def run_analyst(body: dict):
+    """Run the Analyst agent and return its report."""
+    scope = body.get("scope", "full")
+    query = body.get("query", "")
+
+    def _run():
+        from src.agents.analyst import AnalystAgent
+        from src.runtime.signal_bus import get_signal_bus
+        from src.runtime.llm_provider import LLMProvider
+        provider = LLMProvider()
+        analyst = AnalystAgent(signal_bus=get_signal_bus(), llm=provider.get_llm(remote=True))
+        return analyst.analyze(query=query, scope=scope)
+
+    report = await asyncio.to_thread(_run)
+    return {"report": report, "timestamp": time.time(), "scope": scope}
 
 
 @app.get("/api/agents/detail")
