@@ -100,7 +100,9 @@ def main():
                 print(f"⚠️ UI build failed (server will start without fresh UI):\n{result.stderr[-300:]}")
         print(f"🚀 Starting Foci API server on port {args.port}...")
         import uvicorn
-        uvicorn.run("src.api.server:app", host="0.0.0.0", port=args.port, reload=True)
+        uvicorn.run("src.api.server:app", host="0.0.0.0", port=args.port,
+                    reload=True, reload_dirs=["src", "config"],
+                    reload_includes=["*.py", "*.yaml"])
         return
 
     # ── NEW: Assistant front-end (CLI + Gradio web UI) ─────────────────────

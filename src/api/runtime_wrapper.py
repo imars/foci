@@ -63,8 +63,7 @@ class EventEmittingRuntime(PARuntime):
 
     @property
     def _current_task_id(self) -> Optional[str]:
-        """Backward compat: server.py reads this after submit_task."""
-        # Return most recently added task
+        """Most recently added task ID (used by cancel endpoint fallback)."""
         if self._task_contexts:
             return list(self._task_contexts.keys())[-1]
         return None
@@ -84,9 +83,6 @@ class EventEmittingRuntime(PARuntime):
         tid = getattr(self._thread_task_id, "value", None)
         if tid:
             return self._task_contexts.get(tid)
-        # Fallback: if only one task running, use it
-        if len(self._task_contexts) == 1:
-            return next(iter(self._task_contexts.values()))
         return None
 
     def _check_cancelled(self, state: Dict[str, Any]) -> bool:
@@ -438,10 +434,7 @@ class EventEmittingRuntime(PARuntime):
 
     def _setup_bus(self, task_id: str) -> TaskContext:
         """Create and register a TaskContext with its own bus."""
-        bus = create_bus("pending")
-        remove_bus("pending")
-        _buses[task_id] = bus
-
+        bus = create_bus(task_id)
         ctx = TaskContext(bus=bus, task_id=task_id)
         with self._ctx_lock:
             self._task_contexts[task_id] = ctx
@@ -455,20 +448,25 @@ class EventEmittingRuntime(PARuntime):
     def _record_task(self, task_id: str, prompt: str, status: str,
                      agents: str, start_time: float) -> None:
         """Append a completed task summary to memory for dashboard history."""
-        mem = self._get_memory()
-        history = mem.get("task_history", [])
-        elapsed = time.time() - start_time
-        hours, remainder = divmod(int(elapsed), 3600)
-        mins, secs = divmod(remainder, 60)
-        history.append({
-            "id": task_id[:8],
-            "prompt": prompt[:120],
-            "status": status,
-            "agents": agents,
-            "time": f"{hours:02d}:{mins:02d}:{secs:02d}",
-            "timestamp": time.time(),
-        })
-        mem.set("task_history", history[-200:])
+        try:
+            mem = self._get_memory()
+            history = mem.get("task_history", [])
+            elapsed = time.time() - start_time
+            hours, remainder = divmod(int(elapsed), 3600)
+            mins, secs = divmod(remainder, 60)
+            entry = {
+                "id": task_id[:8],
+                "prompt": prompt[:120],
+                "status": status,
+                "agents": agents,
+                "time": f"{hours:02d}:{mins:02d}:{secs:02d}",
+                "timestamp": time.time(),
+            }
+            history.append(entry)
+            mem.set("task_history", history[-200:])
+            print(f"📋 [TaskHistory] Recorded: {task_id[:8]} — {status} ({entry['time']})")
+        except Exception as e:
+            print(f"❌ [TaskHistory] Failed to record {task_id[:8]}: {e}")
 
     async def run_task(self, user_query: str) -> str:
         """Loki-orchestrated task execution. Returns task_id.
@@ -596,6 +594,7 @@ class EventEmittingRuntime(PARuntime):
                                        model_preference: str = None,
                                        coding_mode: str = None) -> None:
         """Run the full pipeline in background. User chat stays responsive."""
+        status = "unknown"
         try:
             # Use the original query for add_task (filename/extension inference)
             # then inject prior research into the pipeline messages separately
@@ -627,18 +626,18 @@ class EventEmittingRuntime(PARuntime):
 
             result = await asyncio.to_thread(_run_with_context)
 
+            status = "complete"
             self._emit_to_ctx(ctx, "task_complete", agent="system",
                               content=result.get("output_file", ""),
                               success=result.get("success", False),
                               task_id=task_id)
             self._save_pipeline_result(result)
-            self._record_task(task_id, query, "complete",
-                              "loki → pipeline", task_start)
-        except Exception as e:
+        except BaseException as e:
+            status = "failed"
             self._emit_to_ctx(ctx, "error", agent="system", content=str(e))
-            self._record_task(task_id, query, "failed",
-                              "loki → pipeline", task_start)
         finally:
+            self._record_task(task_id, query, status,
+                              "loki → pipeline", task_start)
             self._teardown_bus(task_id, ctx)
 
     async def _run_pipeline(self, query: str) -> str:
