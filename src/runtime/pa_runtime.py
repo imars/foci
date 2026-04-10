@@ -22,7 +22,7 @@ import yaml
 import re
 from .llm_provider import LLMProvider
 from .model_selector import get_model_selector
-from src.utils.llm_utils import classify_complexity
+from src.utils.llm_utils import classify_complexity, infer_extension
 from src.agents.tester import TesterAgent
 from src.agents.researcher import ResearcherAgent
 from src.agents.architect import ArchitectAgent
@@ -112,7 +112,60 @@ class PARuntime:
             return ".html"
         if any(kw in lower for kw in game_web_keywords) and not any(kw in lower for kw in game_web_exclusions):
             return ".html"
+        # LLM fallback — ask the model what extension to use
+        try:
+            llm = self.llm_provider.get_llm(remote=True)
+            ext = infer_extension(llm, text, timeout_seconds=10)
+            if ext and ext != ".py":
+                self._learn_extension(ext, text)
+                return ext
+        except Exception as e:
+            print(f"[PA] ⚠️ LLM extension inference failed ({e})")
         return ".py"
+
+    def _learn_extension(self, ext: str, query: str) -> None:
+        """Persist a newly discovered extension to pa_runtime.yaml so future
+        runs don't need the LLM call."""
+        try:
+            # Extract a keyword from the query to use as the match term
+            import re as _re
+            words = _re.findall(r'\b[a-z]{2,}\b', query.lower())
+            stop = {"a", "an", "the", "of", "for", "to", "and", "in", "on", "with",
+                    "produce", "create", "build", "make", "implement", "write",
+                    "generate", "program", "that", "using", "please", "output",
+                    "counts", "count", "file", "code", "simple", "basic", "new"}
+            keywords = [w for w in words if w not in stop][:2]
+            if not keywords:
+                return
+            # Update the in-memory config
+            lang_ext = _BOOTSTRAP.setdefault("lang_extensions", {})
+            if ext not in lang_ext:
+                lang_ext[ext] = keywords
+                # Persist to YAML
+                with open(BOOTSTRAP_PATH, encoding="utf-8") as f:
+                    content = f.read()
+                # Append under lang_extensions
+                entry = f"  {ext}: [{', '.join(keywords)}]\n"
+                if "lang_extensions:" in content:
+                    # Insert before the next top-level key (line starting without indent)
+                    lines = content.split("\n")
+                    insert_idx = None
+                    in_lang = False
+                    for i, line in enumerate(lines):
+                        if line.startswith("lang_extensions:"):
+                            in_lang = True
+                            continue
+                        if in_lang:
+                            if line and not line.startswith(" ") and not line.startswith("#"):
+                                insert_idx = i
+                                break
+                    if insert_idx is not None:
+                        lines.insert(insert_idx, entry.rstrip())
+                        with open(BOOTSTRAP_PATH, "w", encoding="utf-8") as f:
+                            f.write("\n".join(lines))
+                        print(f"📝 [PA] Learned new extension: {ext} → {keywords} (saved to pa_runtime.yaml)")
+        except Exception as e:
+            print(f"⚠️ [PA] Failed to persist extension {ext}: {e}")
 
     def _derive_filename(self, manifest: Dict, user_input: str) -> str:
         combined_text = user_input
