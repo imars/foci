@@ -293,9 +293,13 @@ class HistoryTruncatingWrapper(BaseChatModel):
             return ChatResult(generations=[ChatGeneration(message=result)])
         except Exception as e:
             err = str(e).lower()
-            if any(x in err for x in ["429", "rate limit", "tokens per day", "tpd", "quota"]):
+            # Model not found / auth errors are permanent — skip retries, go straight to racing
+            _is_permanent = any(x in err for x in ["404", "not_found", "does not exist", "model_not_found", "401", "unauthorized", "invalid api key", "authentication"])
+            if _is_permanent:
+                print(f"⚠️ [LLMWrapper] Permanent provider error — racing fallback providers")
+            if _is_permanent or any(x in err for x in ["429", "rate limit", "tokens per day", "tpd", "quota"]):
                 rate_limit_retries = getattr(self, "_rate_limit_retries", 0)
-                if rate_limit_retries < 1:
+                if not _is_permanent and rate_limit_retries < 1:
                     object.__setattr__(self, "_rate_limit_retries", rate_limit_retries + 1)
                     print(f"⚠️ [LLMWrapper] Rate limit hit — retrying after 5s...")
                     time.sleep(5)
