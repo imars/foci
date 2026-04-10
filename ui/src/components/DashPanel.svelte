@@ -1,7 +1,7 @@
 <script>
   import { onMount } from 'svelte';
   import { proactivityLevel } from '../lib/stores.js';
-  import { fetchAgentStatus, fetchMemoryStats, fetchTaskHistory, fetchSignals, fetchSystemHealth, fetchAgentDetail } from '../lib/dashApi.js';
+  import { fetchAgentStatus, fetchMemoryStats, fetchTaskHistory, fetchSignals, fetchSystemHealth, fetchAgentDetail, runAnalystReport } from '../lib/dashApi.js';
 
   /** @type {{ thumbnail: boolean }} */
   let { thumbnail = false } = $props();
@@ -13,6 +13,27 @@
   let health = $state(null);
   let agentDetail = $state([]);
   let isRoot = $derived($proactivityLevel >= 3);
+
+  // Analyst state
+  let analystScope = $state('full');
+  let analystRunning = $state(false);
+  let analystReport = $state(null);  // { report, timestamp, scope }
+
+  // Derived live metrics from polled data
+  const failedTasks = $derived(tasks.filter(t => t.status === 'failed').length);
+  const totalTasks = $derived(tasks.length);
+  const failureRate = $derived(totalTasks > 0 ? Math.round((failedTasks / totalTasks) * 100) : 0);
+
+  async function handleRunAnalyst() {
+    analystRunning = true;
+    try {
+      analystReport = await runAnalystReport(analystScope);
+    } catch (e) {
+      analystReport = { report: `Error: ${e.message}`, timestamp: Date.now() / 1000, scope: analystScope };
+    } finally {
+      analystRunning = false;
+    }
+  }
 
   // Status dot color mapping
   const statusColors = { idle: 'var(--success)', busy: 'var(--warning)', error: 'var(--error)' };
@@ -269,6 +290,69 @@
         </div>
       {:else}
         <div class="text-xs text-[var(--text-muted)] text-center py-4 opacity-50 border border-[var(--border)] rounded-lg">No signals</div>
+      {/if}
+    </section>
+
+    <!-- Analyst -->
+    <section>
+      <div class="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)] mb-2" style="color: var(--agent-analyst)">Analyst</div>
+
+      <!-- Live metrics strip -->
+      <div class="grid grid-cols-4 gap-2 mb-3">
+        <div class="bg-[var(--bg-primary)] border border-[var(--border)] rounded-lg p-2 text-center">
+          <div class="text-lg font-bold" style="color: {signals.summary.total > 0 ? '#d29922' : 'var(--success)'}">{signals.summary.total}</div>
+          <div class="text-[8px] text-[var(--text-muted)]">Signals</div>
+        </div>
+        <div class="bg-[var(--bg-primary)] border border-[var(--border)] rounded-lg p-2 text-center">
+          <div class="text-lg font-bold" style="color: {signals.summary.systemic > 0 ? '#f85149' : 'var(--success)'}">{signals.summary.systemic}</div>
+          <div class="text-[8px] text-[var(--text-muted)]">Systemic</div>
+        </div>
+        <div class="bg-[var(--bg-primary)] border border-[var(--border)] rounded-lg p-2 text-center">
+          <div class="text-lg font-bold" style="color: {failureRate > 20 ? '#f85149' : failureRate > 5 ? '#d29922' : 'var(--success)'}">{failureRate}%</div>
+          <div class="text-[8px] text-[var(--text-muted)]">Fail Rate</div>
+        </div>
+        <div class="bg-[var(--bg-primary)] border border-[var(--border)] rounded-lg p-2 text-center">
+          <div class="text-lg font-bold" style="color: {(health?.reflections || 0) > 0 ? '#d29922' : 'var(--success)'}">{health?.reflections || 0}</div>
+          <div class="text-[8px] text-[var(--text-muted)]">Patterns</div>
+        </div>
+      </div>
+
+      <!-- Scope selector + run button -->
+      <div class="flex items-center gap-1.5 mb-2">
+        {#each ['full', 'signals', 'tasks', 'system', 'reflections'] as scope}
+          <button
+            onclick={() => analystScope = scope}
+            class="px-2 py-1 text-[9px] rounded-md border transition-colors cursor-pointer"
+            style="
+              background: {analystScope === scope ? 'var(--agent-analyst)' + '20' : 'var(--bg-primary)'};
+              border-color: {analystScope === scope ? 'var(--agent-analyst)' : 'var(--border)'};
+              color: {analystScope === scope ? 'var(--agent-analyst)' : 'var(--text-muted)'}
+            "
+          >{scope}</button>
+        {/each}
+        <button
+          onclick={handleRunAnalyst}
+          disabled={analystRunning}
+          class="ml-auto px-3 py-1 text-[9px] font-bold rounded-md border cursor-pointer transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+          style="background: var(--agent-analyst)20; border-color: var(--agent-analyst); color: var(--agent-analyst)"
+        >
+          {#if analystRunning}
+            <span class="inline-block w-3 h-3 border-2 border-[var(--agent-analyst)] border-t-transparent rounded-full animate-spin"></span>
+          {:else}
+            Run
+          {/if}
+        </button>
+      </div>
+
+      <!-- Report display -->
+      {#if analystReport}
+        <div class="bg-[var(--bg-primary)] border border-[var(--border)] rounded-lg p-3 overflow-y-auto max-h-64">
+          <div class="flex items-center justify-between mb-2">
+            <span class="text-[9px] font-semibold uppercase" style="color: var(--agent-analyst)">{analystReport.scope} report</span>
+            <span class="text-[8px] text-[var(--text-muted)]">{formatTimestamp(analystReport.timestamp)}</span>
+          </div>
+          <pre class="text-[10px] text-[var(--text-secondary)] whitespace-pre-wrap font-[var(--font-mono)] leading-relaxed m-0">{analystReport.report}</pre>
+        </div>
       {/if}
     </section>
 

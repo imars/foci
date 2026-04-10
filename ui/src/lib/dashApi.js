@@ -57,3 +57,18 @@ export async function fetchAgentDetail() {
   if (!res.ok) throw new Error(`Agent detail: ${res.status}`);
   return res.json();
 }
+
+/**
+ * @param {string} scope - "full"|"signals"|"tasks"|"system"|"reflections"
+ * @param {string} query - optional natural-language question
+ * @returns {Promise<{report: string, timestamp: number, scope: string}>}
+ */
+export async function runAnalystReport(scope = 'full', query = '') {
+  const res = await fetch(`${API_BASE}/analyst/run`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ scope, query }),
+  });
+  if (!res.ok) throw new Error(`Analyst: ${res.status}`);
+  return res.json();
+}
