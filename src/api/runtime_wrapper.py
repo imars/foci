@@ -343,6 +343,8 @@ class EventEmittingRuntime(PARuntime):
         "build it", "sure", "ok", "okay", "yep", "go for it", "ship it",
         "sounds good", "let's build it", "please", "please do",
         "you decide", "your choice", "whatever you think",
+        # Model preference responses — implicitly confirm the pending task
+        "cloud", "local", "use cloud", "use local",
     }
 
     def _resolve_pipeline_query(self, current_msg: str,
