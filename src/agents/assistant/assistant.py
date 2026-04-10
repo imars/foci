@@ -112,7 +112,7 @@ class Assistant:
             return researcher.research(task)
         elif agent == "architect":
             from src.agents.architect import ArchitectAgent
-            architect = ArchitectAgent({}, None, self._llm_provider.get_llm(remote=False))
+            architect = ArchitectAgent({}, None, self._llm_provider.get_llm(remote=False), mode="pa")
             return architect.process(task, command="upscale")
         return {"summary": "Conductor call complete"}
 
