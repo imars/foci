@@ -196,7 +196,8 @@ async def serve_output(path: str):
         ".zig": "text/plain", ".cs": "text/plain", ".fs": "text/plain",
         ".scala": "text/plain", ".jl": "text/plain", ".dart": "text/plain",
         ".v": "text/plain", ".nim": "text/plain", ".groovy": "text/plain",
-        ".ps1": "text/plain", ".txt": "text/plain", ".md": "text/markdown",
+        ".ps1": "text/plain", ".asm": "text/plain",
+        ".txt": "text/plain", ".md": "text/markdown",
     }
     return FileResponse(file_path, media_type=media_types.get(suffix, "application/octet-stream"))
 
