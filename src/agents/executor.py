@@ -106,24 +106,46 @@ class ExecutorAgent:
             "build_steps": state.get("build_steps"),
             "current_step_index": state.get("current_step_index"),
             "current_step": state.get("current_step"),
+            "model_preference": state.get("model_preference"),
+            "coding_mode": state.get("coding_mode"),
+            "current_model": state.get("current_model", ""),
+            "last_tester_error": state.get("last_tester_error", ""),
+            "user_query": state.get("user_query", ""),
+            "task_id": state.get("task_id", ""),
         }
 
         try:
-            # Delegate to CoderAgent (async-safe wrapper for sync Executor)
-            result = asyncio.run(self.coder.code(coder_state))
+            # Delegate to CoderAgent — use existing event loop if available
+            # (LangGraph may run graph.invoke inside an event loop context).
+            # asyncio.run() raises RuntimeError when a loop is already running,
+            # so we detect and adapt.
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = None
+            if loop and loop.is_running():
+                # Already inside an event loop — use nest_asyncio or a new thread
+                import concurrent.futures
+                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                    future = pool.submit(asyncio.run, self.coder.code(coder_state))
+                    result = future.result(timeout=300)
+            else:
+                result = asyncio.run(self.coder.code(coder_state))
 
             print("✅ [Executor] CoderAgent executed successfully (pure file content written)")
 
             final_message = result.get("messages", [])[-1].content if result.get("messages") else ""
             next_role = result.get("next", "tester")
 
-            # Propagate output_version and artifact info from coder result back to state
+            # Propagate output_version, model state, and artifact info from coder result back to state
             if "output_version" in result:
                 state["output_version"] = result["output_version"]
             if "produced_artifacts" in result:
                 state["produced_artifacts"] = result["produced_artifacts"]
             if "source_code" in result:
                 state["source_code"] = result["source_code"]
+            if "current_model" in result:
+                state["current_model"] = result["current_model"]
 
             return final_message, next_role
             
