@@ -52,17 +52,61 @@ def _strip_think_blocks(text: str) -> str:
 
 
 def _sanitize_cjk(text: str) -> str:
-    """Replace fullwidth ASCII variants that deepseek-v3 sometimes emits in code.
-    Maps U+FF01..U+FF5E back to their ASCII equivalents (U+0021..U+007E).
-    This fixes issues like fullwidth '(' (U+FF08) appearing instead of '('."""
-    result = []
-    for ch in text:
-        cp = ord(ch)
-        if 0xFF01 <= cp <= 0xFF5E:
-            result.append(chr(cp - 0xFEE0))
-        else:
-            result.append(ch)
-    return ''.join(result)
+    """Remove non-ASCII characters that deepseek-v3 sometimes emits in code.
+    Handles fullwidth ASCII variants (U+FF01..U+FF5E → ASCII) and strips
+    CJK ideographs that corrupt variable names and syntax.
+    Preserves non-ASCII inside string literals (single/double/triple quoted)."""
+    lines = text.split('\n')
+    cleaned = []
+    for line in lines:
+        # Find string literal regions so we can preserve non-ASCII in them
+        protected = set()  # character indices inside string literals
+        i = 0
+        while i < len(line):
+            # Check for triple-quoted strings
+            for q in ('"""', "'''"):
+                if line[i:i+3] == q:
+                    end = line.find(q, i + 3)
+                    if end == -1:
+                        protected.update(range(i, len(line)))
+                        i = len(line)
+                    else:
+                        protected.update(range(i, end + 3))
+                        i = end + 3
+                    break
+            else:
+                # Check for single/double quoted strings
+                if line[i] in ('"', "'"):
+                    quote = line[i]
+                    j = i + 1
+                    while j < len(line):
+                        if line[j] == '\\':
+                            j += 2
+                            continue
+                        if line[j] == quote:
+                            j += 1
+                            break
+                        j += 1
+                    protected.update(range(i, j))
+                    i = j
+                elif line[i] == '#':
+                    # Comment — preserve everything after #
+                    protected.update(range(i, len(line)))
+                    i = len(line)
+                else:
+                    i += 1
+        # Now sanitize: keep non-ASCII only if inside a string literal or comment
+        result = []
+        for idx, ch in enumerate(line):
+            cp = ord(ch)
+            if 0xFF01 <= cp <= 0xFF5E:
+                result.append(chr(cp - 0xFEE0))  # fullwidth → ASCII
+            elif cp > 0x7F and idx not in protected:
+                pass  # strip CJK/emoji outside strings
+            else:
+                result.append(ch)
+        cleaned.append(''.join(result))
+    return '\n'.join(cleaned)
 
 
 def _extract_code(text: str) -> str | None:
