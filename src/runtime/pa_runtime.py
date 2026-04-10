@@ -22,6 +22,7 @@ import yaml
 import re
 from .llm_provider import LLMProvider
 from .model_selector import get_model_selector
+from src.utils.llm_utils import classify_complexity
 from src.agents.tester import TesterAgent
 from src.agents.researcher import ResearcherAgent
 from src.agents.architect import ArchitectAgent
@@ -144,7 +145,16 @@ class PARuntime:
             print("[PA] 💡 Keyword fallback (game/math/proof) triggered → Researcher")
             return True
 
-        print("[PA] No strong semantic or keyword match — direct to Coder")
+        # LLM-based complexity assessment (fast, 10s timeout)
+        try:
+            llm = self.llm_provider.get_llm(remote=True)
+            if classify_complexity(llm, query, timeout_seconds=10):
+                print("[PA] 🤖 LLM complexity assessment → Complex → Researcher")
+                return True
+            print("[PA] 🤖 LLM complexity assessment → Simple → Coder")
+        except Exception as e:
+            print(f"[PA] ⚠️ LLM complexity check failed ({e}) — defaulting to simple")
+
         return False
 
     def _build_graph(self):
@@ -337,7 +347,8 @@ class PARuntime:
         latest_query = state.get("user_query") or (state.get("messages", [])[-1].content if state.get("messages") else "Generate focus")
         print(f"[PA] 🧠 Architecting: {latest_query[:80]}...")
         try:
-            result = self.architect.process(latest_query, command="upscale")
+            research_report = state.get("research_report")
+            result = self.architect.process(latest_query, command="upscale", research_report=research_report)
             manifest_str = result["generated_focuses"][0] if result.get("generated_focuses") else "{}"
             try:
                 manifest = yaml.safe_load(manifest_str)
