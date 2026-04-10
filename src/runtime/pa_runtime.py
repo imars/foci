@@ -245,13 +245,10 @@ class PARuntime:
         print(f"[PA] Creating focus branch → {focus_branch}")
         branch_result = git_create_focus_branch(task_id, title_for_branch)
         print(f"[GIT] {branch_result}")
-        saved_msgs = self.memory.get("messages", [])
-        loaded_messages = self._deserialize_messages(saved_msgs)
-        new_human = HumanMessage(content=user_query)
-        if self._should_add_message(loaded_messages, new_human):
-            initial_messages = loaded_messages + [new_human]
-        else:
-            initial_messages = loaded_messages
+        # Each pipeline run starts with a clean message list — just the user query.
+        # Prior runs' messages (planner routing, coder output, tester feedback)
+        # pollute the LLM context and cause failures on subsequent runs.
+        initial_messages = [HumanMessage(content=user_query)]
         saved_stats = self.memory.get("llm_stats", {"calls": 0, "model": self.model_name, "total_tokens": 0})
         task_slug = self._generate_task_slug(user_query)
         ext = self._infer_extension(user_query)
@@ -279,7 +276,7 @@ class PARuntime:
             "model_preference": None,
             "coding_mode": None,
         }
-        print(f"[PA] Starting task {task_id} → {task_slug}/ on branch {focus_branch} (loaded {len(saved_msgs)} messages)")
+        print(f"[PA] Starting task {task_id} → {task_slug}/ on branch {focus_branch}")
         return task_id, init_state
 
     def _carry_preferences(self, state: AgentState, result: dict) -> dict:
@@ -584,8 +581,8 @@ print("Python version:", sys.version)
         result["output_file"] = str(target_file)
         if success:
             print(f"✅ File ready at: {target_file}")
-        final_messages = result.get("messages", [])
-        self.memory.set("messages", self._serialize_messages(final_messages))
+        # Don't persist pipeline messages globally — each run is self-contained.
+        # Loki's per-session history (loki_history:{session_id}) handles context.
         final_stats = result.get("llm_stats", {})
         self.memory.set("llm_stats", final_stats)
         self._save_llm_usage_file(final_stats)
