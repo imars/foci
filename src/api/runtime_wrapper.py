@@ -661,9 +661,33 @@ class EventEmittingRuntime(PARuntime):
                               success=result.get("success", False),
                               task_id=task_id)
             self._save_pipeline_result(result, session_id=ctx.session_id)
+            # Write reflection journal entry (post-completion, non-blocking)
+            try:
+                from src.reflection.journal import append_entry
+                append_entry(result, duration_s=time.time() - task_start)
+            except Exception as e:
+                print(f"⚠️ [Reflection] Journal write failed: {e}")
         except BaseException as e:
             status = "failed"
             self._emit_to_ctx(ctx, "error", agent="system", content=str(e))
+            # Write reflection journal entry for failures too
+            try:
+                from src.reflection.journal import append_entry
+                append_entry({
+                    "task_id": task_id,
+                    "task_slug": "",
+                    "user_query": query,
+                    "success": False,
+                    "tester_attempts": 0,
+                    "cycles": 0,
+                    "agent_signals": [],
+                    "llm_stats": {},
+                    "current_model": "",
+                    "target_filename": "",
+                    "output_file": "",
+                }, duration_s=time.time() - task_start)
+            except Exception:
+                pass
         finally:
             self._record_task(task_id, query, status,
                               "loki → pipeline", task_start)
