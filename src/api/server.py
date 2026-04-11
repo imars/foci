@@ -34,6 +34,7 @@ from fastapi.staticfiles import StaticFiles
 from src.api.models import (
     TaskSubmission, TaskResponse, MessageBody,
     SessionCreate, SessionUpdate, SessionResponse, SessionDetail, SessionEventsBody,
+    BrowserAction,
 )
 from src.api.events import get_bus, remove_bus
 from src.api.runtime_wrapper import EventEmittingRuntime
@@ -536,6 +537,43 @@ async def get_tasks_history():
 
 
 # Dashboard route — serve from ui/public or out/
+# ── Browser automation (Chrome extension bridge) ────────────────────
+
+_browser_skill = None
+
+def _get_browser():
+    global _browser_skill
+    if _browser_skill is None:
+        from src.skills.browser_skill import get_browser_skill
+        _browser_skill = get_browser_skill()
+    return _browser_skill
+
+
+@app.post("/api/browser/action")
+async def browser_action(body: BrowserAction):
+    """Execute a browser action via the Chrome extension."""
+    skill = _get_browser()
+    method = getattr(skill, body.action, None)
+    if method is None:
+        raise HTTPException(status_code=400, detail=f"Unknown browser action: {body.action}")
+    try:
+        result = method(**body.params)
+        return result
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=str(e))
+
+
+@app.get("/api/browser/status")
+async def browser_status():
+    """Check if the Chrome extension native host is reachable."""
+    skill = _get_browser()
+    try:
+        result = skill.ping()
+        return {"connected": result.get("ok", False)}
+    except Exception as e:
+        return {"connected": False, "error": str(e)}
+
+
 DASHBOARD_PATHS = [
     Path(__file__).parents[2] / "ui" / "public" / "dashboard.html",
     Path(__file__).parents[2] / "out" / "foci-dashboard" / "foci-dashboard.html",

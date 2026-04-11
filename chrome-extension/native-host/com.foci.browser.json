@@ -1,0 +1,7 @@
+{
+  "name": "com.foci.browser",
+  "description": "Foci Browser Eyes — native messaging host for Loki browser automation",
+  "path": "/usr/local/bin/foci_browser_host",
+  "type": "stdio",
+  "allowed_origins": []
+}
