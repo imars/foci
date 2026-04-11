@@ -139,6 +139,7 @@ def _validate_content(content: str, filename: str, config: dict) -> tuple[bool, 
         return True, ""
 
     is_python = filename.endswith(".py")
+    is_latex = filename.endswith(".tex")
     min_bytes = val_cfg.get("python_min_bytes", 100)
     if len(content) < min_bytes:
         lang = Path(filename).suffix.lstrip('.') or 'code'
@@ -149,6 +150,11 @@ def _validate_content(content: str, filename: str, config: dict) -> tuple[bool, 
             ast.parse(content)
         except SyntaxError as e:
             return False, f"Python syntax error: {e}."
+    if is_latex:
+        if "\\documentclass" not in content:
+            return False, "LaTeX file missing \\documentclass declaration."
+        if "\\end{document}" not in content:
+            return False, "LaTeX file missing \\end{document}."
     return True, ""
 
 
@@ -669,6 +675,71 @@ class CoderAgent:
 
         return {"artifacts": artifacts, "error": exec_error}
 
+    def _try_compile_latex(self, tex_path: str, working_dir: str) -> dict:
+        """Compile a .tex file to PDF using pdflatex.
+        Runs pdflatex twice (for cross-references). Returns dict with 'artifacts' and 'error'."""
+        import subprocess, os, shutil
+
+        pdflatex = shutil.which("pdflatex")
+        if not pdflatex:
+            # Check common macOS TeX Live locations
+            for candidate in ("/Library/TeX/texbin/pdflatex", "/usr/local/texlive/2026/bin/universal-darwin/pdflatex"):
+                if os.path.isfile(candidate):
+                    pdflatex = candidate
+                    break
+            else:
+                msg = "pdflatex not found. Install basictex: brew install --cask basictex"
+                print(f"  ⚠️ {msg}")
+                return {"artifacts": [], "error": msg}
+
+        work_dir = Path(working_dir)
+        tex_file = Path(tex_path)
+        pdf_name = tex_file.stem + ".pdf"
+
+        print(f"▶️ [CoderAgent] Compiling {tex_file.name} with pdflatex...")
+        compile_error = None
+        # Run pdflatex twice for cross-references and TOC
+        for pass_num in (1, 2):
+            try:
+                proc = subprocess.run(
+                    [pdflatex, "-interaction=nonstopmode", "-halt-on-error", tex_file.name],
+                    capture_output=True, text=True,
+                    timeout=60,
+                    cwd=str(work_dir),
+                )
+                if proc.returncode != 0:
+                    # Extract the actual error from pdflatex output
+                    err_lines = [l for l in proc.stdout.split("\n") if l.startswith("!")]
+                    compile_error = "\n".join(err_lines[:5]) if err_lines else proc.stdout[-500:]
+                    print(f"  ⚠️ pdflatex pass {pass_num} failed (exit {proc.returncode})")
+                    break
+                else:
+                    if pass_num == 2:
+                        print(f"  ✅ pdflatex compiled successfully (2 passes)")
+            except subprocess.TimeoutExpired:
+                compile_error = "pdflatex timed out after 60s"
+                print(f"  ⚠️ {compile_error}")
+                break
+            except Exception as e:
+                compile_error = str(e)
+                print(f"  ⚠️ Compilation error: {e}")
+                break
+
+        # Check for produced PDF
+        artifacts = []
+        pdf_path = work_dir / pdf_name
+        if pdf_path.is_file():
+            print(f"  📄 Produced: {pdf_name} ({pdf_path.stat().st_size} bytes)")
+            artifacts.append(str(pdf_path))
+
+        # Clean up auxiliary files
+        for ext in (".aux", ".log", ".out", ".toc", ".nav", ".snm", ".vrb"):
+            aux = work_dir / (tex_file.stem + ext)
+            if aux.is_file():
+                aux.unlink()
+
+        return {"artifacts": artifacts, "error": compile_error}
+
     def _write_and_return(self, state: AgentState, target_filename: str, content: str, current_model: str = "") -> dict:
         """Write content to versioned subfolder, commit, and return success."""
         task_slug = state.get("task_slug", "")
@@ -680,6 +751,7 @@ class CoderAgent:
                 version_dir = "out"
             output_path = self.file_skill.write_file(filename=target_filename, content=content, directory=version_dir)
             # Auto-install missing dependencies for Python files
+            dep_result = {"installed": [], "failed": []}
             if target_filename.endswith(".py"):
                 from src.skills.dependency_skill import get_dependency_skill
                 dep_result = get_dependency_skill().resolve_and_install(content)
@@ -709,6 +781,8 @@ class CoderAgent:
             is_final_step = not build_steps or step_idx >= len(build_steps) - 1
             if target_filename.endswith(".py") and not _has_dep_failures and is_final_step:
                 exec_result = self._try_execute_script(output_path, version_dir)
+            elif target_filename.endswith(".tex") and is_final_step:
+                exec_result = self._try_compile_latex(output_path, version_dir)
             elif not is_final_step:
                 print(f"⏭️ [CoderAgent] Skipping execution (build step {step_idx + 1}/{len(build_steps)}, not final)")
             exec_artifacts = exec_result["artifacts"]

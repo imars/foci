@@ -187,6 +187,7 @@ async def serve_output(path: str):
         ".svg": "image/svg+xml",
         ".pdf": "application/pdf",
         ".csv": "text/csv",
+        ".tex": "text/x-tex",
         # Code files — serve as text so browsers display them
         ".lisp": "text/plain", ".scm": "text/plain", ".clj": "text/plain",
         ".rb": "text/plain", ".rs": "text/plain", ".go": "text/plain",
