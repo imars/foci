@@ -66,6 +66,12 @@ except AttributeError:
 class DependencySkill:
     """Scan Python source for imports, detect missing packages, install them."""
 
+    # Modules that are project-local or known non-pip — never try to install.
+    LOCAL_MODULES: set = {
+        "src", "config", "out", "tests", "data",
+        "vector_context_tool", "vector_context", "foci",
+    }
+
     def __init__(self):
         print("📦 [DependencySkill] Initialized — auto-install for missing packages")
 
@@ -90,6 +96,8 @@ class DependencySkill:
         missing = []
         for mod in modules:
             if mod in _STDLIB:
+                continue
+            if mod in self.LOCAL_MODULES:
                 continue
             if importlib.util.find_spec(mod) is None:
                 missing.append(mod)
