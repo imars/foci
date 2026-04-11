@@ -13,7 +13,7 @@ detect_keywords:
   - "newsletter"
   - "brochure"
 
-model_hint: __openrouter__  # PDF content generation needs fast code model, not slow 671B
+model_hint: __cerebras__  # PDF content generation needs fast model — Cerebras llama3.1-8b is ~1s
 
 coder_rules:
   - "CRITICAL: Do NOT rewrite, delete, or modify ANY existing code in the file. The template (ReportPDF class, _make_chart, render_report, main) is pre-tested and MUST remain EXACTLY as-is. Your ONLY job is to replace the line 'CONTENT = {}' with a populated CONTENT dict."

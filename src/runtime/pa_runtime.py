@@ -224,22 +224,24 @@ class PARuntime:
         workflow.add_node("coder", self.coder_node)
         workflow.add_node("tester", self.tester_node)
         workflow.add_node("executor", self.executor_node)
+        workflow.add_node("loki_intervention", self.loki_intervention_node)
         workflow.set_entry_point("planner")
         workflow.add_conditional_edges("planner", self._route_next, {"planner": "planner", "researcher": "researcher", "architect": "architect", "coder": "coder", "tester": "tester", "executor": "executor", END: END})
         workflow.add_conditional_edges("researcher", self._route_next, {"planner": "planner", "architect": "architect", "coder": "coder", END: END})
         workflow.add_conditional_edges("architect", self._route_next, {"planner": "planner", "coder": "coder", END: END})
         workflow.add_conditional_edges("coder", self._route_next, {"planner": "planner", "coder": "coder", "tester": "tester", "executor": "executor", END: END})
-        workflow.add_conditional_edges("tester", self._route_next, {"planner": "planner", "coder": "coder", "tester": "tester", "executor": "executor", END: END})
+        workflow.add_conditional_edges("tester", self._route_next, {"planner": "planner", "coder": "coder", "tester": "tester", "loki_intervention": "loki_intervention", "executor": "executor", END: END})
+        workflow.add_conditional_edges("loki_intervention", self._route_next, {"coder": "coder", "tester": "tester", END: END})
         workflow.add_conditional_edges("executor", self._route_next, {"planner": "planner", "coder": "coder", "tester": "tester", "executor": "executor", END: END})
         return workflow.compile()
 
-    def _route_next(self, state: AgentState) -> Literal["planner", "researcher", "architect", "analyst", "coder", "tester", "executor", END]:
+    def _route_next(self, state: AgentState) -> Literal["planner", "researcher", "architect", "analyst", "coder", "tester", "executor", "loki_intervention", END]:
         cycles = state.get("cycles", 0)
         if cycles >= self.max_cycles:
             print(f"[PA] MAX CYCLES REACHED ({cycles}) — forcing END")
             return END
         next_role = (state.get("next_role") or "").strip().lower()
-        if next_role in ("planner", "researcher", "architect", "analyst", "coder", "tester", "executor"):
+        if next_role in ("planner", "researcher", "architect", "analyst", "coder", "tester", "executor", "loki_intervention"):
             print(f"[PA] → Routing to {next_role.upper()} (cycle {cycles})")
             return next_role
         print("[PA] → No valid next_role, ending task")
@@ -513,6 +515,109 @@ class PARuntime:
             coder_result["current_step"] = state.get("current_step")
         return self._carry_preferences(state, coder_result)
 
+    # ── Loki Intervention ────────────────────────────────────────────
+
+    @staticmethod
+    def _build_corrective_prompt(error: str, state: dict) -> str:
+        """Generate a targeted correction based on the error pattern."""
+        e = error.lower()
+        if "reportlab" in e:
+            return "LOKI CORRECTION: Do NOT use reportlab. The template uses fpdf2 (from fpdf import FPDF). Only replace the CONTENT = {} dict — do not rewrite any other code."
+        if "chart_colors" in e or "source_link" in e or "chapter_title" in e:
+            return "LOKI CORRECTION: You deleted template functions. Output the COMPLETE original file with only the CONTENT = {} line replaced by a populated dict."
+        if "syntax" in e or "syntaxerror" in e:
+            return "LOKI CORRECTION: Your Python has syntax errors. Check for unclosed strings, unmatched brackets, and proper indentation. Output syntactically valid Python."
+        if "execution failed" in e or "script" in e and "failed" in e:
+            return "LOKI CORRECTION: The script crashes at runtime. Ensure all variables are defined, imports are correct, and the main() function calls render_report(CONTENT)."
+        if "content" in e and "{}" in e:
+            return "LOKI CORRECTION: The CONTENT placeholder is still empty. You must populate it with real data: title, executive_summary, sections, chart_data, sources."
+        return f"LOKI CORRECTION: Previous attempts failed with: {error[:200]}. Try a simpler, more careful approach."
+
+    def loki_intervention_node(self, state: AgentState) -> Dict[str, Any]:
+        """Loki intervenes when the coder/tester loop is stuck on the same error.
+        Graduated response: corrective prompt → model switch → reprogram (root mode)."""
+        error = state.get("last_tester_error", "")
+        current_model = state.get("current_model", "")
+        intervention_count = state.get("loki_interventions", 0)
+        proactivity = getattr(self, '_proactivity', 1)
+
+        state["loki_interventions"] = intervention_count + 1
+        strategy = "unknown"
+
+        # Level 1: Corrective prompt — talk to the coder
+        if intervention_count == 0:
+            correction = self._build_corrective_prompt(error, state)
+            print(f"🧠 [Loki] Intervention L1 — corrective prompt: {correction[:80]}...")
+            messages = list(state.get("messages", []))
+            messages.append(HumanMessage(content=correction))
+            # Give the coder one more try with the correction
+            state["tester_attempts"] = max(0, state.get("tester_attempts", 0) - 1)
+            strategy = "corrective_prompt"
+            return self._carry_preferences(state, {
+                "messages": messages,
+                "next_role": "coder",
+                "cycles": state.get("cycles", 0) + 1,
+                "tester_attempts": state["tester_attempts"],
+                "loki_interventions": state["loki_interventions"],
+                "intervention_strategy": strategy,
+            })
+
+        # Level 2: Model escalation — switch to a different provider
+        if intervention_count == 1:
+            from src.runtime.model_selector import ModelSelector
+            ms = getattr(self, 'model_selector', None) or ModelSelector()
+            next_model = ms.escalate(current_model)
+            if next_model and next_model != current_model:
+                print(f"🧠 [Loki] Intervention L2 — switching model: {current_model} → {next_model}")
+                strategy = f"model_switch:{next_model}"
+                return self._carry_preferences(state, {
+                    "messages": list(state.get("messages", [])) + [
+                        HumanMessage(content=f"LOKI: Switching to {next_model} due to repeated failures.")
+                    ],
+                    "next_role": "coder",
+                    "cycles": state.get("cycles", 0) + 1,
+                    "current_model": "",
+                    "model_preference": next_model,
+                    "tester_attempts": 0,
+                    "loki_interventions": state["loki_interventions"],
+                    "intervention_strategy": strategy,
+                })
+
+        # Level 3: Reprogram (root mode only) — modify build step instructions
+        if intervention_count >= 2 and proactivity >= 3:
+            print(f"🧠 [Loki] Intervention L3 (root mode) — reprogramming build step")
+            strategy = "reprogram"
+            current_step = dict(state.get("current_step") or {})
+            current_step["step"] = (
+                "ONLY replace the line 'CONTENT = {}' with a populated Python dict literal. "
+                "Do NOT modify any other line. The dict must have keys: title, subtitle, "
+                "date_range, executive_summary, sections, chart_data, sources."
+            )
+            return self._carry_preferences(state, {
+                "messages": list(state.get("messages", [])) + [
+                    HumanMessage(content="LOKI REPROGRAM: Simplified task — only replace the CONTENT dict, nothing else.")
+                ],
+                "next_role": "coder",
+                "cycles": state.get("cycles", 0) + 1,
+                "output_version": 0,  # force re-read of template
+                "current_step": current_step,
+                "tester_attempts": 0,
+                "loki_interventions": state["loki_interventions"],
+                "intervention_strategy": strategy,
+            })
+
+        # All strategies exhausted — accept best effort
+        print(f"🧠 [Loki] All intervention strategies exhausted — accepting best effort")
+        return self._carry_preferences(state, {
+            "messages": list(state.get("messages", [])),
+            "next_role": "END",
+            "cycles": state.get("cycles", 0) + 1,
+            "loki_interventions": state["loki_interventions"],
+            "intervention_strategy": "accept_best_effort",
+        })
+
+    # ── Tester ──────────────────────────────────────────────────────
+
     def tester_node(self, state: AgentState) -> Dict[str, Any]:
         print("[PA] 🧪 TESTER invoked")
         self._route_agent_llm(self.tester, state)
@@ -527,7 +632,15 @@ class PARuntime:
         if next_role == "coder":
             # Tester is routing back to coder with feedback — pass it through state
             tester_feedback = response
-            print(f"[PA] 🔄 Tester routing back to CODER (attempt {state['tester_attempts']})")
+
+            # Detect same-error death spiral → escalate to Loki intervention
+            current_error_sig = response.split("\n")[0][:100]
+            last_error_sig = state.get("last_tester_error", "")
+            if current_error_sig == last_error_sig and state["tester_attempts"] >= 2:
+                print(f"🔄 [PA] Same error repeated {state['tester_attempts']}x — escalating to Loki intervention")
+                next_role = "loki_intervention"
+            else:
+                print(f"[PA] 🔄 Tester routing back to CODER (attempt {state['tester_attempts']})")
         elif next_role == "END":
             # Check if there are more build_steps to complete
             build_steps = state.get("build_steps") or []

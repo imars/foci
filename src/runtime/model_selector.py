@@ -102,7 +102,7 @@ class ModelSelector:
 
     def get_model_params(self, model_name: str) -> float:
         """Return parameter count in billions for a model. Cloud/remote → 100.0."""
-        if model_name in ("__openrouter__", "__groq__"):
+        if model_name in ("__openrouter__", "__groq__", "__cerebras__"):
             return 100.0
         if "cloud" in model_name:
             return 100.0
@@ -121,6 +121,17 @@ class ModelSelector:
         models = self._usable_models()
         if not models:
             return "qwen3:4b"  # hardcoded fallback
+
+        # Handle special remote API sentinels
+        if preference == "__openrouter__":
+            print(f"🎯 [ModelSelector] Routed to OpenRouter (model_hint)")
+            return "__openrouter__"
+        if preference == "__groq__":
+            print(f"🎯 [ModelSelector] Routed to Groq (model_hint)")
+            return "__groq__"
+        if preference == "__cerebras__":
+            print(f"🎯 [ModelSelector] Routed to Cerebras (model_hint)")
+            return "__cerebras__"
 
         # Handle specific model name preference
         if preference and preference not in ("local", "cloud"):
@@ -196,18 +207,17 @@ class ModelSelector:
                 print(f"⬆️ [ModelSelector] Escalating: {current_model} → {m['name']} ({m['params_b']}B)")
                 return m["name"]
 
-        # All local models exhausted — try cloud/remote
-        if current_model != "__openrouter__":
-            openrouter_key = os.getenv("OPENROUTER_API_KEY", "").strip()
-            if openrouter_key:
-                print(f"⬆️ [ModelSelector] Escalating to OpenRouter (remote)")
-                return "__openrouter__"
-
-        if current_model != "__groq__":
-            groq_key = os.getenv("GROQ_API_KEY", "").strip()
-            if groq_key:
-                print(f"⬆️ [ModelSelector] Escalating to Groq (remote)")
-                return "__groq__"
+        # All local models exhausted — try cloud/remote providers
+        # Order: Cerebras (fast, reliable) → OpenRouter (free) → Groq
+        _remote_chain = [
+            ("__cerebras__", "CEREBRAS_API_KEY", "Cerebras"),
+            ("__openrouter__", "OPENROUTER_API_KEY", "OpenRouter"),
+            ("__groq__", "GROQ_API_KEY", "Groq"),
+        ]
+        for sentinel, env_key, label in _remote_chain:
+            if current_model != sentinel and os.getenv(env_key, "").strip():
+                print(f"⬆️ [ModelSelector] Escalating to {label} (remote)")
+                return sentinel
 
         print(f"⚠️ [ModelSelector] No larger model available — {current_model} is the best we have")
         return None
@@ -252,7 +262,7 @@ class ModelSelector:
         if model_name == "__openrouter__":
             from langchain_openai import ChatOpenAI
             return ChatOpenAI(
-                model="nvidia/nemotron-nano-9b-v2:free",
+                model="qwen/qwen3-coder:free",
                 openai_api_base="https://openrouter.ai/api/v1",
                 openai_api_key=os.getenv("OPENROUTER_API_KEY"),
                 temperature=temperature,
@@ -261,6 +271,15 @@ class ModelSelector:
         if model_name == "__groq__":
             from langchain_groq import ChatGroq
             return ChatGroq(model="llama-3.3-70b-versatile", temperature=temperature, max_tokens=4096)
+        if model_name == "__cerebras__":
+            from langchain_openai import ChatOpenAI
+            return ChatOpenAI(
+                model="llama3.1-8b",
+                openai_api_base="https://api.cerebras.ai/v1",
+                openai_api_key=os.getenv("CEREBRAS_API_KEY"),
+                temperature=temperature,
+                max_tokens=4096,
+            )
 
         # Cloud-hosted models need longer timeout and generous token limit
         is_cloud = "cloud" in model_name

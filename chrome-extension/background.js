@@ -89,6 +89,8 @@ async function dispatch(action, params) {
       return doContentAction("find_elements", params);
     case "eval_js":
       return doEvalJs(params);
+    case "fetch_url":
+      return doFetchUrl(params);
     case "list_tabs":
       return doListTabs();
     case "ping":
@@ -181,9 +183,14 @@ async function doEvalJs({ code, tabId }) {
 
   const [result] = await chrome.scripting.executeScript({
     target: { tabId: tab.id },
-    func: (c) => {
+    func: async (c) => {
       try {
-        return { ok: true, result: String(eval(c)) };
+        let val = eval(c);
+        // Await promises so async IIFEs resolve properly
+        if (val && typeof val === "object" && typeof val.then === "function") {
+          val = await val;
+        }
+        return { ok: true, result: typeof val === "string" ? val : JSON.stringify(val) };
       } catch (e) {
         return { ok: false, error: String(e) };
       }
@@ -192,6 +199,16 @@ async function doEvalJs({ code, tabId }) {
     world: "MAIN",
   });
   return result.result;
+}
+
+async function doFetchUrl({ url }) {
+  try {
+    const resp = await fetch(url, { credentials: "omit" });
+    const html = await resp.text();
+    return { ok: true, status: resp.status, html };
+  } catch (e) {
+    return { ok: false, error: String(e) };
+  }
 }
 
 // ── Content-script-delegated commands ───────────────────────────────
