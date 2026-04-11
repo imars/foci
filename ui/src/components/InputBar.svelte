@@ -14,6 +14,10 @@
   let pressTimer = $state(null);
   let longPressed = $state(false);
 
+  // Track cycle direction: after reaching wide, clicks go back down
+  const cycle = ['closed', 'narrow', 'wide', 'narrow', 'closed'];
+  let cycleIndex = $state(0);
+
   function handlePointerDown() {
     longPressed = false;
     pressTimer = setTimeout(() => {
@@ -25,11 +29,8 @@
   function handlePointerUp() {
     clearTimeout(pressTimer);
     if (!longPressed) {
-      sessionSidebarState.update(s => {
-        if (s === 'closed') return 'narrow';
-        if (s === 'narrow') return 'wide';
-        return 'closed';
-      });
+      cycleIndex = (cycleIndex + 1) % cycle.length;
+      sessionSidebarState.set(cycle[cycleIndex]);
     }
   }
 
