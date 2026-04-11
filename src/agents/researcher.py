@@ -24,6 +24,7 @@ from src.utils.llm_utils import safe_invoke
 from src.skills.file_skill import get_file_skill
 from src.skills.db_skill import get_db_skill
 from src.skills.web_search_skill import get_web_search_skill
+from src.skills.browser_skill import get_browser_skill
 from src.memory.simple_memory import memory
 from src.memory.vector_memory import get_vector_memory
 from src.models.research_report import ResearchReport
@@ -42,6 +43,7 @@ class ResearcherAgent:
         self.research_dir.mkdir(parents=True, exist_ok=True)
         self.file_skill = get_file_skill()
         self.db_skill = get_db_skill()
+        self.browser_skill = get_browser_skill()
         self.vector_memory = get_vector_memory()
         self.validator = YamlValidator()
         self.system_prompt = CONFIG["prompt_templates"]["research_system"]

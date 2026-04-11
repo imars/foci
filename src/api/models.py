@@ -49,3 +49,10 @@ class SessionDetail(SessionResponse):
 
 class SessionEventsBody(BaseModel):
     events: list[dict] = []
+
+
+# --- Browser action models ---
+
+class BrowserAction(BaseModel):
+    action: str
+    params: dict = {}
