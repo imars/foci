@@ -37,6 +37,8 @@ coder_rules:
   - "NEVER use \\includegraphics — no image files exist in the build directory. Use text, tables, and math only. If you need visual separation, use \\rule or \\hrulefill."
   - "For colored text or boxes, add \\usepackage{xcolor} and use \\textcolor{color}{text}."
   - "Do NOT use \\lipsum or placeholder text. Write REAL content using the RESEARCH FINDINGS provided. Each section should have substantive, informative text."
+  - "CRITICAL: Write COMPREHENSIVE, DETAILED content. Each section MUST be at least 3-4 paragraphs (150+ words per section). Include specific names, dates, figures, and quotes from the research. For articles or reports, write in journalistic long-form style with full coverage of each topic — not brief summaries. A 5-section document should be at least 2000 words of body text."
+  - "When the user asks for 'articles', 'full page articles', or 'journalistic copy', each article section should be 300-500 words with context, analysis, and sourced details. Treat each \\section as a standalone article."
   - "Output ONLY the .tex source code — no explanations, no markdown fences, no Python wrappers."
 
 tester_checks:
