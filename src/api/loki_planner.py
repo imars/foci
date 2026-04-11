@@ -74,13 +74,27 @@ For simple or well-understood tasks (hello world, basic apps, standard tools), j
 If agents already produced results in context, reference them and propose next steps.
 If a manifest/plan exists and the user wants to proceed, set run_pipeline=true immediately.
 
+If context lists "Available Python packages", reference them when the user asks to build something. Prefer already-installed libraries over installing new ones — mention what's available and use it.
+
 If the context contains "Active reflections", reference them when they are relevant to the user's current request. For example, if a reflection warns about recurring PDF failures and the user asks to build a PDF, mention the issue and suggest alternatives. Don't repeat reflections unprompted — only surface them when relevant."""
+
+
+def _get_environment_summary() -> str:
+    """Return a concise summary of installed packages for Loki's context."""
+    try:
+        from src.skills.dependency_skill import get_dependency_skill
+        return get_dependency_skill().format_installed()
+    except Exception:
+        return ""
 
 
 def _build_context(conversation_history: List[Dict], notes: List[str],
                    deferred: List[Dict], last_result: Optional[str] = None,
                    reflections_text: str = "") -> str:
     parts = []
+    env_summary = _get_environment_summary()
+    if env_summary:
+        parts.append(env_summary)
     if conversation_history:
         recent = conversation_history[-12:]  # Last 6 turns
         lines = []

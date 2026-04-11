@@ -1,7 +1,7 @@
 {
   "small_model": "qwen3:1.7b",
   "large_model": "qwen3:4b",
-  "small_decomposed_steps": 4,
+  "small_decomposed_steps": 3,
   "large_monolithic_steps": 3,
   "hypothesis_supported": true
 }

@@ -1,14 +1,16 @@
 # src/skills/dependency_skill.py
 """DependencySkill — scan generated Python code for imports, detect missing
-packages, and auto-install them via pip.
+packages, and auto-install them via pip.  Also provides environment
+introspection so agents know what's already available.
 
 Follows the singleton pattern used by FileSkill and GitSkill.
 """
 import ast
+import importlib.metadata
 import importlib.util
 import subprocess
 import sys
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 # Maps import names to pip package names where they differ.
 # Packages where the import name matches pip (e.g. requests, flask, reportlab)
@@ -63,8 +65,23 @@ except AttributeError:
     }
 
 
+PACKAGE_CATEGORIES: Dict[str, List[str]] = {
+    "pdf": ["fpdf2", "pdfplumber", "reportlab", "pdfkit", "pypdf2", "pypdf",
+            "weasyprint", "borb", "pdfminer.six", "pikepdf"],
+    "data": ["pandas", "numpy", "scipy", "polars", "pyarrow", "openpyxl",
+             "xlsxwriter", "tabulate"],
+    "charts": ["matplotlib", "plotly", "seaborn", "altair", "bokeh"],
+    "web": ["requests", "httpx", "aiohttp", "flask", "fastapi", "django",
+            "beautifulsoup4", "scrapy", "selenium"],
+    "image": ["pillow", "opencv-python", "scikit-image", "imageio"],
+    "llm": ["langchain", "langchain-core", "langchain-community", "openai",
+            "anthropic", "ollama", "chromadb", "tiktoken", "transformers"],
+}
+
+
 class DependencySkill:
-    """Scan Python source for imports, detect missing packages, install them."""
+    """Scan Python source for imports, detect missing packages, install them.
+    Also provides environment introspection via list_installed()."""
 
     # Modules that are project-local or known non-pip — never try to install.
     LOCAL_MODULES: set = {
@@ -73,7 +90,8 @@ class DependencySkill:
     }
 
     def __init__(self):
-        print("📦 [DependencySkill] Initialized — auto-install for missing packages")
+        self._installed_cache: Optional[Dict[str, List[str]]] = None
+        print("📦 [DependencySkill] Initialized — auto-install + env introspection")
 
     def scan_imports(self, code: str) -> List[str]:
         """Parse Python source and return top-level module names (deduplicated)."""
@@ -123,6 +141,43 @@ class DependencySkill:
                 print(f"  ❌ Exception installing {pip_name}: {e}")
                 results[mod_name] = False
         return results
+
+    def list_installed(self) -> Dict[str, List[str]]:
+        """Return installed third-party packages grouped by category.
+
+        Uses importlib.metadata for accuracy. Results are cached for the
+        session since the package set rarely changes mid-run.
+        """
+        if self._installed_cache is not None:
+            return self._installed_cache
+
+        all_packages = {
+            dist.metadata["Name"].lower()
+            for dist in importlib.metadata.distributions()
+            if dist.metadata.get("Name")
+        }
+
+        categorized: Dict[str, List[str]] = {}
+        seen: set = set()
+        for category, known in PACKAGE_CATEGORIES.items():
+            matched = sorted(p for p in known if p.lower() in all_packages)
+            if matched:
+                categorized[category] = matched
+                seen.update(p.lower() for p in matched)
+        categorized["_all"] = sorted(all_packages - seen)
+        self._installed_cache = categorized
+        return categorized
+
+    def format_installed(self, include_other: bool = False) -> str:
+        """Human-readable summary of installed packages by category."""
+        cats = self.list_installed()
+        lines = []
+        for cat, pkgs in cats.items():
+            if cat == "_all" and not include_other:
+                continue
+            label = cat.replace("_all", "other")
+            lines.append(f"  {label}: {', '.join(pkgs)}")
+        return "Available Python packages (pre-installed):\n" + "\n".join(lines)
 
     def resolve_and_install(self, code: str) -> Dict[str, list]:
         """Scan code, check missing, install. Returns summary dict."""
