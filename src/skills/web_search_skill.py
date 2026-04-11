@@ -5,11 +5,9 @@ WebSearchSkill — multi-engine web search orchestrator for Foci agents.
 Queries all available engines in parallel, deduplicates by URL,
 scores results by quality signals, and returns the best matches.
 
-Engine priority (all queried in parallel; priority used for tiebreaks):
-  1. SearXNG   — self-hosted meta-search (env: SEARXNG_URL)
-  2. Brave     — Brave Search API (env: BRAVE_API_KEY)
-  3. Google    — browser plugin + DOM parsing
-  4. DuckDuckGo — duckduckgo_search library fallback
+Engine health is tracked per-engine over a rolling window. Healthy,
+dependency-free engines (MCP, library) are preferred over those
+requiring API keys or browser plugins.
 """
 import time
 import urllib.parse
@@ -18,8 +16,53 @@ from typing import List, Dict, Any, Optional
 
 _instance: Optional["WebSearchSkill"] = None
 
-# Engine priority for scoring tiebreaks (lower = higher priority)
-_ENGINE_PRIORITY = {"searxng": 0, "brave": 1, "google": 2, "duckduckgo": 3}
+# Base preference: free+reliable first, browser/API-key last (lower = better)
+_BASE_PRIORITY = {
+    "mcp_duckduckgo": 0,  # free, no API key, no browser
+    "duckduckgo": 1,      # free library, no API key
+    "searxng": 2,         # self-hosted, needs running instance
+    "brave": 3,           # needs API key
+    "google": 4,          # needs browser plugin
+}
+
+
+class EngineHealth:
+    """Rolling health tracker for search engines."""
+
+    def __init__(self, window: int = 20):
+        self._window = window
+        self._history: Dict[str, list] = {}   # engine -> [bool, ...]
+        self._latency: Dict[str, list] = {}   # engine -> [float, ...]
+
+    def record(self, engine: str, success: bool, latency: float = 0.0):
+        hist = self._history.setdefault(engine, [])
+        hist.append(success)
+        if len(hist) > self._window:
+            hist.pop(0)
+        lat = self._latency.setdefault(engine, [])
+        lat.append(latency)
+        if len(lat) > self._window:
+            lat.pop(0)
+
+    def score(self, engine: str) -> float:
+        """Health score 0.0–1.0 (1.0 = all recent calls succeeded)."""
+        hist = self._history.get(engine)
+        if not hist:
+            return 0.5  # unknown = neutral
+        return sum(hist) / len(hist)
+
+    def avg_latency(self, engine: str) -> float:
+        """Average latency in seconds. 5.0 if unknown."""
+        lat = self._latency.get(engine)
+        if not lat:
+            return 5.0
+        return sum(lat) / len(lat)
+
+    def effective_priority(self, engine: str) -> float:
+        """Lower = better. Combines base preference with health.
+        health=1.0 → base priority; health=0.0 → base + 10."""
+        base = _BASE_PRIORITY.get(engine, 5)
+        return base + (1.0 - self.score(engine)) * 10
 
 
 class WebSearchSkill:
@@ -28,6 +71,7 @@ class WebSearchSkill:
     def __init__(self):
         self._cache: dict = {}  # key -> (timestamp, results)
         self._cache_ttl = 300   # 5 minutes
+        self._health = EngineHealth()
         self._engines = self._init_engines()
         self._extractor = None  # lazy PageExtractor
         engine_names = [e.name for e in self._engines]
@@ -38,7 +82,8 @@ class WebSearchSkill:
         from src.skills.search_engines.brave_engine import BraveEngine
         from src.skills.search_engines.google_engine import GoogleEngine
         from src.skills.search_engines.ddg_engine import DDGEngine
-        return [SearXNGEngine(), BraveEngine(), GoogleEngine(), DDGEngine()]
+        from src.skills.search_engines.mcp_ddg_engine import MCPDDGEngine
+        return [SearXNGEngine(), BraveEngine(), GoogleEngine(), DDGEngine(), MCPDDGEngine()]
 
     # ── Cache ───────────────────────────────────────────────────────
 
@@ -66,11 +111,17 @@ class WebSearchSkill:
 
         print(f"[WebSearchSkill] Querying {len(available)} engines: {[e.name for e in available]}")
 
+        health = self._health
+
         def _call(engine):
+            t0 = time.time()
             try:
                 fn = getattr(engine, method)
-                return engine.name, fn(query, max_results=max_results, **kwargs)
+                results = fn(query, max_results=max_results, **kwargs)
+                health.record(engine.name, bool(results), time.time() - t0)
+                return engine.name, results
             except Exception as e:
+                health.record(engine.name, False, time.time() - t0)
                 print(f"[WebSearchSkill] {engine.name}.{method} failed: {e}")
                 return engine.name, []
 
@@ -142,8 +193,8 @@ class WebSearchSkill:
             # Multi-engine agreement (found by 2+ engines = higher trust)
             score += len(engines) * 10
 
-            # Best engine priority bonus
-            best_priority = min(_ENGINE_PRIORITY.get(e, 99) for e in engines) if engines else 99
+            # Best engine priority bonus (health-aware)
+            best_priority = min(self._health.effective_priority(e) for e in engines) if engines else 99
             score += max(0, 10 - best_priority * 2)
 
             # Snippet informativeness
@@ -173,6 +224,20 @@ class WebSearchSkill:
             r.pop("_score", None)
 
         return results
+
+    # ── Health observability ──────────────────────────────────────────
+
+    def health_report(self) -> Dict[str, dict]:
+        """Return health stats for all engines."""
+        return {
+            e.name: {
+                "available": e.is_available(),
+                "health": round(self._health.score(e.name), 2),
+                "avg_latency_ms": round(self._health.avg_latency(e.name) * 1000),
+                "priority": round(self._health.effective_priority(e.name), 1),
+            }
+            for e in self._engines
+        }
 
     # ── Public API (unchanged signatures) ───────────────────────────
 
