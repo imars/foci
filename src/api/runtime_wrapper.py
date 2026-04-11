@@ -607,7 +607,17 @@ class EventEmittingRuntime(PARuntime):
                 ))
                 return task_id  # Return immediately — user can keep chatting
 
-            # Non-pipeline actions (researcher, architect standalone)
+            # Analyst fallback: if the query looks like an analysis request
+            # but Loki didn't dispatch the analyst, inject it.
+            _analyst_keywords = ("analy", "health", "status", "diagnos",
+                                 "monitor", "metric", "observ")
+            _wants_analyst = any(kw in _lower for kw in _analyst_keywords)
+            _has_analyst = any(a.get("agent") == "analyst" for a in action_plan.actions)
+            if _wants_analyst and not _has_analyst and not needs_pipeline:
+                action_plan.actions.append({"agent": "analyst", "task": stripped})
+                print(f"🔍 [Loki] Analyst fallback: injected analyst for query: {stripped[:60]}")
+
+            # Non-pipeline actions (researcher, analyst, triage standalone)
             for action in action_plan.actions:
                 agent_name = action.get("agent", "")
                 agent_task = action.get("task", stripped)
