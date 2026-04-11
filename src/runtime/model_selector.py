@@ -129,6 +129,9 @@ class ModelSelector:
         if preference == "__groq__":
             print(f"🎯 [ModelSelector] Routed to Groq (model_hint)")
             return "__groq__"
+        if preference == "__cerebras__":
+            print(f"🎯 [ModelSelector] Routed to Cerebras (model_hint)")
+            return "__cerebras__"
 
         # Handle specific model name preference
         if preference and preference not in ("local", "cloud"):
@@ -234,6 +237,15 @@ class ModelSelector:
         if model_name == "__groq__":
             from langchain_groq import ChatGroq
             return ChatGroq(model="llama-3.3-70b-versatile", temperature=temperature, max_tokens=4096)
+        if model_name == "__cerebras__":
+            from langchain_openai import ChatOpenAI
+            return ChatOpenAI(
+                model="llama3.1-8b",
+                openai_api_base="https://api.cerebras.ai/v1",
+                openai_api_key=os.getenv("CEREBRAS_API_KEY"),
+                temperature=temperature,
+                max_tokens=4096,
+            )
 
         # Cloud-hosted models need longer timeout and generous token limit
         is_cloud = "cloud" in model_name
