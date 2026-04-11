@@ -8,6 +8,9 @@ Original line count: 348 → updated line count: 378 (30 lines added for recreat
 """
 import os
 import concurrent.futures
+import threading
+import json
+import urllib.request
 from typing import Tuple, Optional, Any, List
 from langchain_core.language_models import BaseLanguageModel
 from langchain_core.language_models.chat_models import BaseChatModel
@@ -19,6 +22,7 @@ from pathlib import Path
 import yaml
 import time
 from langchain_ollama import ChatOllama
+from src.runtime.provider_health import ProviderHealthRegistry
 
 # Try to import adapter if it exists (exact original delegation preserved)
 try:
@@ -28,6 +32,49 @@ except ImportError:
 
 # Global singleton instance
 _llm_provider_instance: Optional["LLMProvider"] = None
+
+# ── Cached config (Tier 1.1: read YAML once, not per-call) ─────────────────
+_CACHED_CONFIG: Optional[dict] = None
+_CONFIG_LOCK = threading.Lock()
+
+
+def _get_config(force_reload: bool = False) -> dict:
+    """Return cached model_priority.yaml config. Thread-safe, loaded once."""
+    global _CACHED_CONFIG
+    if _CACHED_CONFIG is not None and not force_reload:
+        return _CACHED_CONFIG
+    with _CONFIG_LOCK:
+        if _CACHED_CONFIG is not None and not force_reload:
+            return _CACHED_CONFIG
+        defaults = {"race_count": 3, "race_timeout": 30}
+        try:
+            mp = Path("config/model_priority.yaml")
+            if mp.exists():
+                with open(mp) as f:
+                    data = yaml.safe_load(f) or {}
+                data.setdefault("race_count", defaults["race_count"])
+                data.setdefault("race_timeout", defaults["race_timeout"])
+                _CACHED_CONFIG = data
+                print("📋 [Config] model_priority.yaml loaded (cached)")
+                return data
+        except Exception as e:
+            print(f"⚠️ [Config] Failed to load model_priority.yaml: {e}")
+        _CACHED_CONFIG = defaults
+        return defaults
+
+
+def _load_race_config() -> dict:
+    """Backward-compatible wrapper — delegates to cached config."""
+    return _get_config()
+
+
+def _estimate_tokens(messages) -> int:
+    """Rough token estimate: ~4 chars per token for English text."""
+    if not messages:
+        return 100
+    total_chars = sum(len(getattr(m, 'content', str(m)) or '') for m in messages)
+    return max(total_chars // 4, 100)
+
 
 # ── Provider registry for parallel racing & sequential fallback ──────────────
 # (name, env_key, base_url, config_key, default_model, extra_env_key_or_None)
@@ -41,21 +88,39 @@ _REMOTE_PROVIDERS = [
     ("cloudflare",  "CLOUDFLARE_API_KEY",   "https://api.cloudflare.com/client/v4/accounts/{account}/ai/v1",   "priority_cloudflare",  "@cf/meta/llama-3.2-3b-instruct",     "CLOUDFLARE_ACCOUNT_ID"),
 ]
 
+# ── Pre-warmed provider pool (Tier 2.3: construct once at startup) ───────────
+_PROVIDER_POOL: dict[str, Any] = {}  # name -> ChatOpenAI instance
+_POOL_LOCK = threading.Lock()
 
-def _load_race_config() -> dict:
-    """Load model priority lists + race settings from config/model_priority.yaml."""
-    defaults = {"race_count": 3, "race_timeout": 30}
-    try:
-        mp = Path("config/model_priority.yaml")
-        if mp.exists():
-            with open(mp) as f:
-                data = yaml.safe_load(f) or {}
-            data.setdefault("race_count", defaults["race_count"])
-            data.setdefault("race_timeout", defaults["race_timeout"])
-            return data
-    except Exception:
-        pass
-    return defaults
+
+def _build_provider_pool() -> dict:
+    """Construct LLM instances for all available providers. Called once at startup."""
+    global _PROVIDER_POOL
+    cfg = _get_config()
+    pool = {}
+    for pname, env_key, base_url, config_key, default_model, extra_env in _REMOTE_PROVIDERS:
+        key = os.getenv(env_key, "").strip()
+        if not key:
+            continue
+        if extra_env and not os.getenv(extra_env, "").strip():
+            continue
+        model_list = cfg.get(config_key, [default_model])
+        top_model = model_list[0] if model_list else default_model
+        llm_instance = _make_provider_llm(pname, key, base_url, top_model, extra_env)
+        if llm_instance:
+            pool[pname] = llm_instance
+    with _POOL_LOCK:
+        _PROVIDER_POOL = pool
+    if pool:
+        print(f"🏊 [Pool] Pre-warmed {len(pool)} provider(s): {list(pool.keys())}")
+    return pool
+
+
+def _get_provider_pool() -> dict:
+    """Return the pre-warmed pool, building it if needed."""
+    if not _PROVIDER_POOL:
+        return _build_provider_pool()
+    return _PROVIDER_POOL
 
 
 def _make_provider_llm(name: str, api_key: str, base_url: str, model: str, extra_env: Optional[str] = None):
@@ -91,32 +156,54 @@ def _race_providers(provider_specs: list, messages: list, kwargs: dict, timeout:
     names = [n for n, _ in provider_specs]
     print(f"🏁 [Race] Racing {len(provider_specs)} providers: {names}")
 
-    futures_map = {}  # future -> (name, llm)
+    health = ProviderHealthRegistry.get_instance()
+    futures_map = {}  # future -> (name, llm, start_time)
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(provider_specs)) as pool:
             for name, llm in provider_specs:
+                start_t = time.time()
                 future = pool.submit(llm.invoke, messages, **kwargs)
-                futures_map[future] = (name, llm)
+                futures_map[future] = (name, llm, start_t)
 
             for future in concurrent.futures.as_completed(futures_map, timeout=timeout):
-                name, llm = futures_map[future]
+                name, llm, start_t = futures_map[future]
                 try:
                     result = future.result()
+                    latency_ms = (time.time() - start_t) * 1000
+                    health.record_success(name, latency_ms)
                     # Cancel remaining futures (best-effort)
                     for other in futures_map:
                         if other is not future:
                             other.cancel()
-                    print(f"🏆 [Race] {name} won!")
+                    print(f"🏆 [Race] {name} won! ({latency_ms:.0f}ms)")
                     return (ChatResult(generations=[ChatGeneration(message=result)]), llm, name)
                 except Exception as e:
+                    _err_type = _classify_error(str(e))
+                    health.record_failure(name, _err_type)
                     print(f"   ↳ [Race] {name} failed: {type(e).__name__}: {str(e)[:100]}")
                     continue
     except concurrent.futures.TimeoutError:
         print(f"⏱️ [Race] All providers timed out after {timeout}s")
+        for name, _, _ in futures_map.values():
+            health.record_failure(name, "timeout")
     except Exception as e:
         print(f"⚠️ [Race] Unexpected error: {e}")
 
     return None
+
+
+def _classify_error(err_str: str) -> str:
+    """Classify an error string into a health category."""
+    err = err_str.lower()
+    if any(x in err for x in ["429", "rate limit", "tokens per day", "tpd", "quota"]):
+        return "rate_limit"
+    if any(x in err for x in ["401", "unauthorized", "invalid api key", "authentication"]):
+        return "auth"
+    if any(x in err for x in ["404", "not_found", "does not exist", "model_not_found"]):
+        return "model_not_found"
+    if any(x in err for x in ["timeout", "timed out"]):
+        return "timeout"
+    return "unknown"
 
 
 class MockLLM(BaseChatModel):
@@ -219,16 +306,17 @@ class HistoryTruncatingWrapper(BaseChatModel):
         object.__setattr__(self, "llm", llm)
         object.__setattr__(self, "max_messages", max_messages)
         object.__setattr__(self, "_tpd_exhausted", False)
+        object.__setattr__(self, "_rate_lock", threading.Lock())
         object.__setattr__(self, "rate_limits", {
-            "groq": {"tpm_limit": 12000, "last_check": 0, "calls_this_minute": 0},
-            "hf": {"tpm_limit": 30000, "last_check": 0, "calls_this_minute": 0},
-            "cerebras": {"tpm_limit": 60000, "last_check": 0, "calls_this_minute": 0},
-            "mistral": {"tpm_limit": 500000, "last_check": 0, "calls_this_minute": 0},
-            "google": {"tpm_limit": 10000, "last_check": 0, "calls_this_minute": 0},
-            "nvidia": {"tpm_limit": 40000, "last_check": 0, "calls_this_minute": 0},
-            "openrouter": {"tpm_limit": 10000, "last_check": 0, "calls_this_minute": 0},
-            "deepinfra": {"tpm_limit": 30000, "last_check": 0, "calls_this_minute": 0},
-            "cloudflare": {"tpm_limit": 10000, "last_check": 0, "calls_this_minute": 0},
+            "groq": {"tpm_limit": 12000, "last_check": 0, "tokens_this_minute": 0},
+            "hf": {"tpm_limit": 30000, "last_check": 0, "tokens_this_minute": 0},
+            "cerebras": {"tpm_limit": 60000, "last_check": 0, "tokens_this_minute": 0},
+            "mistral": {"tpm_limit": 500000, "last_check": 0, "tokens_this_minute": 0},
+            "google": {"tpm_limit": 10000, "last_check": 0, "tokens_this_minute": 0},
+            "nvidia": {"tpm_limit": 40000, "last_check": 0, "tokens_this_minute": 0},
+            "openrouter": {"tpm_limit": 10000, "last_check": 0, "tokens_this_minute": 0},
+            "deepinfra": {"tpm_limit": 30000, "last_check": 0, "tokens_this_minute": 0},
+            "cloudflare": {"tpm_limit": 10000, "last_check": 0, "tokens_this_minute": 0},
         })
 
     def _truncate_messages(self, messages: List[BaseMessage]) -> List[BaseMessage]:
@@ -237,47 +325,45 @@ class HistoryTruncatingWrapper(BaseChatModel):
             return messages[-self.max_messages:]
         return messages
 
-    def _check_rate_limit(self, provider: str = "groq") -> None:
+    def _check_rate_limit(self, provider: str = "groq", messages: Optional[List[BaseMessage]] = None) -> None:
         try:
-            now = time.time()
-            rl = self.rate_limits.get(provider, self.rate_limits["groq"])
+            estimated_tokens = _estimate_tokens(messages) if messages else 2000
+            with self._rate_lock:
+                now = time.time()
+                rl = self.rate_limits.get(provider, self.rate_limits["groq"])
 
-            if now - rl["last_check"] > 60:
-                rl["calls_this_minute"] = 0
-                rl["last_check"] = now
+                if now - rl["last_check"] > 60:
+                    rl["tokens_this_minute"] = 0
+                    rl["last_check"] = now
 
-            rl["calls_this_minute"] += 1
-            usage_percent = (rl["calls_this_minute"] * 2000) / rl["tpm_limit"]
+                rl["tokens_this_minute"] += estimated_tokens
+                usage_percent = rl["tokens_this_minute"] / rl["tpm_limit"]
 
             if usage_percent > 0.8:
-                print(f"⏳ [RateLimit] {provider.upper()} nearing TPM limit ({usage_percent:.0f}%) – 2s backoff")
+                print(f"⏳ [RateLimit] {provider.upper()} nearing TPM limit ({usage_percent:.0%}) – 2s backoff")
                 time.sleep(2)
         except Exception:
             pass
 
+    def _detect_provider(self) -> str:
+        """Detect which provider the current LLM is using."""
+        _llm_info = str(type(self.llm)).lower() + str(getattr(self.llm, 'openai_api_base', ''))
+        for name in ["cerebras", "mistral", "openrouter", "deepinfra", "cloudflare", "groq"]:
+            if name in _llm_info:
+                return name
+        if "generativelanguage" in _llm_info:
+            return "google"
+        if "nvidia" in _llm_info or "integrate.api" in _llm_info:
+            return "nvidia"
+        if "anthropic" in _llm_info:
+            return "anthropic"
+        return "hf"
+
     def _generate(self, messages: List[BaseMessage], stop: Optional[List[str]] = None, **kwargs) -> ChatResult:
         messages = self._truncate_messages(messages)
-        # Detect provider for rate limiting
-        _llm_info = str(type(self.llm)).lower() + str(getattr(self.llm, 'openai_api_base', ''))
-        if "cerebras" in _llm_info:
-            _provider = "cerebras"
-        elif "mistral" in _llm_info:
-            _provider = "mistral"
-        elif "generativelanguage" in _llm_info:
-            _provider = "google"
-        elif "nvidia" in _llm_info or "integrate.api" in _llm_info:
-            _provider = "nvidia"
-        elif "openrouter" in _llm_info:
-            _provider = "openrouter"
-        elif "deepinfra" in _llm_info:
-            _provider = "deepinfra"
-        elif "cloudflare" in _llm_info:
-            _provider = "cloudflare"
-        elif "groq" in _llm_info:
-            _provider = "groq"
-        else:
-            _provider = "hf"
-        self._check_rate_limit(_provider)
+        health = ProviderHealthRegistry.get_instance()
+        _provider = self._detect_provider()
+        self._check_rate_limit(_provider, messages)
 
         if getattr(self, "_tpd_exhausted", False):
             print("🔄 [LLMWrapper] TPD exhausted – using permanent MockLLM")
@@ -285,43 +371,83 @@ class HistoryTruncatingWrapper(BaseChatModel):
             object.__setattr__(self, "llm", mock)
             return mock._generate(messages, stop, **kwargs)
 
+        # Tier 3.3: Proactive load spreading — occasionally use an alternative
+        _spread_target = None
+        if health.should_spread(_provider):
+            import random
+            if random.random() < 0.2:
+                _spread_name = health.get_spread_target(_provider)
+                if _spread_name:
+                    pool = _get_provider_pool()
+                    if _spread_name in pool:
+                        _spread_target = (_spread_name, pool[_spread_name])
+                        print(f"🔀 [Spread] Routing to {_spread_name} (load spreading)")
+
         try:
-            if hasattr(self.llm, "_generate"):
-                return self.llm._generate(messages, stop=stop, **kwargs)
-            result = self.llm.invoke(messages, **kwargs)
-            object.__setattr__(self, "_rate_limit_retries", 0)
-            return ChatResult(generations=[ChatGeneration(message=result)])
+            _start = time.time()
+            if _spread_target:
+                _sname, _sllm = _spread_target
+                result = _sllm.invoke(messages, **kwargs)
+                _latency = (time.time() - _start) * 1000
+                health.record_success(_sname, _latency)
+                with self._rate_lock:
+                    object.__setattr__(self, "_rate_limit_retries", 0)
+                return ChatResult(generations=[ChatGeneration(message=result)])
+            elif hasattr(self.llm, "_generate"):
+                result = self.llm._generate(messages, stop=stop, **kwargs)
+                _latency = (time.time() - _start) * 1000
+                health.record_success(_provider, _latency)
+                return result
+            else:
+                result = self.llm.invoke(messages, **kwargs)
+                _latency = (time.time() - _start) * 1000
+                health.record_success(_provider, _latency)
+                with self._rate_lock:
+                    object.__setattr__(self, "_rate_limit_retries", 0)
+                return ChatResult(generations=[ChatGeneration(message=result)])
         except Exception as e:
             err = str(e).lower()
-            # Model not found / auth errors are permanent — skip retries, go straight to racing
-            _is_permanent = any(x in err for x in ["404", "not_found", "does not exist", "model_not_found", "401", "unauthorized", "invalid api key", "authentication"])
+            _err_type = _classify_error(err)
+            health.record_failure(_spread_target[0] if _spread_target else _provider, _err_type)
+
+            _is_permanent = _err_type in ("auth", "model_not_found")
+            _is_retriable = _err_type in ("rate_limit",) or _is_permanent
             if _is_permanent:
-                print(f"⚠️ [LLMWrapper] Permanent provider error — racing fallback providers")
-            if _is_permanent or any(x in err for x in ["429", "rate limit", "tokens per day", "tpd", "quota"]):
-                rate_limit_retries = getattr(self, "_rate_limit_retries", 0)
+                print(f"⚠️ [LLMWrapper] Permanent provider error ({_err_type}) — racing fallback providers")
+            if _is_retriable:
+                with self._rate_lock:
+                    rate_limit_retries = getattr(self, "_rate_limit_retries", 0)
                 if not _is_permanent and rate_limit_retries < 1:
-                    object.__setattr__(self, "_rate_limit_retries", rate_limit_retries + 1)
+                    with self._rate_lock:
+                        object.__setattr__(self, "_rate_limit_retries", rate_limit_retries + 1)
                     print(f"⚠️ [LLMWrapper] Rate limit hit — retrying after 5s...")
                     time.sleep(5)
                     return self._generate(messages, stop, **kwargs)
+
                 # === PARALLEL RACING + SEQUENTIAL FALLBACK ===
-                cfg = _load_race_config()
+                cfg = _get_config()
                 race_count = int(cfg.get("race_count", 3))
                 race_timeout = int(cfg.get("race_timeout", 30))
 
-                # Build list of available providers (those with API keys set)
-                available = []
-                for pname, env_key, base_url, config_key, default_model, extra_env in _REMOTE_PROVIDERS:
-                    key = os.getenv(env_key, "").strip()
-                    if not key:
-                        continue
-                    if extra_env and not os.getenv(extra_env, "").strip():
-                        continue
-                    model_list = cfg.get(config_key, [default_model])
-                    top_model = model_list[0] if model_list else default_model
-                    llm_instance = _make_provider_llm(pname, key, base_url, top_model, extra_env)
-                    if llm_instance:
-                        available.append((pname, llm_instance))
+                # Build available list from pre-warmed pool, filtered by health
+                pool = _get_provider_pool()
+                available = [
+                    (pname, llm_inst) for pname, llm_inst in pool.items()
+                    if health.is_available(pname)
+                ]
+                # Log skipped providers
+                skipped = [pname for pname in pool if not health.is_available(pname)]
+                if skipped:
+                    print(f"⏭️ [Health] Skipping backed-off providers: {skipped}")
+
+                # Tier 3.1: Latency-aware racing — prefer fastest providers
+                fastest_names = health.get_fastest_available(race_count)
+                if fastest_names:
+                    # Put fastest at front, then remaining available
+                    ordered = [(n, pool[n]) for n in fastest_names if n in pool and health.is_available(n)]
+                    seen = {n for n, _ in ordered}
+                    ordered += [(n, l) for n, l in available if n not in seen]
+                    available = ordered
 
                 # Phase 1: Race first N providers in parallel
                 if available:
@@ -330,7 +456,8 @@ class HistoryTruncatingWrapper(BaseChatModel):
                     if race_result:
                         chat_result, winning_llm, winner_name = race_result
                         object.__setattr__(self, "llm", winning_llm)
-                        object.__setattr__(self, "_rate_limit_retries", 0)
+                        with self._rate_lock:
+                            object.__setattr__(self, "_rate_limit_retries", 0)
                         print(f"✅ [LLMWrapper] Switched to {winner_name} (via race)")
                         return chat_result
 
@@ -339,12 +466,16 @@ class HistoryTruncatingWrapper(BaseChatModel):
                     for pname, llm_instance in remaining:
                         try:
                             print(f"🔄 [LLMWrapper] Sequential fallback: {pname}")
+                            _start = time.time()
                             result = llm_instance.invoke(messages, **kwargs)
+                            health.record_success(pname, (time.time() - _start) * 1000)
                             object.__setattr__(self, "llm", llm_instance)
-                            object.__setattr__(self, "_rate_limit_retries", 0)
+                            with self._rate_lock:
+                                object.__setattr__(self, "_rate_limit_retries", 0)
                             print(f"✅ [LLMWrapper] Switched to {pname} (sequential)")
                             return ChatResult(generations=[ChatGeneration(message=result)])
                         except Exception as seq_e:
+                            health.record_failure(pname, _classify_error(str(seq_e)))
                             print(f"   ↳ {pname} failed: {type(seq_e).__name__}")
                             continue
 
@@ -357,22 +488,40 @@ class HistoryTruncatingWrapper(BaseChatModel):
                         hf_llm = ChatHuggingFace(llm=endpoint)
                         result = hf_llm.invoke(messages, **kwargs)
                         object.__setattr__(self, "llm", hf_llm)
-                        object.__setattr__(self, "_rate_limit_retries", 0)
+                        with self._rate_lock:
+                            object.__setattr__(self, "_rate_limit_retries", 0)
                         print("✅ [LLMWrapper] Switched to HuggingFace")
                         return ChatResult(generations=[ChatGeneration(message=result)])
                     except Exception as hf_e:
                         print(f"⚠️ [LLMWrapper] HuggingFace also failed: {hf_e}")
 
-                # Phase 4: Local Ollama before giving up
                 ollama_host = os.getenv("OLLAMA_HOST", "http://localhost:11434")
+
+                # Phase 4a: Cloud-hosted Ollama models (longer timeout)
+                cloud_models = cfg.get("fallback_cloud", [])
+                for cloud_model in cloud_models:
+                    try:
+                        print(f"🔄 [LLMWrapper] Trying cloud Ollama: {cloud_model}")
+                        cloud_llm = ChatOllama(model=cloud_model, base_url=ollama_host, temperature=0.3, timeout=600)
+                        result = cloud_llm.invoke(messages, **kwargs)
+                        object.__setattr__(self, "llm", cloud_llm)
+                        with self._rate_lock:
+                            object.__setattr__(self, "_rate_limit_retries", 0)
+                        print(f"✅ [LLMWrapper] Switched to cloud Ollama ({cloud_model})")
+                        return ChatResult(generations=[ChatGeneration(message=result)])
+                    except Exception:
+                        continue
+
+                # Phase 4b: Local Ollama models (fast, short timeout)
                 local_models = cfg.get("fallback_local", ["qwen3:4b", "llama3.2:latest", "qwen3:1.7b", "qwen3:0.6b", "qwen2:0.5b", "llama3.2:1b"])
                 for local_model in local_models:
                     try:
                         print(f"🔄 [LLMWrapper] Trying local Ollama: {local_model}")
-                        local_llm = ChatOllama(model=local_model, base_url=ollama_host, temperature=0.3)
+                        local_llm = ChatOllama(model=local_model, base_url=ollama_host, temperature=0.3, timeout=120)
                         result = local_llm.invoke(messages, **kwargs)
                         object.__setattr__(self, "llm", local_llm)
-                        object.__setattr__(self, "_rate_limit_retries", 0)
+                        with self._rate_lock:
+                            object.__setattr__(self, "_rate_limit_retries", 0)
                         print(f"✅ [LLMWrapper] Switched to local Ollama ({local_model})")
                         return ChatResult(generations=[ChatGeneration(message=result)])
                     except Exception:
@@ -428,6 +577,7 @@ class LLMProvider:
 
     def _initialize_llm(self):
         global adapter_get_llm
+        cfg = _get_config()  # Tier 1.1: single cached read
 
         print("=" * 80)
         print("🚀 LLM STARTUP SANITY CHECK")
@@ -435,35 +585,24 @@ class LLMProvider:
 
         groq_key = os.getenv("GROQ_API_KEY", "").strip()
         hf_token = os.getenv("HF_TOKEN", "").strip() or os.getenv("HUGGINGFACEHUB_API_TOKEN", "").strip()
-        openrouter_key = os.getenv("OPENROUTER_API_KEY", "").strip()
         ollama_host = os.getenv("OLLAMA_HOST", "http://localhost:11434")
 
-        anthropic_key_check = os.getenv("ANTHROPIC_API_KEY", "").strip()
-        print(f" ANTHROPIC_API_KEY length : {len(anthropic_key_check)} chars")
-        print(f" GROQ_API_KEY length : {len(groq_key)} chars")
-        cerebras_key = os.getenv("CEREBRAS_API_KEY", "").strip()
-        google_key = os.getenv("GOOGLE_API_KEY", "").strip()
-        mistral_key = os.getenv("MISTRAL_API_KEY", "").strip()
-        nvidia_key = os.getenv("NVIDIA_API_KEY", "").strip()
-        deepinfra_key = os.getenv("DEEPINFRA_API_KEY", "").strip()
-        cf_key = os.getenv("CLOUDFLARE_API_KEY", "").strip()
-        print(f" OPENROUTER_API_KEY length : {len(openrouter_key)} chars")
-        print(f" CEREBRAS_API_KEY length  : {len(cerebras_key)} chars")
-        print(f" MISTRAL_API_KEY length   : {len(mistral_key)} chars")
-        print(f" GOOGLE_API_KEY length    : {len(google_key)} chars")
-        print(f" NVIDIA_API_KEY length    : {len(nvidia_key)} chars")
-        print(f" DEEPINFRA_API_KEY length : {len(deepinfra_key)} chars")
-        print(f" CLOUDFLARE_API_KEY length: {len(cf_key)} chars")
-        print(f" HF Token length : {len(hf_token)} chars")
-        print(f" Ollama host : {ollama_host}")
+        # Print all API key lengths for diagnostics
+        _key_names = ["ANTHROPIC_API_KEY", "GROQ_API_KEY", "OPENROUTER_API_KEY", "CEREBRAS_API_KEY",
+                       "MISTRAL_API_KEY", "GOOGLE_API_KEY", "NVIDIA_API_KEY", "DEEPINFRA_API_KEY", "CLOUDFLARE_API_KEY"]
+        for kn in _key_names:
+            print(f" {kn:<26s}: {len(os.getenv(kn, ''))} chars")
+        print(f" {'HF_TOKEN':<26s}: {len(hf_token)} chars")
+        print(f" {'OLLAMA_HOST':<26s}: {ollama_host}")
         print("=" * 80)
 
         # === GROQ PRIMARY (remote personality) ===
         if groq_key:
             try:
                 from langchain_groq import ChatGroq
-                self.llm = ChatGroq(model="llama-3.3-70b-versatile", temperature=0.7, max_tokens=1024)
-                print("✅ REMOTE LLM ready → Groq")
+                _groq_model = cfg.get("priority_groq", ["llama-3.3-70b-versatile"])[0]
+                self.llm = ChatGroq(model=_groq_model, temperature=0.7, max_tokens=1024)
+                print(f"✅ REMOTE LLM ready → Groq ({_groq_model})")
             except Exception as e:
                 print(f"❌ Groq failed: {e}")
 
@@ -472,201 +611,77 @@ class LLMProvider:
         if not self.llm and anthropic_key:
             try:
                 from langchain_anthropic import ChatAnthropic
-                self.llm = ChatAnthropic(
-                    model="claude-sonnet-4-20250514",
-                    api_key=anthropic_key,
-                    temperature=0.7,
-                    max_tokens=4096,
-                )
-                print("✅ REMOTE LLM ready → Anthropic/Claude")
+                _anth_model = cfg.get("priority_anthropic", ["claude-sonnet-4-20250514"])[0]
+                self.llm = ChatAnthropic(model=_anth_model, api_key=anthropic_key, temperature=0.7, max_tokens=4096)
+                print(f"✅ REMOTE LLM ready → Anthropic ({_anth_model})")
             except Exception as e:
                 print(f"❌ Anthropic failed: {e}")
 
-        # === CEREBRAS FALLBACK (extremely fast, 300+ tok/s, OpenAI-compatible) ===
-        cerebras_key = os.getenv("CEREBRAS_API_KEY", "").strip()
-        if not self.llm and cerebras_key:
+        # === OpenAI-compatible providers (cached config, no inline YAML reads) ===
+        _openai_providers = [
+            ("cerebras",   "CEREBRAS_API_KEY",   "https://api.cerebras.ai/v1",          "priority_cerebras",   "llama3.1-8b",                        {}),
+            ("google",     "GOOGLE_API_KEY",      "https://generativelanguage.googleapis.com/v1beta/openai/", "priority_google", "gemini-2.5-flash", {}),
+            ("mistral",    "MISTRAL_API_KEY",     "https://api.mistral.ai/v1",           "priority_mistral",    "mistral-small-latest",               {"model_kwargs": {"max_completion_tokens": None}}),
+            ("nvidia",     "NVIDIA_API_KEY",      "https://integrate.api.nvidia.com/v1", "priority_nvidia",     "nvidia/llama-3.3-70b-instruct",      {}),
+            ("openrouter", "OPENROUTER_API_KEY",  "https://openrouter.ai/api/v1",        "priority_openrouter", "nvidia/nemotron-nano-9b-v2:free",    {}),
+            ("deepinfra",  "DEEPINFRA_API_KEY",   "https://api.deepinfra.com/v1/openai", "priority_deepinfra",  "meta-llama/Llama-3.3-70B-Instruct",  {}),
+        ]
+        for _pname, _env_key, _base_url, _cfg_key, _default, _extra_kwargs in _openai_providers:
+            if self.llm:
+                break
+            _api_key = os.getenv(_env_key, "").strip()
+            if not _api_key:
+                continue
             try:
                 from langchain_openai import ChatOpenAI
-                _cb_model = "llama3.1-8b"  # verified working on Cerebras free tier
-                try:
-                    _mp = Path("config/model_priority.yaml")
-                    if _mp.exists():
-                        with open(_mp) as _f:
-                            _cb_model = yaml.safe_load(_f).get("priority_cerebras", [_cb_model])[0]
-                except Exception:
-                    pass
-                self.llm = ChatOpenAI(
-                    model=_cb_model,
-                    openai_api_base="https://api.cerebras.ai/v1",
-                    openai_api_key=cerebras_key,
-                    temperature=0.7,
-                    max_tokens=4096,
-                )
-                print(f"✅ REMOTE LLM ready → Cerebras ({_cb_model})")
+                _model = cfg.get(_cfg_key, [_default])[0]
+                _max_tok = 1024 if _pname == "openrouter" else 4096
+                self.llm = ChatOpenAI(model=_model, openai_api_base=_base_url, openai_api_key=_api_key,
+                                      temperature=0.7, max_tokens=_max_tok, **_extra_kwargs)
+                print(f"✅ REMOTE LLM ready → {_pname.title()} ({_model})")
             except Exception as e:
-                print(f"❌ Cerebras failed: {e}")
-
-        # === GOOGLE GEMINI FALLBACK (OpenAI-compatible, 15 RPM free) ===
-        google_key = os.getenv("GOOGLE_API_KEY", "").strip()
-        if not self.llm and google_key:
-            try:
-                from langchain_openai import ChatOpenAI
-                _gg_model = "gemini-2.5-flash"
-                try:
-                    _mp = Path("config/model_priority.yaml")
-                    if _mp.exists():
-                        with open(_mp) as _f:
-                            _gg_model = yaml.safe_load(_f).get("priority_google", [_gg_model])[0]
-                except Exception:
-                    pass
-                self.llm = ChatOpenAI(
-                    model=_gg_model,
-                    openai_api_base="https://generativelanguage.googleapis.com/v1beta/openai/",
-                    openai_api_key=google_key,
-                    temperature=0.7,
-                    max_tokens=4096,
-                )
-                print(f"✅ REMOTE LLM ready → Google Gemini ({_gg_model})")
-            except Exception as e:
-                print(f"❌ Google Gemini failed: {e}")
-
-        # === MISTRAL FALLBACK (1B tokens/month free, OpenAI-compatible) ===
-        mistral_key = os.getenv("MISTRAL_API_KEY", "").strip()
-        if not self.llm and mistral_key:
-            try:
-                from langchain_openai import ChatOpenAI
-                _mi_model = "mistral-small-latest"
-                try:
-                    _mp = Path("config/model_priority.yaml")
-                    if _mp.exists():
-                        with open(_mp) as _f:
-                            _mi_model = yaml.safe_load(_f).get("priority_mistral", [_mi_model])[0]
-                except Exception:
-                    pass
-                self.llm = ChatOpenAI(
-                    model=_mi_model,
-                    openai_api_base="https://api.mistral.ai/v1",
-                    openai_api_key=mistral_key,
-                    temperature=0.7,
-                    max_tokens=4096,
-                    model_kwargs={"max_completion_tokens": None},
-                )
-                print(f"✅ REMOTE LLM ready → Mistral ({_mi_model})")
-            except Exception as e:
-                print(f"❌ Mistral failed: {e}")
-
-        # === NVIDIA NIM FALLBACK (1000 free credits, OpenAI-compatible) ===
-        nvidia_key = os.getenv("NVIDIA_API_KEY", "").strip()
-        if not self.llm and nvidia_key:
-            try:
-                from langchain_openai import ChatOpenAI
-                _nv_model = "nvidia/llama-3.3-70b-instruct"
-                try:
-                    _mp = Path("config/model_priority.yaml")
-                    if _mp.exists():
-                        with open(_mp) as _f:
-                            _nv_model = yaml.safe_load(_f).get("priority_nvidia", [_nv_model])[0]
-                except Exception:
-                    pass
-                self.llm = ChatOpenAI(
-                    model=_nv_model,
-                    openai_api_base="https://integrate.api.nvidia.com/v1",
-                    openai_api_key=nvidia_key,
-                    temperature=0.7,
-                    max_tokens=4096,
-                )
-                print(f"✅ REMOTE LLM ready → NVIDIA NIM ({_nv_model})")
-            except Exception as e:
-                print(f"❌ NVIDIA NIM failed: {e}")
-
-        # === OPENROUTER FALLBACK ===
-        openrouter_key = os.getenv("OPENROUTER_API_KEY", "").strip()
-        if not self.llm and openrouter_key:
-            try:
-                from langchain_openai import ChatOpenAI
-                self.llm = ChatOpenAI(
-                    model="nvidia/nemotron-nano-9b-v2:free",
-                    openai_api_base="https://openrouter.ai/api/v1",
-                    openai_api_key=openrouter_key,
-                    temperature=0.7,
-                    max_tokens=1024,
-                )
-                print("✅ REMOTE LLM ready → OpenRouter")
-            except Exception as e:
-                print(f"❌ OpenRouter failed: {e}")
-
-        # === DEEPINFRA FALLBACK (free credits, OpenAI-compatible) ===
-        deepinfra_key = os.getenv("DEEPINFRA_API_KEY", "").strip()
-        if not self.llm and deepinfra_key:
-            try:
-                from langchain_openai import ChatOpenAI
-                _di_model = "meta-llama/Llama-3.3-70B-Instruct"
-                try:
-                    _mp = Path("config/model_priority.yaml")
-                    if _mp.exists():
-                        with open(_mp) as _f:
-                            _di_model = yaml.safe_load(_f).get("priority_deepinfra", [_di_model])[0]
-                except Exception:
-                    pass
-                self.llm = ChatOpenAI(
-                    model=_di_model,
-                    openai_api_base="https://api.deepinfra.com/v1/openai",
-                    openai_api_key=deepinfra_key,
-                    temperature=0.7,
-                    max_tokens=4096,
-                )
-                print(f"✅ REMOTE LLM ready → DeepInfra ({_di_model})")
-            except Exception as e:
-                print(f"❌ DeepInfra failed: {e}")
+                print(f"❌ {_pname.title()} failed: {e}")
 
         # === HF FALLBACK ===
         if not self.llm and hf_token:
-            model = "Qwen/Qwen2.5-7B-Instruct"
-            base_llm = HuggingFaceEndpoint(repo_id=model, task="text-generation", huggingfacehub_api_token=hf_token)
+            _hf_model = cfg.get("priority_huggingface", ["Qwen/Qwen2.5-7B-Instruct"])[0]
+            base_llm = HuggingFaceEndpoint(repo_id=_hf_model, task="text-generation", huggingfacehub_api_token=hf_token)
             self.llm = ChatHuggingFace(llm=base_llm)
-            print("✅ REMOTE LLM ready → HF")
+            print(f"✅ REMOTE LLM ready → HF ({_hf_model})")
 
-        # === CLOUDFLARE WORKERS AI FALLBACK (10K neurons/day free, edge inference) ===
+        # === CLOUDFLARE WORKERS AI FALLBACK ===
         cf_key = os.getenv("CLOUDFLARE_API_KEY", "").strip()
         cf_account = os.getenv("CLOUDFLARE_ACCOUNT_ID", "").strip()
         if not self.llm and cf_key and cf_account:
             try:
                 from langchain_openai import ChatOpenAI
-                _cf_model = "@cf/meta/llama-3.2-3b-instruct"
-                try:
-                    _mp = Path("config/model_priority.yaml")
-                    if _mp.exists():
-                        with open(_mp) as _f:
-                            _cf_model = yaml.safe_load(_f).get("priority_cloudflare", [_cf_model])[0]
-                except Exception:
-                    pass
+                _cf_model = cfg.get("priority_cloudflare", ["@cf/meta/llama-3.2-3b-instruct"])[0]
                 self.llm = ChatOpenAI(
                     model=_cf_model,
                     openai_api_base=f"https://api.cloudflare.com/client/v4/accounts/{cf_account}/ai/v1",
-                    openai_api_key=cf_key,
-                    temperature=0.7,
-                    max_tokens=2048,
+                    openai_api_key=cf_key, temperature=0.7, max_tokens=2048,
                 )
-                print(f"✅ REMOTE LLM ready → Cloudflare Workers AI ({_cf_model})")
+                print(f"✅ REMOTE LLM ready → Cloudflare ({_cf_model})")
             except Exception as e:
                 print(f"❌ Cloudflare failed: {e}")
 
-        # === NO-KEY PATH: Try local Ollama as primary before falling back to Mock ===
+        # === NO-KEY PATH: Try local Ollama as primary (Tier 1.4: lightweight probe) ===
+        local_models = cfg.get("fallback_local", ["qwen3:4b", "llama3.2:latest", "qwen3:1.7b", "qwen3:0.6b", "qwen2:0.5b", "llama3.2:1b"])
         if not self.llm:
-            ollama_host = os.getenv("OLLAMA_HOST", "http://localhost:11434")
-            # Quick check: verify Ollama is reachable before probing models
-            import urllib.request
             try:
                 urllib.request.urlopen(f"{ollama_host}/api/tags", timeout=3)
                 for local_model in local_models:
                     try:
-                        candidate = ChatOllama(model=local_model, base_url=ollama_host, temperature=0.3, timeout=15)
-                        candidate.invoke("hi")
-                        self.llm = candidate
+                        # Lightweight check: verify model exists via API, no inference
+                        req = urllib.request.Request(f"{ollama_host}/api/show",
+                                                     data=json.dumps({"name": local_model}).encode(),
+                                                     headers={"Content-Type": "application/json"})
+                        urllib.request.urlopen(req, timeout=3)
+                        self.llm = ChatOllama(model=local_model, base_url=ollama_host, temperature=0.3, timeout=120)
                         print(f"✅ PRIMARY LLM set to local Ollama ({local_model}) — no remote API keys found")
                         break
                     except Exception as e:
-                        print(f"   ↳ Ollama model '{local_model}' probe failed: {type(e).__name__}")
+                        print(f"   ↳ Ollama model '{local_model}' not available: {type(e).__name__}")
                         continue
             except Exception:
                 print("⚠️ Ollama not reachable — skipping local model probe for primary")
@@ -674,30 +689,19 @@ class LLMProvider:
             self.llm = MockLLM()
             print("✅ Using MOCK for remote (dev mode — no API keys and no local models)")
 
-        # === LOCAL OLLAMA (full tools + summary/memory) ===
-        # Try models in priority order: capable → lofi fallback
-        local_models = ["qwen3:4b", "llama3.2:latest", "deepseek-r1:latest", "qwen3:1.7b", "deepseek-r1:1.5b", "qwen3:0.6b", "qwen2:0.5b", "llama3.2:1b"]
-        try:
-            import yaml as _yaml
-            _mp = Path("config/model_priority.yaml")
-            if _mp.exists():
-                with open(_mp) as _f:
-                    _pd = _yaml.safe_load(_f)
-                local_models = _pd.get("fallback_local", local_models)
-        except Exception:
-            pass
-
+        # === LOCAL OLLAMA (full tools + summary/memory) — Tier 1.4: lazy probe ===
         self.local_llm = None
-        # If primary is already a local Ollama, reuse it as local_llm too
         if self.llm and isinstance(self.llm, ChatOllama):
             self.local_llm = self.llm
-            print(f"✅ LOCAL LLM reusing primary Ollama instance")
+            print("✅ LOCAL LLM reusing primary Ollama instance")
         else:
             for local_model in local_models:
                 try:
-                    candidate = ChatOllama(model=local_model, base_url=ollama_host, temperature=0.3, timeout=15)
-                    candidate.invoke("hi")
-                    self.local_llm = candidate
+                    req = urllib.request.Request(f"{ollama_host}/api/show",
+                                                 data=json.dumps({"name": local_model}).encode(),
+                                                 headers={"Content-Type": "application/json"})
+                    urllib.request.urlopen(req, timeout=3)
+                    self.local_llm = ChatOllama(model=local_model, base_url=ollama_host, temperature=0.3, timeout=120)
                     print(f"✅ LOCAL LLM ready → Ollama ({local_model})")
                     break
                 except Exception as e:
@@ -744,6 +748,9 @@ class LLMProvider:
             self.llm = HistoryTruncatingWrapper(self.llm)
         if self.local_llm and not isinstance(self.local_llm, HistoryTruncatingWrapper):
             self.local_llm = HistoryTruncatingWrapper(self.local_llm)
+
+        # === PRE-WARM PROVIDER POOL (Tier 2.3) ===
+        _build_provider_pool()
 
         print("✅ LLMProvider ready with dual-LLM routing (remote safe + local full)")
 
