@@ -58,6 +58,7 @@ IMPORTANT — when to set run_pipeline=true:
 - An architect manifest already exists and the user wants to move forward
 - User references an existing system/project to build upon or update
 - Research was already done in a prior turn and user now wants the actual output — set run_pipeline=true, don't re-research
+DO NOT set run_pipeline=true for observability, diagnostic, or analysis queries (system health, system analysis, status, metrics, monitoring, "how is the system", "check health", "perform an analysis"). Dispatch the analyst agent directly instead — "perform an analysis" is an analyst query, NOT a build request.
 DO NOT dispatch researcher alone when the user wants a FILE produced — researcher can't write files. Use the full pipeline.
 DO NOT keep asking for confirmation when the user has clearly expressed intent to build. ACT.
 If the user has asked more than once, they are frustrated — STOP ASKING and set run_pipeline=true.
