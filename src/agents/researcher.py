@@ -47,7 +47,12 @@ class ResearcherAgent:
         self.vector_memory = get_vector_memory()
         self.validator = YamlValidator()
         self.system_prompt = CONFIG["prompt_templates"]["research_system"]
+        self._llm_override = None
         print(f"✅ [ResearcherAgent v0.3.5] Initialized — Groq-native JSON (escaped) + VectorMemory Tier-2 + YamlValidator")
+
+    def set_llm(self, llm):
+        """Swap the LLM for task-appropriate load balancing."""
+        self._llm_override = llm
 
     @staticmethod
     def _extract_search_topic(query: str) -> str:
@@ -155,7 +160,7 @@ class ResearcherAgent:
         ]
 
         # === Acquire LLM once (fixes scoping bug) ===
-        clean_llm = get_llm(temperature=0.0)
+        clean_llm = self._llm_override or get_llm(temperature=0.0)
 
         # === GROQ-NATIVE STRUCTURED OUTPUT (final bulletproof path) ===
         report_obj = None

@@ -196,3 +196,67 @@ class TestModelPreference:
 
     def test_get_model_params_remote(self, selector_with_models):
         assert selector_with_models.get_model_params("__openrouter__") == 100.0
+
+
+# ---------------------------------------------------------------------------
+# Remote provider tier routing
+# ---------------------------------------------------------------------------
+
+class TestRemoteProviderTier:
+    @pytest.fixture
+    def selector(self):
+        return ModelSelector()
+
+    def test_simple_task_routes_to_cheap_provider(self, selector):
+        with patch("src.runtime.provider_health.ProviderHealthRegistry.get_instance") as mock_health:
+            mock_instance = MagicMock()
+            mock_instance.is_available.return_value = True
+            mock_health.return_value = mock_instance
+            provider = selector.select_remote_provider("hello world test")
+            # Simple tier: cloudflare or cerebras
+            assert provider in ("cloudflare", "cerebras")
+
+    def test_complex_task_routes_to_powerful_provider(self, selector):
+        with patch("src.runtime.provider_health.ProviderHealthRegistry.get_instance") as mock_health:
+            mock_instance = MagicMock()
+            mock_instance.is_available.return_value = True
+            mock_health.return_value = mock_instance
+            provider = selector.select_remote_provider("3d rubik's cube game with physics")
+            # Complex tier: groq, deepinfra, nvidia, openrouter
+            assert provider in ("groq", "deepinfra", "nvidia", "openrouter")
+
+    def test_moderate_task_routes_to_mid_provider(self, selector):
+        with patch("src.runtime.provider_health.ProviderHealthRegistry.get_instance") as mock_health:
+            mock_instance = MagicMock()
+            mock_instance.is_available.return_value = True
+            mock_health.return_value = mock_instance
+            provider = selector.select_remote_provider("build a web app dashboard")
+            # Moderate tier: cerebras, mistral, google
+            assert provider in ("cerebras", "mistral", "google")
+
+    def test_skips_unavailable_providers(self, selector):
+        with patch("src.runtime.provider_health.ProviderHealthRegistry.get_instance") as mock_health:
+            mock_instance = MagicMock()
+            # First provider unavailable, second available
+            mock_instance.is_available.side_effect = lambda name: name != "cloudflare"
+            mock_health.return_value = mock_instance
+            provider = selector.select_remote_provider("hello world test")
+            assert provider == "cerebras"  # cloudflare skipped, cerebras is next
+
+    def test_all_unavailable_returns_none(self, selector):
+        with patch("src.runtime.provider_health.ProviderHealthRegistry.get_instance") as mock_health:
+            mock_instance = MagicMock()
+            mock_instance.is_available.return_value = False
+            mock_health.return_value = mock_instance
+            provider = selector.select_remote_provider("hello world test")
+            assert provider is None
+
+    def test_specific_preference_returns_none(self, selector):
+        """Specific model preferences should bypass remote tier routing."""
+        provider = selector.select_remote_provider("any task", preference="qwen3:4b")
+        assert provider is None
+
+    def test_local_preference_returns_none(self, selector):
+        """Local preference should bypass remote tier routing."""
+        provider = selector.select_remote_provider("any task", preference="local")
+        assert provider is None

@@ -67,6 +67,11 @@ class ArchitectAgent:
         self.researcher = ResearcherAgent(project_context, llm_provider, llm, skill_registry) if ResearcherAgent else None
         print(f"✅ [ArchitectAgent] Initialized (mode={mode} | LLM-powered: {'YES' if self.llm else 'smart-static'} | MockLLM: {self.is_mock_llm} | Researcher+tools ready: {bool(self.researcher)})")
 
+    def set_llm(self, llm):
+        """Swap the LLM for task-appropriate load balancing."""
+        self.llm = llm
+        self.is_mock_llm = llm and "Mock" in str(type(llm).__name__)
+
     def _internalize_blueprints(self) -> Dict[str, Any]:
         """Blueprint-agnostic internalization: scan context for any master blueprint manifests.
         Accepts explicit 'master_blueprints' key or any focus_* dict containing schema-like fields."""
