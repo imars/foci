@@ -313,10 +313,11 @@ class CoderAgent:
             prompt_parts.append(step_ctx)
         prompt_parts.append(f"\nTask: {user_request}")
         prompt_parts.append(f"Target file: {target_filename}")
-        prompt_parts.append(f"\nHere is the CURRENT code that needs improvement:")
+        prompt_parts.append(f"\nHere is the CURRENT code (this is a working template — preserve ALL existing code):")
         prompt_parts.append(f"```\n{existing_code}\n```")
-        prompt_parts.append(f"\nTESTER FEEDBACK (fix these specific issues):\n{tester_feedback}")
-        prompt_parts.append(f"\nOutput the COMPLETE updated file. Include ALL existing code plus your fixes/additions.")
+        if tester_feedback:
+            prompt_parts.append(f"\nTESTER FEEDBACK (fix these specific issues):\n{tester_feedback}")
+        prompt_parts.append(f"\nOutput the COMPLETE updated file. Include ALL existing code plus your fixes/additions. Do NOT rewrite or replace existing functions.")
         return "\n".join(prompt_parts)
 
     def _get_available_packages(self, target_filename: str) -> str:
@@ -456,7 +457,10 @@ class CoderAgent:
 
         # === MODE 2: Text extraction with incremental builds ===
         existing_code = self._read_existing_file(target_filename, state)
-        is_incremental = bool(tester_feedback and existing_code)
+        # Incremental if we have tester feedback OR if a prior build step already wrote code
+        # (e.g. Step 1 wrote a template via skip_llm, and Step 2 needs to extend it)
+        step_idx = state.get("current_step_index", 0)
+        is_incremental = bool(existing_code and (tester_feedback or step_idx > 0))
 
         # Get current build step (if using test-based decomposition)
         current_step = state.get("current_step")
