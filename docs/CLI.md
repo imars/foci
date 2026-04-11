@@ -28,17 +28,45 @@ python src/main.py --mode api
 ```
 
 **Endpoints:**
+
+*Tasks & Pipeline*
 | Method | Path | Description |
 |--------|------|-------------|
 | POST | `/api/tasks` | Submit a pipeline task (body: `{"prompt": "..."}`) |
 | GET | `/api/tasks/{id}/events` | SSE stream of pipeline events |
 | POST | `/api/tasks/{id}/cancel` | Cancel a running task |
-| GET | `/api/output/{path}` | Serve files from `out/` directory |
-| GET | `/api/agents/status` | Live agent status (busy/idle, task counts) |
-| GET | `/api/settings/proactivity` | Get current Loki proactivity level |
-| POST | `/api/settings/proactivity` | Set proactivity level (body: `{"level": 0-2}`) |
-| GET | `/api/memory/stats` | Memory statistics (message count, LLM calls) |
 | GET | `/api/tasks/history` | Recent task history |
+| GET | `/api/output/{path}` | Serve files from `out/` directory |
+
+*Sessions*
+| Method | Path | Description |
+|--------|------|-------------|
+| GET | `/api/sessions` | List all sessions with metadata |
+| POST | `/api/sessions` | Create new session |
+| GET | `/api/sessions/{session_id}` | Get session details |
+| PATCH | `/api/sessions/{session_id}` | Update session (title, etc.) |
+| DELETE | `/api/sessions/{session_id}` | Delete session |
+| POST | `/api/sessions/{session_id}/events` | Add event to session |
+
+*Agents & Monitoring*
+| Method | Path | Description |
+|--------|------|-------------|
+| GET | `/api/agents/status` | Live agent status (busy/idle, task counts) |
+| GET | `/api/agents/detail` | Detailed agent information |
+| POST | `/api/analyst/run` | Run Analyst agent analysis |
+| GET | `/api/signals` | Get recent signal bus events |
+| GET | `/api/system/health` | System health status |
+
+*Settings & Memory*
+| Method | Path | Description |
+|--------|------|-------------|
+| GET | `/api/settings/proactivity` | Get current Loki proactivity level |
+| POST | `/api/settings/proactivity` | Set proactivity level (body: `{"level": 0-3}`) |
+| GET | `/api/memory/stats` | Memory statistics (message count, LLM calls) |
+
+*UI*
+| Method | Path | Description |
+|--------|------|-------------|
 | GET | `/dashboard` | Dashboard page |
 | GET | `/` | Serve Svelte UI (from `ui/dist/`), or build instructions if not built |
 
@@ -126,6 +154,10 @@ Set in `.env` or export directly:
 - `OPENROUTER_API_KEY` — OpenRouter API key (optional)
 - `CEREBRAS_API_KEY` — Cerebras API key (optional)
 - `GOOGLE_API_KEY` — Google/Gemini API key (optional)
+- `MISTRAL_API_KEY` — Mistral API key (optional)
+- `NVIDIA_API_KEY` — NVIDIA API key (optional)
+- `DEEPINFRA_API_KEY` — DeepInfra API key (optional)
+- `CLOUDFLARE_API_KEY` — Cloudflare Workers AI key (optional)
 - `HF_TOKEN` — HuggingFace token (optional)
 
 ## Tests
@@ -136,6 +168,15 @@ pytest tests/test_decomposition_hypothesis.py -v
 
 # Rubik's cube decomposition — 12-step diff-based and cloud approaches
 pytest tests/test_rubik_decomposition.py -v
+
+# Loki reflection scenarios — 26 unit + 2 live integration tests
+pytest tests/test_loki_reflection_scenarios.py -v
+
+# Concurrent sessions — simultaneous tasks and SSE streaming
+pytest tests/test_concurrent_sessions.py -v
+
+# All unit tests (excludes live LLM tests)
+pytest tests/ -v -m "not live"
 ```
 
 ## Output Structure
