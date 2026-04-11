@@ -123,8 +123,7 @@ def _parse_plan(text: str) -> LokiActionPlan:
         cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
         cleaned = re.sub(r"\s*```$", "", cleaned)
 
-    try:
-        data = json.loads(cleaned)
+    def _from_dict(data: dict) -> LokiActionPlan:
         return LokiActionPlan(
             reply=str(data.get("reply", "")),
             actions=[a for a in data.get("actions", []) if isinstance(a, dict)],
@@ -135,17 +134,41 @@ def _parse_plan(text: str) -> LokiActionPlan:
             model_preference=data.get("model_preference"),
             coding_mode=data.get("coding_mode"),
         )
+
+    # Try 1: strict JSON parse
+    try:
+        return _from_dict(json.loads(cleaned))
     except (json.JSONDecodeError, TypeError, ValueError):
         pass
 
-    # Fallback: try to extract JSON from mixed text
-    match = re.search(r'\{[^{}]*"reply"[^{}]*\}', text, re.DOTALL)
+    # Try 2: extract JSON object from mixed text (handles nested braces)
+    match = re.search(r'\{.*"reply"\s*:', cleaned, re.DOTALL)
     if match:
-        try:
-            data = json.loads(match.group())
-            return LokiActionPlan(reply=str(data.get("reply", text)))
-        except (json.JSONDecodeError, TypeError):
-            pass
+        candidate = match.group()
+        # Try progressively shorter substrings to handle trailing garbage
+        for end in range(len(candidate), max(len(candidate) - 200, 0), -1):
+            try:
+                return _from_dict(json.loads(candidate[:end]))
+            except (json.JSONDecodeError, TypeError, ValueError):
+                continue
+
+    # Try 3: regex extraction of individual fields from malformed JSON
+    # (handles unterminated strings, missing quotes — common LLM errors)
+    reply_match = re.search(r'"reply"\s*:\s*"((?:[^"\\]|\\.)*)"', cleaned, re.DOTALL)
+    if reply_match:
+        plan = LokiActionPlan(reply=reply_match.group(1))
+        # Try to extract run_pipeline even from broken JSON
+        if re.search(r'"run_pipeline"\s*:\s*true', cleaned, re.IGNORECASE):
+            plan.run_pipeline = True
+        # Extract actions
+        actions_match = re.search(r'"actions"\s*:\s*\[([^\]]*)\]', cleaned, re.DOTALL)
+        if actions_match:
+            for am in re.finditer(r'\{[^}]+\}', actions_match.group(1)):
+                try:
+                    plan.actions.append(json.loads(am.group()))
+                except (json.JSONDecodeError, TypeError):
+                    pass
+        return plan
 
     # Last resort: treat entire response as a chat reply
     return LokiActionPlan(reply=text.strip() or "I'm here to help! What would you like to do?")
