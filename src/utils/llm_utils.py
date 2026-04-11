@@ -1,6 +1,17 @@
 # src/utils/llm_utils.py
-"""Shared LLM utilities — safe invocation with timeout, complexity classification."""
+"""Shared LLM utilities — safe invocation with timeout, complexity classification, token estimation."""
 import concurrent.futures
+
+
+def estimate_tokens(messages) -> int:
+    """Rough token estimate: ~4 chars per token for English text.
+    Works with LangChain message lists, plain strings, or any iterable."""
+    if not messages:
+        return 100
+    if isinstance(messages, str):
+        return max(len(messages) // 4, 100)
+    total_chars = sum(len(getattr(m, 'content', str(m)) or '') for m in messages)
+    return max(total_chars // 4, 100)
 
 
 def safe_invoke(invocable, input_arg, timeout_seconds: int = 60):

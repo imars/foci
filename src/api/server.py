@@ -359,6 +359,13 @@ async def get_system_health():
     except Exception:
         health["spawner"] = None
 
+    # LLM provider health (Tier 3.4)
+    try:
+        from src.runtime.provider_health import ProviderHealthRegistry
+        health["llm_providers"] = ProviderHealthRegistry.get_instance().get_status()
+    except Exception:
+        health["llm_providers"] = None
+
     # Active pipeline tasks
     runtime = get_runtime()
     health["active_tasks"] = len(runtime._active_tasks)
