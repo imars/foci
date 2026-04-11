@@ -37,6 +37,9 @@ numpy
 # CLI formatting
 rich
 
+# Web search (Tier 0 for Researcher)
+duckduckgo-search
+
 # Git integration
 gitpython
 
