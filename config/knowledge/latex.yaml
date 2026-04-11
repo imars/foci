@@ -29,6 +29,7 @@ coder_rules:
   - "For nice typography add: \\usepackage[T1]{fontenc}, \\usepackage{lmodern} for Latin Modern fonts."
   - "Use \\geometry{margin=1in} for reasonable default margins."
   - "CRITICAL: Only use ASCII characters in all text. No Unicode symbols, smart quotes, or em-dashes. Use LaTeX commands instead: \\textemdash for em-dash, \\textquotedblleft/\\textquotedblright for curly quotes."
+  - "CRITICAL: Escape ALL LaTeX special characters in text content: use \\% for percent signs, \\& for ampersands, \\# for hash, \\$ for dollar signs, \\_ for underscores. Unescaped % will comment out the rest of the line and break compilation."
   - "For math: use $ ... $ for inline, \\[ ... \\] or equation/align environments for display math. Prefer align over eqnarray."
   - "For images: use \\includegraphics with relative paths. Do NOT reference non-existent image files — only include images if the user provides them or they are generated."
   - "For links: use \\href{url}{text} from the hyperref package. Use \\url{...} for bare URLs."
