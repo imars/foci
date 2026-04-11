@@ -1,0 +1,31 @@
+{
+  "manifest_version": 3,
+  "name": "Foci Browser Eyes",
+  "version": "0.1.0",
+  "description": "Gives Foci's Loki agent browser automation capabilities via native messaging.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAko9KZa+hK0iy4Mltojf2kuNL2RyUPFHC96Go44VfwBlbl/yM1g/n/UF9sfmVHqMqvePuU4TJ+zBs7tFGVQEGZEpqINFEksFdzqtsXtcW0793V5P4Rv+gV5xO+EKrBAcQurVrJhgfNWN2nd6uKpTQ0uX7oVBIN6nKzSU0CNHZTsVYg/A27r0SMdv7JQMpj8jaF1lGGgJn+K8u6zQ7dRYBZ7UdEr771V+DjY2IGJqM1FMZ/QphA/96E6UrobOjjn0Ue9+OTWbdMpoPgg2Qj9mJkrXd3aniEkjt2r9wdxRvaPNddt1NW2FLCIQiA1vBr673o796/ielb4GzmBLXix7b4wIDAQAB",
+  "permissions": [
+    "activeTab",
+    "tabs",
+    "scripting",
+    "nativeMessaging"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}
