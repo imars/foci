@@ -758,6 +758,26 @@ class LLMProvider:
         """remote=True (default: personality/chat) | remote=False (local: tools/summary/memory)."""
         return self.llm if remote else (self.local_llm or self.llm)
 
+    def get_task_llm(self, query: str, preference: str = None) -> BaseLanguageModel:
+        """Select an LLM appropriate for the task complexity.
+        Routes simple tasks to small/fast providers, complex tasks to large ones.
+        Falls back to the default remote LLM if no better match."""
+        try:
+            from src.runtime.model_selector import get_model_selector
+            selector = get_model_selector()
+            provider_name = selector.select_remote_provider(query, preference)
+            if provider_name:
+                pool = _get_provider_pool()
+                if provider_name in pool:
+                    llm = pool[provider_name]
+                    # Wrap in HistoryTruncatingWrapper if not already wrapped
+                    if not isinstance(llm, HistoryTruncatingWrapper):
+                        llm = HistoryTruncatingWrapper(llm)
+                    return llm
+        except Exception as e:
+            print(f"⚠️ [LLMProvider] Task LLM selection failed: {e}")
+        return self.llm  # default remote LLM
+
     def recreate_agents(self, model_selector=None, signal_bus=None) -> Tuple["PlannerAgent", "ExecutorAgent"]:
         """Return fresh agents with the now-guaranteed tool-ready LLM.
         Uses REMOTE LLM (safe tools) for planner/executor — full backward compatibility with PARuntime."""
