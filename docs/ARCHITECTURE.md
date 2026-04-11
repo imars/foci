@@ -6,7 +6,7 @@ Foci (codename: Loki) is a multi-agent AI system that orchestrates focused swarm
 
 ```
 Human / Admin UI
-  Loki front-end (Svelte 5 + Tailwind + Gradio) with DatabaseVisualiser, detail slider, pipeline log
+  Loki front-end (Svelte 5 + Tailwind) with View/Dash toggle, multi-session sidebar, detail slider, pipeline log
 
 Focus Registry & Storage
   Hybrid Persistence Hierarchy (SimpleMemory + VectorMemory ChromaDB + DbSkill SQLite)
@@ -17,14 +17,20 @@ Coordination
 Agent Runtime
   YAML-driven agents + centralised skills (FileSkill, GitSkill, DbSkill)
 
+LLM Providers
+  Parallel racing across 7 providers (OpenRouter, Cerebras, Mistral, Google, NVIDIA, DeepInfra, Cloudflare) + Ollama local
+
 Specification Layer
   ArchitectAgent (researcher delegation + static fallbacks)
 
 Knowledge & Decomposition
   Domain rules + build steps (config/knowledge/*.yaml) with splice engine (knowledge.py)
 
+Reflection & Learning
+  Cross-session heuristic pattern detection (reflection engine + journal with 7-day TTL)
+
 Observability
-  DbSkill logs, vector snapshots, memory inspector, versioned output folders, agent status API
+  Analyst agent, DbSkill logs, vector snapshots, memory inspector, versioned output folders, agent status API
 ```
 
 ## Agents
@@ -37,6 +43,7 @@ Observability
 | Researcher | `src/agents/researcher.py` | 0.3.0 | Multi-RAG research with Pydantic structured output |
 | Tester | `src/agents/tester.py` | 0.2.0 | Validates HTML/Python, max 5 iterations, knowledge-driven test patterns |
 | Executor | `src/agents/executor.py` | -- | Executes sandboxed code |
+| Analyst | `src/agents/analyst.py` | 0.1.0 | Read-only systems analyst; gathers signal bus, task history, reflections, system resources |
 | Assistant | `src/agents/assistant/` | 0.2.3 | User-facing frontend (CLI + Gradio); level-1 proposes plans decisively |
 | Meta (Foci) | `src/agents/meta/` | 2.0.0 | Self-improvement cycle with feedback accumulation (max 5 cycles) |
 
@@ -103,6 +110,12 @@ Remote models (Groq, Anthropic, OpenRouter) handle personality and reasoning wit
 
 Fallback chain: Remote → Local → MockLLM (guaranteed output under rate limits).
 
+## Parallel Provider Racing
+
+The `LLMProvider` in `src/runtime/llm_provider.py` supports 7 free/low-cost cloud providers: OpenRouter, Cerebras, Mistral, Google, NVIDIA, DeepInfra, and Cloudflare. On each request, multiple providers are raced in parallel (configurable race count, default 3). The first successful response wins and remaining futures are cancelled. On failure, the system falls back sequentially through remaining providers before reaching MockLLM.
+
+Priority lists and race settings are configured in `config/model_priority.yaml`.
+
 ## Hybrid Persistence
 
 Three-tier stack:
@@ -115,18 +128,59 @@ Three-tier stack:
 
 Every pipeline run produces artifacts in `out/<task-slug>/v<N>/`. LLM-generated slugs name the task directory. Each iteration creates a new version folder. No output is ever overwritten.
 
+## Cross-Session Reflection
+
+The reflection system (`src/reflection/engine.py`, `src/reflection/journal.py`) detects patterns across sessions without requiring LLM calls:
+
+- **Recurring failures** -- Tracks output-type failures (3+ on the same extension triggers a reflection)
+- **High-effort tasks** -- Flags tasks where average tester iterations exceed 3
+- **Model-specific issues** -- Detects patterns tied to specific models
+- **Repeated signals** -- Identifies recurring signal bus patterns
+
+Each reflection has a 7-day TTL and includes category, evidence, and actionable suggestion. Extension-aware heuristics provide template-based remediation for common output types (.pdf, .xlsx, .png, .svg, .html).
+
+## Proactivity Levels
+
+Loki operates at four proactivity levels:
+
+| Level | Name | Behavior |
+|-------|------|----------|
+| 0 | Reactive | Skip execution, respond only when asked |
+| 1 | Suggestive | Run pipeline and report results |
+| 2 | Active | Auto-execute builds (requires long-press to enable, danger glow) |
+| 3 | Root | Autonomous analysis + intervention via Analyst agent |
+
+Level 2 requires a deliberate long-press gesture to prevent accidental activation. Level 3 enables the Analyst agent for continuous health monitoring and autonomous system intervention.
+
+## Session Management
+
+Multi-session support (`src/memory/session_store.py`) allows concurrent isolated sessions:
+
+- Sessions indexed sequentially with metadata (id, title, timestamps, events, task_ids)
+- Per-session activity indicators and pulse animations in the sidebar
+- Memory scoped by `session_id` to prevent cross-session bleed
+- Session CRUD via REST API (`/api/sessions`)
+
 ## Frontend
 
 - **Svelte 5 + Tailwind** -- Real-time pipeline log, detail slider (4-level filtering), OutputPreview with version navigation
+- **View/Dash Toggle** -- Long-press top-right badge toggles between View (artifact preview) and Dash (monitoring) modes; double-tap toggles panel full/closed
+- **DashPanel** -- Shows agent status, memory inspector, task history, and Analyst reports across all monitoring sections
+- **Multi-Session Sidebar** -- Session list with activity indicators, per-session settings, long-press delete with arm/disarm toggle
 - **FastAPI SSE** -- Server-sent events for streaming pipeline events to the UI, agent status endpoint
-- **Gradio** -- Alternative web UI for the assistant
 
 ## Testing
 
-Two integration test suites validate the decomposition approach:
+Test suites covering the core systems:
 
 - `tests/test_decomposition_hypothesis.py` -- Proves small LLMs succeed on decomposed tasks but fail on monolithic prompts
 - `tests/test_rubik_decomposition.py` -- 12-step Rubik's cube with diff-based and cloud model approaches
+- `tests/test_loki_reflection_scenarios.py` -- 26 unit + 2 live integration tests for Loki self-reflection routing
+- `tests/test_reflection.py` -- Reflection journal and pattern detection engine
+- `tests/test_concurrent_sessions.py` -- Simultaneous task submission and SSE streaming
+- `tests/test_model_selector.py` -- Complexity classification and LLM escalation
+- `tests/test_feedback_loop.py` -- Feedback loop convergence and step advancement
+- `tests/test_knowledge.py` -- Domain matching, build steps, and validation
 
 ## Focus Protocol
 

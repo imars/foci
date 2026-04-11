@@ -7,15 +7,19 @@ Foci enables groups of AI agents to form temporary, tightly scoped swarms that w
 ## Features
 
 - **Focus Protocol** -- Versioned, immutable goals with success criteria and dependency graphs
-- **Multi-Agent Pipeline** -- Planner, Architect, Coder, Researcher, Tester, Executor agents
+- **Multi-Agent Pipeline** -- Planner, Architect, Coder, Researcher, Tester, Executor, Analyst agents
 - **Hybrid LLM Routing** -- Remote models for reasoning, local Ollama for tool execution
+- **Parallel Provider Racing** -- 7 free/low-cost LLM providers raced in parallel with automatic fallback
 - **Hybrid Persistence** -- SimpleMemory + ChromaDB + SQLite with smart gating
-- **Svelte 5 Frontend** -- Real-time pipeline streaming via SSE with version navigation
+- **Svelte 5 Frontend** -- Real-time pipeline streaming via SSE, View/Dash panel toggle, multi-session management
 - **YAML-Driven Bootstrap** -- Every agent loads config from companion YAML files
 - **Versioned Output** -- Every iteration preserved in `out/<slug>/v<N>/`
 - **Knowledge-Driven Decomposition** -- YAML build steps control task breakdown; 12-step Rubik's cube proven with 4B model
 - **Diff-Based Generation** -- Core breakthrough: small models (1.7B-8B) complete tasks that previously required 70B+, by generating only changed snippets per step
 - **Model Preference Threading** -- User picks model in Loki, preference persists through full pipeline
+- **Cross-Session Reflection** -- Heuristic pattern detection across sessions with TTL-based insights
+- **Proactivity Levels** -- Four levels (reactive, suggestive, active, root) with Analyst-driven autonomous monitoring
+- **Multi-Session Management** -- Concurrent isolated sessions with per-session activity indicators
 - **Self-Improving** -- FociAgent v2.0 meta-focus cycle with feedback accumulation
 
 ## Quick Start
