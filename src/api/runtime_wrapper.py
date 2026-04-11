@@ -567,8 +567,12 @@ class EventEmittingRuntime(PARuntime):
             )
             # At proactivity 3 (root), override even when Loki only dispatched
             # standalone agents — the user clearly wants a file produced.
-            if proactive_override and _only_standalone and self._proactivity < 3:
-                proactive_override = False  # Levels 1-2: respect standalone-only
+            # Also override at levels 1-2 when query explicitly asks for a FILE
+            # (pdf, script, app, etc.) — standalone agents can't produce files.
+            _file_keywords = ("pdf", "script", "app", "program", "file", "document", "report")
+            _wants_file = any(kw in _lower for kw in _file_keywords)
+            if proactive_override and _only_standalone and self._proactivity < 3 and not _wants_file:
+                proactive_override = False  # Levels 1-2: respect standalone-only (unless file requested)
             if proactive_override:
                 print(f"⬆️ [Loki] Proactivity override: detected {'build request' if _has_build_kw else 'confirmation'} → run_pipeline=true")
 
