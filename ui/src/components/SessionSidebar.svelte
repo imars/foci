@@ -52,7 +52,7 @@
     <!-- New session button -->
     <button
       onclick={() => createSession()}
-      class="flex items-center gap-2 px-2 py-2 min-h-[41px] border-b border-[var(--border)] text-[var(--text-muted)] hover:text-[var(--accent)] transition-colors cursor-pointer shrink-0"
+      class="flex items-center gap-2 px-2 {isWide ? 'py-1' : 'py-2'} {isWide ? 'min-h-0' : 'min-h-[41px]'} border-b border-[var(--border)] text-[var(--text-muted)] hover:text-[var(--accent)] transition-all duration-300 ease-in-out cursor-pointer shrink-0"
       title="New session"
     >
       <span class="w-8 text-center text-base shrink-0">+</span>
@@ -74,7 +74,7 @@
           onpointerup={() => onPointerUp(session.id)}
           onpointerleave={onPointerLeave}
           oncontextmenu={(e) => e.preventDefault()}
-          class="w-full flex items-center gap-2 px-2 py-2 transition-colors duration-200 cursor-pointer relative
+          class="w-full flex items-center gap-2 px-2 {isWide ? 'py-0.5' : 'py-2'} transition-all duration-300 ease-in-out cursor-pointer relative
                  {isArmed
                    ? 'bg-red-900/30 border-l-2 border-red-500'
                    : isActive
