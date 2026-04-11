@@ -1,0 +1,67 @@
+# config/knowledge/latex.yaml
+# Domain rules for LaTeX document generation.
+# The coder writes a complete .tex file; pdflatex compiles it to PDF.
+
+name: latex
+
+detect_keywords:
+  - "latex"
+  - " tex "
+  - "typeset"
+  - "academic paper"
+  - "research paper"
+  - "math document"
+  - "tex document"
+  - "latex document"
+
+coder_rules:
+  - "Output a COMPLETE, self-contained .tex file. Start with \\documentclass and end with \\end{document}."
+  - "Use \\documentclass{article} unless the user specifies a different class (report, book, letter, beamer)."
+  - "Include these standard packages: \\usepackage{amsmath,amssymb} (math), \\usepackage{graphicx} (images), \\usepackage{hyperref} (links), \\usepackage{geometry} (margins)."
+  - "For nice typography add: \\usepackage[T1]{fontenc}, \\usepackage{lmodern} for Latin Modern fonts."
+  - "Use \\geometry{margin=1in} for reasonable default margins."
+  - "CRITICAL: Only use ASCII characters in all text. No Unicode symbols, smart quotes, or em-dashes. Use LaTeX commands instead: \\textemdash for em-dash, \\textquotedblleft/\\textquotedblright for curly quotes."
+  - "For math: use $ ... $ for inline, \\[ ... \\] or equation/align environments for display math. Prefer align over eqnarray."
+  - "For images: use \\includegraphics with relative paths. Do NOT reference non-existent image files — only include images if the user provides them or they are generated."
+  - "For links: use \\href{url}{text} from the hyperref package. Use \\url{...} for bare URLs."
+  - "Structure documents with \\section, \\subsection, \\subsubsection. Include \\title, \\author, \\date, and \\maketitle."
+  - "NEVER use placeholder image URLs or \\includegraphics pointing to files that don't exist."
+  - "For colored text or boxes, add \\usepackage{xcolor} and use \\textcolor{color}{text}."
+  - "Output ONLY the .tex source code — no explanations, no markdown fences."
+
+tester_checks:
+  - pattern: "\\\\documentclass"
+    must_exist: true
+    only_when_query_has:
+      - "latex"
+      - "tex"
+    error: "LaTeX file must start with \\documentclass."
+
+  - pattern: "\\\\begin\\{document\\}"
+    must_exist: true
+    only_when_query_has:
+      - "latex"
+      - "tex"
+    error: "LaTeX file must contain \\begin{document}."
+
+  - pattern: "\\\\end\\{document\\}"
+    must_exist: true
+    only_when_query_has:
+      - "latex"
+      - "tex"
+    error: "LaTeX file must end with \\end{document}."
+
+  - pattern: "placeholder\\.com|placehold\\.it|placekitten|example\\.jpg|example\\.png"
+    must_not_exist: true
+    only_when_query_has:
+      - "latex"
+      - "tex"
+    error: "Do not reference placeholder or non-existent image files. Only include \\includegraphics for images that actually exist."
+
+  - pattern: "\\\\usepackage.*amsmath"
+    must_exist: true
+    only_when_query_has:
+      - "math"
+      - "formula"
+      - "equation"
+    error: "Math documents should include \\usepackage{amsmath} for proper math typesetting."

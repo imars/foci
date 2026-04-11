@@ -7,7 +7,6 @@ name: pdf
 
 detect_keywords:
   - "pdf"
-  - "document"
   - "report"
   - "magazine"
   - "newsletter"
