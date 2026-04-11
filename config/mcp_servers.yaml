@@ -1,0 +1,19 @@
+# MCP server definitions for Foci
+# Each server is identified by a unique name.
+# Transport: "stdio" (local subprocess) or "sse" (HTTP Server-Sent Events)
+
+servers:
+  ddg-search:
+    transport: stdio
+    command: uvx
+    args: ["duckduckgo-mcp-server"]
+    env: {}
+    enabled: true
+    description: "DuckDuckGo web search (free, no API key)"
+
+  # Example SSE server (uncomment to use):
+  # remote-tools:
+  #   transport: sse
+  #   url: "http://localhost:8080/mcp"
+  #   enabled: true
+  #   description: "Remote tool server"

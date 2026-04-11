@@ -51,6 +51,9 @@ pyzmq
 fastapi
 uvicorn[standard]
 
+# MCP client
+mcp>=1.0.0
+
 # Testing
 pytest
 pytest-asyncio
