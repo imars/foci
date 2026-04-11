@@ -88,6 +88,15 @@ class MCPClient:
         """Reload server config. Does not disconnect existing sessions."""
         self._load_config(config_path)
 
+    # ── Helpers ─────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _resolve_headers(headers: Optional[dict]) -> Optional[Dict[str, str]]:
+        """Resolve ${ENV_VAR} references in header values."""
+        if not headers:
+            return None
+        return {k: os.path.expandvars(v) for k, v in headers.items()}
+
     # ── Async bridge ───────────────────────────────────────────────────
 
     def _ensure_loop(self):
@@ -141,10 +150,16 @@ class MCPClient:
                 transport = await stack.enter_async_context(stdio_client(params))
             elif transport_type == "sse":
                 from mcp.client.sse import sse_client
-                transport = await stack.enter_async_context(sse_client(cfg["url"]))
+                headers = self._resolve_headers(cfg.get("headers"))
+                transport = await stack.enter_async_context(
+                    sse_client(cfg["url"], headers=headers)
+                )
             elif transport_type == "http":
                 from mcp.client.streamable_http import streamablehttp_client
-                transport = await stack.enter_async_context(streamablehttp_client(cfg["url"]))
+                headers = self._resolve_headers(cfg.get("headers"))
+                transport = await stack.enter_async_context(
+                    streamablehttp_client(cfg["url"], headers=headers)
+                )
             else:
                 raise ValueError(f"Unknown transport: {transport_type}")
 
