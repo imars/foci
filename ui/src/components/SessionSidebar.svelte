@@ -114,7 +114,7 @@
           onpointerup={() => onPointerUp(session.id)}
           onpointerleave={onPointerLeave}
           oncontextmenu={(e) => e.preventDefault()}
-          class="w-full flex items-center gap-2 px-2 {isWide ? 'py-0.5' : 'py-2'} transition-all duration-300 ease-in-out cursor-pointer relative
+          class="w-full flex items-center gap-2 px-2 {isWide ? 'py-0' : 'py-2'} transition-all duration-300 ease-in-out cursor-pointer relative
                  {draggedId === session.id ? 'opacity-30' : ''}
                  {dropTargetId === session.id && draggedId !== session.id ? 'border-t-2 !border-t-[var(--accent)]' : ''}
                  {isArmed
