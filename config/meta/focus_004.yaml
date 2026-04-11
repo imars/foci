@@ -1,7 +1,7 @@
 name: focus_004
-version: "0.1.2"
+version: "0.1.3"
 codename: persistence_layer
-last_updated: "2026-04-08"
+last_updated: "2026-04-11"
 author: systems_architect
 
 purpose: |
@@ -11,6 +11,9 @@ purpose: |
   Provides CRUD operations and query capabilities for discovery and lifecycle.
   All persistence routes through centralised skills (FileSkill, GitSkill, DbSkill).
   VectorMemory now auto-recovers from corrupt ChromaDB databases.
+  SessionStore (src/memory/session_store.py) provides multi-session isolation with per-session
+  memory scoping, sequential indexing, and CRUD operations.
+  Reflection journal (src/reflection/journal.py) persists cross-session pattern detections with 7-day TTL.
 
 inputs:
   - name: operation
