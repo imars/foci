@@ -4,9 +4,16 @@
 
 name: latex
 
+# When LaTeX matches, suppress PDF domain (fpdf2 rules conflict with .tex output)
+excludes_domains:
+  - pdf
+
 detect_keywords:
   - "latex"
   - " tex "
+  - "tex,"
+  - "tex."
+  - " use tex"
   - "typeset"
   - "academic paper"
   - "research paper"
