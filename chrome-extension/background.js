@@ -12,9 +12,11 @@ let port = null;
 
 function ensurePort() {
   if (port) return port;
+  console.log("[Foci] Connecting to native host:", NATIVE_HOST);
   port = chrome.runtime.connectNative(NATIVE_HOST);
 
   port.onMessage.addListener((msg) => {
+    console.log("[Foci] Received from host:", JSON.stringify(msg).slice(0, 200));
     handleCommand(msg).then((result) => {
       port.postMessage(result);
     }).catch((err) => {
@@ -23,7 +25,8 @@ function ensurePort() {
   });
 
   port.onDisconnect.addListener(() => {
-    console.log("[Foci] Native host disconnected:", chrome.runtime.lastError?.message);
+    const err = chrome.runtime.lastError?.message || "unknown reason";
+    console.error("[Foci] Native host disconnected:", err);
     port = null;
   });
 
