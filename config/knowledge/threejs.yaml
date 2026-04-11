@@ -68,7 +68,7 @@ build_steps:
         </script>
         </body>
         </html>
-    - step: "Create THREE.Scene, PerspectiveCamera, WebGLRenderer. Add AmbientLight and DirectionalLight. Write ONLY the JavaScript."
+    - step: "Create THREE.Scene, PerspectiveCamera, WebGLRenderer. Add AmbientLight and DirectionalLight. Do NOT create an animate() function or call requestAnimationFrame — that will be added later. Write ONLY the scene/camera/renderer/lighting JavaScript."
       test: "THREE.Scene, THREE.PerspectiveCamera, WebGLRenderer, document.body, AmbientLight, DirectionalLight"
       diff_hint: js
     - step: "Create cubeGroup (THREE.Group), add to scene. Nested for-loops x,y,z from -1 to 1, skip center. For EACH cubie create its OWN array of 6 new MeshLambertMaterial with per-face colors based on position (0xff0000 if x===1, 0x111111 otherwise, etc). Store userData.initialPosition and initialQuaternion. Write ONLY the new code."
@@ -121,7 +121,7 @@ build_steps:
           }
         });
       diff_hint: js
-    - step: "Add animation queue system for smooth face rotations."
+    - step: "Add animation queue system and render loop."
       test: "animQueue, queueMove, startNextAnim, tickAnimation, animating"
       skip_llm: true
       template: |
@@ -181,6 +181,17 @@ build_steps:
             animating = false; startNextAnim();
           }
         }
+        function animate(now) {
+          requestAnimationFrame(animate);
+          tickAnimation(now);
+          renderer.render(scene, camera);
+        }
+        animate(performance.now());
+        window.addEventListener('resize', function() {
+          camera.aspect = window.innerWidth / window.innerHeight;
+          camera.updateProjectionMatrix();
+          renderer.setSize(window.innerWidth, window.innerHeight);
+        });
       diff_hint: js
     - step: "Add solver integration: shadow cube state, move mapping, scramble and solve functions."
       test: "shadowCube, Cube, initSolver, scramble, solve, MOVE_TO_ROTATE, AI Solv, queueMove"
@@ -256,22 +267,6 @@ build_steps:
           }, 50);
         }
         initSolver();
-      diff_hint: js
-    - step: "Add the render loop with requestAnimationFrame that calls tickAnimation and renderer.render. Add window resize handler."
-      test: "requestAnimationFrame, tickAnimation, renderer.render, resize"
-      skip_llm: true
-      template: |
-        function animate(now) {
-          requestAnimationFrame(animate);
-          tickAnimation(now);
-          renderer.render(scene, camera);
-        }
-        animate(performance.now());
-        window.addEventListener('resize', function() {
-          camera.aspect = window.innerWidth / window.innerHeight;
-          camera.updateProjectionMatrix();
-          renderer.setSize(window.innerWidth, window.innerHeight);
-        });
       diff_hint: js
 
 tester_checks:
