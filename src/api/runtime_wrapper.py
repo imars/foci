@@ -222,6 +222,28 @@ class EventEmittingRuntime(PARuntime):
                        artifacts=artifacts)
         return result
 
+    def loki_intervention_node(self, state: Dict[str, Any]) -> Dict[str, Any]:
+        ctx = self._get_current_ctx()
+        if self._check_cancelled(state):
+            return {"messages": state.get("messages", []), "next_role": "END"}
+        error = state.get("last_tester_error", "unknown issue")
+        intervention_n = state.get("loki_interventions", 0) + 1
+        self._emit("agent_message", agent="loki",
+                   content=f"Detected repeated failure (intervention #{intervention_n}): {error[:120]}")
+        result = super().loki_intervention_node(state)
+        strategy = result.get("intervention_strategy", "unknown")
+        labels = {
+            "corrective_prompt": "Giving the coder specific correction instructions",
+            "accept_best_effort": "All strategies exhausted — accepting best effort",
+        }
+        label = labels.get(strategy, strategy)
+        if strategy.startswith("model_switch:"):
+            label = f"Switching to {strategy.split(':',1)[1]}"
+        elif strategy == "reprogram":
+            label = "Root mode: reprogramming build step with stricter instructions"
+        self._emit("agent_message", agent="loki", content=f"Strategy: {label}")
+        return result
+
     def tester_node(self, state: Dict[str, Any]) -> Dict[str, Any]:
         ctx = self._get_current_ctx()
         if ctx:
