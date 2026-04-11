@@ -562,21 +562,22 @@ class EventEmittingRuntime(PARuntime):
             _has_confirmation = any(kw in _lower for kw in self._CONFIRMATION_WORDS)
             proactive_override = (
                 not action_plan.run_pipeline
-                and not _only_standalone
                 and self._proactivity >= 1
                 and (_has_build_kw or _has_confirmation)
             )
+            # At proactivity 3 (root), override even when Loki only dispatched
+            # standalone agents — the user clearly wants a file produced.
+            if proactive_override and _only_standalone and self._proactivity < 3:
+                proactive_override = False  # Levels 1-2: respect standalone-only
             if proactive_override:
                 print(f"⬆️ [Loki] Proactivity override: detected {'build request' if _has_build_kw else 'confirmation'} → run_pipeline=true")
 
             needs_pipeline = (
                 action_plan.run_pipeline  # Explicit pipeline request always honored
+                or proactive_override      # Build-keyword override (level-gated)
                 or (
                     not _only_standalone
-                    and (
-                        proactive_override
-                        or any(a.get("agent") in ("architect", "coder", "tester", "executor") for a in action_plan.actions)
-                    )
+                    and any(a.get("agent") in ("architect", "coder", "tester", "executor") for a in action_plan.actions)
                 )
             )
 
