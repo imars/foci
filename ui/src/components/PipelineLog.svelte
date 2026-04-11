@@ -123,8 +123,25 @@
 
       // Group planner/researcher/architect/coder/tester start/message events into foldable blocks
       // (output_written events must fall through to the output_group handler below)
+      // Coder + tester iterations merge into a single fold-up to avoid clutter
       if (GROUPABLE_AGENTS.has(event.agent) &&
           (event.event_type === 'agent_start' || event.event_type === 'agent_message')) {
+
+        // Merge coder/tester iterations into existing coder group
+        const isBuildIteration = (event.agent === 'coder' || event.agent === 'tester');
+        if (isBuildIteration && currentAgentGroup &&
+            (currentAgentGroup.agent === 'coder' || currentAgentGroup.agent === 'tester')) {
+          // Keep absorbing into the coder/tester group
+          if (event.event_type === 'agent_start') {
+            currentAgentGroup.status = event.content;
+          } else {
+            currentAgentGroup.messages.push(event);
+          }
+          // Ensure group is labeled as coder (not tester)
+          if (event.agent === 'coder') currentAgentGroup.agent = 'coder';
+          continue;
+        }
+
         if (event.event_type === 'agent_start') {
           currentAgentGroup = {
             type: 'agent_group',
