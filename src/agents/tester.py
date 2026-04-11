@@ -140,15 +140,16 @@ class TesterAgent:
                 if len(inline_js.strip()) < 100:
                     issues.append("No substantial inline JavaScript found. Write actual implementation logic in <script> tags, not just CDN imports.")
 
-            # Domain-specific checks from config/knowledge/*.yaml
-            knowledge_issues = apply_tester_checks(content, user_query)
-            issues.extend(knowledge_issues)
         else:
             # Apply min_bytes check to all code files (language-agnostic)
             min_bytes = self.config.get("validation", {}).get("python", {}).get("min_bytes", 100)
             if len(content) < min_bytes:
                 lang = Path(filename).suffix.lstrip('.') or 'code'
                 issues.append(f"File is only {len(content)} bytes — need {min_bytes}+ for a real {lang} implementation.")
+
+        # Domain-specific checks from config/knowledge/*.yaml (applies to ALL file types)
+        knowledge_issues = apply_tester_checks(content, user_query)
+        issues.extend(knowledge_issues)
 
         return issues
 
