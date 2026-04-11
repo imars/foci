@@ -1,19 +1,98 @@
 # MCP server definitions for Foci
 # Each server is identified by a unique name.
-# Transport: "stdio" (local subprocess) or "sse" (HTTP Server-Sent Events)
+# Transports: "stdio" (local subprocess), "sse" (Server-Sent Events), "http" (Streamable HTTP)
+# Connections are lazy — servers start on first tool use, not at boot.
 
 servers:
+
+  # ── Enabled (free, no setup) ──────────────────────────────────────
+
   ddg-search:
     transport: stdio
     command: uvx
     args: ["duckduckgo-mcp-server"]
-    env: {}
     enabled: true
     description: "DuckDuckGo web search (free, no API key)"
 
-  # Example SSE server (uncomment to use):
-  # remote-tools:
+  context7:
+    transport: stdio
+    command: npx
+    args: ["-y", "@upstash/context7-mcp"]
+    enabled: true
+    description: "Live docs for 9k+ libraries — resolve-library-id, get-library-docs"
+
+  sequential-thinking:
+    transport: stdio
+    command: npx
+    args: ["-y", "@modelcontextprotocol/server-sequential-thinking"]
+    enabled: true
+    description: "Structured step-by-step reasoning with branching and revision"
+
+  git:
+    transport: stdio
+    command: uvx
+    args: ["mcp-server-git", "--repository", "."]
+    enabled: true
+    description: "Git operations — status, diff, log, commit, branch, checkout"
+
+  filesystem:
+    transport: stdio
+    command: npx
+    args: ["-y", "@modelcontextprotocol/server-filesystem", "out/"]
+    enabled: true
+    description: "Sandboxed file ops in out/ — read, write, edit, search, tree"
+
+  fetch:
+    transport: stdio
+    command: uvx
+    args: ["mcp-server-fetch"]
+    enabled: true
+    description: "URL content retrieval with HTML-to-markdown conversion"
+
+  playwright:
+    transport: stdio
+    command: npx
+    args: ["@playwright/mcp@latest", "--headless"]
+    enabled: true
+    description: "Headless browser automation — navigate, click, type, screenshot, PDF"
+
+  # ── Disabled (need free API key) ──────────────────────────────────
+
+  jina:
+    transport: http
+    url: "https://mcp.jina.ai/v1"
+    headers:
+      Authorization: "Bearer ${JINA_API_KEY}"
+    enabled: false  # Get free key at jina.ai, set JINA_API_KEY env var
+    description: "Jina AI Reader — URL-to-markdown, web/arxiv/image search, PDF extraction"
+
+  e2b-sandbox:
+    transport: stdio
+    command: npx
+    args: ["-y", "@e2b/mcp-server"]
+    env:
+      E2B_API_KEY: "${E2B_API_KEY}"
+    enabled: false  # Get free key at e2b.dev, set E2B_API_KEY env var
+    description: "Cloud code sandbox — run Python in isolated Jupyter environment"
+
+  # ── Disabled (need heavier setup) ─────────────────────────────────
+
+  # crawl4ai:
   #   transport: sse
-  #   url: "http://localhost:8080/mcp"
-  #   enabled: true
-  #   description: "Remote tool server"
+  #   url: "http://localhost:8051/sse"
+  #   enabled: false
+  #   description: "Deep web crawling + RAG (needs Docker + Supabase)"
+  #   # Setup: git clone github.com/coleam00/mcp-crawl4ai-rag
+  #   #        docker build -t mcp/crawl4ai-rag .
+  #   #        docker run --env-file .env -p 8051:8051 mcp/crawl4ai-rag
+  #   # Requires: OPENAI_API_KEY, SUPABASE_URL, SUPABASE_SERVICE_KEY
+
+  # composio:
+  #   transport: http
+  #   url: "https://mcp.composio.dev/v1/${COMPOSIO_SERVER_ID}"
+  #   headers:
+  #     X-API-Key: "${COMPOSIO_API_KEY}"
+  #   enabled: false
+  #   description: "250+ platform integrations (GitHub, Slack, Notion, Jira)"
+  #   # Setup: Create account at composio.dev, configure integrations via dashboard
+  #   # Free tier: 20k calls/month
