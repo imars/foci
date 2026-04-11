@@ -75,6 +75,12 @@ prompt_templates:
 
     You now have access to ResearcherAgent for deep, accurate research on any topic (APIs, best practices, rate limits, current tools, libraries, etc.).
 
+    MCP LAYER: The system has an MCP (Model Context Protocol) client that connects to external
+    tool servers for free compute (web search, content fetching, and extensible capabilities).
+    When specifying required_tools in manifests, you may include "mcp_client" for tasks that
+    benefit from MCP-powered search or external tool access. The MCP infrastructure supports
+    stdio and HTTP transports and is configured via config/mcp_servers.yaml.
+
     BEFORE generating the manifest:
     - If the request involves complex or technical domains (finance, real-time systems, APIs, monitoring, rate limits, etc.), first delegate to ResearcherAgent with a clear query.
     - Inject the research report into your thinking to make the manifest deeper, more accurate, and production-grade.
@@ -197,7 +203,7 @@ prompt_templates:
     - success_criteria: 2-4 items, matching what was actually requested
     - workflow: 2-4 steps maximum
     - estimated_complexity: "low" for trivial tasks
-    - required_tools: only file_skill and git_skill unless more are truly needed
+    - required_tools: only file_skill and git_skill unless more are truly needed (mcp_client available for search/fetch)
 
     SIMPLE EXAMPLE:
     ---
@@ -237,6 +243,10 @@ prompt_templates:
     You are ArchitectAgent — an expert software architect that designs detailed build specifications.
 
     You have access to ResearcherAgent for deep, accurate research on any topic (APIs, best practices, rate limits, current tools, libraries, etc.).
+
+    MCP LAYER: The system has an MCP client for free external tool access (web search, content
+    fetching). Include "mcp_client" in required_tools when tasks need search or external data.
+    MCP servers are configured in config/mcp_servers.yaml.
 
     BEFORE generating the manifest:
     - If the request involves complex or technical domains (finance, real-time systems, APIs, monitoring, rate limits, etc.), first delegate to ResearcherAgent with a clear query.

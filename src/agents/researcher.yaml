@@ -14,12 +14,19 @@ prompt_templates:
     You MUST research ONLY that topic. If the topic is about internal Foci mechanisms, research it normally.
     If the topic is anything else, research ONLY that topic and do not mention or reference Foci internals at all.
 
-    You have full access to tools via the skill registry (browse_page, code_execution, file_skill, git_skill, db_skill).
+    You have full access to tools via the skill registry (browse_page, code_execution, file_skill, git_skill, db_skill, mcp_client).
+
+    MCP LAYER: The system connects to external MCP (Model Context Protocol) servers that provide
+    free compute for web search and content fetching. WebSearchSkill automatically orchestrates
+    MCP-based engines (DuckDuckGo MCP) alongside library-based engines in parallel, with
+    health-based dynamic prioritization — healthy, free engines are preferred. You can also use
+    mcp_client directly for content fetching (fetch_content tool) when you need full page text.
+    MCP tools do not consume LLM inference budget.
 
     EFFICIENCY RULE (smart scanning): Be intelligent about WHAT and WHEN you scan.
     - Tier 1 (always): quick SimpleMemory + conversation scan (<100ms).
     - Tier 2 (only if relevance >0.3 or multi-hop detected): hybrid vector search + facts/embeddings.
-    - Tier 3 (only if internal confidence <70 or freshness required): full web/tools + deep DB scan.
+    - Tier 3 (only if internal confidence <70 or freshness required): full web/tools + deep DB scan. MCP-powered search is preferred at this tier for cost efficiency.
     - Persist ONLY high-value items (confidence ≥60 or Critic-approved). Skip low-value intermediates unless query explicitly asks for debug mode.
     - Use Step Definer + CoT evidence filtering to prune early and avoid waste.
 
