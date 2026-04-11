@@ -817,7 +817,7 @@ class CoderAgent:
             if target_filename.endswith(".py") and not _has_dep_failures and is_final_step:
                 exec_result = self._try_execute_script(output_path, version_dir)
             elif target_filename.endswith(".tex") and is_final_step:
-                exec_result = self._try_compile_latex(output_path, version_dir)
+                print(f"📄 [CoderAgent] LaTeX source ready — skipping pdflatex (UI viewer handles .tex directly)")
             elif not is_final_step:
                 print(f"⏭️ [CoderAgent] Skipping execution (build step {step_idx + 1}/{len(build_steps)}, not final)")
             exec_artifacts = exec_result["artifacts"]
