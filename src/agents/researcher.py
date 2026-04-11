@@ -60,7 +60,23 @@ class ResearcherAgent:
         web_context = ""
         web_sources = []
         try:
-            web_results = get_web_search_skill().search(query, max_results=5)
+            # Extract topic keywords for web search (strip instructional preamble)
+            _search_query = query
+            for _strip in ("please ", "produce ", "write ", "create ", "generate ", "make ",
+                           "an informative ", "a detailed ", "a comprehensive "):
+                _search_query = _search_query.lower().replace(_strip, "")
+            for _strip in ("pdf", "document", "report", "containing", "include ", "with "):
+                _search_query = _search_query.replace(_strip, "")
+            _search_query = " ".join(_search_query.split())[:100].strip(" ,.")
+            if len(_search_query) < 10:
+                _search_query = query[:80]
+
+            wss = get_web_search_skill()
+            # Try news search first (better for current events)
+            web_results = wss.search_news(_search_query, max_results=5)
+            # Fallback to text search if news returns nothing
+            if not web_results:
+                web_results = wss.search(_search_query, max_results=5)
             if web_results:
                 web_context = "\n".join(
                     [f"- {r['title']}: {r['url']}\n  {r['snippet']}" for r in web_results]
