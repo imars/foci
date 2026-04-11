@@ -1,0 +1,126 @@
+# src/skills/web_search_skill.py
+"""
+WebSearchSkill — real-time web search via DuckDuckGo.
+Provides Tier 0 (live web) context to the Researcher agent.
+"""
+import time
+from typing import List, Dict, Any, Optional
+
+_instance: Optional["WebSearchSkill"] = None
+
+# Retry config
+_MAX_RETRIES = 3
+_BACKOFF_BASE = 2.0  # seconds — doubles each retry: 2, 4, 8
+
+
+class WebSearchSkill:
+    """Lightweight wrapper around duckduckgo-search for real-time web queries."""
+
+    def __init__(self):
+        self._last_search_time = 0.0
+        print("[WebSearchSkill] Initialized")
+
+    def _rate_limit(self):
+        elapsed = time.time() - self._last_search_time
+        if elapsed < 1.5:
+            time.sleep(1.5 - elapsed)
+
+    def _retry(self, fn, label: str) -> list:
+        """Execute fn() with exponential backoff on rate-limit errors."""
+        last_err = None
+        for attempt in range(_MAX_RETRIES):
+            self._rate_limit()
+            try:
+                result = fn()
+                self._last_search_time = time.time()
+                return result
+            except Exception as e:
+                last_err = e
+                self._last_search_time = time.time()
+                err_str = str(e).lower()
+                if "ratelimit" in err_str or "429" in err_str or "403" in err_str:
+                    wait = _BACKOFF_BASE * (2 ** attempt)
+                    print(f"[WebSearchSkill] {label} rate-limited (attempt {attempt + 1}/{_MAX_RETRIES}), waiting {wait:.0f}s...")
+                    time.sleep(wait)
+                else:
+                    print(f"[WebSearchSkill] {label} failed: {type(e).__name__}: {e}")
+                    return []
+        print(f"[WebSearchSkill] {label} failed after {_MAX_RETRIES} retries: {last_err}")
+        return []
+
+    def search(
+        self,
+        query: str,
+        max_results: int = 5,
+        timelimit: str = None,
+        region: str = "wt-wt",
+    ) -> List[Dict[str, Any]]:
+        """Search the web via DuckDuckGo text search.
+
+        Returns list of dicts with keys: title, url, snippet, date.
+        Returns [] on any failure (graceful degradation).
+        """
+        try:
+            from duckduckgo_search import DDGS
+        except ImportError:
+            print("[WebSearchSkill] duckduckgo-search not installed — returning empty results")
+            return []
+
+        def _do():
+            ddgs = DDGS()
+            return list(ddgs.text(query, max_results=max_results, timelimit=timelimit, region=region))
+
+        raw = self._retry(_do, f"text '{query[:50]}'")
+
+        results = []
+        for r in raw:
+            results.append({
+                "title": r.get("title", ""),
+                "url": r.get("href", r.get("link", "")),
+                "snippet": r.get("body", r.get("snippet", "")),
+                "date": r.get("date", ""),
+            })
+        print(f"[WebSearchSkill] text '{query[:50]}' -> {len(results)} results")
+        return results
+
+    def search_news(
+        self,
+        query: str,
+        max_results: int = 5,
+        timelimit: str = "w",
+    ) -> List[Dict[str, Any]]:
+        """Search DuckDuckGo news — better for current events and announcements.
+
+        Returns list of dicts with keys: title, url, snippet, date, source.
+        Returns [] on any failure.
+        """
+        try:
+            from duckduckgo_search import DDGS
+        except ImportError:
+            return []
+
+        def _do():
+            ddgs = DDGS()
+            return list(ddgs.news(query, max_results=max_results, timelimit=timelimit))
+
+        raw = self._retry(_do, f"news '{query[:50]}'")
+
+        results = []
+        for r in raw:
+            results.append({
+                "title": r.get("title", ""),
+                "url": r.get("url", r.get("href", "")),
+                "snippet": r.get("body", r.get("excerpt", "")),
+                "date": r.get("date", ""),
+                "source": r.get("source", ""),
+            })
+        print(f"[WebSearchSkill] news '{query[:50]}' -> {len(results)} results")
+        return results
+
+
+def get_web_search_skill() -> WebSearchSkill:
+    """Singleton accessor."""
+    global _instance
+    if _instance is None:
+        _instance = WebSearchSkill()
+    return _instance
