@@ -233,13 +233,13 @@ class PARuntime:
         workflow.add_conditional_edges("executor", self._route_next, {"planner": "planner", "coder": "coder", "tester": "tester", "executor": "executor", END: END})
         return workflow.compile()
 
-    def _route_next(self, state: AgentState) -> Literal["planner", "researcher", "architect", "coder", "tester", "executor", END]:
+    def _route_next(self, state: AgentState) -> Literal["planner", "researcher", "architect", "analyst", "coder", "tester", "executor", END]:
         cycles = state.get("cycles", 0)
         if cycles >= self.max_cycles:
             print(f"[PA] MAX CYCLES REACHED ({cycles}) — forcing END")
             return END
         next_role = (state.get("next_role") or "").strip().lower()
-        if next_role in ("planner", "researcher", "architect", "coder", "tester", "executor"):
+        if next_role in ("planner", "researcher", "architect", "analyst", "coder", "tester", "executor"):
             print(f"[PA] → Routing to {next_role.upper()} (cycle {cycles})")
             return next_role
         print("[PA] → No valid next_role, ending task")

@@ -12,7 +12,7 @@ def build_pa_graph(runtime):
     """Factory that builds the full state graph using nodes from runtime_nodes."""
     from .runtime_nodes import (
         planner_node, architect_node, researcher_node,
-        coder_node, tester_node, executor_node
+        coder_node, tester_node, executor_node, analyst_node
     )
 
     workflow = StateGraph(AgentState)
@@ -22,18 +22,18 @@ def build_pa_graph(runtime):
     workflow.add_node("executor", lambda s: executor_node(runtime, s))
     workflow.add_node("architect", lambda s: architect_node(runtime, s))
     workflow.add_node("researcher", lambda s: researcher_node(runtime, s))
+    workflow.add_node("analyst", lambda s: analyst_node(runtime, s))
 
     workflow.set_entry_point("planner")
 
-    # All nodes now support full routing (including new architect/researcher)
-    for node_name in ["planner", "coder", "tester", "executor", "architect", "researcher"]:
+    for node_name in ["planner", "coder", "tester", "executor", "architect", "researcher", "analyst"]:
         workflow.add_conditional_edges(
             node_name,
             lambda s, n=node_name: runtime._route_next(s),  # closure-safe
             {
                 "planner": "planner", "coder": "coder", "tester": "tester",
                 "executor": "executor", "architect": "architect",
-                "researcher": "researcher", END: END
+                "researcher": "researcher", "analyst": "analyst", END: END
             }
         )
     return workflow.compile()

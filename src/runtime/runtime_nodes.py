@@ -43,6 +43,8 @@ def planner_node(runtime, state: AgentState) -> Dict[str, Any]:
         next_role = "coder"
     elif any(k in resp_lower for k in ["call architect", "architect needed", "decompose this", "upscale required"]):
         next_role = "architect"
+    elif any(k in resp_lower for k in ["analyst", "system health", "system analysis", "diagnostics", "observe system"]):
+        next_role = "analyst"
     elif any(k in resp_lower for k in ["research", "api research", "best practices research"]):
         next_role = "researcher"
     elif any(k in resp_lower for k in ["complete", "done", "finished", "success", "end"]) and state.get("success", False):
@@ -139,6 +141,41 @@ def tester_node(runtime, state: AgentState) -> Dict[str, Any]:
     print(f"[PA] Tester reached ({state['tester_attempts']} attempts) → IMMEDIATE END")
     next_role = "END"
     state["success"] = True
+
+    updated_stats = runtime._update_llm_stats(state)
+    return {
+        "messages": [AIMessage(content=response)],
+        "next_role": next_role,
+        "llm_stats": updated_stats,
+    }
+
+def analyst_node(runtime, state: AgentState) -> Dict[str, Any]:
+    print("[PA] 📊 ANALYST invoked")
+    messages = state.get("messages", [])
+    query = messages[-1].content if messages else ""
+    query_lower = query.lower()
+
+    # Infer scope from context
+    scope = "full"
+    if "signal" in query_lower:
+        scope = "signals"
+    elif "task" in query_lower or "history" in query_lower:
+        scope = "tasks"
+    elif "cpu" in query_lower or "memory" in query_lower or "disk" in query_lower:
+        scope = "system"
+    elif "reflect" in query_lower or "pattern" in query_lower:
+        scope = "reflections"
+
+    try:
+        from src.agents.analyst import AnalystAgent
+        analyst = AnalystAgent(signal_bus=runtime.signal_bus, llm=runtime.llm_provider.llm)
+        report = analyst.analyze(query=query, scope=scope)
+        response = f"ANALYST REPORT:\n{report}\nReturning to planner for next decision."
+        next_role = "planner"
+    except Exception as e:
+        print(f"⚠️ Analyst error: {e}")
+        response = f"Analyst unavailable ({e}) — returning to planner."
+        next_role = "planner"
 
     updated_stats = runtime._update_llm_stats(state)
     return {
