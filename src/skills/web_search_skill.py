@@ -8,6 +8,10 @@ from typing import List, Dict, Any, Optional
 
 _instance: Optional["WebSearchSkill"] = None
 
+# Retry config
+_MAX_RETRIES = 3
+_BACKOFF_BASE = 2.0  # seconds — doubles each retry: 2, 4, 8
+
 
 class WebSearchSkill:
     """Lightweight wrapper around duckduckgo-search for real-time web queries."""
@@ -18,8 +22,31 @@ class WebSearchSkill:
 
     def _rate_limit(self):
         elapsed = time.time() - self._last_search_time
-        if elapsed < 1.0:
-            time.sleep(1.0 - elapsed)
+        if elapsed < 1.5:
+            time.sleep(1.5 - elapsed)
+
+    def _retry(self, fn, label: str) -> list:
+        """Execute fn() with exponential backoff on rate-limit errors."""
+        last_err = None
+        for attempt in range(_MAX_RETRIES):
+            self._rate_limit()
+            try:
+                result = fn()
+                self._last_search_time = time.time()
+                return result
+            except Exception as e:
+                last_err = e
+                self._last_search_time = time.time()
+                err_str = str(e).lower()
+                if "ratelimit" in err_str or "429" in err_str or "403" in err_str:
+                    wait = _BACKOFF_BASE * (2 ** attempt)
+                    print(f"[WebSearchSkill] {label} rate-limited (attempt {attempt + 1}/{_MAX_RETRIES}), waiting {wait:.0f}s...")
+                    time.sleep(wait)
+                else:
+                    print(f"[WebSearchSkill] {label} failed: {type(e).__name__}: {e}")
+                    return []
+        print(f"[WebSearchSkill] {label} failed after {_MAX_RETRIES} retries: {last_err}")
+        return []
 
     def search(
         self,
@@ -39,28 +66,22 @@ class WebSearchSkill:
             print("[WebSearchSkill] duckduckgo-search not installed — returning empty results")
             return []
 
-        self._rate_limit()
-
-        try:
+        def _do():
             ddgs = DDGS()
-            raw = ddgs.text(query, max_results=max_results, timelimit=timelimit, region=region)
-            self._last_search_time = time.time()
+            return list(ddgs.text(query, max_results=max_results, timelimit=timelimit, region=region))
 
-            results = []
-            for r in raw:
-                results.append({
-                    "title": r.get("title", ""),
-                    "url": r.get("href", r.get("link", "")),
-                    "snippet": r.get("body", r.get("snippet", "")),
-                    "date": r.get("date", ""),
-                })
-            print(f"[WebSearchSkill] text '{query[:50]}' -> {len(results)} results")
-            return results
+        raw = self._retry(_do, f"text '{query[:50]}'")
 
-        except Exception as e:
-            print(f"[WebSearchSkill] Text search failed: {type(e).__name__}: {e}")
-            self._last_search_time = time.time()
-            return []
+        results = []
+        for r in raw:
+            results.append({
+                "title": r.get("title", ""),
+                "url": r.get("href", r.get("link", "")),
+                "snippet": r.get("body", r.get("snippet", "")),
+                "date": r.get("date", ""),
+            })
+        print(f"[WebSearchSkill] text '{query[:50]}' -> {len(results)} results")
+        return results
 
     def search_news(
         self,
@@ -78,29 +99,23 @@ class WebSearchSkill:
         except ImportError:
             return []
 
-        self._rate_limit()
-
-        try:
+        def _do():
             ddgs = DDGS()
-            raw = ddgs.news(query, max_results=max_results, timelimit=timelimit)
-            self._last_search_time = time.time()
+            return list(ddgs.news(query, max_results=max_results, timelimit=timelimit))
 
-            results = []
-            for r in raw:
-                results.append({
-                    "title": r.get("title", ""),
-                    "url": r.get("url", r.get("href", "")),
-                    "snippet": r.get("body", r.get("excerpt", "")),
-                    "date": r.get("date", ""),
-                    "source": r.get("source", ""),
-                })
-            print(f"[WebSearchSkill] news '{query[:50]}' -> {len(results)} results")
-            return results
+        raw = self._retry(_do, f"news '{query[:50]}'")
 
-        except Exception as e:
-            print(f"[WebSearchSkill] News search failed: {type(e).__name__}: {e}")
-            self._last_search_time = time.time()
-            return []
+        results = []
+        for r in raw:
+            results.append({
+                "title": r.get("title", ""),
+                "url": r.get("url", r.get("href", "")),
+                "snippet": r.get("body", r.get("excerpt", "")),
+                "date": r.get("date", ""),
+                "source": r.get("source", ""),
+            })
+        print(f"[WebSearchSkill] news '{query[:50]}' -> {len(results)} results")
+        return results
 
 
 def get_web_search_skill() -> WebSearchSkill:
