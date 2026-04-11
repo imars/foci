@@ -707,10 +707,12 @@ class PARuntime:
             target_file = self.out_dir / task_slug / derived_name
         else:
             target_file = self.out_dir / derived_name
-        if target_file.exists():
-            print(f"[PA] ✅ File exists at {target_file} — forcing END")
+        if target_file.exists() and version > 0:
+            print(f"[PA] ✅ File exists at {target_file} (v{version}) — forcing END")
             next_role = "END"
             state["success"] = True
+        elif target_file.exists():
+            print(f"[PA] ⚠️ Stale file at {target_file} (v0, from prior run) — ignoring cache")
         return self._carry_preferences(state, {"messages": [AIMessage(content=response)], "next_role": next_role, "llm_stats": updated_stats, "cycles": state["cycles"], "success": state["success"]})
 
     def _guaranteed_focus_write(self, target_filename: str, user_query: str = "", task_slug: str = ""):
