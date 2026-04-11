@@ -36,6 +36,15 @@ def match_domains(query: str) -> list[dict]:
             if any(kw in query_lower for kw in d.get("detect_keywords", []))]
 
 
+def get_model_hint(query: str) -> str | None:
+    """Return model_hint from the first matching domain, or None."""
+    for domain in match_domains(query):
+        hint = domain.get("model_hint")
+        if hint:
+            return hint
+    return None
+
+
 def get_coder_rules(query: str) -> str:
     """Return coder rules for all matching domains, joined as numbered list."""
     rules = []
