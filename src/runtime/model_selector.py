@@ -122,6 +122,14 @@ class ModelSelector:
         if not models:
             return "qwen3:4b"  # hardcoded fallback
 
+        # Handle special remote API sentinels
+        if preference == "__openrouter__":
+            print(f"🎯 [ModelSelector] Routed to OpenRouter (model_hint)")
+            return "__openrouter__"
+        if preference == "__groq__":
+            print(f"🎯 [ModelSelector] Routed to Groq (model_hint)")
+            return "__groq__"
+
         # Handle specific model name preference
         if preference and preference not in ("local", "cloud"):
             for m in models:
@@ -217,7 +225,7 @@ class ModelSelector:
         if model_name == "__openrouter__":
             from langchain_openai import ChatOpenAI
             return ChatOpenAI(
-                model="nvidia/nemotron-nano-9b-v2:free",
+                model="qwen/qwen3-coder:free",
                 openai_api_base="https://openrouter.ai/api/v1",
                 openai_api_key=os.getenv("OPENROUTER_API_KEY"),
                 temperature=temperature,
