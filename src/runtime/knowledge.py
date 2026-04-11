@@ -47,6 +47,35 @@ def get_coder_rules(query: str) -> str:
     return "DOMAIN-SPECIFIC RULES (from knowledge base):\n" + "\n".join(lines)
 
 
+def get_environment_rules(query: str) -> str:
+    """Combine domain knowledge with actual environment state.
+
+    If the query matches a domain (e.g. 'pdf'), return which libraries from
+    that domain are actually installed so the coder picks the right one.
+    """
+    matched = match_domains(query)
+    if not matched:
+        return ""
+    try:
+        from src.skills.dependency_skill import get_dependency_skill, PACKAGE_CATEGORIES
+        cats = get_dependency_skill().list_installed()
+    except Exception:
+        return ""
+
+    lines = []
+    for domain in matched:
+        domain_name = domain.get("name", "unknown")
+        # Find which category matches this domain
+        for cat, pkgs in cats.items():
+            if cat == "_all":
+                continue
+            if cat in domain_name.lower() or domain_name.lower() in cat:
+                lines.append(f"Installed {cat} libraries: {', '.join(pkgs)}")
+    if lines:
+        return "ENVIRONMENT (use these — already installed):\n  " + "\n  ".join(lines)
+    return ""
+
+
 def get_tester_checks(query: str) -> list[dict]:
     """Return tester checks for all matching domains."""
     checks = []
