@@ -247,14 +247,32 @@ tester_checks:
       - "pdf"
     error: "CONTENT dict must include an executive_summary field with substantive text."
 
-  - pattern: "def _make_chart"
+  - pattern: "class ReportPDF\\(FPDF\\)"
     must_exist: true
     only_when_query_has:
       - "pdf"
-    error: "The template's _make_chart function was deleted. Do NOT modify the template code — only replace the CONTENT dict."
+    error: "The template's ReportPDF(FPDF) class was replaced. Do NOT rewrite the template — only replace the CONTENT = {} dict."
 
-  - pattern: "def render_report"
+  - pattern: "CHART_COLORS"
     must_exist: true
     only_when_query_has:
       - "pdf"
-    error: "The template's render_report function was deleted. Do NOT modify the template code — only replace the CONTENT dict."
+    error: "The template's CHART_COLORS constant was deleted. Do NOT rewrite the template — only replace the CONTENT = {} dict."
+
+  - pattern: "def chapter_title"
+    must_exist: true
+    only_when_query_has:
+      - "pdf"
+    error: "The template's chapter_title method was deleted. Do NOT rewrite the template — only replace the CONTENT = {} dict."
+
+  - pattern: "def source_link"
+    must_exist: true
+    only_when_query_has:
+      - "pdf"
+    error: "The template's source_link method was deleted. Do NOT rewrite the template — only replace the CONTENT = {} dict."
+
+  - pattern: "from reportlab"
+    must_not_exist: true
+    only_when_query_has:
+      - "pdf"
+    error: "Do NOT use reportlab. The template uses fpdf2 (from fpdf import FPDF). Do not replace the template with a different library."
