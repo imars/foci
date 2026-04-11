@@ -16,7 +16,7 @@ coder_rules:
   - "CRITICAL: Use new THREE.WebGLRenderer({ antialias: true }), NOT new THREE.Renderer(). THREE.Renderer does not exist and will crash silently."
   - "Implement mouse drag rotation manually using mousedown/mousemove/mouseup events."
   - "Use MeshLambertMaterial or MeshPhongMaterial (NOT MeshBasicMaterial) with AmbientLight + DirectionalLight for proper 3D shading."
-  - "For a Rubik's Cube: create 26 cubies in a 3x3x3 grid with BoxGeometry and exactly 6 materials per mesh (one per face)."
+  - "For a Rubik's Cube: create 26 cubies in a 3x3x3 grid with BoxGeometry and exactly 6 materials per mesh (one per face). CRITICAL: each cubie MUST have its own independent array of 6 new MeshLambertMaterial instances — do NOT share a single materials array across cubies, or all cubies will look identical."
   - "Rubik's Cube face colors: +x red (0xff0000), -x orange (0xff8c00), +y white (0xffffff), -y yellow (0xffff00), +z green (0x00ff00), -z blue (0x0000ff). Internal faces black (0x111111). Use hex integer format (0xff0000), not CSS strings ('#ff0000')."
   - "For a playable Rubik's Cube: implement rotateFace() using Quaternion.setFromAxisAngle(). Add keydown listener for U/R/F/D/L/B keys (shift for counter-clockwise)."
   - "CRITICAL Rubik's Cube rotation: when selecting cubies for a face rotation, use Math.round(pos.x) === layer (not Math.sign). Math.sign(0) === 0 will miss center-layer cubies, causing the cube to fall apart."
@@ -27,6 +27,12 @@ coder_rules:
   - "Rubik's Cube must have Scramble and Solve buttons in a visible HTML controls div, not just keyboard shortcuts."
   - "CRITICAL Rubik's Cube camera vs rotation: Do NOT rotate the cubeGroup for camera orbit. Instead, keep cubeGroup at identity rotation and orbit the CAMERA around the cube (e.g. using spherical coordinates: camera.position.x = radius*sin(phi)*cos(theta), etc., with camera.lookAt(0,0,0)). If you rotate cubeGroup for the view, then face rotations (which use world-axis vectors) will be wrong when the cube is tilted — layers will rotate on the wrong axis and cubies will disappear."
   - "Rubik's Cube camera orbit: track theta (horizontal) and phi (vertical) angles. On mouse drag, update theta/phi and recompute camera.position using spherical-to-cartesian conversion. Always call camera.lookAt(cubeGroup.position) after updating."
+  - "CRITICAL Rubik's Cube scramble: scramble() must pick a random axis from ['x','y','z'], random layer from [-1,1] (face layers only, NOT 0), and random direction from [1,-1] for each of 20 moves. Do NOT pass a single random number to rotateFace — it requires three arguments: (axis, layer, direction)."
+  - "Rubik's Cube animation queue: use an animation queue array. queueMove(axis,layer,dir) pushes to the queue. startNextAnim() shifts the next move and animates it over ~200ms using interpolated position (applyAxisAngle with partial angle) and quaternion (setFromAxisAngle with partial angle). On completion, snap to grid and call startNextAnim() for the next queued move."
+  - "Rubik's Cube solver: for AI-powered solving, load the cubejs library (Kociemba two-phase algorithm) from CDN: cube.js then solve.js from https://cdn.jsdelivr.net/npm/cubejs@1.1.0/lib/. Call Cube.initSolver() at page load (builds pruning tables). Keep a shadow Cube object in sync with the 3D cube by calling shadowCube.move(standardMoveString) after every rotateFace call. To solve: call shadowCube.solve() to get a solution string, parse it into rotateFace calls, and queue them for animation."
+  - "Rubik's Cube move mapping: direction=1 in rotateFace means +π/2 (CCW from positive axis). Standard moves are CW from positive axis = direction=-1. Mapping: U=('y',1,-1), R=('x',1,-1), F=('z',1,-1), D=('y',-1,1), L=('x',-1,1), B=('z',-1,1). Prime moves negate direction. For U2/R2/etc, queue the same move twice."
+  - "Rubik's Cube keyboard direction: U key (no shift) = U move = CW from above = rotateFace('y',1,-1). Shift+U = U' = rotateFace('y',1,1). Pattern: face keys on positive axis use -dir, face keys on negative axis use +dir."
+  - "Rubik's Cube multi-file structure: for complex apps, split into separate files: index.html (shell + controls), cube-renderer.js (scene, cubies, camera), cube-controls.js (keyboard, mouse, animation queue), cube-solver.js (solver integration), style.css. Load scripts in dependency order: renderer → controls → solver."
 
 build_steps:
   rubik:
@@ -49,14 +55,8 @@ build_steps:
     - step: "Add AmbientLight (0x404040) and DirectionalLight (0xffffff, positioned at 5,10,7). Create an animate() function with requestAnimationFrame that calls renderer.render(scene, camera). Call animate(). Write ONLY the new JavaScript lines to ADD."
       test: "AmbientLight, DirectionalLight, requestAnimationFrame, renderer.render"
       diff_hint: js
-    - step: "Create a cubeGroup = new THREE.Group() and add it to the scene. Write three nested for-loops (x,y,z from -1 to 1), skip center (0,0,0). For each, create a THREE.Mesh with BoxGeometry(0.9,0.9,0.9), position at (x,y,z), add to cubeGroup. Write ONLY the new code."
-      test: "THREE.Group, for, BoxGeometry, THREE.Mesh, cubeGroup"
-      diff_hint: js
-    - step: "Create an array of 6 MeshLambertMaterial for each cubie, one per face. Use new THREE.MeshLambertMaterial({ color: 0xff0000 }) syntax. Color mapping: index 0 (+x) red 0xff0000, index 1 (-x) orange 0xff8c00, index 2 (+y) white 0xffffff, index 3 (-y) yellow 0xffff00, index 4 (+z) green 0x00ff00, index 5 (-z) blue 0x0000ff. Pass this array as the material argument to THREE.Mesh. Write ONLY the material array creation code."
-      test: "MeshLambertMaterial, ff0000, ff8c00, ffffff, ffff00, 00ff00, 0000ff"
-      diff_hint: js
-    - step: "For each cubie's material array, check if the cubie is on the outer edge for each face direction. If x !== 1, set index 0 material color to 0x111111 (black). If x !== -1, index 1 is 0x111111. If y !== 1, index 2 is 0x111111. If y !== -1, index 3 is 0x111111. If z !== 1, index 4 is 0x111111. If z !== -1, index 5 is 0x111111. Write ONLY this conditional color override code."
-      test: "111111"
+    - step: "Create a cubeGroup = new THREE.Group() and add it to the scene. Write three nested for-loops (x,y,z from -1 to 1), skip center (0,0,0). For each cubie, create its OWN array of 6 new MeshLambertMaterial (do NOT share materials between cubies). Color each material based on the cubie's position: index 0 (+x) is 0xff0000 if x===1 else 0x111111, index 1 (-x) is 0xff8c00 if x===-1 else 0x111111, index 2 (+y) is 0xffffff if y===1 else 0x111111, index 3 (-y) is 0xffff00 if y===-1 else 0x111111, index 4 (+z) is 0x00ff00 if z===1 else 0x111111, index 5 (-z) is 0x0000ff if z===-1 else 0x111111. Create THREE.Mesh with BoxGeometry(0.9,0.9,0.9) and the per-cubie material array, position at (x,y,z), add to cubeGroup. Write ONLY the new code."
+      test: "THREE.Group, for, BoxGeometry, THREE.Mesh, cubeGroup, MeshLambertMaterial, 0xff0000, 0xff8c00, 0x111111"
       diff_hint: js
     - step: "After creating each cubie mesh and positioning it, store: cubie.userData.initialPosition = cubie.position.clone() and cubie.userData.initialQuaternion = cubie.quaternion.clone(). Write ONLY these two lines."
       test: "initialPosition, initialQuaternion, .clone()"
@@ -73,8 +73,14 @@ build_steps:
     - step: "Add keydown event listener. Map keys: U calls rotateFace('y',1,1), D calls rotateFace('y',-1,-1), R calls rotateFace('x',1,1), L calls rotateFace('x',-1,-1), F calls rotateFace('z',1,1), B calls rotateFace('z',-1,-1). If shift held, negate direction. Write ONLY the keydown listener."
       test: "keydown, shiftKey"
       diff_hint: js
-    - step: "Add HTML controls: a div with position:absolute, top:10px, left:10px. Add two buttons: 'Scramble' calling scramble(), 'Solve' calling solve(). Function scramble(): 20 random rotateFace calls. Function solve(): reset every cubie in cubeGroup.children to its userData.initialPosition and userData.initialQuaternion using .copy(). Write ONLY the HTML div and the two JS functions."
-      test: "Scramble, Solve, button, scramble, solve, initialPosition"
+    - step: "Add an animation queue system: var animQueue=[]; function queueMove(axis,layer,dir) pushes to animQueue. function startNextAnim() shifts the next move, collects cubies in that layer, and animates over ~200ms by interpolating position (applyAxisAngle with partial angle) and quaternion each frame. On completion, snap positions with Math.round and call startNextAnim(). Disable buttons during animation. Write ONLY the animation system code."
+      test: "animQueue, queueMove, startNextAnim, animat"
+      diff_hint: js
+    - step: "Load cubejs solver from CDN: add script tags for https://cdn.jsdelivr.net/npm/cubejs@1.1.0/lib/cube.js and https://cdn.jsdelivr.net/npm/cubejs@1.1.0/lib/solve.js (before app scripts). Initialize with Cube.initSolver(). Keep a shadowCube = new Cube() in sync by calling shadowCube.move(standardMoveString) after every rotateFace. Write ONLY the solver integration code."
+      test: "cubejs, Cube, initSolver, shadowCube, solve"
+      diff_hint: mixed
+    - step: "Add HTML controls: a div with position:absolute, top:10px, left:10px, styled background. Add two buttons: 'Scramble' and 'Solve', plus a status span. Function startScramble(): reset shadowCube, generate 20 random face-layer-only moves (layers [-1,1] not 0), queue them with queueMove() and apply to shadowCube. Function startSolve(): call shadowCube.solve() to get solution string, parse moves, translate to rotateFace args using the move mapping table, queue all for animation. Show 'AI Solving... (N moves)' status. On completion reset shadowCube and show 'Solved!'. Write ONLY the HTML div and the two JS functions."
+      test: "Scramble, Solve, button, scramble, solve, shadowCube, queueMove, AI Solv"
       diff_hint: mixed
 
 tester_checks:

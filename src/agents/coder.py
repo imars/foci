@@ -514,6 +514,13 @@ class CoderAgent:
             step_idx = state.get("current_step_index", 0)
             total = len(state.get("build_steps", []))
             print(f"📋 [CoderAgent] Build step {step_idx + 1}/{total}: {current_step.get('step', '')[:60]}...")
+            # Per-step filename override (enables multi-file builds)
+            if current_step.get("filename"):
+                target_filename = current_step["filename"]
+                print(f"📄 [CoderAgent] Step overrides target filename → {target_filename}")
+                # Re-read existing code for the overridden filename
+                existing_code = self._read_existing_file(target_filename, state)
+                is_incremental = bool(existing_code and (tester_feedback or step_idx > 0))
 
         # === MODE 3: Diff-based generation (small local models or user-requested) ===
         use_diff = (is_incremental and current_step and
