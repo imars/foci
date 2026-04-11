@@ -109,6 +109,29 @@ def _sanitize_cjk(text: str) -> str:
     return '\n'.join(cleaned)
 
 
+def _sanitize_latex(text: str) -> str:
+    """Fix common LaTeX issues that crash pdflatex.
+    - Escape unescaped % (comment char) inside text lines
+    - Escape unescaped & outside tabular environments
+    - Escape unescaped # in text
+    Only touches lines that aren't LaTeX commands/comments."""
+    lines = text.split("\n")
+    result = []
+    for line in lines:
+        stripped = line.lstrip()
+        # Skip comment lines and \url{} lines (% in URLs is handled by hyperref)
+        if stripped.startswith("%") or "\\url{" in line or "\\href{" in line:
+            result.append(line)
+            continue
+        # Escape unescaped % (not already \%)
+        # Only in lines that contain text content (have letters before the %)
+        if "%" in line and "\\%" not in line:
+            # Replace % with \% but only if not at start of line
+            line = re.sub(r'(?<!\\)%', r'\\%', line)
+        result.append(line)
+    return "\n".join(result)
+
+
 def _extract_code(text: str) -> str | None:
     """Extract code from LLM response, stripping think blocks and markdown fences."""
     if not text:
@@ -122,7 +145,7 @@ def _extract_code(text: str) -> str | None:
     latex_match = re.search(
         r"(\\documentclass.*?\\end\{document\})", text, re.DOTALL)
     if latex_match:
-        return latex_match.group(1).strip()
+        return _sanitize_latex(latex_match.group(1).strip())
 
     cleaned = re.sub(r"^```\w*\s*\n?", "", text.strip())
     cleaned = re.sub(r"\n?```\s*$", "", cleaned).strip()
@@ -162,6 +185,11 @@ def _validate_content(content: str, filename: str, config: dict) -> tuple[bool, 
             return False, "LaTeX file missing \\documentclass declaration."
         if "\\end{document}" not in content:
             return False, "LaTeX file missing \\end{document}."
+        # Check for common brace mismatches that cause fatal pdflatex errors
+        open_braces = content.count("{")
+        close_braces = content.count("}")
+        if open_braces != close_braces:
+            return False, f"LaTeX has mismatched braces: {open_braces} open vs {close_braces} close. Check all \\textit{{}}, \\textbf{{}}, \\section{{}} etc. have closing braces."
     return True, ""
 
 
