@@ -313,14 +313,37 @@ class CoderAgent:
         prompt_parts.append(f"\nOutput the COMPLETE updated file. Include ALL existing code plus your fixes/additions.")
         return "\n".join(prompt_parts)
 
+    def _get_available_packages(self, target_filename: str) -> str:
+        """Return a short context block listing installed packages for Python tasks."""
+        if not target_filename.endswith(".py"):
+            return ""
+        try:
+            from src.skills.dependency_skill import get_dependency_skill
+            cats = get_dependency_skill().list_installed()
+            # Build a concise list excluding the _all bucket
+            parts = []
+            for cat, pkgs in cats.items():
+                if cat == "_all":
+                    continue
+                parts.append(f"{cat}: {', '.join(pkgs)}")
+            if parts:
+                return (
+                    "\nAVAILABLE PACKAGES (already installed — prefer these, no pip install needed):\n  "
+                    + "\n  ".join(parts) + "\n"
+                )
+        except Exception:
+            pass
+        return ""
+
     def _build_initial_prompt(self, user_request: str, target_filename: str,
                                current_step: dict = None) -> str:
         """Build a prompt for the first iteration (no existing code)."""
         domain_rules = get_coder_rules(user_request)
         domain_block = f"\n{domain_rules}\n" if domain_rules else ""
         step_ctx = self._step_context(current_step)
+        env_block = self._get_available_packages(target_filename)
         return (
-            f"{TEXT_EXTRACTION_PROMPT}\n{domain_block}{step_ctx}\n"
+            f"{TEXT_EXTRACTION_PROMPT}\n{domain_block}{env_block}{step_ctx}\n"
             f"Task: {user_request}\n"
             f"Target file: {target_filename}\n"
         )
