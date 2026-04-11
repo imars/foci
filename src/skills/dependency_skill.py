@@ -31,6 +31,7 @@ IMPORT_TO_PACKAGE: Dict[str, str] = {
     "dateutil": "python-dateutil",
     "jwt": "PyJWT",
     "magic": "python-magic",
+    "duckduckgo_search": "duckduckgo-search",
 }
 
 # Stdlib module names — use sys.stdlib_module_names (3.10+) with fallback

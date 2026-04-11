@@ -269,13 +269,16 @@ class CoderAgent:
 
     def _build_diff_prompt(self, user_request: str, target_filename: str,
                            existing_code_len: int, tester_feedback: str,
-                           current_step: dict = None) -> str:
+                           current_step: dict = None,
+                           research_context: str = "") -> str:
         """Build a prompt that asks for ONLY the new code snippet."""
         diff_cfg = self.config.get("diff_mode", {})
         prompt_parts = [diff_cfg.get("prompt", "Output ONLY the new code snippet to add.")]
         domain_rules = get_coder_rules(user_request)
         if domain_rules:
             prompt_parts.append(f"\n{domain_rules}")
+        if research_context:
+            prompt_parts.append(f"\n=== RESEARCH FINDINGS (use this data for content) ===\n{research_context}\n=== END RESEARCH FINDINGS ===")
         step_ctx = self._step_context(current_step)
         if step_ctx:
             prompt_parts.append(step_ctx)
@@ -296,12 +299,15 @@ class CoderAgent:
 
     def _build_incremental_prompt(self, user_request: str, target_filename: str,
                                    existing_code: str, tester_feedback: str,
-                                   current_step: dict = None) -> str:
+                                   current_step: dict = None,
+                                   research_context: str = "") -> str:
         """Build a prompt that asks the LLM to extend/fix existing code."""
         prompt_parts = [INCREMENTAL_PROMPT or TEXT_EXTRACTION_PROMPT]
         domain_rules = get_coder_rules(user_request)
         if domain_rules:
             prompt_parts.append(f"\n{domain_rules}")
+        if research_context:
+            prompt_parts.append(f"\n=== RESEARCH FINDINGS (use this data for content) ===\n{research_context}\n=== END RESEARCH FINDINGS ===")
         step_ctx = self._step_context(current_step)
         if step_ctx:
             prompt_parts.append(step_ctx)
@@ -336,14 +342,18 @@ class CoderAgent:
         return ""
 
     def _build_initial_prompt(self, user_request: str, target_filename: str,
-                               current_step: dict = None) -> str:
+                               current_step: dict = None,
+                               research_context: str = "") -> str:
         """Build a prompt for the first iteration (no existing code)."""
         domain_rules = get_coder_rules(user_request)
         domain_block = f"\n{domain_rules}\n" if domain_rules else ""
+        research_block = ""
+        if research_context:
+            research_block = f"\n=== RESEARCH FINDINGS (use this data for content) ===\n{research_context}\n=== END RESEARCH FINDINGS ===\n"
         step_ctx = self._step_context(current_step)
         env_block = self._get_available_packages(target_filename)
         return (
-            f"{TEXT_EXTRACTION_PROMPT}\n{domain_block}{env_block}{step_ctx}\n"
+            f"{TEXT_EXTRACTION_PROMPT}\n{domain_block}{research_block}{env_block}{step_ctx}\n"
             f"Task: {user_request}\n"
             f"Target file: {target_filename}\n"
         )
@@ -355,6 +365,13 @@ class CoderAgent:
         target_filename = ctx["target_filename"]
         user_request = ctx["user_request"]
         tester_feedback = ctx["tester_feedback"]
+
+        # Extract research context so it survives across tester feedback loops
+        _research_report = state.get("research_report")
+        _research_context = ""
+        if _research_report and isinstance(_research_report, dict):
+            import yaml as _yaml
+            _research_context = _yaml.dump(_research_report, default_flow_style=False, sort_keys=False)[:3000]
 
         # === MODE 1: Tool-calling (remote LLMs with structured output) ===
         response = None
@@ -457,7 +474,8 @@ class CoderAgent:
                   f"(model={current_model}, file={len(existing_code)}B)")
             diff_prompt = self._build_diff_prompt(
                 user_request, target_filename, len(existing_code),
-                tester_feedback, current_step
+                tester_feedback, current_step,
+                research_context=_research_context
             )
             for diff_attempt in range(2):
                 try:
@@ -477,7 +495,7 @@ class CoderAgent:
 
         if is_incremental:
             print(f"🔧 [CoderAgent] INCREMENTAL BUILD: extending {target_filename} based on tester feedback")
-            prompt = self._build_incremental_prompt(user_request, target_filename, existing_code, tester_feedback, current_step)
+            prompt = self._build_incremental_prompt(user_request, target_filename, existing_code, tester_feedback, current_step, research_context=_research_context)
         else:
             print(f"🔧 [CoderAgent] INITIAL BUILD for: {user_request[:60]}...")
             # Try the chain response first
@@ -489,7 +507,7 @@ class CoderAgent:
                     return self._write_and_return(state, target_filename, content, current_model)
                 print(f"⚠️ [CoderAgent] Initial response invalid: {feedback}")
             # Fall back to focused prompt
-            prompt = self._build_initial_prompt(user_request, target_filename, current_step)
+            prompt = self._build_initial_prompt(user_request, target_filename, current_step, research_context=_research_context)
 
         # Invoke LLM with the constructed prompt — retry with escalation on failure
         max_gen_attempts = 3

@@ -236,6 +236,18 @@ export async function deleteSession(sessionId) {
 }
 
 /**
+ * Reorder sessions by moving one from fromIndex to toIndex.
+ */
+export function reorderSessions(fromIndex, toIndex) {
+  sessions.update(list => {
+    const updated = [...list];
+    const [moved] = updated.splice(fromIndex, 1);
+    updated.splice(toIndex, 0, moved);
+    return updated;
+  });
+}
+
+/**
  * Auto-title a session from the first user message.
  */
 export async function autoTitle(sessionId, firstMessage) {

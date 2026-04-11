@@ -23,6 +23,7 @@ from src.adapters.foci_backend_adapter import get_llm
 from src.utils.llm_utils import safe_invoke
 from src.skills.file_skill import get_file_skill
 from src.skills.db_skill import get_db_skill
+from src.skills.web_search_skill import get_web_search_skill
 from src.skills.browser_skill import get_browser_skill
 from src.memory.simple_memory import memory
 from src.memory.vector_memory import get_vector_memory
@@ -55,6 +56,36 @@ class ResearcherAgent:
         self.db_skill.log_conversation(f"Research started (smart mode): {query}", "coordinator", query)
         self.db_skill.log_conversation("Tier 1 scan complete", "system", query)
 
+        # === TIER 0: Live web search for real-time context ===
+        web_context = ""
+        web_sources = []
+        try:
+            # Extract topic keywords for web search (strip instructional preamble)
+            _search_query = query
+            for _strip in ("please ", "produce ", "write ", "create ", "generate ", "make ",
+                           "an informative ", "a detailed ", "a comprehensive "):
+                _search_query = _search_query.lower().replace(_strip, "")
+            for _strip in ("pdf", "document", "report", "containing", "include ", "with "):
+                _search_query = _search_query.replace(_strip, "")
+            _search_query = " ".join(_search_query.split())[:100].strip(" ,.")
+            if len(_search_query) < 10:
+                _search_query = query[:80]
+
+            wss = get_web_search_skill()
+            # Try news search first (better for current events)
+            web_results = wss.search_news(_search_query, max_results=5)
+            # Fallback to text search if news returns nothing
+            if not web_results:
+                web_results = wss.search(_search_query, max_results=5)
+            if web_results:
+                web_context = "\n".join(
+                    [f"- {r['title']}: {r['url']}\n  {r['snippet']}" for r in web_results]
+                )
+                web_sources = [{"title": r["title"], "url": r["url"]} for r in web_results if r.get("url")]
+                self.db_skill.log_conversation(f"Tier 0: {len(web_results)} web results", "system", query)
+        except Exception as e:
+            print(f"[ResearcherAgent] Tier 0 web search failed (non-fatal): {e}")
+
         # === TIER 2: VectorMemory.query() now wired in ===
         vector_hits = self.vector_memory.query(query, n_results=5, threshold=0.3)
         internal_context = "\n".join([f"Internal recall: {h['metadata'].get('text', '')[:200]}" for h in vector_hits])
@@ -64,8 +95,11 @@ class ResearcherAgent:
         user_message = (
             f"This is a completely isolated research task. "
             f"The ONLY topic: {query}\n\n"
+            f"Live web search results (Tier 0 — real-time, use these as primary sources):\n{web_context or 'None'}\n\n"
             f"Internal vector context (Tier 2):\n{internal_context or 'None'}\n\n"
-            f"Use smart tiered scanning: Tier 1 always, Tier 2 only if relevance >0.3, Tier 3 only if needed. "
+            f"IMPORTANT: Prefer web search results over your training data for recent events. "
+            f"Include real URLs from the web results in your sources field.\n\n"
+            f"Use smart tiered scanning: Tier 0 web results first, Tier 1 always, Tier 2 only if relevance >0.3. "
             f"Persist ONLY high-value data. Act as Step Definer then Critic/Extractor with CoT filtering."
         )
 
@@ -154,6 +188,15 @@ class ResearcherAgent:
 
         # === POST-PROCESSING & PERSISTENCE ===
         report = report_dict
+
+        # Merge real web sources into the report (ensures real URLs even if LLM ignored them)
+        if web_sources:
+            existing_urls = {s.get("url", "") for s in (report.get("sources") or []) if isinstance(s, dict)}
+            for ws in web_sources:
+                if ws["url"] not in existing_urls:
+                    if not isinstance(report.get("sources"), list):
+                        report["sources"] = []
+                    report["sources"].append(ws)
         self.db_skill.log_llm_intermediate(user_message, str(report), query, report.get("confidence", 70))
         if report.get("confidence", 0) >= 60:
             self.db_skill.take_vector_snapshot(f"Smart snapshot after: {query}")
