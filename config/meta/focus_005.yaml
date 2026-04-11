@@ -1,7 +1,7 @@
 name: focus_005
-version: "0.1.2"
+version: "0.1.3"
 codename: execution_runtime
-last_updated: "2026-04-08"
+last_updated: "2026-04-11"
 author: systems_architect
 
 purpose: |
@@ -10,7 +10,10 @@ purpose: |
   isolation. Directly powers the code_execution tool available to all agents.
   Now also hosts the FastAPI SSE backend (src/api/server.py) for task submission, event streaming,
   server-side task cancellation, and output file serving on port 7860.
-  Includes agent status API endpoint (/api/agents/status) for live monitoring.
+  Includes comprehensive REST API: agent status (/api/agents/status, /api/agents/detail),
+  session management (/api/sessions CRUD), analyst (/api/analyst/run),
+  signal bus (/api/signals), system health (/api/system/health),
+  and 4-level proactivity control (/api/settings/proactivity, levels 0-3).
 
 inputs:
   - name: code_snippet

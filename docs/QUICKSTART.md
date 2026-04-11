@@ -30,9 +30,10 @@ cp .env.example .env
 2. Set your API keys in `.env`:
 - `ANTHROPIC_API_KEY` — for Claude models (primary)
 - `GROQ_API_KEY` — for Groq models (hybrid routing)
+- Additional free providers (optional): `OPENROUTER_API_KEY`, `CEREBRAS_API_KEY`, `MISTRAL_API_KEY`, `GOOGLE_API_KEY`, `NVIDIA_API_KEY`
 - Ollama should be running locally for tool execution
 
-3. Review `config/config.yaml` for default model settings.
+3. Review `config/config.yaml` for default model settings and `config/model_priority.yaml` for provider racing configuration.
 
 ## Running Foci
 
