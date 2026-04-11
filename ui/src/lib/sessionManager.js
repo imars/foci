@@ -257,7 +257,28 @@ export async function autoTitle(sessionId, firstMessage) {
   const session = list.find(s => s.id === sessionId);
   if (session && session.title) return;
 
-  const title = firstMessage.slice(0, 40).trim();
+  // Strip common platitude prefixes to get a meaningful title
+  const platitudes = [
+    /^(please\s+)/i,
+    /^(could you\s+(please\s+)?)/i,
+    /^(can you\s+(please\s+)?)/i,
+    /^(would you\s+(please\s+)?)/i,
+    /^(i'd like you to\s+)/i,
+    /^(i would like you to\s+)/i,
+    /^(i want you to\s+)/i,
+    /^(i need you to\s+)/i,
+    /^(go ahead and\s+)/i,
+    /^(hey,?\s+)/i,
+    /^(hi,?\s+)/i,
+    /^(hello,?\s+)/i,
+  ];
+  let cleaned = firstMessage.trim();
+  for (const re of platitudes) {
+    cleaned = cleaned.replace(re, '');
+  }
+  // Capitalize first letter after stripping
+  cleaned = cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
+  const title = cleaned.slice(0, 40).trim();
   try {
     await updateSessionApi(sessionId, { title });
     sessions.update(list =>
