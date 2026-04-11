@@ -1,0 +1,18 @@
+# example_focus.yaml — AGI Weekly PDF Report
+version: 1.0
+focus_id: "agi-weekly-pdf-v2"
+title: "AGI Weekly PDF Report"
+goal: |
+  Please produce an informative pdf, containing last weeks important AGI announcements and discoveries. Include images, links and journalistic copy.
+
+success_criteria: |
+  1. A .pdf file is generated in the output directory
+  2. The PDF contains real, current AGI news (not hallucinated)
+  3. The PDF contains charts/images generated via matplotlib
+  4. The PDF contains source URLs that are real web links
+  5. The content reads as journalistic copy, not lorem ipsum
+  6. No encoding errors or CJK character corruption
+
+max_iterations: 10
+timeout_seconds: 600
+tags: [pdf, agi, report, research]
