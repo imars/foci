@@ -546,6 +546,14 @@ class EventEmittingRuntime(PARuntime):
             last_action_result = None
 
             # Pipeline decision
+            # Analyst/triage/researcher are standalone agents — if Loki only
+            # dispatched standalone agents, never force the build pipeline.
+            _standalone_agents = {"analyst", "triage", "researcher"}
+            _only_standalone = (
+                action_plan.actions
+                and all(a.get("agent") in _standalone_agents for a in action_plan.actions)
+            )
+
             _build_keywords = ("build", "create", "produce", "make", "implement",
                                "generate", "write", "develop", "code", "output",
                                "pdf", "script", "app", "program", "file")
@@ -554,6 +562,7 @@ class EventEmittingRuntime(PARuntime):
             _has_confirmation = any(kw in _lower for kw in self._CONFIRMATION_WORDS)
             proactive_override = (
                 not action_plan.run_pipeline
+                and not _only_standalone
                 and self._proactivity >= 1
                 and (_has_build_kw or _has_confirmation)
             )
@@ -561,9 +570,12 @@ class EventEmittingRuntime(PARuntime):
                 print(f"⬆️ [Loki] Proactivity override: detected {'build request' if _has_build_kw else 'confirmation'} → run_pipeline=true")
 
             needs_pipeline = (
-                action_plan.run_pipeline
-                or proactive_override
-                or any(a.get("agent") in ("architect", "coder", "tester", "executor") for a in action_plan.actions)
+                not _only_standalone
+                and (
+                    action_plan.run_pipeline
+                    or proactive_override
+                    or any(a.get("agent") in ("architect", "coder", "tester", "executor") for a in action_plan.actions)
+                )
             )
 
             if needs_pipeline:
