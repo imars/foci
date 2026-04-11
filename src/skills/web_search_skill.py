@@ -8,16 +8,13 @@ from typing import List, Dict, Any, Optional
 
 _instance: Optional["WebSearchSkill"] = None
 
-# Retry config
-_MAX_RETRIES = 3
-_BACKOFF_BASE = 2.0  # seconds — doubles each retry: 2, 4, 8
-
-
 class WebSearchSkill:
     """Lightweight wrapper around duckduckgo-search for real-time web queries."""
 
     def __init__(self):
         self._last_search_time = 0.0
+        self._cache: dict = {}  # query -> (timestamp, results)
+        self._cache_ttl = 300  # 5 minutes
         print("[WebSearchSkill] Initialized")
 
     def _rate_limit(self):
@@ -25,28 +22,30 @@ class WebSearchSkill:
         if elapsed < 1.5:
             time.sleep(1.5 - elapsed)
 
-    def _retry(self, fn, label: str) -> list:
-        """Execute fn() with exponential backoff on rate-limit errors."""
-        last_err = None
-        for attempt in range(_MAX_RETRIES):
-            self._rate_limit()
-            try:
-                result = fn()
-                self._last_search_time = time.time()
-                return result
-            except Exception as e:
-                last_err = e
-                self._last_search_time = time.time()
-                err_str = str(e).lower()
-                if "ratelimit" in err_str or "429" in err_str or "403" in err_str:
-                    wait = _BACKOFF_BASE * (2 ** attempt)
-                    print(f"[WebSearchSkill] {label} rate-limited (attempt {attempt + 1}/{_MAX_RETRIES}), waiting {wait:.0f}s...")
-                    time.sleep(wait)
-                else:
-                    print(f"[WebSearchSkill] {label} failed: {type(e).__name__}: {e}")
-                    return []
-        print(f"[WebSearchSkill] {label} failed after {_MAX_RETRIES} retries: {last_err}")
-        return []
+    def _cached(self, key: str) -> list | None:
+        """Return cached results if fresh, else None."""
+        if key in self._cache:
+            ts, results = self._cache[key]
+            if time.time() - ts < self._cache_ttl:
+                print(f"[WebSearchSkill] cache hit: '{key[:50]}'")
+                return results
+        return None
+
+    def _do_search(self, fn, label: str) -> list:
+        """Execute fn() once. Fails fast on 403 (DuckDuckGo IP-level block)."""
+        self._rate_limit()
+        try:
+            result = fn()
+            self._last_search_time = time.time()
+            return result
+        except Exception as e:
+            self._last_search_time = time.time()
+            err_str = str(e).lower()
+            if "403" in err_str or "ratelimit" in err_str:
+                print(f"[WebSearchSkill] {label} blocked by DuckDuckGo — skipping")
+            else:
+                print(f"[WebSearchSkill] {label} failed: {type(e).__name__}: {e}")
+            return []
 
     def search(
         self,
@@ -66,11 +65,16 @@ class WebSearchSkill:
             print("[WebSearchSkill] duckduckgo-search not installed — returning empty results")
             return []
 
+        cache_key = f"text:{query}:{max_results}:{timelimit}"
+        cached = self._cached(cache_key)
+        if cached is not None:
+            return cached
+
         def _do():
             ddgs = DDGS()
             return list(ddgs.text(query, max_results=max_results, timelimit=timelimit, region=region))
 
-        raw = self._retry(_do, f"text '{query[:50]}'")
+        raw = self._do_search(_do, f"text '{query[:50]}'")
 
         results = []
         for r in raw:
@@ -80,6 +84,8 @@ class WebSearchSkill:
                 "snippet": r.get("body", r.get("snippet", "")),
                 "date": r.get("date", ""),
             })
+        if results:
+            self._cache[cache_key] = (time.time(), results)
         print(f"[WebSearchSkill] text '{query[:50]}' -> {len(results)} results")
         return results
 
@@ -99,11 +105,16 @@ class WebSearchSkill:
         except ImportError:
             return []
 
+        cache_key = f"news:{query}:{max_results}:{timelimit}"
+        cached = self._cached(cache_key)
+        if cached is not None:
+            return cached
+
         def _do():
             ddgs = DDGS()
             return list(ddgs.news(query, max_results=max_results, timelimit=timelimit))
 
-        raw = self._retry(_do, f"news '{query[:50]}'")
+        raw = self._do_search(_do, f"news '{query[:50]}'")
 
         results = []
         for r in raw:
@@ -114,6 +125,8 @@ class WebSearchSkill:
                 "date": r.get("date", ""),
                 "source": r.get("source", ""),
             })
+        if results:
+            self._cache[cache_key] = (time.time(), results)
         print(f"[WebSearchSkill] news '{query[:50]}' -> {len(results)} results")
         return results
 
