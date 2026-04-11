@@ -1,7 +1,7 @@
 name: focus_001
-version: "0.5.0"
+version: "0.6.0"
 codename: foci_master_blueprint
-last_updated: "2026-04-08"
+last_updated: "2026-04-11"
 author: systems_architect (Grok)
 
 purpose: |
@@ -42,10 +42,13 @@ architecture:
     - domain_foci: leaf agents (focus_002.yaml, focus_003.yaml, …) each owning a narrow, high-coherence domain
     - execution_runtime: sandboxed Python 3.12+ REPL + tool registry (chatroom_send, code_execution, etc.)
     - persistence: Hybrid Persistence Hierarchy (SimpleMemory JSON KV + VectorMemory real ChromaDB + DbSkill SQLite with gated snapshots)
-    - interfaces: YAML API, chatroom, CLI, Loki front-end (Svelte 5 + Tailwind + FastAPI SSE) with intent-aware escalation
-    - hybrid_llm_layer: LLMProvider + HybridLLMRouter (remote safe + local full tools + TPD resilience)
+    - analyst_agent: read-only systems analyst for swarm observability (signal bus, task history, reflections, system resources)
+    - reflection_system: cross-session heuristic pattern detection (engine + journal with 7-day TTL) — no LLM required
+    - session_management: multi-session isolation with per-session memory scoping, activity indicators, and CRUD API
+    - interfaces: YAML API, chatroom, CLI, Loki front-end (Svelte 5 + Tailwind + FastAPI SSE) with View/Dash toggle, multi-session sidebar, 4-level proactivity (reactive/suggestive/active/root)
+    - hybrid_llm_layer: LLMProvider + HybridLLMRouter (remote safe + local full tools + TPD resilience) + parallel provider racing (7 providers)
     - knowledge_base: domain-specific rules (config/knowledge/*.yaml) loaded at runtime
-  bootstrap: "meta_foci_agent seeded with focus_001.yaml v0.5.0 + project.yaml v2.3.0; automatically initialises hybrid routing, persistence layers, and knowledge base"
+  bootstrap: "meta_foci_agent seeded with focus_001.yaml v0.6.0 + project.yaml v2.3.0; automatically initialises hybrid routing, persistence layers, reflection engine, and knowledge base"
 
 core_components:
   - name: focus_schema
@@ -119,12 +122,19 @@ implementation_phases:
       - foci_agent.py refactor: delegate spec/decomposition work to Architect
   - phase: 2_interfaces_and_monitoring
     deliverables:
-      - FastAPI SSE backend + REST endpoints (task submit, event stream, cancel, output serving)
+      - FastAPI SSE backend + REST endpoints (tasks, sessions, agents, analyst, signals, health)
       - Svelte 5 + Tailwind frontend with pipeline log, detail slider, OutputPreview, version navigation
-      - real-time focus dashboard spec
-      - metrics & logging integration
-      - Loki front-end with DatabaseVisualiser
+      - View/Dash panel toggle with long-press and double-tap gestures
+      - Multi-session sidebar with activity indicators and per-session settings
+      - DashPanel with Analyst reports, agent status, memory inspector
+      - 4-level proactivity system (reactive/suggestive/active/root)
       - Versioned output folders (out/<slug>/v<N>/) with LLM-generated task slugs
+  - phase: 2b_reflection_and_observability
+    deliverables:
+      - Cross-session reflection engine with heuristic pattern detection
+      - Reflection journal with 7-day TTL and evidence tracking
+      - Analyst agent for read-only system analysis (signals, tasks, reflections, resources)
+      - Parallel provider racing across 7 free/low-cost LLM providers
   - phase: 3_self_improvement
     deliverables:
       - meta agent can edit its own YAML + project.yaml
@@ -157,4 +167,4 @@ validation_criteria:
 references:
   - project.yaml (living protocol definition — single source of truth, v2.3.0+)
   - Implemented primitives: chatroom_send, wait, code_execution, browse_page, etc.
-  - Emergent primitives now canonical: YAML-driven bootstrap, hybrid_llm_routing, hybrid_persistence_hierarchy, knowledge_base, versioned_output
+  - Emergent primitives now canonical: YAML-driven bootstrap, hybrid_llm_routing, hybrid_persistence_hierarchy, knowledge_base, versioned_output, cross_session_reflection, parallel_provider_racing, multi_session_management, analyst_agent

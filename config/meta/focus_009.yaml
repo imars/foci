@@ -1,0 +1,54 @@
+name: focus_009
+version: "0.1.0"
+codename: reflection_and_observability
+last_updated: "2026-04-11"
+author: systems_architect
+
+purpose: |
+  Owns the cross-session reflection system and Analyst agent for swarm observability.
+  The reflection engine (src/reflection/engine.py) detects heuristic patterns across sessions
+  without requiring LLM calls: recurring output-type failures, high-effort tasks, model-specific
+  issues, and repeated signal bus patterns. Each reflection has a 7-day TTL with category,
+  evidence, and actionable suggestion.
+  The Analyst agent (src/agents/analyst.py) provides read-only system analysis across signal bus,
+  task history, reflections, and system resources. It powers root-mode (proactivity level 3)
+  autonomous monitoring.
+  The reflection journal (src/reflection/journal.py) persists pattern detections and feeds
+  insights back into Loki's routing decisions.
+
+inputs:
+  - name: scope
+    type: string
+    description: "signals | tasks | system | reflections | full"
+  - name: session_history
+    type: list
+    description: Historical session data for pattern detection
+
+outputs:
+  - name: reflections
+    type: list
+    description: Detected patterns with category, evidence, suggestion, and TTL
+  - name: analysis_report
+    type: dict
+    description: Structured system analysis from Analyst agent
+
+workflow:
+  - Collect signal bus events, task history, and session metadata
+  - Run heuristic detectors (extension failures, effort thresholds, model patterns)
+  - Persist new reflections to journal with 7-day TTL
+  - Prune expired reflections
+  - On analyst request, synthesize full report across all scopes
+
+metrics:
+  - "Reflection detection latency: < 100ms (no LLM calls)"
+  - "False positive rate for pattern detection: < 15%"
+  - "TTL expiration compliance: 100% (stale reflections always pruned)"
+
+safety_constraints:
+  - "Analyst agent is strictly read-only — no system modifications"
+  - "Reflection suggestions are advisory, never auto-applied without user consent"
+
+dependencies:
+  - focus_001
+  - focus_004
+  - focus_006
