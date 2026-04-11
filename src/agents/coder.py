@@ -709,7 +709,7 @@ class CoderAgent:
         for pass_num in (1, 2):
             try:
                 proc = subprocess.run(
-                    [pdflatex, "-interaction=nonstopmode", "-halt-on-error", tex_file.name],
+                    [pdflatex, "-interaction=nonstopmode", tex_file.name],
                     capture_output=True, text=True,
                     timeout=60,
                     cwd=str(work_dir),
