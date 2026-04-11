@@ -181,9 +181,14 @@ async function doEvalJs({ code, tabId }) {
 
   const [result] = await chrome.scripting.executeScript({
     target: { tabId: tab.id },
-    func: (c) => {
+    func: async (c) => {
       try {
-        return { ok: true, result: String(eval(c)) };
+        let val = eval(c);
+        // Await promises so async IIFEs resolve properly
+        if (val && typeof val === "object" && typeof val.then === "function") {
+          val = await val;
+        }
+        return { ok: true, result: typeof val === "string" ? val : JSON.stringify(val) };
       } catch (e) {
         return { ok: false, error: String(e) };
       }

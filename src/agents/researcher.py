@@ -82,6 +82,20 @@ class ResearcherAgent:
                     [f"- {r['title']}: {r['url']}\n  {r['snippet']}" for r in web_results]
                 )
                 web_sources = [{"title": r["title"], "url": r["url"]} for r in web_results if r.get("url")]
+
+                # Extract full page content for top results (enriches LLM context)
+                page_contents = []
+                for r in web_results[:3]:
+                    try:
+                        page = wss.extract_page(r["url"])
+                        if page and page.get("content"):
+                            title = page.get("title") or r.get("title", "")
+                            page_contents.append(f"=== {title} ({r['url']}) ===\n{page['content'][:2000]}")
+                    except Exception:
+                        pass
+                if page_contents:
+                    web_context += "\n\nFull page content (top results):\n" + "\n\n".join(page_contents)
+
                 self.db_skill.log_conversation(f"Tier 0: {len(web_results)} web results", "system", query)
         except Exception as e:
             print(f"[ResearcherAgent] Tier 0 web search failed (non-fatal): {e}")
