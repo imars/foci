@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/Users/ian/.pyenv/versions/3.11.0/bin/python3
 """
 Foci Browser Eyes — Native Messaging Host
 
