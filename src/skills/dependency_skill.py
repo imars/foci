@@ -75,6 +75,7 @@ PACKAGE_CATEGORIES: Dict[str, List[str]] = {
     "web": ["requests", "httpx", "aiohttp", "flask", "fastapi", "django",
             "beautifulsoup4", "scrapy", "selenium"],
     "image": ["pillow", "opencv-python", "scikit-image", "imageio"],
+    "latex": ["pylatex", "sympy"],
     "llm": ["langchain", "langchain-core", "langchain-community", "openai",
             "anthropic", "ollama", "chromadb", "tiktoken", "transformers"],
 }

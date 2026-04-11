@@ -24,6 +24,11 @@ for venv in "$PROJECT_DIR/../foci-venv" "$PROJECT_DIR/foci-venv" "$PROJECT_DIR/.
     fi
 done
 
+# Add TeX Live to PATH (basictex installs here)
+if [ -d "/Library/TeX/texbin" ]; then
+    export PATH="/Library/TeX/texbin:$PATH"
+fi
+
 echo "=== Loki Startup (port $PORT) ==="
 
 # 1. Kill any existing server on the port

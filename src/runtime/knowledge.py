@@ -30,10 +30,19 @@ def _load_all() -> list[dict]:
 
 
 def match_domains(query: str) -> list[dict]:
-    """Return all domains whose detect_keywords match the query."""
+    """Return all domains whose detect_keywords match the query.
+    Supports 'excludes_domains' — if domain A lists domain B in its excludes,
+    and both match, domain B is dropped. This lets LaTeX suppress PDF rules."""
     query_lower = query.lower()
-    return [d for d in _load_all()
-            if any(kw in query_lower for kw in d.get("detect_keywords", []))]
+    matched = [d for d in _load_all()
+               if any(kw in query_lower for kw in d.get("detect_keywords", []))]
+    # Collect excluded domain names
+    excluded = set()
+    for d in matched:
+        excluded.update(d.get("excludes_domains", []))
+    if excluded:
+        matched = [d for d in matched if d.get("name") not in excluded]
+    return matched
 
 
 def get_model_hint(query: str) -> str | None:

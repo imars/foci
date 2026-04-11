@@ -96,15 +96,17 @@ class PARuntime:
         """Infer output file extension from task description keywords.
         Language map loaded from pa_runtime.yaml (lang_extensions)."""
         lower = text.lower()
-        # PDF requests need a Python script to generate the PDF — check first
-        if "pdf" in lower:
-            return ".py"
-        # Check for explicit language keywords BEFORE web/game heuristics
-        # (e.g., "Ruby web scraper" should be .rb, not .html)
+        # Check for explicit language keywords BEFORE pdf/web/game heuristics
+        # (e.g., "Ruby web scraper" should be .rb, not .html;
+        #  "use TEX then output a pdf" should be .tex, not .py)
         lang_ext = _BOOTSTRAP.get("lang_extensions", {})
         for ext, keywords in lang_ext.items():
             if any(kw in lower for kw in keywords):
                 return ext
+        # PDF requests need a Python script to generate the PDF
+        # (checked after lang_extensions so .tex beats .py when both present)
+        if "pdf" in lower:
+            return ".py"
         web_keywords = _BOOTSTRAP.get("web_keywords", [])
         game_web_keywords = _BOOTSTRAP.get("game_web_keywords", [])
         game_web_exclusions = _BOOTSTRAP.get("game_web_exclusions", [])
@@ -705,10 +707,12 @@ class PARuntime:
             target_file = self.out_dir / task_slug / derived_name
         else:
             target_file = self.out_dir / derived_name
-        if target_file.exists():
-            print(f"[PA] ✅ File exists at {target_file} — forcing END")
+        if target_file.exists() and version > 0:
+            print(f"[PA] ✅ File exists at {target_file} (v{version}) — forcing END")
             next_role = "END"
             state["success"] = True
+        elif target_file.exists():
+            print(f"[PA] ⚠️ Stale file at {target_file} (v0, from prior run) — ignoring cache")
         return self._carry_preferences(state, {"messages": [AIMessage(content=response)], "next_role": next_role, "llm_stats": updated_stats, "cycles": state["cycles"], "success": state["success"]})
 
     def _guaranteed_focus_write(self, target_filename: str, user_query: str = "", task_slug: str = ""):
