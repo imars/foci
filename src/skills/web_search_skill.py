@@ -57,120 +57,100 @@ class WebSearchSkill:
 
     # ── Browser-based Google Search ──────────────────────────────────
 
-    def _google_search(self, query: str, max_results: int = 5) -> List[Dict[str, Any]]:
-        """Search Google via the browser plugin. Returns parsed results."""
+    def _browser_fetch_search(self, url: str, parse_js: str, label: str) -> List[Dict[str, Any]]:
+        """Fetch a search URL in the background via the browser and parse results.
+
+        Uses fetch() + DOMParser so the current tab is never navigated away.
+        """
         browser = self._get_browser()
         if not browser:
             return []
 
         try:
-            encoded = urllib.parse.quote_plus(query)
-            url = f"https://www.google.com/search?q={encoded}&num={max_results + 5}"
-            browser.navigate(url)
-            time.sleep(2)  # let page load
-
-            # Extract search results via JS
+            # Use fetch() to get the page HTML in the background, then parse it
+            # in-memory with DOMParser — no tab navigation needed
             resp = browser.eval_js("""
-                (function() {
-                    var results = [];
-                    document.querySelectorAll('div.g, div[data-hveid]').forEach(function(el) {
-                        var a = el.querySelector('a[href^="http"]');
-                        var title = el.querySelector('h3');
-                        var snippet = el.querySelector('[data-sncf], .VwiC3b, [style*="-webkit-line-clamp"]');
-                        if (a && title) {
-                            results.push({
-                                title: title.innerText || '',
-                                url: a.href || '',
-                                snippet: snippet ? snippet.innerText : ''
-                            });
-                        }
-                    });
-                    return JSON.stringify(results.slice(0, """ + str(max_results) + """));
+                (async function() {
+                    try {
+                        var resp = await fetch('""" + url + """', {credentials: 'omit'});
+                        var html = await resp.text();
+                        var parser = new DOMParser();
+                        var doc = parser.parseFromString(html, 'text/html');
+                        """ + parse_js + """
+                    } catch(e) {
+                        return JSON.stringify({error: e.message});
+                    }
                 })()
             """)
 
             if resp.get("ok") and resp.get("result"):
+                import json
                 raw = resp["result"]
                 if isinstance(raw, str):
-                    import json
                     raw = json.loads(raw)
-                results = []
-                for r in raw:
-                    if r.get("url") and r.get("title"):
-                        results.append({
-                            "title": r["title"],
-                            "url": r["url"],
-                            "snippet": r.get("snippet", ""),
-                            "date": "",
-                        })
-                print(f"[WebSearchSkill] Google '{query[:50]}' -> {len(results)} results")
-                return results
+                if isinstance(raw, dict) and raw.get("error"):
+                    print(f"[WebSearchSkill] {label} JS error: {raw['error']}")
+                    return []
+                if isinstance(raw, list):
+                    print(f"[WebSearchSkill] {label} -> {len(raw)} results")
+                    return raw
 
         except Exception as e:
-            print(f"[WebSearchSkill] Google search failed: {type(e).__name__}: {e}")
-            # Mark browser as unavailable for this session so we fall back
+            print(f"[WebSearchSkill] {label} failed: {type(e).__name__}: {e}")
             self._browser_available = False
 
         return []
+
+    def _google_search(self, query: str, max_results: int = 5) -> List[Dict[str, Any]]:
+        """Search Google via the browser plugin (background fetch, no tab navigation)."""
+        encoded = urllib.parse.quote_plus(query)
+        url = f"https://www.google.com/search?q={encoded}&num={max_results + 5}"
+
+        parse_js = """
+            var results = [];
+            doc.querySelectorAll('div.g, div[data-hveid]').forEach(function(el) {
+                var a = el.querySelector('a[href^="http"]');
+                var title = el.querySelector('h3');
+                var snippet = el.querySelector('[data-sncf], .VwiC3b, [style*="-webkit-line-clamp"]');
+                if (a && title && title.innerText) {
+                    results.push({
+                        title: title.innerText,
+                        url: a.href,
+                        snippet: snippet ? snippet.innerText : '',
+                        date: ''
+                    });
+                }
+            });
+            return JSON.stringify(results.slice(0, """ + str(max_results) + """));
+        """
+        return self._browser_fetch_search(url, parse_js, f"Google '{query[:50]}'")
 
     def _google_news_search(self, query: str, max_results: int = 5) -> List[Dict[str, Any]]:
-        """Search Google News via the browser plugin."""
-        browser = self._get_browser()
-        if not browser:
-            return []
+        """Search Google News via the browser plugin (background fetch)."""
+        encoded = urllib.parse.quote_plus(query)
+        url = f"https://www.google.com/search?q={encoded}&tbm=nws&num={max_results + 5}"
 
-        try:
-            encoded = urllib.parse.quote_plus(query)
-            url = f"https://www.google.com/search?q={encoded}&tbm=nws&num={max_results + 5}"
-            browser.navigate(url)
-            time.sleep(2)
-
-            resp = browser.eval_js("""
-                (function() {
-                    var results = [];
-                    document.querySelectorAll('div.SoaBEf, div[data-hveid]').forEach(function(el) {
-                        var a = el.querySelector('a[href^="http"]');
-                        var title = el.querySelector('[role="heading"], .mCBkyc, .n0jPhd');
-                        var snippet = el.querySelector('.GI74Re, .Y3v8qd, .st');
-                        var source = el.querySelector('.NUnG9d span, .CEMjEf span');
-                        var date = el.querySelector('.OSrXXb span, .WG9SHc span, time');
-                        if (a && title) {
-                            results.push({
-                                title: title.innerText || '',
-                                url: a.href || '',
-                                snippet: snippet ? snippet.innerText : '',
-                                source: source ? source.innerText : '',
-                                date: date ? date.innerText : ''
-                            });
-                        }
+        parse_js = """
+            var results = [];
+            doc.querySelectorAll('div.SoaBEf, div[data-hveid]').forEach(function(el) {
+                var a = el.querySelector('a[href^="http"]');
+                var title = el.querySelector('[role="heading"], .mCBkyc, .n0jPhd');
+                var snippet = el.querySelector('.GI74Re, .Y3v8qd, .st');
+                var source = el.querySelector('.NUnG9d span, .CEMjEf span');
+                var dateEl = el.querySelector('.OSrXXb span, .WG9SHc span, time');
+                if (a && title && title.innerText) {
+                    results.push({
+                        title: title.innerText,
+                        url: a.href,
+                        snippet: snippet ? snippet.innerText : '',
+                        source: source ? source.innerText : '',
+                        date: dateEl ? dateEl.innerText : ''
                     });
-                    return JSON.stringify(results.slice(0, """ + str(max_results) + """));
-                })()
-            """)
-
-            if resp.get("ok") and resp.get("result"):
-                raw = resp["result"]
-                if isinstance(raw, str):
-                    import json
-                    raw = json.loads(raw)
-                results = []
-                for r in raw:
-                    if r.get("url") and r.get("title"):
-                        results.append({
-                            "title": r["title"],
-                            "url": r["url"],
-                            "snippet": r.get("snippet", ""),
-                            "date": r.get("date", ""),
-                            "source": r.get("source", ""),
-                        })
-                print(f"[WebSearchSkill] Google News '{query[:50]}' -> {len(results)} results")
-                return results
-
-        except Exception as e:
-            print(f"[WebSearchSkill] Google News failed: {type(e).__name__}: {e}")
-            self._browser_available = False
-
-        return []
+                }
+            });
+            return JSON.stringify(results.slice(0, """ + str(max_results) + """));
+        """
+        return self._browser_fetch_search(url, parse_js, f"Google News '{query[:50]}'")
 
     # ── DuckDuckGo Fallback ──────────────────────────────────────────
 
