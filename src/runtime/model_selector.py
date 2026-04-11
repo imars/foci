@@ -222,6 +222,41 @@ class ModelSelector:
         print(f"⚠️ [ModelSelector] No larger model available — {current_model} is the best we have")
         return None
 
+    def select_remote_provider(self, query: str, preference: str = None) -> Optional[str]:
+        """Select a remote provider appropriate for the task complexity.
+        Returns a provider name (e.g. 'groq', 'cerebras') that maps to the
+        pre-warmed pool in llm_provider.py, or None to use the default LLM.
+
+        Filters candidates by health status via ProviderHealthRegistry.
+        """
+        if preference == "local":
+            return None  # local preference = only use local models
+        if preference and preference not in ("local", "cloud"):
+            return None  # specific model requested, don't override
+
+        complexity = self.classify_complexity(query)
+        remote_tiers = _CONFIG.get("remote_tiers", {})
+        tier_cfg = remote_tiers.get(complexity, remote_tiers.get("moderate", {}))
+        candidates = tier_cfg.get("providers", [])
+
+        if not candidates:
+            return None
+
+        # Filter by health
+        try:
+            from src.runtime.provider_health import ProviderHealthRegistry
+            health = ProviderHealthRegistry.get_instance()
+            for provider in candidates:
+                if health.is_available(provider):
+                    print(f"🎯 [ModelSelector] Remote tier: {complexity} → {provider}")
+                    return provider
+            print(f"⚠️ [ModelSelector] All {complexity}-tier providers unavailable, using default")
+        except Exception:
+            # Health registry not available, return first candidate
+            if candidates:
+                return candidates[0]
+        return None
+
     def get_llm(self, model_name: str, temperature: float = 0.3):
         """Create an LLM instance for the given model name."""
         if model_name == "__openrouter__":
