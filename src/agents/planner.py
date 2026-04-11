@@ -35,6 +35,13 @@ class PlannerAgent:
         self.consecutive_routing = 0  # Emergency loop-breaker counter
         print(f"✅ [Planner] Loaded v{_BOOTSTRAP['version']} — coordinator routing + success criteria active + loop-breaker")
 
+    def set_llm(self, llm):
+        """Swap the LLM for task-appropriate load balancing."""
+        self.llm = llm
+        self.use_mock = llm is None
+        if not self.use_mock and llm is not None:
+            self.chain = self.prompt | llm | StrOutputParser()
+
     def plan(self, state: Dict[str, Any], focus_manifest: Any) -> Tuple[str, str]:
         messages = state.get("messages", [])
         conversation = "\n".join([f"{m.type}: {m.content}" for m in messages[-10:]])

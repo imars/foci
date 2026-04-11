@@ -79,5 +79,18 @@ complexity:
 # Escalation: how many repeated same-errors before escalating
 escalation_threshold: 2
 
+# Remote provider tiers — maps task complexity to appropriately-sized providers
+# Provider names must match keys in llm_provider.py's _PROVIDER_POOL
+remote_tiers:
+  simple:
+    providers: ["cloudflare", "cerebras"]
+    description: "3B-8B fast/cheap providers for trivial tasks"
+  moderate:
+    providers: ["cerebras", "mistral", "google"]
+    description: "8B-24B mid-range for standard web apps and scripts"
+  complex:
+    providers: ["groq", "deepinfra", "nvidia", "openrouter"]
+    description: "70B+ models for games, 3D, simulations, complex logic"
+
 # Ollama API endpoint
 ollama_host: "http://localhost:11434"

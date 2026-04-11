@@ -346,6 +346,13 @@ class PARuntime:
         self.memory.set("llm_stats", new_stats)
         return new_stats
 
+    def _route_agent_llm(self, agent, state: AgentState) -> None:
+        """Set the agent's LLM based on task complexity (load balancing)."""
+        query = state.get("user_query", "")
+        if query and hasattr(agent, "set_llm"):
+            task_llm = self.llm_provider.get_task_llm(query, state.get("model_preference"))
+            agent.set_llm(task_llm)
+
     def planner_node(self, state: AgentState) -> Dict[str, Any]:
         messages = state.get("messages", [])
         latest_query = messages[-1].content if messages else ""
@@ -374,6 +381,7 @@ class PARuntime:
 
     def researcher_node(self, state: AgentState) -> Dict[str, Any]:
         print("[PA] 🔬 RESEARCHER invoked (full node)")
+        self._route_agent_llm(self.researcher, state)
         # Use original user_query, not the last AI routing message
         latest_query = state.get("user_query") or (state.get("messages", [])[-1].content if state.get("messages") else "Research topic")
         print(f"[PA] 🔬 Researching: {latest_query[:80]}...")
@@ -399,6 +407,7 @@ class PARuntime:
 
     def architect_node(self, state: AgentState) -> Dict[str, Any]:
         print("[PA] 🧠 ARCHITECT invoked (full node)")
+        self._route_agent_llm(self.architect, state)
         # Use original user_query so architect generates the right manifest
         latest_query = state.get("user_query") or (state.get("messages", [])[-1].content if state.get("messages") else "Generate focus")
         print(f"[PA] 🧠 Architecting: {latest_query[:80]}...")
@@ -506,6 +515,7 @@ class PARuntime:
 
     def tester_node(self, state: AgentState) -> Dict[str, Any]:
         print("[PA] 🧪 TESTER invoked")
+        self._route_agent_llm(self.tester, state)
         manifest = state.get("generated_manifest") or state.get("focus_manifest") or {}
         response, next_role = self.tester.test(state, manifest)
         updated_stats = self._update_llm_stats(state)

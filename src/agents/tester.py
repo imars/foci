@@ -32,6 +32,10 @@ class TesterAgent:
         self.max_iterations = self.config.get("validation", {}).get("max_iterations", 5)
         print(f"✅ [Tester] Ready (max_iterations: {self.max_iterations})")
 
+    def set_llm(self, llm):
+        """Swap the LLM for task-appropriate load balancing."""
+        self.llm = llm
+
     def _check_structural(self, content: str, filename: str, user_query: str) -> List[str]:
         """Check structural validity (closing tags, syntax, etc.)."""
         issues = []
