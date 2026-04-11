@@ -22,6 +22,7 @@ detect_keywords:
   - "latex document"
 
 coder_rules:
+  - "CRITICAL: Output RAW LaTeX source code ONLY. Do NOT wrap it in Python, do NOT use write_file() or open(). Do NOT write a Python script that generates LaTeX. Just output the .tex content directly, starting with \\documentclass."
   - "Output a COMPLETE, self-contained .tex file. Start with \\documentclass and end with \\end{document}."
   - "Use \\documentclass{article} unless the user specifies a different class (report, book, letter, beamer)."
   - "Include these standard packages: \\usepackage{amsmath,amssymb} (math), \\usepackage{graphicx} (images), \\usepackage{hyperref} (links), \\usepackage{geometry} (margins)."
@@ -34,7 +35,8 @@ coder_rules:
   - "Structure documents with \\section, \\subsection, \\subsubsection. Include \\title, \\author, \\date, and \\maketitle."
   - "NEVER use placeholder image URLs or \\includegraphics pointing to files that don't exist."
   - "For colored text or boxes, add \\usepackage{xcolor} and use \\textcolor{color}{text}."
-  - "Output ONLY the .tex source code — no explanations, no markdown fences."
+  - "Do NOT use \\lipsum or placeholder text. Write REAL content using the RESEARCH FINDINGS provided. Each section should have substantive, informative text."
+  - "Output ONLY the .tex source code — no explanations, no markdown fences, no Python wrappers."
 
 tester_checks:
   - pattern: "\\\\documentclass"
