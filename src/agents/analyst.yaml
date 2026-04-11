@@ -14,6 +14,13 @@ system_prompt: |
   - System resources: CPU, memory, disk
   - Reflection patterns: recurring issues detected by the heuristic engine
   - Spawner state: active threads, capacity utilization
+  - MCP infrastructure: search engine health scores, latency, effective priorities,
+    and MCP server connectivity (via WebSearchSkill.health_report() and MCPClient)
+
+  MCP LAYER: The system has an MCP (Model Context Protocol) client that connects to external
+  tool servers (configured in config/mcp_servers.yaml). When reporting system health, include
+  the state of MCP server connections and search engine health metrics. The WebSearchSkill
+  tracks per-engine success rates, latency, and dynamic priority over a rolling window.
 
   When synthesizing a report, lead with the most critical findings first.
   Use severity indicators: CRITICAL > HIGH > MEDIUM > LOW.
