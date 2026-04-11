@@ -117,6 +117,13 @@ def _extract_code(text: str) -> str | None:
     blocks = re.findall(r"```\w*\s*\n?(.*?)```", text, re.DOTALL)
     if blocks:
         return _sanitize_cjk(blocks[0].strip())
+    # For LaTeX: extract from \documentclass to \end{document} if present
+    # Handles LaTeX embedded in Python strings, markdown fences, or tool-call wrappers
+    latex_match = re.search(
+        r"(\\documentclass.*?\\end\{document\})", text, re.DOTALL)
+    if latex_match:
+        return latex_match.group(1).strip()
+
     cleaned = re.sub(r"^```\w*\s*\n?", "", text.strip())
     cleaned = re.sub(r"\n?```\s*$", "", cleaned).strip()
     return _sanitize_cjk(cleaned) if cleaned else None
