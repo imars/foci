@@ -570,11 +570,13 @@ class EventEmittingRuntime(PARuntime):
                 print(f"⬆️ [Loki] Proactivity override: detected {'build request' if _has_build_kw else 'confirmation'} → run_pipeline=true")
 
             needs_pipeline = (
-                not _only_standalone
-                and (
-                    action_plan.run_pipeline
-                    or proactive_override
-                    or any(a.get("agent") in ("architect", "coder", "tester", "executor") for a in action_plan.actions)
+                action_plan.run_pipeline  # Explicit pipeline request always honored
+                or (
+                    not _only_standalone
+                    and (
+                        proactive_override
+                        or any(a.get("agent") in ("architect", "coder", "tester", "executor") for a in action_plan.actions)
+                    )
                 )
             )
 
