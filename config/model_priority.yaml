@@ -84,8 +84,10 @@ priority_ollama:
   - stepfun/step-3.5-flash:free
   - z-ai/glm-4.5-air:free
 
+fallback_cloud:
+  - deepseek-v3.1:671b-cloud      # Cloud-hosted via Ollama — 600s timeout, try before truly-local
+
 fallback_local:
-  - deepseek-v3.1:671b-cloud      # Preferred: cloud-hosted, no local RAM cost
   - qwen3:4b                      # Strong reasoning, 4B params — fast startup
   - llama3.2:latest               # Capable local model, 3.2B
   - qwen3:1.7b                    # Decent small model

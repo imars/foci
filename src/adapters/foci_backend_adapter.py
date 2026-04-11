@@ -286,9 +286,22 @@ _FALLBACK_CHAIN = [
     ("ollama",      _try_ollama,      "llama3.2:latest"),
 ]
 
-def get_llm(temperature: float = 0.0):
-    """Get the best available LLM. Tries the configured engine first, then falls back through all providers."""
+_USE_UNIFIED_PROVIDER = os.getenv("FOCI_UNIFIED_LLM", "1") == "1"
 
+
+def get_llm(temperature: float = 0.0):
+    """Get the best available LLM. Delegates to unified LLMProvider when enabled (default).
+    Falls back to legacy per-provider chain when FOCI_UNIFIED_LLM=0."""
+
+    if _USE_UNIFIED_PROVIDER:
+        try:
+            from src.runtime.llm_provider import LLMProvider
+            provider = LLMProvider()
+            return provider.get_llm(remote=True)
+        except Exception as e:
+            print(f"⚠️ Unified LLMProvider failed ({e}), falling back to legacy chain")
+
+    # Legacy fallback chain (preserved for rollback via FOCI_UNIFIED_LLM=0)
     # 1. Try the configured engine with the configured model
     for name, try_fn, _default_model in _FALLBACK_CHAIN:
         if engine == name or (name == "ollama" and ("ollama" in str(base_url).lower() or "11434" in str(base_url))):
