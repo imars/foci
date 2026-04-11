@@ -102,7 +102,7 @@ class ModelSelector:
 
     def get_model_params(self, model_name: str) -> float:
         """Return parameter count in billions for a model. Cloud/remote → 100.0."""
-        if model_name in ("__openrouter__", "__groq__"):
+        if model_name in ("__openrouter__", "__groq__", "__cerebras__"):
             return 100.0
         if "cloud" in model_name:
             return 100.0
@@ -207,18 +207,17 @@ class ModelSelector:
                 print(f"⬆️ [ModelSelector] Escalating: {current_model} → {m['name']} ({m['params_b']}B)")
                 return m["name"]
 
-        # All local models exhausted — try cloud/remote
-        if current_model != "__openrouter__":
-            openrouter_key = os.getenv("OPENROUTER_API_KEY", "").strip()
-            if openrouter_key:
-                print(f"⬆️ [ModelSelector] Escalating to OpenRouter (remote)")
-                return "__openrouter__"
-
-        if current_model != "__groq__":
-            groq_key = os.getenv("GROQ_API_KEY", "").strip()
-            if groq_key:
-                print(f"⬆️ [ModelSelector] Escalating to Groq (remote)")
-                return "__groq__"
+        # All local models exhausted — try cloud/remote providers
+        # Order: Cerebras (fast, reliable) → OpenRouter (free) → Groq
+        _remote_chain = [
+            ("__cerebras__", "CEREBRAS_API_KEY", "Cerebras"),
+            ("__openrouter__", "OPENROUTER_API_KEY", "OpenRouter"),
+            ("__groq__", "GROQ_API_KEY", "Groq"),
+        ]
+        for sentinel, env_key, label in _remote_chain:
+            if current_model != sentinel and os.getenv(env_key, "").strip():
+                print(f"⬆️ [ModelSelector] Escalating to {label} (remote)")
+                return sentinel
 
         print(f"⚠️ [ModelSelector] No larger model available — {current_model} is the best we have")
         return None
