@@ -89,6 +89,8 @@ async function dispatch(action, params) {
       return doContentAction("find_elements", params);
     case "eval_js":
       return doEvalJs(params);
+    case "fetch_url":
+      return doFetchUrl(params);
     case "list_tabs":
       return doListTabs();
     case "ping":
@@ -197,6 +199,16 @@ async function doEvalJs({ code, tabId }) {
     world: "MAIN",
   });
   return result.result;
+}
+
+async function doFetchUrl({ url }) {
+  try {
+    const resp = await fetch(url, { credentials: "omit" });
+    const html = await resp.text();
+    return { ok: true, status: resp.status, html };
+  } catch (e) {
+    return { ok: false, error: String(e) };
+  }
 }
 
 // ── Content-script-delegated commands ───────────────────────────────
