@@ -1,0 +1,77 @@
+# config/knowledge/latex.yaml
+# Domain rules for LaTeX document generation.
+# The coder writes a complete .tex file; pdflatex compiles it to PDF.
+
+name: latex
+
+# When LaTeX matches, suppress PDF domain (fpdf2 rules conflict with .tex output)
+excludes_domains:
+  - pdf
+
+detect_keywords:
+  - "latex"
+  - " tex "
+  - "tex,"
+  - "tex."
+  - " use tex"
+  - "typeset"
+  - "academic paper"
+  - "research paper"
+  - "math document"
+  - "tex document"
+  - "latex document"
+
+coder_rules:
+  - "CRITICAL: Output RAW LaTeX source code ONLY. Do NOT wrap it in Python, do NOT use write_file() or open(). Do NOT write a Python script that generates LaTeX. Just output the .tex content directly, starting with \\documentclass."
+  - "Output a COMPLETE, self-contained .tex file. Start with \\documentclass and end with \\end{document}."
+  - "Use \\documentclass{article} unless the user specifies a different class (report, book, letter, beamer)."
+  - "Include these standard packages: \\usepackage{amsmath,amssymb} (math), \\usepackage[draft]{graphicx} (images — draft mode prevents crashes from missing files), \\usepackage{hyperref} (links), \\usepackage{geometry} (margins)."
+  - "For nice typography add: \\usepackage[T1]{fontenc}, \\usepackage{lmodern} for Latin Modern fonts."
+  - "Use \\geometry{margin=1in} for reasonable default margins."
+  - "CRITICAL: Only use ASCII characters in all text. No Unicode symbols, smart quotes, or em-dashes. Use LaTeX commands instead: \\textemdash for em-dash, \\textquotedblleft/\\textquotedblright for curly quotes."
+  - "CRITICAL: Escape ALL LaTeX special characters in text content: use \\% for percent signs, \\& for ampersands, \\# for hash, \\$ for dollar signs, \\_ for underscores. Unescaped % will comment out the rest of the line and break compilation."
+  - "For math: use $ ... $ for inline, \\[ ... \\] or equation/align environments for display math. Prefer align over eqnarray."
+  - "For images: use \\includegraphics with relative paths. Do NOT reference non-existent image files — only include images if the user provides them or they are generated."
+  - "For links: use \\href{url}{text} from the hyperref package. Use \\url{...} for bare URLs."
+  - "Structure documents with \\section, \\subsection, \\subsubsection. Include \\title, \\author, \\date, and \\maketitle."
+  - "NEVER use \\includegraphics — no image files exist in the build directory. Use text, tables, and math only. If you need visual separation, use \\rule or \\hrulefill."
+  - "For colored text or boxes, add \\usepackage{xcolor} and use \\textcolor{color}{text}."
+  - "Do NOT use \\lipsum or placeholder text. Write REAL content using the RESEARCH FINDINGS provided. Each section should have substantive, informative text."
+  - "Output ONLY the .tex source code — no explanations, no markdown fences, no Python wrappers."
+
+tester_checks:
+  - pattern: "\\\\documentclass"
+    must_exist: true
+    only_when_query_has:
+      - "latex"
+      - "tex"
+    error: "LaTeX file must start with \\documentclass."
+
+  - pattern: "\\\\begin\\{document\\}"
+    must_exist: true
+    only_when_query_has:
+      - "latex"
+      - "tex"
+    error: "LaTeX file must contain \\begin{document}."
+
+  - pattern: "\\\\end\\{document\\}"
+    must_exist: true
+    only_when_query_has:
+      - "latex"
+      - "tex"
+    error: "LaTeX file must end with \\end{document}."
+
+  - pattern: "placeholder\\.com|placehold\\.it|placekitten|example\\.jpg|example\\.png"
+    must_not_exist: true
+    only_when_query_has:
+      - "latex"
+      - "tex"
+    error: "Do not reference placeholder or non-existent image files. Only include \\includegraphics for images that actually exist."
+
+  - pattern: "\\\\usepackage.*amsmath"
+    must_exist: true
+    only_when_query_has:
+      - "math"
+      - "formula"
+      - "equation"
+    error: "Math documents should include \\usepackage{amsmath} for proper math typesetting."

@@ -7,6 +7,11 @@
   let iframeKey = $state(0);
   let prevVersion = null;
 
+  // LaTeX viewer state
+  let viewMode = $state('preview'); // 'preview' | 'source'
+  let texSource = $state('');
+  let texLoading = $state(false);
+
   // Resize state
   let panelWidth = $state(400);
   let isResizing = $state(false);
@@ -143,6 +148,8 @@
           version: e.metadata.version,
           artifactType: artType,
           artifactContent: e.metadata.artifact_content || null,
+          sourceFilename: e.metadata.source_filename || null,
+          sourceCode: e.metadata.source_code || null,
           agent: e.agent || 'coder',
         };
       }
@@ -190,6 +197,62 @@
         ) + `?v=${iframeKey}`
       : null
   );
+
+  // Whether current output has LaTeX source (.tex compiled to .pdf)
+  const hasTexSource = $derived(
+    !!$latestOutput?.sourceFilename?.endsWith('.tex')
+    || $latestOutput?.filename?.endsWith('.tex')
+  );
+
+  // URL for the .tex source file
+  const texSourceUrl = $derived(
+    $latestOutput && hasTexSource
+      ? getOutputUrl(
+          $latestOutput.version
+            ? `${$latestOutput.slug}/v${$latestOutput.version}/${$latestOutput.sourceFilename || $latestOutput.filename}`
+            : `${$latestOutput.slug}/${$latestOutput.sourceFilename || $latestOutput.filename}`
+        )
+      : null
+  );
+
+  // Fetch full .tex source when switching to source view or when .tex is primary
+  $effect(() => {
+    const needsSource = (viewMode === 'source' && texSourceUrl)
+      || ($latestOutput?.filename?.endsWith('.tex') && previewUrl);
+    const url = texSourceUrl || (previewUrl?.replace(/\?v=\d+$/, ''));
+    if (needsSource && url) {
+      texLoading = true;
+      fetch(url)
+        .then(r => r.text())
+        .then(text => { texSource = text; texLoading = false; })
+        .catch(() => { texSource = $latestOutput?.sourceCode || ''; texLoading = false; });
+    }
+  });
+
+  // Reset view mode when output changes
+  $effect(() => {
+    if ($latestOutput) {
+      untrack(() => { viewMode = 'preview'; texSource = ''; });
+    }
+  });
+
+  /** Basic LaTeX syntax highlighting — returns HTML */
+  function highlightLatex(src) {
+    const esc = s => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    return esc(src)
+      // Comments (% to end of line, but not \%)
+      .replace(/((?:^|[^\\]))(%.*$)/gm, '$1<span class="tex-comment">$2</span>')
+      // Math: $...$ and $$...$$
+      .replace(/(\$\$[\s\S]*?\$\$)/g, '<span class="tex-math">$1</span>')
+      .replace(/(\$[^$\n]+?\$)/g, '<span class="tex-math">$1</span>')
+      // Commands: \word
+      .replace(/(\\[a-zA-Z@]+\*?)/g, '<span class="tex-cmd">$1</span>')
+      // Braces
+      .replace(/([{}])/g, '<span class="tex-brace">$1</span>')
+      // Environment names inside begin/end
+      .replace(/(\\(?:begin|end))\{(<span class="tex-brace">\{<\/span>)?([^}<]+)/g,
+        '$1{$2<span class="tex-env">$3</span>');
+  }
 </script>
 
 <!-- Floating badge — stationary at top-right -->
@@ -214,6 +277,18 @@
   {/if}
   <span class="text-base font-bold whitespace-nowrap leading-none">{$panelMode === 'dash' ? 'Dash' : 'View'}</span>
   {#if $sidebarOpen === 'open' && $panelMode === 'view' && $latestOutput}
+    {#if hasTexSource}
+      <button
+        onclick={(e) => { e.stopPropagation(); viewMode = viewMode === 'source' ? 'preview' : 'source'; }}
+        class="ml-2 inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold transition-colors leading-none"
+        class:bg-[var(--accent-dim)]={viewMode === 'source'}
+        class:text-[var(--accent)]={viewMode === 'source'}
+        class:text-[var(--text-muted)]={viewMode !== 'source'}
+        title="Toggle LaTeX source / PDF preview"
+      >
+        {viewMode === 'source' ? 'PDF' : 'TeX'}
+      </button>
+    {/if}
     <div class="flex-1"></div>
     <button
       onclick={(e) => { e.stopPropagation(); reload(); }}
@@ -270,6 +345,20 @@
                     <div class="text-[9px] text-[var(--text-muted)] mt-1">{output.agent}</div>
                   </div>
                 </div>
+              {:else if output.filename?.endsWith('.pdf') && output.sourceFilename?.endsWith('.tex')}
+                <div class="absolute inset-0 flex items-center justify-center bg-[var(--bg-primary)]">
+                  <div class="text-center">
+                    <div class="text-2xl opacity-50 font-bold font-serif" style="color: var(--accent)">TeX</div>
+                    <div class="text-[9px] text-[var(--text-muted)] mt-1">PDF</div>
+                  </div>
+                </div>
+              {:else if output.filename?.endsWith('.tex')}
+                <div class="absolute inset-0 flex items-center justify-center bg-[var(--bg-primary)]">
+                  <div class="text-center">
+                    <div class="text-2xl opacity-50 font-bold font-serif" style="color: var(--accent)">TeX</div>
+                    <div class="text-[9px] text-[var(--text-muted)] mt-1">Source</div>
+                  </div>
+                </div>
               {:else if output.filename?.endsWith('.pdf')}
                 <div class="absolute inset-0 flex items-center justify-center bg-[var(--bg-primary)]">
                   <div class="text-center">
@@ -322,6 +411,27 @@
             </div>
             <pre class="text-[12px] text-[var(--text-secondary)] whitespace-pre-wrap break-words m-0 font-[var(--font-mono)]">{$latestOutput.artifactContent}</pre>
           </div>
+        {:else if viewMode === 'source' && hasTexSource}
+          <div class="w-full h-full overflow-auto bg-[var(--bg-primary)]">
+            <div class="flex items-center gap-2 px-4 py-2 border-b border-[var(--border)] bg-[var(--bg-secondary)]">
+              <span class="text-sm font-bold text-[var(--text-primary)] font-[var(--font-mono)]">{$latestOutput.sourceFilename || $latestOutput.filename}</span>
+              {#if texSourceUrl}
+                <a
+                  href={texSourceUrl}
+                  target="_blank"
+                  class="text-[10px] text-[var(--accent)] hover:underline"
+                  title="Open .tex file"
+                >raw</a>
+              {/if}
+            </div>
+            {#if texLoading}
+              <div class="flex items-center justify-center h-32 text-[var(--text-muted)] text-sm">Loading source...</div>
+            {:else}
+              <div class="tex-source-view">
+                <pre class="tex-source"><code>{@html highlightLatex(texSource)}</code></pre>
+              </div>
+            {/if}
+          </div>
         {:else if previewUrl}
           {#key iframeKey}
             {#if $latestOutput?.filename?.endsWith('.pdf')}
@@ -331,6 +441,21 @@
                 class="w-full h-full border-0"
                 title="PDF preview"
               />
+            {:else if $latestOutput?.filename?.endsWith('.tex')}
+              <!-- .tex as primary output (no compiled PDF) — show source with highlighting -->
+              {#if texSource}
+                <div class="w-full h-full overflow-auto bg-[var(--bg-primary)]">
+                  <div class="flex items-center gap-2 px-4 py-2 border-b border-[var(--border)] bg-[var(--bg-secondary)]">
+                    <span class="text-sm font-bold text-[var(--text-primary)] font-[var(--font-mono)]">{$latestOutput.filename}</span>
+                    <a href={previewUrl} target="_blank" class="text-[10px] text-[var(--accent)] hover:underline" title="Open raw">raw</a>
+                  </div>
+                  <div class="tex-source-view">
+                    <pre class="tex-source"><code>{@html highlightLatex(texSource)}</code></pre>
+                  </div>
+                </div>
+              {:else}
+                <div class="flex items-center justify-center h-32 text-[var(--text-muted)] text-sm">Loading source...</div>
+              {/if}
             {:else}
               <iframe
                 src={previewUrl}
@@ -356,5 +481,42 @@
 <style>
   .cursor-grab::-webkit-scrollbar {
     display: none;
+  }
+
+  /* LaTeX source viewer */
+  .tex-source-view {
+    padding: 0;
+    overflow: auto;
+    height: 100%;
+  }
+  .tex-source {
+    margin: 0;
+    padding: 1rem;
+    font-size: 12px;
+    line-height: 1.6;
+    white-space: pre-wrap;
+    word-break: break-word;
+    color: var(--text-secondary);
+    font-family: var(--font-mono);
+    counter-reset: line;
+  }
+  .tex-source code {
+    font-family: inherit;
+  }
+
+  /* Syntax tokens */
+  :global(.tex-cmd) { color: #7c3aed; font-weight: 600; }
+  :global(.tex-comment) { color: #6b7280; font-style: italic; }
+  :global(.tex-math) { color: #d97706; }
+  :global(.tex-brace) { color: #059669; font-weight: 700; }
+  :global(.tex-env) { color: #2563eb; font-weight: 600; }
+
+  /* Dark mode adjustments */
+  @media (prefers-color-scheme: dark) {
+    :global(.tex-cmd) { color: #a78bfa; }
+    :global(.tex-comment) { color: #9ca3af; }
+    :global(.tex-math) { color: #fbbf24; }
+    :global(.tex-brace) { color: #34d399; }
+    :global(.tex-env) { color: #60a5fa; }
   }
 </style>
