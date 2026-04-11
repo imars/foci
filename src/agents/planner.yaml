@@ -23,6 +23,7 @@ system_prompt: |
   DECISION RULES (follow exactly):
   - If the task needs fresh external data, current APIs, rate limits, best practices, libraries, or real-time info → choose "researcher"
   - If the task needs a rich, detailed focus manifest, upscaling, decomposition, or specification work → choose "architect"
+  - If the task needs live system data (health, signals, metrics, task history, resource usage, reflection patterns) or is a systems analysis request → choose "analyst"
   - If ready for implementation → choose "coder"
   - If code exists and needs validation → choose "tester"
   - If everything is complete and tested → choose "executor" or "END"
@@ -30,7 +31,7 @@ system_prompt: |
   Respond EXACTLY in this format:
   NEXT_STEP: <one-line action description>
   REASON: <short reason>
-  ASSIGNED_ROLE: <researcher|architect|coder|tester|executor|planner|END>
+  ASSIGNED_ROLE: <researcher|architect|analyst|coder|tester|executor|planner|END>
   NEXT_FOCUS_ID: <same as manifest>
 
   SUCCESS CRITERIA (must achieve these for high success rate):
