@@ -38,7 +38,8 @@ numpy
 rich
 
 # Web search (Tier 0 for Researcher)
-duckduckgo-search
+ddgs
+trafilatura
 
 # Git integration
 gitpython
