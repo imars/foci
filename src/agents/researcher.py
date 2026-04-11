@@ -49,6 +49,46 @@ class ResearcherAgent:
         self.system_prompt = CONFIG["prompt_templates"]["research_system"]
         print(f"✅ [ResearcherAgent v0.3.5] Initialized — Groq-native JSON (escaped) + VectorMemory Tier-2 + YamlValidator")
 
+    @staticmethod
+    def _extract_search_topic(query: str) -> str:
+        """Extract the actual research topic from a user prompt, stripping format instructions.
+
+        'Please write an informative pdf about last week's AGI news. Include images.'
+        → 'AGI news last week announcements discoveries'
+        """
+        import re
+        q = query.lower()
+
+        # Strip common instructional phrases
+        _noise = [
+            r"please\s+", r"write\s+", r"produce\s+", r"create\s+", r"generate\s+", r"make\s+",
+            r"an?\s+informative\s+", r"an?\s+detailed\s+", r"an?\s+comprehensive\s+",
+            r"pdf\b", r"document\b", r"report\b",
+            r"containing\s+", r"include\s+", r"with\s+",
+            r"images?\b", r"links?\b", r"journalistic\s+copy\b", r"copy\b",
+            r"full\s+articles?\s+on\b", r"commentary\s+from\b", r"indy\s+journalists?\b",
+            r"major\s+players?\b",
+        ]
+        for pattern in _noise:
+            q = re.sub(pattern, " ", q)
+
+        # Clean up
+        q = re.sub(r"[.,;:!?]+", " ", q)
+        q = re.sub(r"^[\sa]+\b", "", q)  # strip leading "a about"
+        q = " ".join(q.split()).strip()
+
+        # If we stripped too much, fall back to extracting key noun phrases
+        if len(q) < 8:
+            # Look for capitalized words or known topic markers in original
+            topics = re.findall(r'\b(?:AGI|AI|GPT|LLM|artificial\s+intelligence|announcements?|discoveries?|breakthroughs?|research)\b', query, re.IGNORECASE)
+            q = " ".join(topics) if topics else query[:60]
+
+        # Add "news" or "latest" if the query implies recency
+        if any(w in query.lower() for w in ("last week", "recent", "latest", "this week", "past week")):
+            q = q.strip() + " latest news 2026"
+
+        return q[:100].strip()
+
     def research(self, query: str, task_id: str = "unknown", debug_mode: bool = False, task_slug: str = "") -> Dict[str, Any]:
         if task_slug:
             self.research_dir = Path(f"out/{task_slug}/research_reports")
@@ -60,16 +100,8 @@ class ResearcherAgent:
         web_context = ""
         web_sources = []
         try:
-            # Extract topic keywords for web search (strip instructional preamble)
-            _search_query = query
-            for _strip in ("please ", "produce ", "write ", "create ", "generate ", "make ",
-                           "an informative ", "a detailed ", "a comprehensive "):
-                _search_query = _search_query.lower().replace(_strip, "")
-            for _strip in ("pdf", "document", "report", "containing", "include ", "with "):
-                _search_query = _search_query.replace(_strip, "")
-            _search_query = " ".join(_search_query.split())[:100].strip(" ,.")
-            if len(_search_query) < 10:
-                _search_query = query[:80]
+            # Extract the actual TOPIC from the user's prompt (strip format/output instructions)
+            _search_query = self._extract_search_topic(query)
 
             wss = get_web_search_skill()
             # Try news search first (better for current events)
