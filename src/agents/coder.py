@@ -22,7 +22,7 @@ from pathlib import Path
 from src.memory.simple_memory import SimpleMemory
 from src.skills.file_skill import get_file_skill
 from src.skills.git_skill import git_commit
-from src.runtime.knowledge import get_coder_rules, splice_step_output
+from src.runtime.knowledge import get_coder_rules, get_model_hint, splice_step_output
 
 # === Load config & prompt from sibling YAML ===
 BOOTSTRAP_PATH = Path(__file__).parent / "coder.yaml"
@@ -416,6 +416,11 @@ class CoderAgent:
         _mem = SimpleMemory()
         model_preference = state.get("model_preference") or _mem.get("task_model_preference")
         coding_mode = state.get("coding_mode") or _mem.get("task_coding_mode")
+        # Domain knowledge can override model (e.g. PDF tasks use faster provider)
+        domain_model_hint = get_model_hint(user_request)
+        if domain_model_hint:
+            model_preference = domain_model_hint
+            print(f"🎯 [CoderAgent] Domain model hint: {domain_model_hint}")
         print(f"🎯 [CoderAgent] Preferences: model={model_preference}, coding={coding_mode}")
 
         # === MODEL ESCALATION: switch to a larger model if stuck ===
