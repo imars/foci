@@ -1,8 +1,8 @@
 {
   "model": "qwen3:1.7b",
-  "issues_before": 8,
+  "issues_before": 5,
   "issues_after": 0,
-  "improvement": 8,
+  "improvement": 5,
   "output_bytes": 409,
-  "feedback_given": "File is only 152 bytes \u2014 too short for a real implementation (need 200+).; No substantial inline JavaScript found. Write actual implementation logic in <script> tags, not just CDN imports.; Missing counter display element. Add <div id='count'>0</div>."
+  "feedback_given": "File is only 152 bytes \u2014 too short for a real implementation (need 200+).; No substantial inline JavaScript found. Write actual implementation logic in <script> tags, not just CDN imports.; Missing: <button"
 }
