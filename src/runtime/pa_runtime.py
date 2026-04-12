@@ -337,8 +337,8 @@ class PARuntime:
         return task_id, init_state
 
     def _carry_preferences(self, state: AgentState, result: dict) -> dict:
-        """Forward user preferences (model_preference, coding_mode) through node results."""
-        for key in ("model_preference", "coding_mode"):
+        """Forward user preferences (model_preference, coding_mode, iterative_refinement) through node results."""
+        for key in ("model_preference", "coding_mode", "iterative_refinement"):
             val = state.get(key)
             if val:
                 result[key] = val
