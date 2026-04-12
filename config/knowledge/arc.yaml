@@ -1,0 +1,70 @@
+# config/knowledge/arc.yaml
+# Domain knowledge for ARC (Abstraction and Reasoning Corpus) puzzle solver web apps.
+# Ensures the coder uses real data sources, correct JSON format, and proper grid rendering.
+
+name: arc
+
+detect_keywords:
+  - "arc"
+  - "arc-agi"
+  - "abstraction and reasoning"
+  - "arc puzzle"
+  - "arc solver"
+  - "arcprize"
+
+coder_rules:
+  - "Create a single self-contained HTML file with all CSS and JS inline."
+  - "ARC puzzle data is hosted on GitHub as individual JSON files, NOT as CSV on arcprize.org."
+  - "ARC-AGI-1 data: https://raw.githubusercontent.com/fchollet/ARC-AGI/master/data/training/{id}.json"
+  - "ARC-AGI-2 data: https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/training/{id}.json"
+  - "Each puzzle JSON has structure: {\"train\": [{\"input\": [[int]], \"output\": [[int]]}], \"test\": [{\"input\": [[int]], \"output\": [[int]]}]}"
+  - "Grid values are integers 0-9. The standard ARC color palette is: 0=#000000 (black), 1=#0074D9 (blue), 2=#FF4136 (red), 3=#2ECC40 (green), 4=#FFDC00 (yellow), 5=#AAAAAA (grey), 6=#F012BE (magenta), 7=#FF851B (orange), 8=#7FDBFF (cyan), 9=#870C25 (maroon)."
+  - "To list available puzzles, fetch the training.txt file from each repo, or use the GitHub API to list the data/training/ directory."
+  - "ARC-AGI-2 has a training.txt listing: https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/training.txt"
+  - "For ARC-AGI-1, use GitHub API: https://api.github.com/repos/fchollet/ARC-AGI/contents/data/training"
+  - "Each puzzle has multiple training examples (input→output pairs) and one or more test examples."
+  - "The solver should learn the transformation rule from training examples and apply it to test inputs."
+  - "Use fetch() with raw.githubusercontent.com URLs — these are CORS-friendly and require no API key."
+  - "NEVER fetch from arcprize.org/static/ — this URL does not serve puzzle data."
+
+build_steps:
+  arc:
+    - step: "Create HTML boilerplate with DOCTYPE, head with title, style block, and body with a container div."
+      test: "DOCTYPE, </html>, </body>, <title>"
+    - step: "Add control panel with: series selector (ARC-AGI-1, ARC-AGI-2), puzzle selector dropdown, Load, Solve, and Reset buttons."
+      test: "series, select, Load, Solve, Reset, button"
+    - step: "Add CSS for grid display: grid-container, grid-row, grid-cell with colored backgrounds. Grid cells should be 30x30px with 1px borders."
+      test: "grid-container, grid-row, grid-cell, background"
+    - step: "Add a renderGrid function that takes a 2D array and renders colored cells. Map values 0-9 to the ARC color palette using backgroundColor."
+      test: "renderGrid, backgroundColor, #000000, #0074D9, #FF4136"
+    - step: "Add puzzle data loading: fetch from raw.githubusercontent.com, parse JSON, populate the puzzle selector with available puzzle IDs."
+      test: "raw.githubusercontent.com, fetch, JSON.parse"
+    - step: "Add puzzle display: render training examples (input and output grids side by side) and test input grid when a puzzle is loaded."
+      test: "train, test, input, output"
+    - step: "Add a basic solver function that analyzes training input/output pairs to infer transformation rules, then applies them to the test input."
+      test: "function, solve, train, input, output"
+
+tester_checks:
+  - pattern: "raw\\.githubusercontent\\.com"
+    must_exist: true
+    only_when_query_has:
+      - "arc"
+      - "arc-agi"
+    error: "Must fetch ARC puzzle data from raw.githubusercontent.com (GitHub), not arcprize.org/static/."
+  - pattern: "arcprize\\.org/static/.*puzzles\\.csv"
+    must_not_exist: true
+    only_when_query_has:
+      - "arc"
+    error: "arcprize.org/static/puzzles.csv does not exist. Use raw.githubusercontent.com for ARC puzzle data."
+  - pattern: "renderGrid|render.*grid|drawGrid|draw.*grid"
+    must_exist: true
+    only_when_query_has:
+      - "arc"
+      - "puzzle"
+    error: "ARC solver must have a grid rendering function to display puzzle inputs and outputs."
+  - pattern: "\"train\"|'train'|\\btrain\\b"
+    must_exist: true
+    only_when_query_has:
+      - "arc"
+      - "arc-agi"
+    error: "ARC puzzle JSON uses 'train' and 'test' keys. Code must reference training examples."
