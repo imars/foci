@@ -109,11 +109,40 @@ class ResearcherAgent:
             _search_query = self._extract_search_topic(query)
 
             wss = get_web_search_skill()
-            # Try news search first (better for current events)
-            web_results = wss.search_news(_search_query, max_results=5)
-            # Fallback to text search if news returns nothing
-            if not web_results:
-                web_results = wss.search(_search_query, max_results=5)
+
+            # Multi-query search: run the main query plus a focused sub-query
+            # to avoid vague results from long natural-language queries.
+            web_results = []
+            seen_urls = set()
+
+            # Primary search: concise version of the topic
+            primary_results = wss.search(_search_query[:60], max_results=5) or []
+            for r in primary_results:
+                if r.get("url") not in seen_urls:
+                    web_results.append(r)
+                    seen_urls.add(r.get("url"))
+
+            # Secondary search: extract key nouns for a more targeted query
+            # (e.g., "ARC puzzle solver Abstraction Reasoning Corpus" → "ARC Abstraction Reasoning Corpus site:arcprize.org")
+            import re as _re
+            _key_terms = _re.findall(r'\b[A-Z][A-Za-z0-9-]{2,}\b', query)  # capitalized terms
+            if _key_terms and len(web_results) < 5:
+                focused_query = " ".join(_key_terms[:5])
+                if focused_query.lower() != _search_query[:60].lower():
+                    focused_results = wss.search(focused_query, max_results=5) or []
+                    for r in focused_results:
+                        if r.get("url") not in seen_urls:
+                            web_results.append(r)
+                            seen_urls.add(r.get("url"))
+
+            # Also try news if results are sparse
+            if len(web_results) < 3:
+                news_results = wss.search_news(_search_query[:60], max_results=5) or []
+                for r in news_results:
+                    if r.get("url") not in seen_urls:
+                        web_results.append(r)
+                        seen_urls.add(r.get("url"))
+
             if web_results:
                 web_context = "\n".join(
                     [f"- {r['title']}: {r['url']}\n  {r['snippet']}" for r in web_results]
@@ -214,13 +243,14 @@ class ResearcherAgent:
             report_dict = report_obj.model_dump()
             print("✅ [ResearcherAgent] Groq-native JSON structured output succeeded (response_format=json_object + escaped instructions)")
         except Exception as e:
-            print(f"⚠️ Groq JSON structured failed ({type(e).__name__}): {e}")
+            groq_error = f"{type(e).__name__}: {e}"
+            print(f"⚠️ Groq JSON structured failed ({groq_error})")
             if raw_response_content:
                 print(f"[GROQ RAW RESPONSE PREVIEW] {raw_response_content[:500]}...")
-            print("Falling back to prompt + YamlValidator")
+            print("Falling back to prompt + Pydantic validation")
 
             try:
-                # Original reliable fallback (unchanged)
+                # YAML fallback: ask LLM for YAML, then validate with Pydantic
                 fallback_prompt = (
                     f"{user_message}\n\n"
                     "IMPORTANT: Output ONLY valid YAML matching this exact structure. "
@@ -233,13 +263,14 @@ class ResearcherAgent:
                 elif "```" in content:
                     content = content.split("```", 1)[1].split("```", 1)[0].strip()
                 report_dict = yaml.safe_load(content)
-                validated = self.validator.validate_dict(report_dict)
-                if not validated["validation_result"]["valid"]:
-                    report_dict = self._fallback_report(query)
-                print("✅ [ResearcherAgent] Prompt + YamlValidator fallback succeeded")
+                # Validate against ResearchReport schema (NOT the focus manifest validator,
+                # which checks for name/version/purpose/inputs/outputs/workflow — wrong schema)
+                report_obj = ResearchReport.model_validate(report_dict)
+                report_dict = report_obj.model_dump()
+                print("✅ [ResearcherAgent] YAML fallback + Pydantic validation succeeded")
             except Exception as fb_e:
                 print(f"⚠️ Fallback also failed: {fb_e}")
-                report_dict = self._fallback_report(query)
+                report_dict = self._fallback_report(query, error=str(fb_e))
 
         # === DEBUG MODE: dump raw Pydantic object ===
         if debug_mode:
