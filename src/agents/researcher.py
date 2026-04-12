@@ -262,6 +262,8 @@ class ResearcherAgent:
                     content = content.split("```yaml", 1)[1].split("```", 1)[0].strip()
                 elif "```" in content:
                     content = content.split("```", 1)[1].split("```", 1)[0].strip()
+                # Strip YAML document separators (---) that cause multi-document parse errors
+                content = re.sub(r'^---\s*$', '', content, flags=re.MULTILINE).strip()
                 report_dict = yaml.safe_load(content)
                 # Validate against ResearchReport schema (NOT the focus manifest validator,
                 # which checks for name/version/purpose/inputs/outputs/workflow — wrong schema)
