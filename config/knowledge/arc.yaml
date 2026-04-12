@@ -1,0 +1,102 @@
+# config/knowledge/arc.yaml
+# Domain knowledge for ARC (Abstraction and Reasoning Corpus) puzzle solver web apps.
+# Ensures the coder uses real data sources, correct JSON format, and proper grid rendering.
+
+name: arc
+
+detect_keywords:
+  - "arc"
+  - "arc-agi"
+  - "abstraction and reasoning"
+  - "arc puzzle"
+  - "arc solver"
+  - "arcprize"
+
+coder_rules:
+  - "Create a single self-contained HTML file with all CSS and JS inline."
+  - "ARC puzzle data is hosted on GitHub as individual JSON files, NOT as CSV on arcprize.org."
+  - "ARC-AGI-1 training data: https://raw.githubusercontent.com/fchollet/ARC-AGI/master/data/training/{id}.json"
+  - "ARC-AGI-2 training data: https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/training/{id}.json"
+  - "Each puzzle JSON has this EXACT structure: {\"train\": [{\"input\": [[int]], \"output\": [[int]]}], \"test\": [{\"input\": [[int]], \"output\": [[int]]}]}. train is an array of example pairs; test has input only (output is what the solver must produce)."
+  - "CRITICAL DATA ACCESS: data.train[i].input IS the 2D grid array directly — do NOT index it further with [0]. For example: const grid = data.train[0].input; // grid is [[0,1,2],[3,4,5]] — a 2D array of rows."
+  - "Grid cell values are INTEGERS 0-9 (not strings). The color lookup must use integer keys: const colors = {0:'#000000', 1:'#0074D9', 2:'#FF4136', 3:'#2ECC40', 4:'#FFDC00', 5:'#AAAAAA', 6:'#F012BE', 7:'#FF851B', 8:'#7FDBFF', 9:'#870C25'}; Use colors[cellValue] where cellValue is an integer."
+  - "NEVER use switch/case with string comparison for color lookup — cell values are integers, not strings."
+  - "NEVER reference external JS libraries that don't exist. No arc-puzzle.min.js, no custom CDN libraries. Use only vanilla JavaScript."
+  - "Output RAW HTML directly — do NOT output Python code that generates HTML. The file must start with <!DOCTYPE html> and contain actual HTML/CSS/JS, not a Python script."
+  - "CRITICAL: To list available puzzles, use a HARDCODED list of ~20 well-known puzzle IDs for the initial dropdown. Example IDs: 007bbfb7, 00d62c1b, 017c7c7b, 025d127b, 045e512c, 0520fde7, 05f2a901, 06df4c85, 08ed6ac7, 0962bcdd, 0b148d64, 0ca9ddb6, 0d3d703e, 0e206a2e, 10fcaaa3, 11852cab, 1190e5a7, 12eac192, 137eaa46, 150deff5. Do NOT call the GitHub API to list directories."
+  - "CRITICAL: Write a reusable function renderGrid(containerId, gridData) that creates a grid of colored div cells from a 2D array. Use this function for ALL grid displays."
+  - "When a puzzle is loaded, display ALL training examples (each showing input grid AND output grid side by side) plus the test input grid."
+  - "Use fetch() with raw.githubusercontent.com URLs — these are CORS-friendly and require no API key."
+  - "NEVER fetch from arcprize.org/static/ — puzzle data is NOT hosted there."
+  - "NEVER use prompt() dialogs for user input — use dropdown selects and buttons only."
+  - "Do NOT duplicate UI controls — each button should appear exactly once."
+
+build_steps:
+  arc:
+    - step: "Create HTML boilerplate with DOCTYPE, head with title 'ARC Puzzle Solver', a style block with CSS for body, container, controls, and grid cells, and body with a main container div. Grid cells use the ARC color palette."
+      test: "DOCTYPE, </html>, </body>, <title>, #000000, #0074D9, #FF4136, #2ECC40"
+    - step: "Add a control panel inside the container with: a select dropdown for series (ARC-AGI-1, ARC-AGI-2), a select dropdown for puzzle ID pre-populated with hardcoded puzzle IDs, a Load Puzzle button, a Solve button, and a Reset button."
+      test: "series, select, option, 007bbfb7, 00d62c1b, Load, Solve, Reset"
+    - step: "Add sections for displaying grids: a training-examples div that will hold multiple input/output grid pairs, and a test-section div for the test input and solver output grids. Add a status/log area."
+      test: "training, test, status"
+    - step: "Add a renderGrid(container, gridData) function in a script tag. It creates a div for each row and a colored div for each cell. Cell background color is set from the ARC color palette array indexed by cell value 0-9."
+      test: "function renderGrid, backgroundColor, createElement"
+    - step: "Add a loadPuzzle() function that: gets the selected series and puzzle ID, constructs the raw.githubusercontent.com URL, fetches the JSON, parses it, then calls renderGrid for each training example's input and output grids (side by side), and also renders the test input grid."
+      test: "raw.githubusercontent.com, fetch, .then, .train, .test, .input, .output, renderGrid"
+    - step: "Wire up event listeners: Load button calls loadPuzzle(), Reset button clears all grids, series change updates available puzzles. Ensure the app is fully functional — clicking Load fetches real data and displays colored grids."
+      test: "addEventListener, click, loadPuzzle, innerHTML"
+
+tester_checks:
+  - pattern: "raw\\.githubusercontent\\.com"
+    must_exist: true
+    only_when_query_has:
+      - "arc"
+      - "arc-agi"
+    error: "Must fetch ARC puzzle data from raw.githubusercontent.com (GitHub), not arcprize.org/static/."
+  - pattern: "arcprize\\.org/static/.*puzzles\\.csv"
+    must_not_exist: true
+    only_when_query_has:
+      - "arc"
+    error: "arcprize.org/static/puzzles.csv does not exist. Use raw.githubusercontent.com for ARC puzzle data."
+  - pattern: "function renderGrid|function render_grid|renderGrid\\s*="
+    must_exist: true
+    only_when_query_has:
+      - "arc"
+      - "puzzle"
+    error: "Must have a reusable renderGrid function. Do not inline grid rendering — create function renderGrid(container, gridData)."
+  - pattern: "\\.train"
+    must_exist: true
+    only_when_query_has:
+      - "arc"
+      - "arc-agi"
+    error: "Must access .train property from puzzle JSON to display training examples."
+  - pattern: "\\.test"
+    must_exist: true
+    only_when_query_has:
+      - "arc"
+    error: "Must access .test property from puzzle JSON to display test inputs."
+  - pattern: "007bbfb7|00d62c1b|017c7c7b"
+    must_exist: true
+    only_when_query_has:
+      - "arc"
+    error: "Must include hardcoded puzzle IDs (e.g., 007bbfb7) in the puzzle selector. Do NOT use GitHub API to list puzzles."
+  - pattern: "arc-puzzle\\.min\\.js|arc-puzzle\\.js"
+    must_not_exist: true
+    only_when_query_has:
+      - "arc"
+    error: "arc-puzzle.min.js does not exist as a CDN library. Use only vanilla JavaScript — no fictional libraries."
+  - pattern: "\\.input\\[0\\]|\\.output\\[0\\]"
+    must_not_exist: true
+    only_when_query_has:
+      - "arc"
+    error: "data.train[i].input is already the 2D grid — do NOT index with [0]. Use data.train[i].input directly."
+  - pattern: "case '0'|case \"0\""
+    must_not_exist: true
+    only_when_query_has:
+      - "arc"
+    error: "ARC cell values are integers, not strings. Do NOT use string comparison in switch/case for color lookup. Use an object map with integer keys: {0:'#000000', 1:'#0074D9', ...}."
+  - pattern: "^import |^from |^print\\(|^html\\s*="
+    must_not_exist: true
+    only_when_query_has:
+      - "arc"
+    error: "Output is Python code wrapping HTML. Output RAW HTML directly — start with <!DOCTYPE html>. Do NOT write Python that generates or prints HTML."

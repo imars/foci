@@ -1,10 +1,12 @@
 <script>
   import { proactivityLevel } from '../lib/stores.js';
 
-  const labels = ['Reactive', 'Suggestive', 'Active'];
-  const dotCount = 3;
+  const labels = ['Reactive', 'Suggestive', 'Active', 'Root'];
+  const dotCount = 3; // Only 0-2 clickable; root (3) via long-press on Loki
 
   async function syncToBackend(level) {
+    // Don't allow slider to set root mode — only long-press can
+    if (level > 2) return;
     proactivityLevel.set(level);
     try {
       await fetch('/api/settings/proactivity', {
@@ -16,24 +18,31 @@
       // Silent fail — backend will use its own default
     }
   }
+
+  const displayLevel = $derived(Math.min($proactivityLevel, 2));
+  const isRoot = $derived($proactivityLevel >= 3);
 </script>
 
 <div class="flex items-center gap-2 select-none">
-  <span class="text-[10px] text-[var(--text-muted)] uppercase tracking-wider w-16 text-right">
+  <span
+    class="text-[10px] uppercase tracking-wider w-16 text-right {isRoot ? 'root-glow' : ''}"
+    style="color: {isRoot ? '#ff2222' : 'var(--text-muted)'}"
+  >
     {labels[$proactivityLevel]}
   </span>
   <div class="relative flex items-center">
     <div class="slider-track">
       <div
         class="slider-fill"
-        style="width: {($proactivityLevel / (dotCount - 1)) * 100}%"
+        style="width: {(displayLevel / (dotCount - 1)) * 100}%; background: {isRoot ? '#ff2222' : 'var(--agent-loki)'}"
       ></div>
     </div>
     <div class="slider-dots">
       {#each { length: dotCount } as _, i}
         <button
           class="slider-dot"
-          class:active={i <= $proactivityLevel}
+          class:active={i <= displayLevel}
+          class:root={isRoot}
           onclick={() => syncToBackend(i)}
           title={labels[i]}
         ></button>
@@ -44,7 +53,7 @@
       min="0"
       max="2"
       step="1"
-      value={$proactivityLevel}
+      value={displayLevel}
       oninput={(e) => syncToBackend(parseInt(e.target.value))}
       class="slider-input"
     />
@@ -64,7 +73,7 @@
     height: 100%;
     background: var(--agent-loki);
     border-radius: 1px;
-    transition: width 0.2s ease;
+    transition: width 0.2s ease, background 0.2s ease;
   }
   .slider-dots {
     position: relative;
@@ -80,11 +89,15 @@
     background: var(--border);
     border: 1.5px solid var(--bg-secondary);
     cursor: pointer;
-    transition: background 0.2s ease, transform 0.15s ease;
+    transition: background 0.2s ease, transform 0.15s ease, box-shadow 0.2s ease;
     padding: 0;
   }
   .slider-dot.active {
     background: var(--agent-loki);
+  }
+  .slider-dot.root {
+    background: #ff2222;
+    box-shadow: 0 0 6px #ff222288;
   }
   .slider-dot:hover {
     transform: scale(1.3);

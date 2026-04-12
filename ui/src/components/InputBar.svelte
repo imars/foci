@@ -1,16 +1,22 @@
 <script>
-  import { isRunning, sessions, activeSessionId, sessionSidebarState } from '../lib/stores.js';
+  import { isRunning, sessions, activeSessionId, sessionSidebarState, panelMode, sidebarOpen } from '../lib/stores.js';
   import { createSession, getGreekLetter } from '../lib/sessionManager.js';
+  import DetailSlider from './DetailSlider.svelte';
 
   /** @type {(prompt: string) => void} */
   let { onsubmit = () => {}, onstop = () => {} } = $props();
 
   let inputValue = $state('');
   let textareaEl = $state(null);
+  let expanded = $state(false);
 
   // Session button long-press logic
   let pressTimer = $state(null);
   let longPressed = $state(false);
+
+  // Track cycle direction: after reaching wide, clicks go back down
+  const cycle = ['closed', 'narrow', 'wide', 'narrow', 'closed'];
+  let cycleIndex = $state(0);
 
   function handlePointerDown() {
     longPressed = false;
@@ -23,16 +29,52 @@
   function handlePointerUp() {
     clearTimeout(pressTimer);
     if (!longPressed) {
-      sessionSidebarState.update(s => {
-        if (s === 'closed') return 'narrow';
-        if (s === 'narrow') return 'wide';
-        return 'closed';
-      });
+      cycleIndex = (cycleIndex + 1) % cycle.length;
+      sessionSidebarState.set(cycle[cycleIndex]);
     }
   }
 
   function handlePointerLeave() {
     clearTimeout(pressTimer);
+  }
+
+  // View/Dash button: click toggles mode + opens thumbnail;
+  // long-press toggles full/closed; double-tap toggles full/closed
+  let panelPressTimer = null;
+  let panelLongPressed = false;
+  let panelLastTap = 0;
+  const DOUBLE_TAP_MS = 300;
+
+  function handlePanelPointerDown() {
+    panelLongPressed = false;
+    panelPressTimer = setTimeout(() => {
+      panelLongPressed = true;
+      sidebarOpen.set($sidebarOpen === 'closed' ? 'open' : 'closed');
+    }, 500);
+  }
+
+  function handlePanelPointerUp() {
+    clearTimeout(panelPressTimer);
+    if (panelLongPressed) return;
+
+    const now = Date.now();
+    if (now - panelLastTap < DOUBLE_TAP_MS) {
+      // Double-tap: toggle full/closed
+      panelLastTap = 0;
+      sidebarOpen.set($sidebarOpen === 'closed' ? 'open' : 'closed');
+    } else {
+      // Single tap — defer to detect double-tap
+      panelLastTap = now;
+      setTimeout(() => {
+        if (panelLastTap !== now) return; // was consumed by double-tap
+        panelMode.update(m => m === 'view' ? 'dash' : 'view');
+        if ($sidebarOpen === 'closed') sidebarOpen.set('thumbnail');
+      }, DOUBLE_TAP_MS);
+    }
+  }
+
+  function handlePanelPointerLeave() {
+    clearTimeout(panelPressTimer);
   }
 
   // Current session's Greek letter
@@ -68,9 +110,27 @@
     if (!textareaEl) return;
     textareaEl.style.height = 'auto';
   }
+
+  function handleDblClick() {
+    expanded = !expanded;
+  }
 </script>
 
-<div class="border-t border-[var(--border)] bg-[var(--bg-secondary)] px-4 py-3">
+<div
+  class="border-t border-[var(--border)] bg-[var(--bg-secondary)] px-4 py-3"
+  ondblclick={handleDblClick}
+>
+  <!-- Expandable tray — slides up above input row -->
+  <div
+    class="overflow-hidden transition-[max-height] duration-200 ease-in-out"
+    style="max-height: {expanded ? '41px' : '0px'}"
+  >
+    <div class="flex items-center gap-3 pb-3">
+      <DetailSlider />
+    </div>
+  </div>
+
+  <!-- Input row (unchanged position) -->
   <div class="flex items-end gap-3 max-w-full">
     <!-- Session button -->
     <button
@@ -81,6 +141,16 @@
       style="font-family: 'Times New Roman', 'Georgia', serif; font-size: 1.125rem;"
       title="Sessions (hold for new)"
     >{currentLetter()}</button>
+
+    <!-- View / Dash toggle (click: toggle mode + open thumbnail if closed; long-press: open full) -->
+    <button
+      onpointerdown={handlePanelPointerDown}
+      onpointerup={handlePanelPointerUp}
+      onpointerleave={handlePanelPointerLeave}
+      class="w-9 h-9 shrink-0 flex items-center justify-center rounded-lg bg-[var(--bg-tertiary)] text-[10px] font-bold transition-colors select-none cursor-pointer"
+      style="color: {$panelMode === 'dash' ? 'var(--warning)' : 'var(--text-muted)'}"
+      title="{$panelMode === 'dash' ? 'Switch to View' : 'Switch to Dash'} (hold to expand)"
+    >{$panelMode === 'dash' ? 'D' : 'V'}</button>
 
     <div class="flex-1 relative">
       <textarea

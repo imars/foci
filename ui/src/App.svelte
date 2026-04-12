@@ -4,36 +4,108 @@
   import InputBar from './components/InputBar.svelte';
   import OutputPreview from './components/OutputPreview.svelte';
   import SessionSidebar from './components/SessionSidebar.svelte';
-  import DetailSlider from './components/DetailSlider.svelte';
   import { submitTask, streamEvents, cancelTask, sendMessage } from './lib/api.js';
-  import { events, currentTaskId, isRunning, latestOutput, sidebarOpen, proactivityLevel, activeSessionId } from './lib/stores.js';
-  import { initSessions, autoTitle, setSseCloseCallback } from './lib/sessionManager.js';
+  import { events, currentTaskId, isRunning, latestOutput, sidebarOpen, proactivityLevel, activeSessionId, sessionStates } from './lib/stores.js';
+  import { initSessions, autoTitle, setSseCloseCallback, setSseReconnectCallback, updateSessionState } from './lib/sessionManager.js';
 
-  const proactivityLabels = ['reactive', 'suggestive', 'active'];
-  const proactivityColors = ['var(--text-muted)', 'var(--warning)', 'var(--agent-loki)'];
+  const proactivityLabels = ['reactive', 'suggestive', 'active', 'root'];
+  const proactivityColors = ['var(--text-muted)', 'var(--warning)', 'var(--agent-loki)', '#ff2222'];
 
-  async function cycleProactivity() {
-    const next = ($proactivityLevel + 1) % 3;
-    proactivityLevel.set(next);
+  async function setProactivity(level) {
+    proactivityLevel.set(level);
     try {
       await fetch('/api/settings/proactivity', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ level: next }),
+        body: JSON.stringify({ level }),
       });
     } catch (e) { /* silent */ }
+  }
+
+  // Click cycles 0→1→2→0 (root excluded from normal cycling)
+  function cycleProactivity() {
+    if ($proactivityLevel === 3) {
+      // Exit root mode back to active
+      setProactivity(2);
+    } else {
+      setProactivity(($proactivityLevel + 1) % 3);
+    }
+  }
+
+  // Long-press at level 2 activates root mode
+  let lokiPressTimer = null;
+  let lokiLongPressed = false;
+
+  function handleLokiPointerDown() {
+    lokiLongPressed = false;
+    lokiPressTimer = setTimeout(() => {
+      lokiLongPressed = true;
+      if ($proactivityLevel === 2) {
+        setProactivity(3);
+      } else if ($proactivityLevel === 3) {
+        setProactivity(2);
+      }
+    }, 800);
+  }
+
+  function handleLokiPointerUp() {
+    clearTimeout(lokiPressTimer);
+    if (!lokiLongPressed) {
+      cycleProactivity();
+    }
+  }
+
+  function handleLokiPointerLeave() {
+    clearTimeout(lokiPressTimer);
   }
 
   let sseController = $state(null);
 
   // Register SSE close callback for session switching
   $effect(() => {
-    setSseCloseCallback(() => {
+    setSseCloseCallback((opts) => {
       if (sseController) {
         sseController.close();
         sseController = null;
       }
-      isRunning.set(false);
+      // When switching sessions, preserve running state (snapshot already captured it).
+      // Only reset isRunning when not preserving (e.g., user explicitly stops).
+      if (!opts?.preserveRunningState) {
+        isRunning.set(false);
+      }
+    });
+  });
+
+  // Register SSE reconnect callback for session switching back to a running task
+  $effect(() => {
+    setSseReconnectCallback((taskId, cursor) => {
+      sseController = streamEvents(taskId, (event) => {
+        events.update((prev) => [...prev, event]);
+
+        if (event.event_type === 'output_written' && event.metadata) {
+          const artType = event.metadata.artifact_type || 'file';
+          if (artType !== 'validation') {
+            latestOutput.set({
+              slug: event.metadata.task_slug,
+              filename: event.metadata.filename,
+              version: event.metadata.version,
+              artifactType: artType,
+              artifactContent: event.metadata.artifact_content || null,
+              agent: event.agent || 'coder',
+            });
+            sidebarOpen.set('open');
+          }
+        }
+
+        if (event.metadata?.proactivity !== undefined) {
+          proactivityLevel.set(event.metadata.proactivity);
+        }
+
+        if (event.event_type === 'task_complete' || event.event_type === 'error') {
+          isRunning.set(false);
+          sseController = null;
+        }
+      }, cursor);
     });
   });
 
@@ -76,10 +148,12 @@
 
     // No pipeline running — start a new task
     isRunning.set(true);
+    updateSessionState($activeSessionId, { isRunning: true });
 
     try {
-      const taskId = await submitTask(prompt);
+      const taskId = await submitTask(prompt, $activeSessionId);
       currentTaskId.set(taskId);
+      const startSessionId = $activeSessionId;
 
       sseController = streamEvents(taskId, (event) => {
         events.update((prev) => [...prev, event]);
@@ -95,7 +169,7 @@
               artifactContent: event.metadata.artifact_content || null,
               agent: event.agent || 'coder',
             });
-            sidebarOpen.set(true);
+            sidebarOpen.set('open');
           }
         }
 
@@ -107,6 +181,11 @@
         if (event.event_type === 'task_complete' || event.event_type === 'error') {
           isRunning.set(false);
           sseController = null;
+          updateSessionState(startSessionId, { isRunning: false });
+          // If user switched away, flag attention
+          if ($activeSessionId !== startSessionId) {
+            updateSessionState(startSessionId, { needsAttention: true });
+          }
         }
       });
     } catch (err) {
@@ -138,6 +217,7 @@
       sseController = null;
     }
     isRunning.set(false);
+    updateSessionState($activeSessionId, { isRunning: false });
   }
 </script>
 
@@ -148,23 +228,19 @@
   <!-- Main panel -->
   <div class="flex-1 flex flex-col min-w-0">
     <!-- Header -->
-    <header class="grid grid-cols-[1fr_auto_1fr] items-center px-4 py-2 border-b border-[var(--border)] bg-[var(--bg-secondary)] shrink-0">
+    <header class="grid grid-cols-[1fr_auto_1fr] items-center px-4 py-2 min-h-[41px] border-b border-[var(--border)] bg-[var(--bg-secondary)] shrink-0">
       <div class="flex items-center gap-2 whitespace-nowrap overflow-hidden">
         <button
-          onclick={cycleProactivity}
-          class="text-base font-bold transition-colors cursor-pointer hover:opacity-80"
+          onpointerdown={handleLokiPointerDown}
+          onpointerup={handleLokiPointerUp}
+          onpointerleave={handleLokiPointerLeave}
+          class="text-base font-bold transition-colors cursor-pointer hover:opacity-80 select-none {$proactivityLevel === 3 ? 'root-glow' : ''}"
           style="color: {proactivityColors[$proactivityLevel]}"
-          title="{proactivityLabels[$proactivityLevel]} — click to cycle"
+          title="{proactivityLabels[$proactivityLevel]}{$proactivityLevel === 2 ? ' — hold for root' : $proactivityLevel === 3 ? ' — hold to exit root' : ' — click to cycle'}"
         >Loki</button>
         <span class="text-[9px] text-[var(--text-muted)]">— your foci agent</span>
       </div>
       <div class="flex items-center gap-3">
-        <a
-          href="/dashboard"
-          target="_blank"
-          class="text-[8px] text-[var(--text-muted)] hover:text-[var(--accent)] transition-colors uppercase tracking-wider"
-        >Dash</a>
-        <DetailSlider />
       </div>
       <div></div>
     </header>

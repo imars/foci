@@ -5,10 +5,11 @@ import { get } from 'svelte/store';
 import {
   sessions, activeSessionId,
   events, currentTaskId, isRunning, latestOutput,
+  sessionStates, detailLevel, proactivityLevel,
 } from './stores.js';
 import {
   fetchSessions, createSessionApi, fetchSession,
-  updateSessionApi, persistSessionEvents,
+  updateSessionApi, deleteSessionApi, persistSessionEvents, checkTaskStatus, streamEvents,
 } from './api.js';
 
 const GREEK = ['α','β','γ','δ','ε','ζ','η','θ','ι','κ','λ','μ','ν','ξ','ο','π','ρ','σ','τ','υ','φ','χ','ψ','ω'];
@@ -38,19 +39,38 @@ export function setSseCloseCallback(fn) {
 }
 
 /**
+ * Update the reactive sessionStates store for a given session.
+ * @param {string} sessionId
+ * @param {{isRunning?: boolean, needsAttention?: boolean}} patch
+ */
+export function updateSessionState(sessionId, patch) {
+  sessionStates.update(prev => ({
+    ...prev,
+    [sessionId]: { ...(prev[sessionId] || { isRunning: false, needsAttention: false }), ...patch },
+  }));
+}
+
+/**
  * Snapshot current global stores into the cache for the given session.
  */
 function snapshotToCache(sessionId) {
+  const running = get(isRunning);
   sessionCache.set(sessionId, {
     events: get(events),
     currentTaskId: get(currentTaskId),
-    isRunning: get(isRunning),
+    isRunning: running,
     latestOutput: get(latestOutput),
+    eventCursor: get(events).filter(e => e.agent !== 'user').length,
+    detailLevel: get(detailLevel),
+    proactivityLevel: get(proactivityLevel),
   });
+  // Keep sessionStates in sync for background sessions
+  updateSessionState(sessionId, { isRunning: running });
 }
 
 /**
  * Restore global stores from cache (or from backend).
+ * If the session had an active task, reconnects the SSE stream.
  */
 async function restoreFromCache(sessionId) {
   let cached = sessionCache.get(sessionId);
@@ -63,16 +83,50 @@ async function restoreFromCache(sessionId) {
         currentTaskId: null,
         isRunning: false,
         latestOutput: null,
+        eventCursor: 0,
       };
       sessionCache.set(sessionId, cached);
     } catch {
-      cached = { events: [], currentTaskId: null, isRunning: false, latestOutput: null };
+      cached = { events: [], currentTaskId: null, isRunning: false, latestOutput: null, eventCursor: 0 };
     }
   }
   events.set(cached.events);
   currentTaskId.set(cached.currentTaskId);
-  isRunning.set(cached.isRunning);
   latestOutput.set(cached.latestOutput);
+  detailLevel.set(cached.detailLevel ?? 3);
+  proactivityLevel.set(cached.proactivityLevel ?? 1);
+
+  // Clear attention when user switches to this session
+  updateSessionState(sessionId, { needsAttention: false });
+
+  // If session had a running task, check if it's still active and reconnect SSE
+  if (cached.isRunning && cached.currentTaskId) {
+    const status = await checkTaskStatus(cached.currentTaskId);
+    if (status.active || status.event_count > (cached.eventCursor || 0)) {
+      // Task is still running or has new events — reconnect SSE
+      isRunning.set(true);
+      const cursor = cached.eventCursor || 0;
+      _reconnectSSE(cached.currentTaskId, cursor);
+    } else {
+      // Task finished while we were away
+      isRunning.set(false);
+    }
+  } else {
+    isRunning.set(cached.isRunning);
+  }
+}
+
+/** Callback for App.svelte to register its SSE reconnection handler */
+let _sseReconnectCallback = null;
+
+export function setSseReconnectCallback(fn) {
+  _sseReconnectCallback = fn;
+}
+
+function _reconnectSSE(taskId, cursor) {
+  if (_sseReconnectCallback) {
+    _sseReconnectCallback(taskId, cursor);
+  }
 }
 
 /**
@@ -106,16 +160,18 @@ export async function switchSession(sessionId) {
   const currentId = get(activeSessionId);
   if (currentId === sessionId) return;
 
-  // Snapshot outgoing session
+  // Snapshot outgoing session BEFORE closing SSE (preserves isRunning=true)
   if (currentId) {
     snapshotToCache(currentId);
     // Persist events to backend (fire-and-forget)
     persistSessionEvents(currentId, get(events)).catch(() => {});
   }
 
-  // Close active SSE
+  // Close active SSE stream (but don't change isRunning —
+  // the snapshot already captured the true state, and the backend
+  // keeps the bus alive for reconnection)
   if (_sseCloseCallback) {
-    _sseCloseCallback();
+    _sseCloseCallback({ preserveRunningState: true });
   }
 
   // Restore incoming session
@@ -138,6 +194,60 @@ export async function createSession() {
 }
 
 /**
+ * Delete a session. If it was active, switch to the nearest remaining session.
+ */
+export async function deleteSession(sessionId) {
+  try {
+    await deleteSessionApi(sessionId);
+
+    // Remove from local cache
+    sessionCache.delete(sessionId);
+    sessionStates.update(prev => {
+      const next = { ...prev };
+      delete next[sessionId];
+      return next;
+    });
+
+    // Remove from sessions store and determine fallback
+    const list = get(sessions);
+    const idx = list.findIndex(s => s.id === sessionId);
+    const updated = list.filter(s => s.id !== sessionId);
+    sessions.set(updated);
+
+    // If we deleted the active session, switch to nearest neighbor
+    if (get(activeSessionId) === sessionId) {
+      if (updated.length === 0) {
+        // No sessions left — create a fresh one
+        const fresh = await createSessionApi('');
+        sessions.set([fresh]);
+        activeSessionId.set(fresh.id);
+        events.set([]);
+        currentTaskId.set(null);
+        isRunning.set(false);
+        latestOutput.set(null);
+      } else {
+        const nextIdx = Math.min(idx, updated.length - 1);
+        await switchSession(updated[nextIdx].id);
+      }
+    }
+  } catch (e) {
+    console.error('[sessionManager] deleteSession failed:', e);
+  }
+}
+
+/**
+ * Reorder sessions by moving one from fromIndex to toIndex.
+ */
+export function reorderSessions(fromIndex, toIndex) {
+  sessions.update(list => {
+    const updated = [...list];
+    const [moved] = updated.splice(fromIndex, 1);
+    updated.splice(toIndex, 0, moved);
+    return updated;
+  });
+}
+
+/**
  * Auto-title a session from the first user message.
  */
 export async function autoTitle(sessionId, firstMessage) {
@@ -147,7 +257,28 @@ export async function autoTitle(sessionId, firstMessage) {
   const session = list.find(s => s.id === sessionId);
   if (session && session.title) return;
 
-  const title = firstMessage.slice(0, 40).trim();
+  // Strip common platitude prefixes to get a meaningful title
+  const platitudes = [
+    /^(please\s+)/i,
+    /^(could you\s+(please\s+)?)/i,
+    /^(can you\s+(please\s+)?)/i,
+    /^(would you\s+(please\s+)?)/i,
+    /^(i'd like you to\s+)/i,
+    /^(i would like you to\s+)/i,
+    /^(i want you to\s+)/i,
+    /^(i need you to\s+)/i,
+    /^(go ahead and\s+)/i,
+    /^(hey,?\s+)/i,
+    /^(hi,?\s+)/i,
+    /^(hello,?\s+)/i,
+  ];
+  let cleaned = firstMessage.trim();
+  for (const re of platitudes) {
+    cleaned = cleaned.replace(re, '');
+  }
+  // Capitalize first letter after stripping
+  cleaned = cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
+  const title = cleaned.slice(0, 40).trim();
   try {
     await updateSessionApi(sessionId, { title });
     sessions.update(list =>

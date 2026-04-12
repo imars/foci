@@ -15,8 +15,11 @@ export const isRunning = writable(false);
  */
 export const latestOutput = writable(null);
 
-/** @type {import('svelte/store').Writable<boolean>} */
-export const sidebarOpen = writable(false);
+/** Preview panel state: 'closed' | 'thumbnail' | 'open' */
+export const sidebarOpen = writable('closed');
+
+/** Right panel mode: 'view' (output preview) | 'dash' (integrated dashboard) */
+export const panelMode = writable('view');
 
 /**
  * Detail level for pipeline log filtering.
@@ -33,9 +36,17 @@ export const detailLevel = writable(3);
  * 0 = Reactive (only act when asked)
  * 1 = Suggestive (suggest but don't auto-act)
  * 2 = Active (proactively dispatch agents)
+ * 3 = Root (full observability + auto-analyst)
  * @type {import('svelte/store').Writable<number>}
  */
 export const proactivityLevel = writable(1);
+
+/**
+ * Per-session UI state (visible across sessions, e.g. sidebar indicators).
+ * Shape: { [sessionId]: { isRunning: boolean, needsAttention: boolean } }
+ * @type {import('svelte/store').Writable<Record<string, {isRunning: boolean, needsAttention: boolean}>>}
+ */
+export const sessionStates = writable({});
 
 // --- Session management stores ---
 
