@@ -757,6 +757,10 @@ class EventEmittingRuntime(PARuntime):
                     task_out_dir.mkdir(parents=True, exist_ok=True)
                 # Signal to coder that this is iterative refinement
                 init_state["iterative_refinement"] = True
+                # Continue version numbering from prior build (don't overwrite v1)
+                prior_version = mem.get(self._ctx_key("loki_last_version", ctx.session_id), 0)
+                if prior_version:
+                    init_state["output_version"] = prior_version
 
             # Inject prior research context so the planner can skip re-researching
             last_result = mem.get(self._ctx_key("loki_last_result", ctx.session_id), None)
@@ -860,3 +864,4 @@ class EventEmittingRuntime(PARuntime):
         mem.set(self._ctx_key("loki_last_slug", session_id), task_slug)
         mem.set(self._ctx_key("loki_last_filename", session_id), target_filename)
         mem.set(self._ctx_key("loki_last_output_path", session_id), output_file)
+        mem.set(self._ctx_key("loki_last_version", session_id), result.get("output_version", 0))
