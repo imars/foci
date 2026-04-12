@@ -342,19 +342,8 @@ tester_checks:
       - "MeshStandardMaterial"
     error: "MeshBasicMaterial has no lighting/shading. Use MeshLambertMaterial or MeshPhongMaterial with AmbientLight + DirectionalLight."
 
-  - pattern: "rotateFace|rotate_face|rotateLayer|setFromAxisAngle"
-    must_exist: true
-    only_when_query_has:
-      - "rubik"
-      - "playable"
-    error: "A playable Rubik's cube needs face rotation logic. Add rotateFace function using Quaternion.setFromAxisAngle."
-
-  - pattern: "keydown|keypress"
-    must_exist: true
-    only_when_query_has:
-      - "rubik"
-      - "playable"
-    error: "No keyboard controls found. Add keydown event listener for face rotations (U/R/F/D/L/B keys, shift for counter-clockwise)."
+  # rotateFace and keydown checks removed — these are now injected by skip_llm templates.
+  # Having them as tester checks caused the LLM to generate duplicate versions.
 
   - pattern: "Math\\.sign\\("
     must_not_exist: true
