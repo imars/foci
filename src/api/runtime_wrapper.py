@@ -741,8 +741,17 @@ class EventEmittingRuntime(PARuntime):
                 if prior_slug:
                     init_state["task_slug"] = prior_slug
                 if prior_filename:
-                    init_state["target_filename"] = prior_filename
                     from pathlib import Path
+                    # Check if prior extension still matches what this query should produce.
+                    # e.g., prior run produced .rs but query now matches web_keywords → .html
+                    prior_ext = Path(prior_filename).suffix
+                    inferred_ext = self._infer_extension(query)
+                    if inferred_ext != prior_ext:
+                        new_filename = Path(prior_filename).stem + inferred_ext
+                        print(f"🔄 [Pipeline] Extension mismatch: prior={prior_ext}, inferred={inferred_ext} — switching to {new_filename}")
+                        init_state["target_filename"] = new_filename
+                    else:
+                        init_state["target_filename"] = prior_filename
                     task_out_dir = Path(self.out_dir) / prior_slug
                     task_out_dir.mkdir(parents=True, exist_ok=True)
                 # Signal to coder that this is iterative refinement
