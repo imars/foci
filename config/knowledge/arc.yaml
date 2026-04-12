@@ -18,7 +18,10 @@ coder_rules:
   - "ARC-AGI-1 training data: https://raw.githubusercontent.com/fchollet/ARC-AGI/master/data/training/{id}.json"
   - "ARC-AGI-2 training data: https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/training/{id}.json"
   - "Each puzzle JSON has this EXACT structure: {\"train\": [{\"input\": [[int]], \"output\": [[int]]}], \"test\": [{\"input\": [[int]], \"output\": [[int]]}]}. train is an array of example pairs; test has input only (output is what the solver must produce)."
-  - "Grid values are integers 0-9. The ARC color palette: 0=#000000, 1=#0074D9, 2=#FF4136, 3=#2ECC40, 4=#FFDC00, 5=#AAAAAA, 6=#F012BE, 7=#FF851B, 8=#7FDBFF, 9=#870C25."
+  - "CRITICAL DATA ACCESS: data.train[i].input IS the 2D grid array directly — do NOT index it further with [0]. For example: const grid = data.train[0].input; // grid is [[0,1,2],[3,4,5]] — a 2D array of rows."
+  - "Grid cell values are INTEGERS 0-9 (not strings). The color lookup must use integer keys: const colors = {0:'#000000', 1:'#0074D9', 2:'#FF4136', 3:'#2ECC40', 4:'#FFDC00', 5:'#AAAAAA', 6:'#F012BE', 7:'#FF851B', 8:'#7FDBFF', 9:'#870C25'}; Use colors[cellValue] where cellValue is an integer."
+  - "NEVER use switch/case with string comparison for color lookup — cell values are integers, not strings."
+  - "NEVER reference external JS libraries that don't exist. No arc-puzzle.min.js, no custom CDN libraries. Use only vanilla JavaScript."
   - "CRITICAL: To list available puzzles, use a HARDCODED list of ~20 well-known puzzle IDs for the initial dropdown. Example IDs: 007bbfb7, 00d62c1b, 017c7c7b, 025d127b, 045e512c, 0520fde7, 05f2a901, 06df4c85, 08ed6ac7, 0962bcdd, 0b148d64, 0ca9ddb6, 0d3d703e, 0e206a2e, 10fcaaa3, 11852cab, 1190e5a7, 12eac192, 137eaa46, 150deff5. Do NOT call the GitHub API to list directories."
   - "CRITICAL: Write a reusable function renderGrid(containerId, gridData) that creates a grid of colored div cells from a 2D array. Use this function for ALL grid displays."
   - "When a puzzle is loaded, display ALL training examples (each showing input grid AND output grid side by side) plus the test input grid."
@@ -76,3 +79,18 @@ tester_checks:
     only_when_query_has:
       - "arc"
     error: "Must include hardcoded puzzle IDs (e.g., 007bbfb7) in the puzzle selector. Do NOT use GitHub API to list puzzles."
+  - pattern: "arc-puzzle\\.min\\.js|arc-puzzle\\.js"
+    must_not_exist: true
+    only_when_query_has:
+      - "arc"
+    error: "arc-puzzle.min.js does not exist as a CDN library. Use only vanilla JavaScript — no fictional libraries."
+  - pattern: "\\.input\\[0\\]|\\.output\\[0\\]"
+    must_not_exist: true
+    only_when_query_has:
+      - "arc"
+    error: "data.train[i].input is already the 2D grid — do NOT index with [0]. Use data.train[i].input directly."
+  - pattern: "case '0'|case \"0\""
+    must_not_exist: true
+    only_when_query_has:
+      - "arc"
+    error: "ARC cell values are integers, not strings. Do NOT use string comparison in switch/case for color lookup. Use an object map with integer keys: {0:'#000000', 1:'#0074D9', ...}."
