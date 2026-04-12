@@ -11,7 +11,7 @@ Version: 0.3.5
 """
 import json
 import re
-from typing import Dict, Any
+from typing import Dict, Any, Optional
 import yaml
 from datetime import datetime
 from pathlib import Path
@@ -94,7 +94,7 @@ class ResearcherAgent:
 
         return q[:100].strip()
 
-    def research(self, query: str, task_id: str = "unknown", debug_mode: bool = False, task_slug: str = "") -> Dict[str, Any]:
+    def research(self, query: str, task_id: str = "unknown", debug_mode: bool = False, task_slug: str = "", prior_research: Optional[str] = None) -> Dict[str, Any]:
         if task_slug:
             self.research_dir = Path(f"out/{task_slug}/research_reports")
             self.research_dir.mkdir(parents=True, exist_ok=True)
@@ -143,11 +143,26 @@ class ResearcherAgent:
         if vector_hits:
             self.db_skill.log_conversation(f"Tier 2: {len(vector_hits)} vector hits", "system", query)
 
+        # Build prior research context block for iterative deepening
+        prior_block = ""
+        if prior_research:
+            prior_block = (
+                f"\n\n=== PRIOR RESEARCH ITERATIONS (build on these, do NOT repeat them) ===\n"
+                f"{prior_research}\n"
+                f"=== END PRIOR RESEARCH ===\n\n"
+                f"DEEPENING INSTRUCTIONS: Your previous research was too shallow. "
+                f"You MUST go deeper on gaps, contradictions, or areas with weak evidence. "
+                f"Do NOT restate findings already established above. "
+                f"Focus on: implementation details, data formats, algorithmic specifics, "
+                f"edge cases, and primary sources rather than summaries.\n"
+            )
+
         user_message = (
             f"This is a completely isolated research task. "
             f"The ONLY topic: {query}\n\n"
             f"Live web search results (Tier 0 — real-time, use these as primary sources):\n{web_context or 'None'}\n\n"
             f"Internal vector context (Tier 2):\n{internal_context or 'None'}\n\n"
+            f"{prior_block}"
             f"IMPORTANT: Prefer web search results over your training data for recent events. "
             f"Include real URLs from the web results in your sources field.\n\n"
             f"Use smart tiered scanning: Tier 0 web results first, Tier 1 always, Tier 2 only if relevance >0.3. "

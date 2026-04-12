@@ -39,3 +39,6 @@ class AgentState(TypedDict):
     model_preference: Optional[str]                  # User-requested model constraint: "local", "cloud", or specific model name
     coding_mode: Optional[str]                       # User-requested coding mode: "diff" (snippet-based) or "full" (full-file)
     agent_signals: Optional[List[Dict[str, Any]]]    # Accumulated signals from self-policing agents
+    researcher_iterations: int                          # How many times researcher has run this task
+    last_research_findings_sig: Optional[str]           # Stagnation detection (like last_tester_error)
+    prior_research_context: Optional[str]               # Accumulated findings for next research iteration

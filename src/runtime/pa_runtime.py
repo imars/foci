@@ -229,7 +229,7 @@ class PARuntime:
         workflow.add_node("loki_intervention", self.loki_intervention_node)
         workflow.set_entry_point("planner")
         workflow.add_conditional_edges("planner", self._route_next, {"planner": "planner", "researcher": "researcher", "architect": "architect", "coder": "coder", "tester": "tester", "executor": "executor", END: END})
-        workflow.add_conditional_edges("researcher", self._route_next, {"planner": "planner", "architect": "architect", "coder": "coder", END: END})
+        workflow.add_conditional_edges("researcher", self._route_next, {"planner": "planner", "researcher": "researcher", "architect": "architect", "coder": "coder", END: END})
         workflow.add_conditional_edges("architect", self._route_next, {"planner": "planner", "coder": "coder", END: END})
         workflow.add_conditional_edges("coder", self._route_next, {"planner": "planner", "coder": "coder", "tester": "tester", "executor": "executor", END: END})
         workflow.add_conditional_edges("tester", self._route_next, {"planner": "planner", "coder": "coder", "tester": "tester", "loki_intervention": "loki_intervention", "executor": "executor", END: END})
@@ -386,11 +386,19 @@ class PARuntime:
     def researcher_node(self, state: AgentState) -> Dict[str, Any]:
         print("[PA] 🔬 RESEARCHER invoked (full node)")
         self._route_agent_llm(self.researcher, state)
+
+        # Track iterations (mirrors tester_attempts pattern)
+        state["researcher_iterations"] = state.get("researcher_iterations", 0) + 1
+        iteration = state["researcher_iterations"]
+
         # Use original user_query, not the last AI routing message
         latest_query = state.get("user_query") or (state.get("messages", [])[-1].content if state.get("messages") else "Research topic")
-        print(f"[PA] 🔬 Researching: {latest_query[:80]}...")
-        report = self.researcher.research(latest_query, task_id=state.get("task_id", "unknown"), task_slug=state.get("task_slug", ""))
-        response = f"Research completed: {report.get('summary', 'No summary')}"
+        print(f"[PA] 🔬 Researching (iteration {iteration}): {latest_query[:80]}...")
+
+        # Pass accumulated prior findings for iterative deepening
+        prior_context = state.get("prior_research_context")
+        report = self.researcher.research(latest_query, task_id=state.get("task_id", "unknown"), task_slug=state.get("task_slug", ""), prior_research=prior_context)
+        response = f"Research completed (iteration {iteration}): {report.get('summary', 'No summary')}"
         updated_stats = self._update_llm_stats(state)
         state["cycles"] = state.get("cycles", 0) + 1
 
@@ -405,9 +413,50 @@ class PARuntime:
         self.memory.set("last_research_query", latest_query)
         self.memory.set("last_research_summary", summary[:500] if summary else "")
 
+        # --- Confidence-gated iteration (mirrors tester→coder loop) ---
+        confidence = report.get("confidence", 0)
+        threshold = _BOOTSTRAP["heuristic_routing"].get("researcher_confidence_threshold", 75)
+        max_iters = _BOOTSTRAP["heuristic_routing"].get("researcher_max_iterations", 3)
+
+        if confidence >= threshold or iteration >= max_iters:
+            # Good enough or exhausted attempts — proceed to architect
+            next_role = _BOOTSTRAP["heuristic_routing"]["after_researcher"]
+            if iteration >= max_iters and confidence < threshold:
+                print(f"[PA] 🔬 Research capped at {max_iters} iterations (confidence {confidence} < {threshold}) — proceeding anyway")
+            elif iteration > 1:
+                print(f"[PA] 🔬 Research confidence {confidence} >= {threshold} after {iteration} iterations — proceeding to architect")
+        else:
+            # Stagnation detection (mirrors last_tester_error signature check)
+            findings = report.get("key_findings", [])
+            current_sig = str(sorted(findings))[:200]
+            last_sig = state.get("last_research_findings_sig", "")
+
+            if current_sig == last_sig:
+                print(f"[PA] 🔬 Research stagnated (same findings) at iteration {iteration} — proceeding to architect")
+                next_role = _BOOTSTRAP["heuristic_routing"]["after_researcher"]
+            else:
+                # Route back to self for deeper research
+                print(f"[PA] 🔬 Research confidence {confidence} < {threshold}, iteration {iteration}/{max_iters} — deepening research")
+                next_role = "researcher"
+                state["last_research_findings_sig"] = current_sig
+                # Build cumulative context for next iteration
+                prior = state.get("prior_research_context") or ""
+                findings_text = "\n".join(f"- {f}" for f in findings)
+                state["prior_research_context"] = f"{prior}\n\n--- Iteration {iteration} (confidence: {confidence}) ---\n{summary}\nKey findings:\n{findings_text}"
+
         # Include researcher_artifact YAML so runtime_wrapper can emit it for UI drill-down
         report_yaml = yaml.dump(report, default_flow_style=False)
-        return self._carry_preferences(state, {"messages": [AIMessage(content=response)], "next_role": _BOOTSTRAP["heuristic_routing"]["after_researcher"], "llm_stats": updated_stats, "research_report": report, "researcher_artifact": report_yaml, "cycles": state["cycles"]})
+        return self._carry_preferences(state, {
+            "messages": [AIMessage(content=response)],
+            "next_role": next_role,
+            "llm_stats": updated_stats,
+            "research_report": report,
+            "researcher_artifact": report_yaml,
+            "cycles": state["cycles"],
+            "researcher_iterations": state["researcher_iterations"],
+            "last_research_findings_sig": state.get("last_research_findings_sig"),
+            "prior_research_context": state.get("prior_research_context"),
+        })
 
     def architect_node(self, state: AgentState) -> Dict[str, Any]:
         print("[PA] 🧠 ARCHITECT invoked (full node)")
