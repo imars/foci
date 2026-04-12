@@ -193,6 +193,161 @@ def _has_html_elements(snippet: str) -> bool:
     return bool(re.search(r'<(div|button|span|p|h[1-6]|input|form|ul|ol)', snippet))
 
 
+# ---------------------------------------------------------------------------
+# Knowledge writing — enables Loki's learner agent to persist new domains
+# ---------------------------------------------------------------------------
+
+_DRAFTS_DIR = _KNOWLEDGE_DIR / "_drafts"
+
+_MAX_CODER_RULES = 20
+_MAX_TESTER_CHECKS = 15
+
+
+def invalidate_cache() -> None:
+    """Force reload of knowledge domains on next query."""
+    global _cache
+    _cache = None
+
+
+def validate_domain_schema(domain: dict) -> list[str]:
+    """Return list of validation errors (empty = valid).
+
+    Checks:
+    - name: required str
+    - detect_keywords: required non-empty list[str]
+    - coder_rules: optional list[str], max 20
+    - tester_checks: optional list[dict] with valid regex patterns, max 15
+    - build_steps: optional dict[str, list[dict]]
+    """
+    errors = []
+
+    # name
+    name = domain.get("name")
+    if not name or not isinstance(name, str):
+        errors.append("'name' is required and must be a non-empty string")
+
+    # detect_keywords
+    keywords = domain.get("detect_keywords")
+    if not keywords or not isinstance(keywords, list) or len(keywords) == 0:
+        errors.append("'detect_keywords' is required and must be a non-empty list")
+    elif not all(isinstance(k, str) for k in keywords):
+        errors.append("'detect_keywords' must contain only strings")
+
+    # coder_rules
+    rules = domain.get("coder_rules", [])
+    if rules:
+        if not isinstance(rules, list):
+            errors.append("'coder_rules' must be a list of strings")
+        elif len(rules) > _MAX_CODER_RULES:
+            errors.append(f"'coder_rules' exceeds max {_MAX_CODER_RULES} (got {len(rules)})")
+        elif not all(isinstance(r, str) for r in rules):
+            errors.append("'coder_rules' must contain only strings")
+
+    # tester_checks
+    checks = domain.get("tester_checks", [])
+    if checks:
+        if not isinstance(checks, list):
+            errors.append("'tester_checks' must be a list of dicts")
+        elif len(checks) > _MAX_TESTER_CHECKS:
+            errors.append(f"'tester_checks' exceeds max {_MAX_TESTER_CHECKS} (got {len(checks)})")
+        else:
+            for i, check in enumerate(checks):
+                if not isinstance(check, dict):
+                    errors.append(f"tester_checks[{i}]: must be a dict")
+                    continue
+                # pattern — required, must be valid regex
+                pattern = check.get("pattern")
+                if not pattern or not isinstance(pattern, str):
+                    errors.append(f"tester_checks[{i}]: 'pattern' is required")
+                else:
+                    try:
+                        re.compile(pattern)
+                    except re.error as e:
+                        errors.append(f"tester_checks[{i}]: invalid regex '{pattern}': {e}")
+                # error message — required
+                if not check.get("error") or not isinstance(check.get("error"), str):
+                    errors.append(f"tester_checks[{i}]: 'error' message is required")
+                # exactly one of must_exist / must_not_exist
+                has_exist = check.get("must_exist") is True
+                has_not_exist = check.get("must_not_exist") is True
+                if not has_exist and not has_not_exist:
+                    errors.append(f"tester_checks[{i}]: must have 'must_exist' or 'must_not_exist' set to true")
+                elif has_exist and has_not_exist:
+                    errors.append(f"tester_checks[{i}]: cannot have both 'must_exist' and 'must_not_exist'")
+
+    # build_steps
+    steps = domain.get("build_steps")
+    if steps is not None:
+        if not isinstance(steps, dict):
+            errors.append("'build_steps' must be a dict mapping task_key to list of step dicts")
+        else:
+            for key, step_list in steps.items():
+                if not isinstance(step_list, list):
+                    errors.append(f"build_steps['{key}']: must be a list")
+                    continue
+                for j, step in enumerate(step_list):
+                    if not isinstance(step, dict):
+                        errors.append(f"build_steps['{key}'][{j}]: must be a dict")
+                    elif not step.get("step") or not step.get("test"):
+                        errors.append(f"build_steps['{key}'][{j}]: 'step' and 'test' are required")
+
+    return errors
+
+
+def write_domain(domain: dict, draft: bool = True) -> Path:
+    """Validate and write a domain YAML. Returns path written.
+
+    draft=True  → writes to config/knowledge/_drafts/{name}.yaml (invisible to _load_all)
+    draft=False → writes to config/knowledge/{name}.yaml (production)
+
+    Raises ValueError if validation fails.
+    """
+    errors = validate_domain_schema(domain)
+    if errors:
+        raise ValueError(f"Domain validation failed: {'; '.join(errors)}")
+
+    name = domain["name"]
+    if draft:
+        target_dir = _DRAFTS_DIR
+    else:
+        target_dir = _KNOWLEDGE_DIR
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    path = target_dir / f"{name}.yaml"
+    with open(path, "w", encoding="utf-8") as f:
+        yaml.dump(domain, f, default_flow_style=False, allow_unicode=True, sort_keys=False)
+
+    invalidate_cache()
+    label = "draft" if draft else "production"
+    print(f"📝 [Knowledge] Wrote {label} domain '{name}' → {path}")
+    return path
+
+
+def list_existing_keywords() -> dict[str, list[str]]:
+    """Return {domain_name: [keywords]} for all loaded domains."""
+    result = {}
+    for domain in _load_all():
+        name = domain.get("name", "unknown")
+        result[name] = domain.get("detect_keywords", [])
+    return result
+
+
+def promote_draft(domain_name: str) -> Path:
+    """Move a draft domain to production. Returns new path.
+    Raises FileNotFoundError if draft doesn't exist."""
+    draft_path = _DRAFTS_DIR / f"{domain_name}.yaml"
+    if not draft_path.exists():
+        raise FileNotFoundError(f"No draft found: {draft_path}")
+
+    prod_path = _KNOWLEDGE_DIR / f"{domain_name}.yaml"
+    import shutil
+    shutil.move(str(draft_path), str(prod_path))
+
+    invalidate_cache()
+    print(f"✅ [Knowledge] Promoted draft '{domain_name}' → {prod_path}")
+    return prod_path
+
+
 def apply_tester_checks(content: str, query: str) -> list[str]:
     """Run knowledge-driven tester checks against file content.
     Returns list of issue strings (empty = all passed)."""
