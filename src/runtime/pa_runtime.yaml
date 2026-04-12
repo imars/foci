@@ -86,6 +86,7 @@ lang_extensions:
   .tex: [latex, " tex ", "tex,", "tex.", typeset, "tex document", "latex document", "math document", "academic paper", "research paper", " use tex"]
 web_keywords: [web, html, website, page, browser, canvas, dom,
   three.js, threejs, webgl, p5.js, d3.js, phaser,
-  javascript, "js ", .js, simulation, interactive]
+  javascript, "js ", .js, simulation, interactive,
+  puzzle, solver, visualiz, dashboard, " ui", grid]
 game_web_keywords: [game, tetris, bingo, racing, 3d, cube]
 game_web_exclusions: [pygame, tkinter, unity]

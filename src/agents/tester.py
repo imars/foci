@@ -220,10 +220,7 @@ class TesterAgent:
                 lang = Path(filename).suffix.lstrip('.') or 'code'
                 issues.append(f"File is only {len(content)} bytes — need {min_bytes}+ for a real {lang} implementation.")
 
-        # Domain-specific checks from config/knowledge/*.yaml (applies to ALL file types)
-        knowledge_issues = apply_tester_checks(content, user_query)
-        issues.extend(knowledge_issues)
-
+        # Domain-specific checks are now called separately in test() for coverage tracking
         return issues
 
     def _prioritize_feedback(self, issues: List[str], iteration: int) -> str:
@@ -301,6 +298,23 @@ class TesterAgent:
                 print(f"📋 [Tester] Step {step_idx + 1}/{total} acceptance test PASSED")
 
         all_issues.extend(self._check_completeness(content, target_filename, user_query))
+
+        # Domain-specific checks from config/knowledge/*.yaml (applies to ALL file types)
+        knowledge_issues = apply_tester_checks(content, user_query)
+        all_issues.extend(knowledge_issues)
+
+        # Validation coverage safeguard: if no checks actually apply to this file type
+        # and no domain knowledge covers it, don't rubber-stamp it as PASS.
+        supported_filetypes = set(self.config.get("validation", {}).get("supported_filetypes", [".html", ".htm", ".py"]))
+        file_ext = Path(target_filename).suffix.lower()
+        has_build_step_checks = bool(current_step and current_step.get("test"))
+
+        if file_ext not in supported_filetypes and not knowledge_issues and not has_build_step_checks:
+            all_issues.append(
+                f"No validation rules for {file_ext} files and no domain knowledge configured. "
+                f"Output as .html (self-contained, single-file) for full validation coverage, "
+                f"or add a knowledge domain in config/knowledge/."
+            )
 
         # Runtime check: only on final step when all static checks pass (avoids
         # expensive browser launch on intermediate steps or already-broken files).
