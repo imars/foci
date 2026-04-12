@@ -104,13 +104,48 @@ def _sanitize_latex(text: str) -> str:
     return "\n".join(result)
 
 
+def _unwrap_python_html(text: str) -> str | None:
+    """Detect Python-that-writes-HTML and extract the raw HTML content.
+
+    Small models sometimes wrap HTML in print()/f-strings instead of
+    outputting it directly.  This recovers the HTML from patterns like:
+      print('''<!DOCTYPE html>...''')
+      html = \"\"\"<!DOCTYPE html>...\"\"\"
+    """
+    # Match print(...) or variable = ... wrapping a triple-quoted HTML string
+    m = re.search(
+        r'(?:print\s*\(\s*|=\s*)(?:f\s*)?'          # print( or var = [f]
+        r"(?:\"{3}|'{3})"                              # opening triple quote
+        r'(<!DOCTYPE\s+html\b.*?)'                    # captured HTML content
+        r"(?:\"{3}|'{3})",                             # closing triple quote
+        text, re.DOTALL | re.IGNORECASE,
+    )
+    if m:
+        return m.group(1).strip()
+    # Also catch bare HTML buried inside Python boilerplate
+    m2 = re.search(r'(<!DOCTYPE\s+html\b.*</html>)', text, re.DOTALL | re.IGNORECASE)
+    if m2 and re.search(r'^(?:import |from |def |print\()', text.strip()):
+        return m2.group(1).strip()
+    return None
+
+
 def _extract_code(text: str) -> str | None:
     """Extract code from LLM response, stripping think blocks and markdown fences."""
     if not text:
         return None
     text = _strip_think_blocks(text)
+
+    # Recover HTML from Python-that-writes-HTML (common small-model failure)
+    unwrapped = _unwrap_python_html(text)
+    if unwrapped:
+        return _sanitize_cjk(unwrapped)
+
     blocks = re.findall(r"```\w*\s*\n?(.*?)```", text, re.DOTALL)
     if blocks:
+        # Check inside the code block too
+        inner_unwrap = _unwrap_python_html(blocks[0])
+        if inner_unwrap:
+            return _sanitize_cjk(inner_unwrap)
         return _sanitize_cjk(blocks[0].strip())
     # For LaTeX: extract from \documentclass to \end{document} if present
     # Handles LaTeX embedded in Python strings, markdown fences, or tool-call wrappers
@@ -138,6 +173,14 @@ def _validate_content(content: str, filename: str, config: dict) -> tuple[bool, 
             return False, f"HTML is too short ({len(content)} bytes, need {min_bytes}+)."
         if val_cfg.get("html_require_closing", True) and "</html>" not in content:
             return False, "HTML is truncated — missing </html> closing tag."
+        # Reject Python-wrapped HTML that slipped through extraction
+        first_line = content.strip().split("\n", 1)[0].strip()
+        if re.match(r'^(import |from |def |print\(|html\s*=)', first_line):
+            return False, (
+                "Output is Python code, not raw HTML. "
+                "Write the HTML file content directly — start with <!DOCTYPE html>. "
+                "Do NOT write Python that generates or prints HTML."
+            )
         return True, ""
 
     is_python = filename.endswith(".py")
@@ -326,8 +369,9 @@ class CoderAgent:
             prompt_parts.append(step_ctx)
         prompt_parts.append(f"\nTask: {user_request}")
         prompt_parts.append(f"Target file: {target_filename}")
-        prompt_parts.append(f"\nHere is the CURRENT code (this is a working template — preserve ALL existing code):")
-        prompt_parts.append(f"```\n{existing_code}\n```")
+        prompt_parts.append(f"\n--- BEGIN CURRENT FILE ({target_filename}) — preserve ALL existing code ---")
+        prompt_parts.append(existing_code)
+        prompt_parts.append(f"--- END CURRENT FILE ---")
         if tester_feedback:
             prompt_parts.append(f"\nTESTER FEEDBACK (fix these specific issues):\n{tester_feedback}")
         prompt_parts.append(f"\nOutput the COMPLETE updated file. Include ALL existing code plus your fixes/additions. Do NOT rewrite or replace existing functions.")
