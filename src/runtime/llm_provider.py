@@ -371,17 +371,16 @@ class HistoryTruncatingWrapper(BaseChatModel):
             object.__setattr__(self, "llm", mock)
             return mock._generate(messages, stop, **kwargs)
 
-        # Tier 3.3: Proactive load spreading — occasionally use an alternative
+        # Tier 4: Weighted round-robin — distribute across providers by headroom + latency
         _spread_target = None
-        if health.should_spread(_provider):
-            import random
-            if random.random() < 0.2:
-                _spread_name = health.get_spread_target(_provider)
-                if _spread_name:
-                    pool = _get_provider_pool()
-                    if _spread_name in pool:
-                        _spread_target = (_spread_name, pool[_spread_name])
-                        print(f"🔀 [Spread] Routing to {_spread_name} (load spreading)")
+        pool = _get_provider_pool()
+        if pool:
+            available_names = [n for n in pool if health.is_available(n)]
+            robin_pick = health.select_robin_provider(available_names)
+            if robin_pick and robin_pick != _provider and robin_pick in pool:
+                _spread_target = (robin_pick, pool[robin_pick])
+            elif robin_pick and robin_pick == _provider:
+                pass  # robin agrees with primary — proceed normally
 
         try:
             _start = time.time()
@@ -390,6 +389,8 @@ class HistoryTruncatingWrapper(BaseChatModel):
                 result = _sllm.invoke(messages, **kwargs)
                 _latency = (time.time() - _start) * 1000
                 health.record_success(_sname, _latency)
+                _est_tokens = _estimate_tokens(messages) + len(getattr(result, 'content', '') or '') // 4
+                health.record_robin_usage(_sname, _est_tokens)
                 with self._rate_lock:
                     object.__setattr__(self, "_rate_limit_retries", 0)
                 return ChatResult(generations=[ChatGeneration(message=result)])
@@ -397,11 +398,13 @@ class HistoryTruncatingWrapper(BaseChatModel):
                 result = self.llm._generate(messages, stop=stop, **kwargs)
                 _latency = (time.time() - _start) * 1000
                 health.record_success(_provider, _latency)
+                health.record_robin_usage(_provider, _estimate_tokens(messages))
                 return result
             else:
                 result = self.llm.invoke(messages, **kwargs)
                 _latency = (time.time() - _start) * 1000
                 health.record_success(_provider, _latency)
+                health.record_robin_usage(_provider, _estimate_tokens(messages))
                 with self._rate_lock:
                     object.__setattr__(self, "_rate_limit_retries", 0)
                 return ChatResult(generations=[ChatGeneration(message=result)])
