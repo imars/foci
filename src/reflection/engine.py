@@ -39,6 +39,7 @@ def analyze(max_age_days: int = 7) -> List[Reflection]:
     reflections.extend(_detect_high_effort_tasks(entries))
     reflections.extend(_detect_repeated_signals(entries))
     reflections.extend(_detect_model_failures(entries))
+    reflections.extend(_detect_learner_opportunities(entries))
     return reflections
 
 
@@ -176,5 +177,38 @@ def _detect_model_failures(entries: List[Dict]) -> List[Reflection]:
                           f"({counts['failure']/total:.0%} failure rate)."),
                 suggestion=(f"Consider switching away from '{model}' for these task types, "
                             f"or investigate if the model is suitable for the required output complexity."),
+            ))
+    return results
+
+
+# ---------------------------------------------------------------------------
+# Heuristic 5: Learner opportunities — knowledge gaps clustering
+# ---------------------------------------------------------------------------
+
+def _detect_learner_opportunities(entries: List[Dict]) -> List[Reflection]:
+    """When 2+ knowledge_gap signals cluster around the same output_type,
+    recommend dispatching the learner agent."""
+    gap_by_type: Dict[str, int] = defaultdict(int)
+    gap_queries: Dict[str, List[str]] = defaultdict(list)
+    for e in entries:
+        signals = e.get("signals", [])
+        if "knowledge_gap" in signals:
+            ext = e.get("output_type", "") or "general"
+            gap_by_type[ext] += 1
+            query = e.get("user_query", "")
+            if query:
+                gap_queries[ext].append(query[:60])
+
+    results = []
+    for ext, count in gap_by_type.items():
+        if count >= 2:
+            queries = gap_queries.get(ext, [])[-3:]
+            results.append(Reflection(
+                category="learner_opportunity",
+                evidence=(f"{count} knowledge_gap signals for {ext} tasks. "
+                          f"Recent queries: {'; '.join(queries)}"),
+                suggestion=(f"Dispatch the learner agent to research {ext} domain patterns "
+                            f"and write coder rules + tester checks. "
+                            f'Use: {{"agent": "learner", "task": "{ext} best practices"}}'),
             ))
     return results

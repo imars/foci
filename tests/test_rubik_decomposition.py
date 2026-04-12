@@ -420,7 +420,7 @@ def _test_rubik_monolithic(model_name: str, steps: list, results_dir: Path) -> R
 class TestRubikKnowledge:
     def test_rubik_steps_load(self):
         steps = get_build_steps(RUBIK_QUERY)
-        assert len(steps) >= 12  # 12 steps (template + 10 LLM + 1 mixed)
+        assert len(steps) >= 7  # 7 all-template steps (post all-template protocol)
 
     def test_each_step_has_test(self):
         steps = get_build_steps(RUBIK_QUERY)
