@@ -11,6 +11,7 @@ from tests.conftest import (
     VALID_COUNTER_HTML,
     TRUNCATED_HTML,
     MINIMAL_HTML,
+    BROKEN_JS_HTML,
     BROKEN_PYTHON,
     VALID_PYTHON,
 )
@@ -50,6 +51,29 @@ class TestStructuralChecks:
 
     def test_valid_python_passes(self, tester):
         issues = tester._check_structural(VALID_PYTHON, "fib.py", "fibonacci")
+        assert issues == []
+
+
+# ---------------------------------------------------------------------------
+# JavaScript syntax checks
+# ---------------------------------------------------------------------------
+
+class TestJsSyntaxChecks:
+    def test_broken_js_detected(self, tester):
+        issues = tester._check_structural(BROKEN_JS_HTML, "app.html", "web app")
+        assert any("javascript syntax error" in i.lower() for i in issues)
+
+    def test_valid_js_passes(self, tester):
+        issues = tester._check_structural(VALID_COUNTER_HTML, "counter.html", "counter")
+        assert not any("javascript" in i.lower() for i in issues)
+
+    def test_non_html_skipped(self, tester):
+        issues = tester._check_js_syntax("var x = [1,-,2];", "app.py")
+        assert issues == []
+
+    def test_empty_script_skipped(self, tester):
+        content = '<!DOCTYPE html><html><script src="lib.js"></script></html>'
+        issues = tester._check_js_syntax(content, "app.html")
         assert issues == []
 
 

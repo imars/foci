@@ -54,59 +54,31 @@ def _strip_think_blocks(text: str) -> str:
 def _sanitize_cjk(text: str) -> str:
     """Remove non-ASCII characters that deepseek-v3 sometimes emits in code.
     Handles fullwidth ASCII variants (U+FF01..U+FF5E → ASCII) and strips
-    CJK ideographs that corrupt variable names and syntax.
-    Preserves non-ASCII inside string literals (single/double/triple quoted)."""
+    CJK ideographs/emoji everywhere — including inside string literals, since
+    in generated code these are always LLM spam, never intentional content.
+    Also cleans up orphaned hyphens left after CJK removal."""
     lines = text.split('\n')
     cleaned = []
     for line in lines:
-        # Find string literal regions so we can preserve non-ASCII in them
-        protected = set()  # character indices inside string literals
-        i = 0
-        while i < len(line):
-            # Check for triple-quoted strings
-            for q in ('"""', "'''"):
-                if line[i:i+3] == q:
-                    end = line.find(q, i + 3)
-                    if end == -1:
-                        protected.update(range(i, len(line)))
-                        i = len(line)
-                    else:
-                        protected.update(range(i, end + 3))
-                        i = end + 3
-                    break
-            else:
-                # Check for single/double quoted strings
-                if line[i] in ('"', "'"):
-                    quote = line[i]
-                    j = i + 1
-                    while j < len(line):
-                        if line[j] == '\\':
-                            j += 2
-                            continue
-                        if line[j] == quote:
-                            j += 1
-                            break
-                        j += 1
-                    protected.update(range(i, j))
-                    i = j
-                elif line[i] == '#':
-                    # Comment — preserve everything after #
-                    protected.update(range(i, len(line)))
-                    i = len(line)
-                else:
-                    i += 1
-        # Now sanitize: keep non-ASCII only if inside a string literal or comment
         result = []
-        for idx, ch in enumerate(line):
+        for ch in line:
             cp = ord(ch)
             if 0xFF01 <= cp <= 0xFF5E:
                 result.append(chr(cp - 0xFEE0))  # fullwidth → ASCII
-            elif cp > 0x7F and idx not in protected:
-                pass  # strip CJK/emoji outside strings
+            elif cp > 0x7F:
+                pass  # strip CJK/emoji everywhere
             else:
                 result.append(ch)
         cleaned.append(''.join(result))
-    return '\n'.join(cleaned)
+    # Clean up orphaned hyphens left after CJK stripping:
+    # e.g. "rotateToＭove" → "rotateTo---Move" → "rotateToMove"
+    # Collapse runs of 2+ hyphens between word chars into nothing.
+    out = '\n'.join(cleaned)
+    out = re.sub(r'(?<=\w)-{2,}(?=\w)', '', out)
+    # Also collapse 2+ hyphens at start/end of string literals: '---z' → 'z'
+    out = re.sub(r"(?<=['\"])-{2,}", '', out)
+    out = re.sub(r"-{2,}(?=['\"])", '', out)
+    return out
 
 
 def _sanitize_latex(text: str) -> str:
