@@ -428,7 +428,7 @@ async def run_analyst(body: dict):
         from src.runtime.signal_bus import get_signal_bus
         from src.runtime.llm_provider import LLMProvider
         provider = LLMProvider()
-        analyst = AnalystAgent(signal_bus=get_signal_bus(), llm=provider.get_llm(remote=True))
+        analyst = AnalystAgent(signal_bus=get_signal_bus(), llm=provider.get_task_llm(query))
         return analyst.analyze(query=query, scope=scope)
 
     report = await asyncio.to_thread(_run)
