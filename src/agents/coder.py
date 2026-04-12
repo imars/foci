@@ -496,6 +496,11 @@ class CoderAgent:
 
             # === skip_llm: use template directly, no LLM call ===
             if current_step.get("skip_llm") and current_step.get("template"):
+                # If architect already handled all steps (step_idx >= total),
+                # the file is complete — pass it through without re-splicing.
+                if step_idx >= total and existing_code:
+                    print(f"📋 [CoderAgent] skip_llm: all steps already applied by architect, passing through ({len(existing_code)}B)")
+                    return self._write_and_return(state, target_filename, existing_code, current_model)
                 from src.runtime.knowledge import apply_template_step, splice_step_output
                 template_content = apply_template_step(current_step)
                 if existing_code:
