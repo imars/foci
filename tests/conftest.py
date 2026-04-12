@@ -409,6 +409,19 @@ TRUNCATED_HTML = """\
 
 MINIMAL_HTML = "<!DOCTYPE html><html><body>hi</body></html>"
 
+BROKEN_JS_HTML = """\
+<!DOCTYPE html>
+<html>
+<head><title>Broken</title></head>
+<body>
+<script>
+var MOVE_TO_ROTATE = {
+  'L':['x',-,1],"L'":['x',-1,-1]
+};
+</script>
+</body>
+</html>"""
+
 BROKEN_PYTHON = "def foo(\n    return 42"
 
 VALID_PYTHON = """\
