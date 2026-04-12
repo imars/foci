@@ -603,7 +603,7 @@ class EventEmittingRuntime(PARuntime):
         """Run Loki's LLM planning — fast, non-blocking."""
         history, notes, deferred, last_result = self._load_context(session_id)
         from src.runtime.llm_provider import LLMProvider
-        llm = LLMProvider().get_llm(remote=True)
+        llm = LLMProvider().get_task_llm(user_prompt)
         return await asyncio.to_thread(
             loki_plan, user_prompt, history, notes, deferred,
             self._proactivity, llm, last_result,
