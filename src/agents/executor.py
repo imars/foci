@@ -127,6 +127,7 @@ class ExecutorAgent:
             "last_tester_error": state.get("last_tester_error", ""),
             "user_query": state.get("user_query", ""),
             "task_id": state.get("task_id", ""),
+            "iterative_refinement": state.get("iterative_refinement", False),
         }
 
         try:
