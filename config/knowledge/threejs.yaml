@@ -68,11 +68,44 @@ build_steps:
         </script>
         </body>
         </html>
-    - step: "Create THREE.Scene, PerspectiveCamera (fov 75), WebGLRenderer with antialias. Add AmbientLight(0x404040) and DirectionalLight at (5,10,7). Do NOT add requestAnimationFrame, rotateFace, keyboard listeners, mouse drag, scramble, or solve — those are added in later steps. Write ONLY scene/camera/renderer/lighting setup."
-      test: "THREE.Scene, THREE.PerspectiveCamera, WebGLRenderer, document.body, AmbientLight, DirectionalLight"
-      diff_hint: js
-    - step: "Create cubeGroup (THREE.Group), add to scene. Nested for-loops x,y,z from -1 to 1, skip (0,0,0). For EACH cubie create its OWN array of 6 new MeshLambertMaterial with per-face colors (0xff0000 if x===1 else 0x111111, etc). Store userData.initialPosition = position.clone() and userData.initialQuaternion = quaternion.clone(). Do NOT add rotateFace, keyboard, mouse, scramble, or solve. Write ONLY cubie creation code."
-      test: "THREE.Group, for, BoxGeometry, cubeGroup, MeshLambertMaterial, 0xff0000, 0x111111, initialPosition, initialQuaternion"
+    - step: "Create scene, camera, renderer, lighting, and 26 cubies with per-cubie materials."
+      test: "THREE.Scene, THREE.PerspectiveCamera, WebGLRenderer, AmbientLight, cubeGroup, MeshLambertMaterial, 0xff0000, 0x111111, initialPosition"
+      skip_llm: true
+      template: |
+        var scene = new THREE.Scene();
+        var camera = new THREE.PerspectiveCamera(75, window.innerWidth/window.innerHeight, 0.1, 1000);
+        var renderer = new THREE.WebGLRenderer({ antialias: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.setClearColor(0x1a1a2e);
+        document.body.appendChild(renderer.domElement);
+        scene.add(new THREE.AmbientLight(0x404040));
+        var dirLight = new THREE.DirectionalLight(0xffffff, 0.9);
+        dirLight.position.set(5, 10, 7);
+        scene.add(dirLight);
+        var cubeGroup = new THREE.Group();
+        scene.add(cubeGroup);
+        var FACE_COLORS = [0xff0000, 0xff8c00, 0xffffff, 0xffff00, 0x00ff00, 0x0000ff];
+        var BLACK = 0x111111;
+        for (var x = -1; x <= 1; x++) {
+          for (var y = -1; y <= 1; y++) {
+            for (var z = -1; z <= 1; z++) {
+              if (x === 0 && y === 0 && z === 0) continue;
+              var mats = [
+                new THREE.MeshLambertMaterial({ color: x===1 ? FACE_COLORS[0] : BLACK }),
+                new THREE.MeshLambertMaterial({ color: x===-1 ? FACE_COLORS[1] : BLACK }),
+                new THREE.MeshLambertMaterial({ color: y===1 ? FACE_COLORS[2] : BLACK }),
+                new THREE.MeshLambertMaterial({ color: y===-1 ? FACE_COLORS[3] : BLACK }),
+                new THREE.MeshLambertMaterial({ color: z===1 ? FACE_COLORS[4] : BLACK }),
+                new THREE.MeshLambertMaterial({ color: z===-1 ? FACE_COLORS[5] : BLACK })
+              ];
+              var cubie = new THREE.Mesh(new THREE.BoxGeometry(0.9, 0.9, 0.9), mats);
+              cubie.position.set(x, y, z);
+              cubie.userData.initialPosition = cubie.position.clone();
+              cubie.userData.initialQuaternion = cubie.quaternion.clone();
+              cubeGroup.add(cubie);
+            }
+          }
+        }
       diff_hint: js
     - step: "Add camera orbit with spherical coordinates and mouse drag."
       test: "theta, phi, radius, Math.sin, Math.cos, camera.lookAt, mousedown, mousemove, mouseup, isDragging"
@@ -342,19 +375,8 @@ tester_checks:
       - "MeshStandardMaterial"
     error: "MeshBasicMaterial has no lighting/shading. Use MeshLambertMaterial or MeshPhongMaterial with AmbientLight + DirectionalLight."
 
-  - pattern: "rotateFace|rotate_face|rotateLayer|setFromAxisAngle"
-    must_exist: true
-    only_when_query_has:
-      - "rubik"
-      - "playable"
-    error: "A playable Rubik's cube needs face rotation logic. Add rotateFace function using Quaternion.setFromAxisAngle."
-
-  - pattern: "keydown|keypress"
-    must_exist: true
-    only_when_query_has:
-      - "rubik"
-      - "playable"
-    error: "No keyboard controls found. Add keydown event listener for face rotations (U/R/F/D/L/B keys, shift for counter-clockwise)."
+  # rotateFace and keydown checks removed — these are now injected by skip_llm templates.
+  # Having them as tester checks caused the LLM to generate duplicate versions.
 
   - pattern: "Math\\.sign\\("
     must_not_exist: true
