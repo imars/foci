@@ -89,10 +89,15 @@ class SessionStore:
 
     def delete(self, session_id):
         # type: (str) -> bool
+        """Soft-delete: moves session to archived_sessions instead of destroying it."""
         data = self._load()
         if session_id not in data["sessions"]:
             return False
-        del data["sessions"][session_id]
+        session = data["sessions"].pop(session_id)
+        session["deleted_at"] = time.time()
+        if "archived_sessions" not in data:
+            data["archived_sessions"] = {}
+        data["archived_sessions"][session_id] = session
         self._save(data)
         return True
 
