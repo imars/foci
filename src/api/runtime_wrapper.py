@@ -600,9 +600,20 @@ class EventEmittingRuntime(PARuntime):
             _build_keywords = ("build", "create", "produce", "make", "implement",
                                "generate", "write", "develop", "code", "output",
                                "pdf", "script", "app", "program", "file")
+            # Iterative keywords only trigger pipeline when there's prior output in session
+            _iterative_keywords = ("add", "change", "update", "modify", "refactor",
+                                   "fix", "improve", "redesign", "restyle", "remove",
+                                   "now ", "also ", "instead", "swap", "replace")
             _lower = stripped.lower()
             _has_build_kw = any(kw in _lower for kw in _build_keywords)
             _has_confirmation = any(kw in _lower for kw in self._CONFIRMATION_WORDS)
+            # Check if this session has prior output — if so, iterative words trigger pipeline
+            mem = self._get_memory()
+            _has_prior_build = bool(mem.get(self._ctx_key("loki_last_source", session_id), ""))
+            if not _has_build_kw and _has_prior_build:
+                _has_build_kw = any(kw in _lower for kw in _iterative_keywords)
+                if _has_build_kw:
+                    print(f"🔄 [Loki] Iterative keyword detected with prior build in session → treating as build request")
             proactive_override = (
                 not action_plan.run_pipeline
                 and self._proactivity >= 1
@@ -719,30 +730,31 @@ class EventEmittingRuntime(PARuntime):
             prior_filename = mem.get(self._ctx_key("loki_last_filename", ctx.session_id), "")
             prior_output = mem.get(self._ctx_key("loki_last_output_path", ctx.session_id), "")
 
-            _, init_state = self.add_task(query)
-
             # Iterative development: if we have prior source code from this session,
-            # inject it so the coder can refine rather than rebuild from scratch.
-            if prior_source and len(prior_source) > 20:
+            # augment the query so every pipeline agent (planner, coder, tester) sees it.
+            effective_query = query
+            is_iterative = prior_source and len(prior_source) > 20
+            if is_iterative:
+                effective_query = (
+                    f"ITERATIVE REFINEMENT: Modify the existing {prior_filename} according to this request: {query}\n\n"
+                    f"IMPORTANT: You are improving an EXISTING file, NOT starting from scratch.\n"
+                    f"Keep everything that works; only change what the user asked for.\n"
+                    f"The current source code is:\n"
+                    f"---BEGIN CURRENT SOURCE ({prior_filename})---\n{prior_source}\n---END CURRENT SOURCE---"
+                )
+                print(f"🔄 [Pipeline] Iterative mode: reusing slug={prior_slug}, injecting {len(prior_source)} chars of prior source")
+
+            _, init_state = self.add_task(effective_query)
+
+            if is_iterative:
                 # Reuse the prior task slug and filename so output stays in the same dir
                 if prior_slug:
                     init_state["task_slug"] = prior_slug
                 if prior_filename:
                     init_state["target_filename"] = prior_filename
-                    # Ensure the output dir exists for the reused slug
                     from pathlib import Path
                     task_out_dir = Path(self.out_dir) / prior_slug
                     task_out_dir.mkdir(parents=True, exist_ok=True)
-
-                iterative_ctx = (
-                    f"ITERATIVE REFINEMENT — You are improving an EXISTING file, not starting from scratch.\n"
-                    f"The user's previous version is below. Modify it according to the new request.\n"
-                    f"Keep everything that works; only change what the user asked for.\n"
-                    f"File: {prior_filename}\n"
-                    f"---BEGIN CURRENT SOURCE---\n{prior_source}\n---END CURRENT SOURCE---"
-                )
-                init_state["messages"] = init_state.get("messages", []) + [HumanMessage(content=iterative_ctx)]
-                print(f"🔄 [Pipeline] Iterative mode: reusing slug={prior_slug}, injecting {len(prior_source)} chars of prior source")
 
             # Inject prior research context so the planner can skip re-researching
             last_result = mem.get(self._ctx_key("loki_last_result", ctx.session_id), None)
