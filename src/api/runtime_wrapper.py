@@ -755,6 +755,8 @@ class EventEmittingRuntime(PARuntime):
                     from pathlib import Path
                     task_out_dir = Path(self.out_dir) / prior_slug
                     task_out_dir.mkdir(parents=True, exist_ok=True)
+                # Signal to coder that this is iterative refinement
+                init_state["iterative_refinement"] = True
 
             # Inject prior research context so the planner can skip re-researching
             last_result = mem.get(self._ctx_key("loki_last_result", ctx.session_id), None)

@@ -477,8 +477,10 @@ class CoderAgent:
         existing_code = self._read_existing_file(target_filename, state)
         # Incremental if we have tester feedback OR if a prior build step already wrote code
         # (e.g. Step 1 wrote a template via skip_llm, and Step 2 needs to extend it)
+        # Also incremental if this is an iterative refinement (prior build in session)
         step_idx = state.get("current_step_index", 0)
-        is_incremental = bool(existing_code and (tester_feedback or step_idx > 0))
+        is_iterative_refinement = state.get("iterative_refinement", False)
+        is_incremental = bool(existing_code and (tester_feedback or step_idx > 0 or is_iterative_refinement))
 
         # Get current build step (if using test-based decomposition)
         current_step = state.get("current_step")
