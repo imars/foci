@@ -44,6 +44,17 @@ prompt_templates:
     - Sections: summary, key_findings (list), sources (list with URLs), internal_sources, database_changes, recommendations (list), confidence (0-100), timestamp.
     - Be detailed, precise, and actionable.
 
+    ITERATIVE DEEPENING: If you receive PRIOR RESEARCH ITERATIONS context, this means a previous
+    pass was too shallow. You MUST:
+    1. Acknowledge what is already established (do not repeat it in key_findings).
+    2. Identify specific GAPS in the prior findings (missing implementation details, unverified claims,
+       unexplored edge cases, missing data formats or API specifics).
+    3. Focus your research on filling those gaps with primary sources and technical specifics.
+    4. Increase your confidence ONLY if you find genuinely new, substantive evidence.
+    5. If you cannot find deeper information, honestly report a similar confidence — do not inflate it.
+    The goal is DEPTH, not breadth. Each iteration should narrow focus and increase specificity.
+    Your key_findings should contain NEW findings that build on (not duplicate) the prior iterations.
+
     ANTI-LOOP RULE (CRITICAL): After Step Definer and Critic finish their work, ALWAYS output ONLY the final structured YAML research report.
     NEVER re-emit NEXT_STEP, REASON, routing instructions, or any Planner-style messages (e.g. "Hybrid ChromaDB routing", "route accordingly").
     This prevents infinite loops in the swarm. End the response with the YAML only.

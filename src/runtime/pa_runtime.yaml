@@ -34,6 +34,8 @@ heuristic_routing:
   vector_threshold: 0.65
   intent_confidence_threshold: 0.82   # new: only escalate on concrete intent
   proactive_escalation: true          # Loki can suggest starting a focus
+  researcher_confidence_threshold: 75  # Below this, researcher re-runs for deeper findings
+  researcher_max_iterations: 3         # Hard cap on researcher self-loops
 
 vector_db:
   enabled: true
