@@ -4,6 +4,8 @@ Loads config from sibling tester.yaml. Routes back to coder with specific
 next-step feedback for iterative development."""
 import ast
 import re
+import subprocess
+import tempfile
 from typing import Tuple, Dict, Any, List
 from pathlib import Path
 import yaml
@@ -58,6 +60,7 @@ class TesterAgent:
                 issues.append("Missing <!DOCTYPE html> at the start.")
             if html_cfg.get("require_closing_html", True) and "</html>" not in content:
                 issues.append("HTML is truncated — missing </html>. Output the COMPLETE file.")
+            issues.extend(self._check_js_syntax(content, filename))
         elif is_python:
             if py_cfg.get("require_parseable", True):
                 try:
@@ -66,6 +69,38 @@ class TesterAgent:
                     issues.append(f"Python syntax error at line {e.lineno}: {e.msg}.")
         # Non-Python, non-HTML files: no language-specific structural checks
         return issues
+
+    def _check_js_syntax(self, content: str, filename: str) -> List[str]:
+        """Validate JavaScript syntax in <script> blocks using node --check."""
+        if not filename.endswith((".html", ".htm")):
+            return []
+        # Match only inline <script> blocks (no src= attribute)
+        script_blocks = re.findall(r'<script(?:\s(?!src)[^>]*)?>(.+?)</script>', content, re.DOTALL)
+        if not script_blocks:
+            return []
+        # Filter out tiny/empty captures from CDN tags matched across boundaries
+        js_code = "\n".join(b for b in script_blocks
+                           if len(b.strip()) > 10 and not b.strip().startswith("</script>"))
+        if not js_code.strip():
+            return []
+        with tempfile.NamedTemporaryFile(mode='w', suffix='.js', delete=False, encoding='utf-8') as f:
+            f.write(js_code)
+            tmp_path = f.name
+        try:
+            result = subprocess.run(
+                ["node", "--check", tmp_path],
+                capture_output=True, text=True, timeout=10
+            )
+            if result.returncode != 0:
+                # Extract the SyntaxError line from node's stderr
+                err_lines = result.stderr.strip().split('\n')
+                syntax_line = next((l for l in err_lines if 'SyntaxError' in l), err_lines[0] if err_lines else "unknown error")
+                return [f"JavaScript syntax error: {syntax_line}. Fix the JS code inside <script> tags."]
+        except (subprocess.TimeoutExpired, FileNotFoundError):
+            pass  # node not available — skip gracefully
+        finally:
+            Path(tmp_path).unlink(missing_ok=True)
+        return []
 
     # Phrases that are confirmations, not task descriptions. If user_query
     # matches one of these, context resolution upstream failed.
