@@ -648,10 +648,43 @@ class PARuntime:
             build_steps = state.get("build_steps") or []
             step_idx = state.get("current_step_index", 0)
             if build_steps and step_idx < len(build_steps) - 1:
-                # Advance to next build step, skipping any skip_llm steps
+                # Advance to next build step, applying any skip_llm template steps
                 next_step_idx = step_idx + 1
                 while next_step_idx < len(build_steps) and build_steps[next_step_idx].get("skip_llm"):
-                    print(f"[PA] 📋 Skipping template step {next_step_idx + 1}")
+                    # Apply template content to the output file
+                    from src.runtime.knowledge import apply_template_step
+                    template_content = apply_template_step(build_steps[next_step_idx])
+                    if template_content:
+                        task_slug = state.get("task_slug", "")
+                        target_filename = state.get("target_filename", "output.html")
+                        version = state.get("output_version", 1)
+                        # Read existing file, splice template, write back
+                        version_dir = f"out/{task_slug}/v{version}" if task_slug else "out"
+                        try:
+                            from src.skills.file_skill import get_file_skill
+                            fs = get_file_skill()
+                            existing = fs.read_file(target_filename, directory=version_dir) or ""
+                            diff_hint = build_steps[next_step_idx].get("diff_hint")
+                            from src.runtime.knowledge import splice_step_output
+                            spliced = splice_step_output(existing, template_content, target_filename, diff_hint=diff_hint)
+                            # Write to new version
+                            new_version = version + 1
+                            new_dir = f"out/{task_slug}/v{new_version}" if task_slug else "out"
+                            fs.write_file(filename=target_filename, content=spliced, directory=new_dir)
+                            state["output_version"] = new_version
+                            # Update symlink
+                            import os
+                            from pathlib import Path
+                            if task_slug:
+                                link = Path(f"out/{task_slug}/{target_filename}")
+                                if link.is_symlink() or link.exists():
+                                    link.unlink()
+                                link.symlink_to(f"v{new_version}/{target_filename}")
+                            print(f"[PA] 📋 Applied template step {next_step_idx + 1}: {build_steps[next_step_idx]['step'][:50]}... (+{len(template_content)}B)")
+                        except Exception as e:
+                            print(f"⚠️ [PA] Failed to apply template step {next_step_idx + 1}: {e}")
+                    else:
+                        print(f"[PA] 📋 Skipping empty template step {next_step_idx + 1}")
                     next_step_idx += 1
                 if next_step_idx < len(build_steps):
                     state["current_step_index"] = next_step_idx

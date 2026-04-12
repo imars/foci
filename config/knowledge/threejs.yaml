@@ -16,7 +16,7 @@ coder_rules:
   - "CRITICAL: Use new THREE.WebGLRenderer({ antialias: true }), NOT new THREE.Renderer(). THREE.Renderer does not exist and will crash silently."
   - "Implement mouse drag rotation manually using mousedown/mousemove/mouseup events."
   - "Use MeshLambertMaterial or MeshPhongMaterial (NOT MeshBasicMaterial) with AmbientLight + DirectionalLight for proper 3D shading."
-  - "For a Rubik's Cube: create 26 cubies in a 3x3x3 grid with BoxGeometry and exactly 6 materials per mesh (one per face)."
+  - "For a Rubik's Cube: create 26 cubies in a 3x3x3 grid with BoxGeometry and exactly 6 materials per mesh (one per face). CRITICAL: each cubie MUST have its own independent array of 6 new MeshLambertMaterial instances — do NOT share a single materials array across cubies, or all cubies will look identical."
   - "Rubik's Cube face colors: +x red (0xff0000), -x orange (0xff8c00), +y white (0xffffff), -y yellow (0xffff00), +z green (0x00ff00), -z blue (0x0000ff). Internal faces black (0x111111). Use hex integer format (0xff0000), not CSS strings ('#ff0000')."
   - "For a playable Rubik's Cube: implement rotateFace() using Quaternion.setFromAxisAngle(). Add keydown listener for U/R/F/D/L/B keys (shift for counter-clockwise)."
   - "CRITICAL Rubik's Cube rotation: when selecting cubies for a face rotation, use Math.round(pos.x) === layer (not Math.sign). Math.sign(0) === 0 will miss center-layer cubies, causing the cube to fall apart."
@@ -27,55 +27,247 @@ coder_rules:
   - "Rubik's Cube must have Scramble and Solve buttons in a visible HTML controls div, not just keyboard shortcuts."
   - "CRITICAL Rubik's Cube camera vs rotation: Do NOT rotate the cubeGroup for camera orbit. Instead, keep cubeGroup at identity rotation and orbit the CAMERA around the cube (e.g. using spherical coordinates: camera.position.x = radius*sin(phi)*cos(theta), etc., with camera.lookAt(0,0,0)). If you rotate cubeGroup for the view, then face rotations (which use world-axis vectors) will be wrong when the cube is tilted — layers will rotate on the wrong axis and cubies will disappear."
   - "Rubik's Cube camera orbit: track theta (horizontal) and phi (vertical) angles. On mouse drag, update theta/phi and recompute camera.position using spherical-to-cartesian conversion. Always call camera.lookAt(cubeGroup.position) after updating."
+  - "CRITICAL Rubik's Cube scramble: scramble() must pick a random axis from ['x','y','z'], random layer from [-1,1] (face layers only, NOT 0), and random direction from [1,-1] for each of 20 moves. Do NOT pass a single random number to rotateFace — it requires three arguments: (axis, layer, direction)."
+  - "Rubik's Cube animation queue: use an animation queue array. queueMove(axis,layer,dir) pushes to the queue. startNextAnim() shifts the next move and animates it over ~200ms using interpolated position (applyAxisAngle with partial angle) and quaternion (setFromAxisAngle with partial angle). On completion, snap to grid and call startNextAnim() for the next queued move."
+  - "Rubik's Cube solver: for AI-powered solving, load the cubejs library (Kociemba two-phase algorithm) from CDN: cube.js then solve.js from https://cdn.jsdelivr.net/npm/cubejs@1.1.0/lib/. Call Cube.initSolver() at page load (builds pruning tables). Keep a shadow Cube object in sync with the 3D cube by calling shadowCube.move(standardMoveString) after every rotateFace call. To solve: call shadowCube.solve() to get a solution string, parse it into rotateFace calls, and queue them for animation."
+  - "Rubik's Cube move mapping: direction=1 in rotateFace means +π/2 (CCW from positive axis). Standard moves are CW from positive axis = direction=-1. Mapping: U=('y',1,-1), R=('x',1,-1), F=('z',1,-1), D=('y',-1,1), L=('x',-1,1), B=('z',-1,1). Prime moves negate direction. For U2/R2/etc, queue the same move twice."
+  - "Rubik's Cube keyboard direction: U key (no shift) = U move = CW from above = rotateFace('y',1,-1). Shift+U = U' = rotateFace('y',1,1). Pattern: face keys on positive axis use -dir, face keys on negative axis use +dir."
+  - "Rubik's Cube multi-file structure: for complex apps, split into separate files: index.html (shell + controls), cube-renderer.js (scene, cubies, camera), cube-controls.js (keyboard, mouse, animation queue), cube-solver.js (solver integration), style.css. Load scripts in dependency order: renderer → controls → solver."
 
 build_steps:
   rubik:
-    - step: "Create HTML boilerplate with <!DOCTYPE html>, <html>, <head>, <body>. Add a <script> tag loading three.js r128 from CDN: https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js. Add an empty <script> block for application code."
-      test: "DOCTYPE, three.min.js, </html>"
+    - step: "Create HTML boilerplate with DOCTYPE, three.js CDN, cubejs solver CDN, and script block."
+      test: "DOCTYPE, three.min.js, cubejs, cube.js, solve.js, </html>"
       skip_llm: true
       template: |
         <!DOCTYPE html>
         <html>
-        <head><title>Rubik's Cube</title></head>
+        <head><title>Rubik's Cube</title>
+        <style>
+        body{margin:0;overflow:hidden;background:#1a1a2e}
+        #controls{position:absolute;top:10px;left:10px;background:rgba(255,255,255,0.92);padding:12px 16px;border-radius:8px;font-family:Arial,sans-serif;box-shadow:0 2px 12px rgba(0,0,0,0.3);display:flex;gap:8px;align-items:center;z-index:10}
+        #controls button{padding:8px 18px;font-size:14px;font-weight:600;border:none;border-radius:6px;cursor:pointer}
+        #scramble-btn{background:#ff6b35;color:white}
+        #solve-btn{background:#2d6a4f;color:white}
+        #controls button:disabled{opacity:0.5;cursor:not-allowed}
+        #status{font-size:13px;color:#333;margin-left:8px;min-width:140px}
+        #help{position:absolute;bottom:10px;left:10px;background:rgba(255,255,255,0.85);padding:10px 14px;border-radius:8px;font-family:Arial,sans-serif;font-size:12px;color:#444;z-index:10}
+        </style>
+        </head>
         <body>
+        <div id="controls">
+          <button id="scramble-btn" onclick="startScramble()">Scramble</button>
+          <button id="solve-btn" onclick="startSolve()">Solve</button>
+          <span id="status"></span>
+        </div>
+        <div id="help">Keys: U D R L F B (Shift = reverse) | Drag to orbit</div>
         <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+        <script src="https://cdn.jsdelivr.net/npm/cubejs@1.1.0/lib/cube.js"></script>
+        <script src="https://cdn.jsdelivr.net/npm/cubejs@1.1.0/lib/solve.js"></script>
         <script>
         </script>
         </body>
         </html>
-    - step: "Create the THREE.Scene, PerspectiveCamera (fov 75, aspect window.innerWidth/window.innerHeight, near 0.1, far 1000), and WebGLRenderer with antialias:true. Append renderer.domElement to document.body. Set renderer size to window.innerWidth/innerHeight. Write ONLY the JavaScript, no HTML."
-      test: "THREE.Scene, THREE.PerspectiveCamera, WebGLRenderer, document.body"
+    - step: "Create THREE.Scene, PerspectiveCamera, WebGLRenderer. Add AmbientLight and DirectionalLight. Do NOT create an animate() function or call requestAnimationFrame — that will be added later. Write ONLY the scene/camera/renderer/lighting JavaScript."
+      test: "THREE.Scene, THREE.PerspectiveCamera, WebGLRenderer, document.body, AmbientLight, DirectionalLight"
       diff_hint: js
-    - step: "Add AmbientLight (0x404040) and DirectionalLight (0xffffff, positioned at 5,10,7). Create an animate() function with requestAnimationFrame that calls renderer.render(scene, camera). Call animate(). Write ONLY the new JavaScript lines to ADD."
-      test: "AmbientLight, DirectionalLight, requestAnimationFrame, renderer.render"
+    - step: "Create cubeGroup (THREE.Group), add to scene. Nested for-loops x,y,z from -1 to 1, skip center. For EACH cubie create its OWN array of 6 new MeshLambertMaterial with per-face colors based on position (0xff0000 if x===1, 0x111111 otherwise, etc). Store userData.initialPosition and initialQuaternion. Write ONLY the new code."
+      test: "THREE.Group, for, BoxGeometry, cubeGroup, MeshLambertMaterial, 0xff0000, 0x111111, initialPosition, initialQuaternion"
       diff_hint: js
-    - step: "Create a cubeGroup = new THREE.Group() and add it to the scene. Write three nested for-loops (x,y,z from -1 to 1), skip center (0,0,0). For each, create a THREE.Mesh with BoxGeometry(0.9,0.9,0.9), position at (x,y,z), add to cubeGroup. Write ONLY the new code."
-      test: "THREE.Group, for, BoxGeometry, THREE.Mesh, cubeGroup"
+    - step: "Add camera orbit with spherical coordinates and mouse drag."
+      test: "theta, phi, radius, Math.sin, Math.cos, camera.lookAt, mousedown, mousemove, mouseup"
       diff_hint: js
-    - step: "Create an array of 6 MeshLambertMaterial for each cubie, one per face. Use new THREE.MeshLambertMaterial({ color: 0xff0000 }) syntax. Color mapping: index 0 (+x) red 0xff0000, index 1 (-x) orange 0xff8c00, index 2 (+y) white 0xffffff, index 3 (-y) yellow 0xffff00, index 4 (+z) green 0x00ff00, index 5 (-z) blue 0x0000ff. Pass this array as the material argument to THREE.Mesh. Write ONLY the material array creation code."
-      test: "MeshLambertMaterial, ff0000, ff8c00, ffffff, ffff00, 00ff00, 0000ff"
-      diff_hint: js
-    - step: "For each cubie's material array, check if the cubie is on the outer edge for each face direction. If x !== 1, set index 0 material color to 0x111111 (black). If x !== -1, index 1 is 0x111111. If y !== 1, index 2 is 0x111111. If y !== -1, index 3 is 0x111111. If z !== 1, index 4 is 0x111111. If z !== -1, index 5 is 0x111111. Write ONLY this conditional color override code."
-      test: "111111"
-      diff_hint: js
-    - step: "After creating each cubie mesh and positioning it, store: cubie.userData.initialPosition = cubie.position.clone() and cubie.userData.initialQuaternion = cubie.quaternion.clone(). Write ONLY these two lines."
-      test: "initialPosition, initialQuaternion, .clone()"
-      diff_hint: js
-    - step: "Add camera orbit: declare let theta=0.8, phi=0.6, radius=7. Set camera position using spherical coords: camera.position.set(radius*Math.sin(phi)*Math.sin(theta), radius*Math.cos(phi), radius*Math.sin(phi)*Math.cos(theta)). Call camera.lookAt(cubeGroup.position). Write ONLY this code block."
-      test: "theta, phi, radius, Math.sin, Math.cos, camera.lookAt"
-      diff_hint: js
-    - step: "Add mouse drag for camera orbit. Add mousedown, mousemove, mouseup event listeners on renderer.domElement. Track isDragging and previous mouse position. On drag, update theta/phi from delta, recalculate camera position with the same spherical formula, call camera.lookAt. Do NOT rotate cubeGroup. Write ONLY the event listener code."
-      test: "mousedown, mousemove, mouseup, addEventListener"
-      diff_hint: js
-    - step: "Implement function rotateFace(axis, layer, direction). Select cubies where Math.round(cubie.position[axis]) === layer. For each: create axisVec (THREE.Vector3), set angle = direction * Math.PI/2, call cubie.position.applyAxisAngle(axisVec, angle). Then: var q = new THREE.Quaternion(); q.setFromAxisAngle(axisVec, angle); cubie.quaternion.premultiply(q). Then snap: cubie.position.x=Math.round(cubie.position.x), same for y,z. Write ONLY this function."
+    - step: "Implement rotateFace(axis, layer, direction) function."
       test: "rotateFace, Math.round, applyAxisAngle, premultiply, setFromAxisAngle"
+      skip_llm: true
+      template: |
+        function rotateFace(axis, layer, direction) {
+          var axisVec = new THREE.Vector3();
+          axisVec[axis] = 1;
+          var angle = direction * Math.PI / 2;
+          for (var i = 0; i < cubeGroup.children.length; i++) {
+            var cubie = cubeGroup.children[i];
+            if (Math.round(cubie.position[axis]) === layer) {
+              cubie.position.applyAxisAngle(axisVec, angle);
+              cubie.position.x = Math.round(cubie.position.x);
+              cubie.position.y = Math.round(cubie.position.y);
+              cubie.position.z = Math.round(cubie.position.z);
+              var q = new THREE.Quaternion();
+              q.setFromAxisAngle(axisVec, angle);
+              cubie.quaternion.premultiply(q);
+            }
+          }
+        }
       diff_hint: js
-    - step: "Add keydown event listener. Map keys: U calls rotateFace('y',1,1), D calls rotateFace('y',-1,-1), R calls rotateFace('x',1,1), L calls rotateFace('x',-1,-1), F calls rotateFace('z',1,1), B calls rotateFace('z',-1,-1). If shift held, negate direction. Write ONLY the keydown listener."
-      test: "keydown, shiftKey"
+    - step: "Add keydown event listener for face rotations."
+      test: "keydown, shiftKey, key"
+      skip_llm: true
+      template: |
+        document.addEventListener('keydown', function(e) {
+          if (animating) return;
+          var dir = e.shiftKey ? -1 : 1;
+          var moveMap = {
+            'u': ['y',  1, -dir], 'd': ['y', -1,  dir],
+            'r': ['x',  1, -dir], 'l': ['x', -1,  dir],
+            'f': ['z',  1, -dir], 'b': ['z', -1,  dir]
+          };
+          var key = e.key.toLowerCase();
+          if (moveMap[key]) {
+            var mv = moveMap[key];
+            onMoveApplied(mv[0], mv[1], mv[2]);
+            animDuration = 200;
+            queueMove(mv[0], mv[1], mv[2]);
+            if (!animating) startNextAnim();
+          }
+        });
       diff_hint: js
-    - step: "Add HTML controls: a div with position:absolute, top:10px, left:10px. Add two buttons: 'Scramble' calling scramble(), 'Solve' calling solve(). Function scramble(): 20 random rotateFace calls. Function solve(): reset every cubie in cubeGroup.children to its userData.initialPosition and userData.initialQuaternion using .copy(). Write ONLY the HTML div and the two JS functions."
-      test: "Scramble, Solve, button, scramble, solve, initialPosition"
-      diff_hint: mixed
+    - step: "Add animation queue system and render loop."
+      test: "animQueue, queueMove, startNextAnim, tickAnimation, animating"
+      skip_llm: true
+      template: |
+        var animQueue = [];
+        var animating = false;
+        var animDuration = 200;
+        var animAxis, animLayer, animDir, animCubies, animAxisVec, animStartTime;
+        var animOnComplete = null;
+        function queueMove(a, l, d) { animQueue.push({axis:a, layer:l, dir:d}); }
+        function setButtons(on) {
+          document.getElementById('scramble-btn').disabled = !on;
+          document.getElementById('solve-btn').disabled = !on;
+        }
+        function startNextAnim() {
+          if (animQueue.length === 0) {
+            animating = false; setButtons(true);
+            if (animOnComplete) { var cb = animOnComplete; animOnComplete = null; cb(); }
+            return;
+          }
+          var move = animQueue.shift();
+          animAxis = move.axis; animLayer = move.layer; animDir = move.dir;
+          animAxisVec = new THREE.Vector3(); animAxisVec[animAxis] = 1;
+          animCubies = [];
+          for (var i = 0; i < cubeGroup.children.length; i++) {
+            var c = cubeGroup.children[i];
+            if (Math.round(c.position[animAxis]) === animLayer) {
+              animCubies.push({ mesh: c, startPos: c.position.clone(), startQuat: c.quaternion.clone() });
+            }
+          }
+          animStartTime = performance.now(); animating = true;
+        }
+        function tickAnimation(now) {
+          if (!animating || animCubies.length === 0) return;
+          var elapsed = now - animStartTime;
+          var t = Math.min(elapsed / animDuration, 1);
+          t = t * t * (3 - 2 * t);
+          var angle = animDir * Math.PI / 2 * t;
+          for (var i = 0; i < animCubies.length; i++) {
+            var ac = animCubies[i];
+            ac.mesh.position.copy(ac.startPos); ac.mesh.quaternion.copy(ac.startQuat);
+            ac.mesh.position.applyAxisAngle(animAxisVec, angle);
+            var q = new THREE.Quaternion(); q.setFromAxisAngle(animAxisVec, angle);
+            ac.mesh.quaternion.premultiply(q);
+          }
+          if (elapsed >= animDuration) {
+            var fa = animDir * Math.PI / 2;
+            for (var i = 0; i < animCubies.length; i++) {
+              var ac = animCubies[i];
+              ac.mesh.position.copy(ac.startPos); ac.mesh.quaternion.copy(ac.startQuat);
+              ac.mesh.position.applyAxisAngle(animAxisVec, fa);
+              ac.mesh.position.x = Math.round(ac.mesh.position.x);
+              ac.mesh.position.y = Math.round(ac.mesh.position.y);
+              ac.mesh.position.z = Math.round(ac.mesh.position.z);
+              var qq = new THREE.Quaternion(); qq.setFromAxisAngle(animAxisVec, fa);
+              ac.mesh.quaternion.premultiply(qq);
+            }
+            animating = false; startNextAnim();
+          }
+        }
+        function animate(now) {
+          requestAnimationFrame(animate);
+          tickAnimation(now);
+          renderer.render(scene, camera);
+        }
+        animate(performance.now());
+        window.addEventListener('resize', function() {
+          camera.aspect = window.innerWidth / window.innerHeight;
+          camera.updateProjectionMatrix();
+          renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+      diff_hint: js
+    - step: "Add solver integration: shadow cube state, move mapping, scramble and solve functions."
+      test: "shadowCube, Cube, initSolver, scramble, solve, MOVE_TO_ROTATE, AI Solv, queueMove"
+      skip_llm: true
+      template: |
+        var MOVE_TO_ROTATE = {
+          'U':['y',1,-1],"U'":['y',1,1],'U2':['y',1,-1],
+          'R':['x',1,-1],"R'":['x',1,1],'R2':['x',1,-1],
+          'F':['z',1,-1],"F'":['z',1,1],'F2':['z',1,-1],
+          'D':['y',-1,1],"D'":['y',-1,-1],'D2':['y',-1,1],
+          'L':['x',-1,1],"L'":['x',-1,-1],'L2':['x',-1,1],
+          'B':['z',-1,1],"B'":['z',-1,-1],'B2':['z',-1,1]
+        };
+        function rotateToMove(axis,layer,dir) {
+          var map = {
+            'y_1_-1':'U','y_1_1':"U'",'y_-1_1':'D','y_-1_-1':"D'",
+            'x_1_-1':'R','x_1_1':"R'",'x_-1_1':'L','x_-1_-1':"L'",
+            'z_1_-1':'F','z_1_1':"F'",'z_-1_1':'B','z_-1_-1':"B'"
+          };
+          return map[axis+'_'+layer+'_'+dir] || null;
+        }
+        var shadowCube = null, solverReady = false;
+        var statusEl = document.getElementById('status');
+        function onMoveApplied(axis,layer,dir) {
+          if (!shadowCube) return;
+          var m = rotateToMove(axis,layer,dir);
+          if (m) shadowCube.move(m);
+        }
+        function initSolver() {
+          statusEl.textContent = 'Initializing solver...';
+          setTimeout(function() {
+            Cube.initSolver();
+            shadowCube = new Cube();
+            solverReady = true;
+            statusEl.textContent = '';
+          }, 100);
+        }
+        var AXES=['x','y','z'], LAYERS=[-1,1], DIRS=[1,-1];
+        function startScramble() {
+          setButtons(false); statusEl.textContent = 'Scrambling...';
+          animQueue = []; animDuration = 100;
+          if (shadowCube) shadowCube = new Cube();
+          for (var i = 0; i < 20; i++) {
+            var a=AXES[Math.floor(Math.random()*3)];
+            var l=LAYERS[Math.floor(Math.random()*2)];
+            var d=DIRS[Math.floor(Math.random()*2)];
+            queueMove(a,l,d);
+            var ms = rotateToMove(a,l,d);
+            if (ms && shadowCube) shadowCube.move(ms);
+          }
+          animOnComplete = function() { statusEl.textContent=''; animDuration=200; };
+          startNextAnim();
+        }
+        function startSolve() {
+          if (animating || !solverReady || !shadowCube) return;
+          if (shadowCube.isSolved()) { statusEl.textContent='Already solved!'; setTimeout(function(){statusEl.textContent='';},1500); return; }
+          setButtons(false); statusEl.textContent = 'AI Solving...';
+          setTimeout(function() {
+            var solution = shadowCube.solve();
+            var moves = solution.trim().split(/\s+/);
+            statusEl.textContent = 'AI Solving... ('+moves.length+' moves)';
+            animQueue = []; animDuration = 150;
+            for (var i = 0; i < moves.length; i++) {
+              var args = MOVE_TO_ROTATE[moves[i]];
+              if (args) { queueMove(args[0],args[1],args[2]); if (moves[i].indexOf('2')!==-1) queueMove(args[0],args[1],args[2]); }
+            }
+            animOnComplete = function() {
+              shadowCube = new Cube(); animDuration = 200;
+              statusEl.textContent = 'Solved!';
+              setTimeout(function(){statusEl.textContent='';},2000);
+            };
+            startNextAnim();
+          }, 50);
+        }
+        initSolver();
+      diff_hint: js
 
 tester_checks:
   # === Checks moved from hardcoded tester.py ===
