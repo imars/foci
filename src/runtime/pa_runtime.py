@@ -450,18 +450,37 @@ class PARuntime:
             start_idx = 0
             target_filename = state.get("target_filename", "output.html")
             task_slug = state.get("task_slug", "")
+            leading_version = 1
             for idx, bs in enumerate(build_steps):
                 if bs.get("skip_llm"):
                     template_content = apply_template_step(bs)
-                    # Write template to versioned output directory
-                    version_dir = f"out/{task_slug}/v1" if task_slug else "out"
+                    version_dir = f"out/{task_slug}/v{leading_version}" if task_slug else "out"
                     try:
                         from src.skills.file_skill import get_file_skill
                         fs = get_file_skill()
-                        output_path = fs.write_file(filename=target_filename, content=template_content, directory=version_dir)
+                        if idx == 0:
+                            # First template: write directly (it's the HTML boilerplate)
+                            output_path = fs.write_file(filename=target_filename, content=template_content, directory=version_dir)
+                        else:
+                            # Subsequent templates: read existing, splice, write to new version
+                            prev_dir = f"out/{task_slug}/v{leading_version}" if task_slug else "out"
+                            existing = fs.read_file(target_filename, directory=prev_dir) or ""
+                            diff_hint = bs.get("diff_hint")
+                            from src.runtime.knowledge import splice_step_output
+                            spliced = splice_step_output(existing, template_content, target_filename, diff_hint=diff_hint)
+                            leading_version += 1
+                            version_dir = f"out/{task_slug}/v{leading_version}" if task_slug else "out"
+                            output_path = fs.write_file(filename=target_filename, content=spliced, directory=version_dir)
+                            # Update symlink
+                            import os
+                            from pathlib import Path
+                            if task_slug:
+                                link = Path(f"out/{task_slug}/{target_filename}")
+                                if link.is_symlink() or link.exists():
+                                    link.unlink()
+                                link.symlink_to(f"v{leading_version}/{target_filename}")
                         print(f"📋 [PA] Wrote template step {idx + 1} to {output_path}: {bs['step'][:50]}... ({len(template_content)}B)")
-                        # Set output_version so coder knows a v1 file exists
-                        step_state["output_version"] = 1
+                        step_state["output_version"] = leading_version
                     except Exception as e:
                         print(f"⚠️ [PA] Failed to write template step {idx + 1}: {e}")
                     start_idx = idx + 1
