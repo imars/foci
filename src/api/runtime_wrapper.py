@@ -319,6 +319,27 @@ class EventEmittingRuntime(PARuntime):
             foci_agent = FociAgent()
             result = foci_agent.run_triage_cycle(spawner=get_spawner())
             return f"Triage complete: {result}"
+        elif agent_name == "learner":
+            from src.agents.learner import LearnerAgent
+            learner = LearnerAgent(llm=provider.llm, signal_bus=self.signal_bus)
+            # Gather context from knowledge_gap signals
+            gap_context = {}
+            if self.signal_bus:
+                gap_signals = [s for s in self.signal_bus.get_signals(systemic_only=True)
+                               if s.signal_type == "knowledge_gap"]
+                if gap_signals:
+                    gap_context = gap_signals[-1].context
+            # Research the domain first
+            report = self.researcher.research(task, task_id="learner", task_slug="learner")
+            result = learner.learn(query=task, research_report=report, gap_context=gap_context)
+            if result:
+                name = result["name"]
+                n_rules = len(result.get("coder_rules", []))
+                n_checks = len(result.get("tester_checks", []))
+                kws = result.get("detect_keywords", [])
+                return (f"Draft knowledge '{name}' written with {n_rules} coder rules, "
+                        f"{n_checks} tester checks. Keywords: {kws}")
+            return "Could not generate valid domain knowledge from research."
         else:
             return f"Agent '{agent_name}' requires the full pipeline. Use !focus to build."
 
