@@ -22,6 +22,30 @@ _BACKOFF_DURATIONS = {
 _MAX_BACKOFF = 300  # cap for exponential backoff
 _LATENCY_WINDOW = 50  # rolling window size for latency samples
 _SPREAD_THRESHOLD = 0.8  # spread traffic if primary handles > 80% of calls
+_ROBIN_DECAY_SECONDS = 3600  # reset usage counters every hour for fair distribution
+
+# ── Connection Modes ─────────────────────────────────────────────────────────
+# Each mode defines (headroom_weight, speed_weight, description).
+# headroom_weight: how much to favor providers with remaining budget (longevity)
+# speed_weight: how much to favor fast providers (performance)
+CONNECTION_MODES = {
+    "balanced": {
+        "headroom": 0.6, "speed": 0.4,
+        "description": "Default — balance longevity and speed for steady operation",
+    },
+    "performance": {
+        "headroom": 0.15, "speed": 0.85,
+        "description": "Prioritize speed — burn faster providers first, fall back when exhausted",
+    },
+    "endurance": {
+        "headroom": 0.9, "speed": 0.1,
+        "description": "Maximize longevity — strongly favor high-headroom providers, accept slower responses",
+    },
+    "grind": {
+        "headroom": 0.0, "speed": 1.0,
+        "description": "All-out speed — use the fastest provider exclusively, no budget pacing",
+    },
+}
 
 
 @dataclass
@@ -62,6 +86,25 @@ class ProviderHealthRegistry:
     def __init__(self):
         self._lock = threading.Lock()
         self._providers: dict[str, ProviderStatus] = {}
+        # Connection mode: controls speed vs longevity tradeoff
+        self._connection_mode = "balanced"
+        # Round-robin state: tracks estimated token usage per provider within a decay window
+        self._robin_index = 0  # simple counter for rotation
+        self._robin_usage: dict[str, int] = {}  # provider -> estimated tokens used this window
+        self._robin_window_start: float = time.time()
+        # Free-tier capacity hints (estimated tokens/hour to stay safe)
+        # Conservative: aim for 50% of advertised limits to leave headroom
+        self._tier_budgets: dict[str, int] = {
+            "groq":       6_000,    # 12K TPM limit, use ~50%/hr conservatively
+            "cerebras":   30_000,   # 60K TPM, generous
+            "mistral":    100_000,  # 500K TPM, very generous
+            "google":     5_000,    # 10K TPM, tight
+            "nvidia":     20_000,   # 40K TPM
+            "openrouter": 5_000,    # 10K TPM, tight
+            "deepinfra":  15_000,   # 30K TPM
+            "cloudflare": 5_000,    # 10K TPM
+            "hf":         15_000,   # 30K TPM
+        }
 
     def _get_or_create(self, name: str) -> ProviderStatus:
         """Get existing provider status or create a new one. Must hold _lock."""
@@ -185,6 +228,142 @@ class ProviderHealthRegistry:
             # Weighted random by inverse latency (faster = more likely)
             alternatives.sort(key=lambda x: x[1])
             return alternatives[0][0]  # fastest alternative
+
+    def set_tier_budget(self, name: str, tokens_per_hour: int) -> None:
+        """Override the free-tier budget hint for a provider."""
+        with self._lock:
+            self._tier_budgets[name] = tokens_per_hour
+
+    def set_connection_mode(self, mode: str) -> str:
+        """Switch connection mode. Returns the active mode name.
+        Modes: balanced, performance, endurance, grind."""
+        mode = mode.lower().strip()
+        if mode not in CONNECTION_MODES:
+            available = ", ".join(CONNECTION_MODES.keys())
+            raise ValueError(f"Unknown mode '{mode}'. Available: {available}")
+        with self._lock:
+            old = self._connection_mode
+            self._connection_mode = mode
+        desc = CONNECTION_MODES[mode]["description"]
+        print(f"⚡ [Mode] Connection mode: {old} → {mode} ({desc})")
+        return mode
+
+    def get_connection_mode(self) -> dict:
+        """Return current mode name and config."""
+        with self._lock:
+            mode = self._connection_mode
+        return {"mode": mode, **CONNECTION_MODES[mode]}
+
+    def _reset_robin_if_stale(self) -> None:
+        """Reset usage counters if the decay window has elapsed. Must hold _lock."""
+        now = time.time()
+        if now - self._robin_window_start > _ROBIN_DECAY_SECONDS:
+            self._robin_usage.clear()
+            self._robin_window_start = now
+
+    def record_robin_usage(self, name: str, estimated_tokens: int) -> None:
+        """Track estimated token usage for round-robin budgeting."""
+        with self._lock:
+            self._reset_robin_if_stale()
+            self._robin_usage[name] = self._robin_usage.get(name, 0) + estimated_tokens
+
+    def get_robin_headroom(self, name: str) -> float:
+        """Return fraction of budget remaining (1.0 = fresh, 0.0 = exhausted). Thread-safe."""
+        with self._lock:
+            self._reset_robin_if_stale()
+            budget = self._tier_budgets.get(name, 10_000)
+            used = self._robin_usage.get(name, 0)
+            return max(0.0, 1.0 - used / budget)
+
+    def select_robin_provider(self, available_names: list[str]) -> Optional[str]:
+        """Weighted round-robin: pick the available provider using current connection mode.
+
+        Score = headroom * hw + speed_score * sw  (weights from active CONNECTION_MODE)
+        balanced: steady mix; performance: burn fast; endurance: conserve; grind: fastest only.
+        """
+        if not available_names:
+            return None
+        with self._lock:
+            self._reset_robin_if_stale()
+            mode_cfg = CONNECTION_MODES[self._connection_mode]
+            hw = mode_cfg["headroom"]
+            sw = mode_cfg["speed"]
+            candidates = []
+            for name in available_names:
+                ps = self._providers.get(name)
+                if ps and ps.backoff_until > time.time():
+                    continue  # in backoff
+                budget = self._tier_budgets.get(name, 10_000)
+                used = self._robin_usage.get(name, 0)
+                headroom = max(0.0, 1.0 - used / budget)
+                # Speed score: inverse of avg latency, normalized
+                latency = ps.avg_latency_ms if ps and ps.avg_latency_ms > 0 else 5000.0
+                speed_score = min(1.0, 1000.0 / latency)  # 1s = 1.0, 5s = 0.2
+                # Combined score using active mode weights
+                score = headroom * hw + speed_score * sw
+                candidates.append((name, score, headroom))
+
+            if not candidates:
+                return None
+
+            # Sort by score descending; on tie, prefer more headroom
+            candidates.sort(key=lambda x: (-x[1], -x[2]))
+            winner = candidates[0][0]
+
+            # Log rotation decision if interesting
+            if len(candidates) > 1:
+                top3 = [(n, f"{s:.2f}", f"{h:.0%}") for n, s, h in candidates[:3]]
+                print(f"🔄 [Robin] Selected {winner} | top candidates: {top3}")
+            return winner
+
+    def get_diagnostics(self) -> dict:
+        """Return comprehensive diagnostics for the /api/system/llm-diagnostics endpoint."""
+        with self._lock:
+            self._reset_robin_if_stale()
+            now = time.time()
+            window_elapsed = now - self._robin_window_start
+            providers = {}
+            for name, ps in self._providers.items():
+                sorted_samples = sorted(ps.latency_samples) if ps.latency_samples else []
+                budget = self._tier_budgets.get(name, 10_000)
+                used = self._robin_usage.get(name, 0)
+                headroom = max(0.0, 1.0 - used / budget)
+                providers[name] = {
+                    "status": ps.status,
+                    "total_calls": ps.total_calls,
+                    "calls_last_minute": ps.calls_last_minute,
+                    "consecutive_failures": ps.consecutive_failures,
+                    "last_error": ps.error_type or None,
+                    "avg_latency_ms": round(ps.avg_latency_ms, 1),
+                    "p50_ms": round(sorted_samples[len(sorted_samples) // 2], 1) if sorted_samples else None,
+                    "p95_ms": round(sorted_samples[int(len(sorted_samples) * 0.95)], 1) if len(sorted_samples) >= 2 else None,
+                    "backoff_until": round(ps.backoff_until - now, 1) if ps.backoff_until > now else None,
+                    "last_success_ago": round(now - ps.last_success, 1) if ps.last_success > 0 else None,
+                    "last_failure_ago": round(now - ps.last_failure, 1) if ps.last_failure > 0 else None,
+                    # Round-robin stats
+                    "budget_tokens_per_hour": budget,
+                    "tokens_used_this_window": used,
+                    "headroom_pct": round(headroom * 100, 1),
+                }
+            return {
+                "round_robin": {
+                    "enabled": True,
+                    "mode": self._connection_mode,
+                    "mode_description": CONNECTION_MODES[self._connection_mode]["description"],
+                    "weights": {
+                        "headroom": CONNECTION_MODES[self._connection_mode]["headroom"],
+                        "speed": CONNECTION_MODES[self._connection_mode]["speed"],
+                    },
+                    "available_modes": {k: v["description"] for k, v in CONNECTION_MODES.items()},
+                    "window_seconds": _ROBIN_DECAY_SECONDS,
+                    "window_elapsed_seconds": round(window_elapsed, 1),
+                },
+                "providers": providers,
+                "available_count": sum(
+                    1 for ps in self._providers.values() if ps.backoff_until <= now
+                ),
+                "total_calls_all": sum(ps.total_calls for ps in self._providers.values()),
+            }
 
     def get_status(self) -> dict:
         """Return full health status for API exposure."""
