@@ -730,21 +730,11 @@ class EventEmittingRuntime(PARuntime):
             prior_filename = mem.get(self._ctx_key("loki_last_filename", ctx.session_id), "")
             prior_output = mem.get(self._ctx_key("loki_last_output_path", ctx.session_id), "")
 
-            # Iterative development: if we have prior source code from this session,
-            # augment the query so every pipeline agent (planner, coder, tester) sees it.
-            effective_query = query
             is_iterative = prior_source and len(prior_source) > 20
             if is_iterative:
-                effective_query = (
-                    f"ITERATIVE REFINEMENT: Modify the existing {prior_filename} according to this request: {query}\n\n"
-                    f"IMPORTANT: You are improving an EXISTING file, NOT starting from scratch.\n"
-                    f"Keep everything that works; only change what the user asked for.\n"
-                    f"The current source code is:\n"
-                    f"---BEGIN CURRENT SOURCE ({prior_filename})---\n{prior_source}\n---END CURRENT SOURCE---"
-                )
                 print(f"🔄 [Pipeline] Iterative mode: reusing slug={prior_slug}, injecting {len(prior_source)} chars of prior source")
 
-            _, init_state = self.add_task(effective_query)
+            _, init_state = self.add_task(query)
 
             if is_iterative:
                 # Reuse the prior task slug and filename so output stays in the same dir
