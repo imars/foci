@@ -383,6 +383,40 @@ async def get_system_health():
     return health
 
 
+@app.get("/api/system/llm-diagnostics")
+async def get_llm_diagnostics():
+    """Return detailed LLM provider diagnostics: round-robin state, token budgets, latency, health."""
+    try:
+        from src.runtime.provider_health import ProviderHealthRegistry
+        return ProviderHealthRegistry.get_instance().get_diagnostics()
+    except Exception as e:
+        return {"error": str(e)}
+
+
+@app.post("/api/system/connection-mode")
+async def set_connection_mode(body: dict):
+    """Switch connection mode. Body: {"mode": "balanced|performance|endurance|grind"}"""
+    mode = body.get("mode", "").strip()
+    if not mode:
+        from src.runtime.provider_health import ProviderHealthRegistry
+        return ProviderHealthRegistry.get_instance().get_connection_mode()
+    try:
+        from src.runtime.provider_health import ProviderHealthRegistry
+        active = ProviderHealthRegistry.get_instance().set_connection_mode(mode)
+        return {"ok": True, "mode": active, **ProviderHealthRegistry.get_instance().get_connection_mode()}
+    except ValueError as e:
+        return {"ok": False, "error": str(e)}
+
+
+@app.get("/api/system/connection-mode")
+async def get_connection_mode():
+    """Return current connection mode and available modes."""
+    from src.runtime.provider_health import ProviderHealthRegistry, CONNECTION_MODES
+    current = ProviderHealthRegistry.get_instance().get_connection_mode()
+    current["available_modes"] = {k: v["description"] for k, v in CONNECTION_MODES.items()}
+    return current
+
+
 @app.post("/api/analyst/run")
 async def run_analyst(body: dict):
     """Run the Analyst agent and return its report."""
