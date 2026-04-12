@@ -13,9 +13,21 @@ import threading
 from dataclasses import dataclass, field
 from typing import Dict, Any, Optional, List
 
+import re as _re
+
 from src.runtime.pa_runtime import PARuntime
 from src.api.events import PipelineEvent, TaskEventBus, create_bus, remove_bus, _buses
 from src.api.loki_planner import plan as loki_plan, LokiActionPlan
+
+
+def _extract_uid(task: str) -> str | None:
+    """Extract a message UID (numeric) from a task string."""
+    m = _re.search(r'\b(?:uid|message|msg)\s*#?\s*(\d+)', task, _re.IGNORECASE)
+    if m:
+        return m.group(1)
+    # Fallback: any standalone number that looks like a UID
+    m = _re.search(r'\b(\d{1,8})\b', task)
+    return m.group(1) if m else None
 
 
 @dataclass
@@ -340,8 +352,165 @@ class EventEmittingRuntime(PARuntime):
                 return (f"Draft knowledge '{name}' written with {n_rules} coder rules, "
                         f"{n_checks} tester checks. Keywords: {kws}")
             return "Could not generate valid domain knowledge from research."
+        elif agent_name == "emailer":
+            return self._execute_email_action(task)
         else:
             return f"Agent '{agent_name}' requires the full pipeline. Use !focus to build."
+
+    # === Email dispatch ===
+
+    def _execute_email_action(self, task: str) -> str:
+        """Route an email task to the appropriate EmailSkill method."""
+        from src.skills.email_skill import get_email_skill
+        email = get_email_skill()
+        t = task.lower()
+
+        try:
+            if any(k in t for k in ("send", "write to", "email to", "mail to", "compose")):
+                return self._email_send(email, task)
+            elif any(k in t for k in ("reply", "respond to")):
+                return self._email_reply(email, task)
+            elif any(k in t for k in ("search", "find", "look for", "lookup")):
+                return self._email_search(email, task)
+            elif any(k in t for k in ("read message", "open message", "full message", "show message", "fetch message")):
+                return self._email_read(email, task)
+            elif any(k in t for k in ("download", "attachment", "save attachment")):
+                return self._email_download(email, task)
+            elif any(k in t for k in ("thread", "conversation")):
+                return self._email_thread(email, task)
+            elif any(k in t for k in ("folder", "list folder", "mailbox")):
+                folders = email.list_folders()
+                return f"Folders: {', '.join(folders)}"
+            elif any(k in t for k in ("mark read", "mark as read")):
+                uid = _extract_uid(task)
+                if uid:
+                    email.mark_read(uid)
+                    return f"Marked message {uid} as read."
+                return "Could not determine which message to mark as read."
+            elif any(k in t for k in ("mark unread", "mark as unread")):
+                uid = _extract_uid(task)
+                if uid:
+                    email.mark_unread(uid)
+                    return f"Marked message {uid} as unread."
+                return "Could not determine which message to mark as unread."
+            else:
+                # Default: check inbox
+                messages = email.fetch_inbox(limit=10, unread_only=True)
+                if not messages:
+                    messages = email.fetch_inbox(limit=10)
+                if not messages:
+                    return "Inbox is empty."
+                lines = [f"📧 {len(messages)} messages:"]
+                for m in messages:
+                    flag = "●" if m.get("unread") else "○"
+                    lines.append(f"  {flag} [{m['uid']}] {m['from'][:30]} — {m['subject'][:50]} ({m['date'][:16]})")
+                return "\n".join(lines)
+        except RuntimeError as e:
+            return f"Email error: {e}"
+        except Exception as e:
+            return f"Email operation failed: {type(e).__name__}: {e}"
+
+    def _email_send(self, email, task: str) -> str:
+        """Parse a send task and dispatch."""
+        import re
+        # Try to extract: to, subject, body from the task string
+        # Pattern: "send email to X about Y saying Z" or "email X subject Y body Z"
+        to_match = re.search(r'(?:to|email)\s+([\w.+-]+@[\w.-]+)', task, re.IGNORECASE)
+        if not to_match:
+            return "Could not determine recipient. Please specify an email address."
+        to_addr = to_match.group(1)
+
+        # Extract subject
+        subj_match = re.search(r'(?:about|subject|re|regarding)\s+["\']?(.+?)(?:["\']?\s*(?:saying|body|message|with body|$))', task, re.IGNORECASE)
+        subject = subj_match.group(1).strip() if subj_match else "Message from Loki"
+
+        # Extract body
+        body_match = re.search(r'(?:saying|body|message|with body|content)\s+["\']?(.+?)["\']?$', task, re.IGNORECASE)
+        body = body_match.group(1).strip() if body_match else task
+
+        result = email.send(to=to_addr, subject=subject, body=body)
+        if result.get("ok"):
+            return f"Email sent to {to_addr} — Subject: {subject}"
+        return f"Failed to send email: {result}"
+
+    def _email_reply(self, email, task: str) -> str:
+        """Reply to a message."""
+        uid = _extract_uid(task)
+        if not uid:
+            return "Could not determine which message to reply to. Specify a UID."
+        # Extract reply body
+        import re
+        body_match = re.search(r'(?:saying|with|body|message)\s+["\']?(.+?)["\']?$', task, re.IGNORECASE)
+        body = body_match.group(1).strip() if body_match else "Thank you for your message."
+        result = email.reply(uid, body)
+        if result.get("ok"):
+            return f"Reply sent (re: message {uid})"
+        return f"Failed to reply: {result}"
+
+    def _email_search(self, email, task: str) -> str:
+        """Search emails."""
+        import re
+        # Strip the "search/find emails" prefix to get the actual query
+        query = re.sub(r'^.*?(?:search|find|look for|lookup)\s*(?:emails?\s*(?:about|for|with|containing)?)?', '', task, flags=re.IGNORECASE).strip()
+        if not query:
+            query = task
+        messages = email.search(query, limit=10)
+        if not messages:
+            return f"No emails found matching: {query}"
+        lines = [f"📧 {len(messages)} results for '{query}':"]
+        for m in messages:
+            flag = "●" if m.get("unread") else "○"
+            lines.append(f"  {flag} [{m['uid']}] {m['from'][:30]} — {m['subject'][:50]} ({m['date'][:16]})")
+        return "\n".join(lines)
+
+    def _email_read(self, email, task: str) -> str:
+        """Read a full message."""
+        uid = _extract_uid(task)
+        if not uid:
+            return "Could not determine which message to read. Specify a UID."
+        msg = email.fetch_message(uid)
+        if "error" in msg:
+            return msg["error"]
+        body = msg.get("body_text", "") or msg.get("body_html", "")[:500]
+        att_count = len(msg.get("attachments", []))
+        att_str = f" [{att_count} attachments]" if att_count else ""
+        return (f"From: {msg['from']}\nTo: {msg['to']}\nDate: {msg['date']}\n"
+                f"Subject: {msg['subject']}{att_str}\n\n{body[:2000]}")
+
+    def _email_download(self, email, task: str) -> str:
+        """Download an attachment."""
+        uid = _extract_uid(task)
+        if not uid:
+            return "Could not determine which message. Specify a UID."
+        import re
+        idx_match = re.search(r'(?:attachment|index)\s*#?(\d+)', task, re.IGNORECASE)
+        idx = int(idx_match.group(1)) if idx_match else 0
+        path = email.download_attachment(uid, idx)
+        return f"Attachment saved to: {path}"
+
+    def _email_thread(self, email, task: str) -> str:
+        """Fetch a thread."""
+        import re
+        mid_match = re.search(r'<[^>]+>', task)
+        if mid_match:
+            messages = email.fetch_thread(mid_match.group())
+        else:
+            uid = _extract_uid(task)
+            if uid:
+                msg = email.fetch_message(uid)
+                mid = msg.get("message_id", "")
+                if mid:
+                    messages = email.fetch_thread(mid)
+                else:
+                    return "Could not find message ID for threading."
+            else:
+                return "Specify a message UID or Message-ID for thread view."
+        if not messages:
+            return "No thread messages found."
+        lines = [f"📧 Thread ({len(messages)} messages):"]
+        for m in messages:
+            lines.append(f"  [{m['uid']}] {m['from'][:25]} — {m['subject'][:40]} ({m['date'][:16]})")
+        return "\n".join(lines)
 
     # === Memory helpers ===
 
@@ -591,7 +760,7 @@ class EventEmittingRuntime(PARuntime):
             # Pipeline decision
             # Analyst/triage/researcher are standalone agents — if Loki only
             # dispatched standalone agents, never force the build pipeline.
-            _standalone_agents = {"analyst", "triage", "researcher"}
+            _standalone_agents = {"analyst", "triage", "researcher", "emailer"}
             _only_standalone = (
                 action_plan.actions
                 and all(a.get("agent") in _standalone_agents for a in action_plan.actions)
