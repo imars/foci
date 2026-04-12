@@ -22,6 +22,7 @@ coder_rules:
   - "Grid cell values are INTEGERS 0-9 (not strings). The color lookup must use integer keys: const colors = {0:'#000000', 1:'#0074D9', 2:'#FF4136', 3:'#2ECC40', 4:'#FFDC00', 5:'#AAAAAA', 6:'#F012BE', 7:'#FF851B', 8:'#7FDBFF', 9:'#870C25'}; Use colors[cellValue] where cellValue is an integer."
   - "NEVER use switch/case with string comparison for color lookup — cell values are integers, not strings."
   - "NEVER reference external JS libraries that don't exist. No arc-puzzle.min.js, no custom CDN libraries. Use only vanilla JavaScript."
+  - "Output RAW HTML directly — do NOT output Python code that generates HTML. The file must start with <!DOCTYPE html> and contain actual HTML/CSS/JS, not a Python script."
   - "CRITICAL: To list available puzzles, use a HARDCODED list of ~20 well-known puzzle IDs for the initial dropdown. Example IDs: 007bbfb7, 00d62c1b, 017c7c7b, 025d127b, 045e512c, 0520fde7, 05f2a901, 06df4c85, 08ed6ac7, 0962bcdd, 0b148d64, 0ca9ddb6, 0d3d703e, 0e206a2e, 10fcaaa3, 11852cab, 1190e5a7, 12eac192, 137eaa46, 150deff5. Do NOT call the GitHub API to list directories."
   - "CRITICAL: Write a reusable function renderGrid(containerId, gridData) that creates a grid of colored div cells from a 2D array. Use this function for ALL grid displays."
   - "When a puzzle is loaded, display ALL training examples (each showing input grid AND output grid side by side) plus the test input grid."
