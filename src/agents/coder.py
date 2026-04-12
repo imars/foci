@@ -387,25 +387,18 @@ class CoderAgent:
             import yaml as _yaml
             _research_context = _yaml.dump(_research_report, default_flow_style=False, sort_keys=False)[:3000]
 
-        is_iterative_refinement = state.get("iterative_refinement", False)
-
         # === MODE 1: Tool-calling (remote LLMs with structured output) ===
-        # Skip tool-calling for iterative refinement — Mode 2 (incremental build)
-        # handles it properly with existing code context and modification instructions.
         response = None
         tool_executed = False
-        if not is_iterative_refinement:
-            try:
-                response = await asyncio.wait_for(
-                    self.chain.ainvoke({"messages": messages}),
-                    timeout=120
-                )
-            except asyncio.TimeoutError:
-                print(f"⚠️ [CoderAgent] Chain LLM timed out after 120s — will use model_selector")
-            except Exception as chain_err:
-                print(f"⚠️ [CoderAgent] Chain LLM failed: {chain_err} — will use model_selector")
-        else:
-            print(f"🔄 [CoderAgent] Skipping tool-calling mode — iterative refinement uses incremental build")
+        try:
+            response = await asyncio.wait_for(
+                self.chain.ainvoke({"messages": messages}),
+                timeout=120
+            )
+        except asyncio.TimeoutError:
+            print(f"⚠️ [CoderAgent] Chain LLM timed out after 120s — will use model_selector")
+        except Exception as chain_err:
+            print(f"⚠️ [CoderAgent] Chain LLM failed: {chain_err} — will use model_selector")
 
         if response and hasattr(response, "tool_calls") and response.tool_calls:
             for tool_call in response.tool_calls:
@@ -486,6 +479,7 @@ class CoderAgent:
         # (e.g. Step 1 wrote a template via skip_llm, and Step 2 needs to extend it)
         # Also incremental if this is an iterative refinement (prior build in session)
         step_idx = state.get("current_step_index", 0)
+        is_iterative_refinement = state.get("iterative_refinement", False)
         is_incremental = bool(existing_code and (tester_feedback or step_idx > 0 or is_iterative_refinement))
 
         # Get current build step (if using test-based decomposition)
