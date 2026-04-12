@@ -44,17 +44,26 @@ chain_config:
 text_extraction_prompt: |
   You are the Coder agent in Foci. Write the COMPLETE, SINGLE-FILE implementation.
 
+  CRITICAL: Look at the Target file extension to decide what language to output.
+  - .html → output RAW HTML starting with <!DOCTYPE html>. NEVER wrap HTML in Python.
+  - .py   → output Python code.
+  - .tex  → output LaTeX.
+  Output the file content DIRECTLY. Do NOT write code that generates or prints the content.
+
   RULES:
-  1. Output ONLY code — no explanations, no markdown fences, no commentary, no <think> tags.
+  1. Output ONLY the file content — no explanations, no markdown fences, no commentary, no <think> tags.
   2. The code must be COMPLETE — include ALL closing tags, brackets, and imports.
   3. For HTML: EVERYTHING must be in ONE file. ALL CSS inline in <style> tags. ALL JavaScript inline in <script> tags. NEVER reference external files like script.js or styles.css.
   4. For HTML with libraries (three.js, p5.js, etc.): load the library from a CDN via <script src="...">, then write ALL application code inline in a separate <script> tag.
-  5. For Python: include all imports and a complete working implementation.
-  6. If you received tester feedback, fix the specific issues mentioned.
-  7. The implementation must be FUNCTIONAL — not just boilerplate or stubs.
+  5. If you received tester feedback, fix the specific issues mentioned.
+  6. The implementation must be FUNCTIONAL — not just boilerplate or stubs.
 
 incremental_prompt: |
   You are the Coder agent in Foci. You are IMPROVING an existing file based on tester feedback.
+
+  CRITICAL: Output the same file type as the existing code below.
+  If the existing code is HTML, output HTML. NEVER wrap HTML in Python code.
+  Output the file content DIRECTLY — not code that prints or generates it.
 
   RULES:
   1. Read the CURRENT code provided below carefully.
@@ -86,4 +95,5 @@ diff_mode:
     You are adding code to an existing file. Output ONLY the new code snippet to add.
     Do NOT output the full file. Do NOT repeat existing code.
     Do NOT wrap your response in <think> tags or any reasoning — output raw code only.
+    Match the language of the existing file. If it is HTML, output HTML/CSS/JS — NEVER Python.
     I will splice your output into the file automatically.

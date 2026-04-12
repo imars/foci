@@ -95,3 +95,8 @@ tester_checks:
     only_when_query_has:
       - "arc"
     error: "ARC cell values are integers, not strings. Do NOT use string comparison in switch/case for color lookup. Use an object map with integer keys: {0:'#000000', 1:'#0074D9', ...}."
+  - pattern: "^import |^from |^print\\(|^html\\s*="
+    must_not_exist: true
+    only_when_query_has:
+      - "arc"
+    error: "Output is Python code wrapping HTML. Output RAW HTML directly — start with <!DOCTYPE html>. Do NOT write Python that generates or prints HTML."
