@@ -494,6 +494,18 @@ class CoderAgent:
                 existing_code = self._read_existing_file(target_filename, state)
                 is_incremental = bool(existing_code and (tester_feedback or step_idx > 0))
 
+            # === skip_llm: use template directly, no LLM call ===
+            if current_step.get("skip_llm") and current_step.get("template"):
+                from src.runtime.knowledge import apply_template_step, splice_step_output
+                template_content = apply_template_step(current_step)
+                if existing_code:
+                    diff_hint = current_step.get("diff_hint")
+                    content = splice_step_output(existing_code, template_content, target_filename, diff_hint=diff_hint)
+                else:
+                    content = template_content
+                print(f"📋 [CoderAgent] skip_llm: applied template directly ({len(template_content)}B template → {len(content)}B total)")
+                return self._write_and_return(state, target_filename, content, current_model)
+
         # === MODE 3: Diff-based generation (small local models or user-requested) ===
         use_diff = (is_incremental and current_step and
                     (coding_mode == "diff" or self._should_use_diff_mode(current_model, len(existing_code or ""))))

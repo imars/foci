@@ -102,6 +102,40 @@ class TesterAgent:
             Path(tmp_path).unlink(missing_ok=True)
         return []
 
+    _RUNTIME_SCRIPT = Path(__file__).parent.parent.parent / "scripts" / "check_html_runtime.js"
+
+    def _check_runtime(self, filepath: Path, filename: str) -> List[str]:
+        """Run generated HTML in a headless browser and check for JS runtime errors."""
+        if not filename.endswith((".html", ".htm")):
+            return []
+        if not self._RUNTIME_SCRIPT.exists():
+            return []
+        try:
+            import os
+            env = os.environ.copy()
+            npm_global = subprocess.run(
+                ["npm", "root", "-g"], capture_output=True, text=True, timeout=5)
+            if npm_global.returncode == 0:
+                env["NODE_PATH"] = npm_global.stdout.strip()
+            result = subprocess.run(
+                ["node", str(self._RUNTIME_SCRIPT), str(filepath.resolve())],
+                capture_output=True, text=True, timeout=30, env=env
+            )
+            stdout = result.stdout.strip()
+            if stdout == "SKIP" or stdout == "NO_ERRORS":
+                return []
+            if result.returncode != 0 and stdout:
+                import json
+                try:
+                    errors = json.loads(stdout)
+                    first_err = errors[0] if errors else "unknown runtime error"
+                    return [f"JavaScript runtime error: {first_err}. Fix the JS code so it runs without errors in the browser."]
+                except json.JSONDecodeError:
+                    return [f"JavaScript runtime error: {stdout[:200]}. Fix the JS code."]
+        except (subprocess.TimeoutExpired, FileNotFoundError):
+            pass  # playwright not available — skip gracefully
+        return []
+
     # Phrases that are confirmations, not task descriptions. If user_query
     # matches one of these, context resolution upstream failed.
     _CONFIRMATION_PHRASES = {
@@ -267,6 +301,12 @@ class TesterAgent:
                 print(f"📋 [Tester] Step {step_idx + 1}/{total} acceptance test PASSED")
 
         all_issues.extend(self._check_completeness(content, target_filename, user_query))
+
+        # Runtime check: only on final step when all static checks pass (avoids
+        # expensive browser launch on intermediate steps or already-broken files).
+        if not all_issues and is_final_step:
+            runtime_issues = self._check_runtime(filepath, target_filename)
+            all_issues.extend(runtime_issues)
 
         if not all_issues:
             print(f"✅ [Tester] {target_filename} PASSED all checks ({len(content)} bytes)")
