@@ -710,15 +710,43 @@ class EventEmittingRuntime(PARuntime):
         """Run the full pipeline in background. User chat stays responsive."""
         status = "unknown"
         try:
-            # Use the original query for add_task (filename/extension inference)
-            # then inject prior research into the pipeline messages separately
+            from langchain_core.messages import HumanMessage
+            mem = self._get_memory()
+
+            # Check for prior build in this session (iterative development)
+            prior_source = mem.get(self._ctx_key("loki_last_source", ctx.session_id), "")
+            prior_slug = mem.get(self._ctx_key("loki_last_slug", ctx.session_id), "")
+            prior_filename = mem.get(self._ctx_key("loki_last_filename", ctx.session_id), "")
+            prior_output = mem.get(self._ctx_key("loki_last_output_path", ctx.session_id), "")
+
             _, init_state = self.add_task(query)
 
+            # Iterative development: if we have prior source code from this session,
+            # inject it so the coder can refine rather than rebuild from scratch.
+            if prior_source and len(prior_source) > 20:
+                # Reuse the prior task slug and filename so output stays in the same dir
+                if prior_slug:
+                    init_state["task_slug"] = prior_slug
+                if prior_filename:
+                    init_state["target_filename"] = prior_filename
+                    # Ensure the output dir exists for the reused slug
+                    from pathlib import Path
+                    task_out_dir = Path(self.out_dir) / prior_slug
+                    task_out_dir.mkdir(parents=True, exist_ok=True)
+
+                iterative_ctx = (
+                    f"ITERATIVE REFINEMENT — You are improving an EXISTING file, not starting from scratch.\n"
+                    f"The user's previous version is below. Modify it according to the new request.\n"
+                    f"Keep everything that works; only change what the user asked for.\n"
+                    f"File: {prior_filename}\n"
+                    f"---BEGIN CURRENT SOURCE---\n{prior_source}\n---END CURRENT SOURCE---"
+                )
+                init_state["messages"] = init_state.get("messages", []) + [HumanMessage(content=iterative_ctx)]
+                print(f"🔄 [Pipeline] Iterative mode: reusing slug={prior_slug}, injecting {len(prior_source)} chars of prior source")
+
             # Inject prior research context so the planner can skip re-researching
-            mem = self._get_memory()
             last_result = mem.get(self._ctx_key("loki_last_result", ctx.session_id), None)
-            if last_result and len(last_result) > 50:
-                from langchain_core.messages import HumanMessage
+            if last_result and len(last_result) > 50 and not prior_source:
                 research_note = f"PRIOR RESEARCH (already gathered — use this, skip re-researching):\n{last_result[:800]}"
                 init_state["messages"] = init_state.get("messages", []) + [HumanMessage(content=research_note)]
             if model_preference:
@@ -796,6 +824,25 @@ class EventEmittingRuntime(PARuntime):
     def _save_pipeline_result(self, result: Dict[str, Any],
                               session_id: Optional[str] = None) -> None:
         mem = self._get_memory()
+        output_file = result.get("output_file", "")
+        task_slug = result.get("task_slug", "")
+        target_filename = result.get("target_filename", "")
+
+        # Read actual source code from the output file for iterative context
+        source_code = result.get("source_code") or ""
+        if not source_code and output_file:
+            try:
+                from pathlib import Path
+                p = Path(output_file)
+                if p.exists() and p.stat().st_size < 50_000:
+                    source_code = p.read_text(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+        # Save rich context so follow-up builds can iterate on prior output
         mem.set(self._ctx_key("loki_last_result", session_id),
-                f"Pipeline completed: {result.get('output_file', 'unknown')}, "
-                f"success={result.get('success', False)}")
+                f"Pipeline completed: {output_file}, success={result.get('success', False)}")
+        mem.set(self._ctx_key("loki_last_source", session_id), source_code[:8000] if source_code else "")
+        mem.set(self._ctx_key("loki_last_slug", session_id), task_slug)
+        mem.set(self._ctx_key("loki_last_filename", session_id), target_filename)
+        mem.set(self._ctx_key("loki_last_output_path", session_id), output_file)
