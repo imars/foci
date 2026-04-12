@@ -27,6 +27,12 @@
       "runtimeExecutable": "/Users/ian/dev/projects/agents/foci/.venv/bin/python3",
       "runtimeArgs": ["-m", "http.server", "8000"],
       "port": 8000
+    },
+    {
+      "name": "rubiks-preview",
+      "runtimeExecutable": "/Users/ian/dev/projects/agents/foci/.venv/bin/python3",
+      "runtimeArgs": ["-m", "http.server", "8001", "--directory", "/Users/ian/dev/projects/agents/foci/out/rubiks-cube-game/v7"],
+      "port": 8001
     }
   ]
 }
