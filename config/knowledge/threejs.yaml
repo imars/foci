@@ -68,14 +68,39 @@ build_steps:
         </script>
         </body>
         </html>
-    - step: "Create THREE.Scene, PerspectiveCamera, WebGLRenderer. Add AmbientLight and DirectionalLight. Do NOT create an animate() function or call requestAnimationFrame — that will be added later. Write ONLY the scene/camera/renderer/lighting JavaScript."
+    - step: "Create THREE.Scene, PerspectiveCamera (fov 75), WebGLRenderer with antialias. Add AmbientLight(0x404040) and DirectionalLight at (5,10,7). Do NOT add requestAnimationFrame, rotateFace, keyboard listeners, mouse drag, scramble, or solve — those are added in later steps. Write ONLY scene/camera/renderer/lighting setup."
       test: "THREE.Scene, THREE.PerspectiveCamera, WebGLRenderer, document.body, AmbientLight, DirectionalLight"
       diff_hint: js
-    - step: "Create cubeGroup (THREE.Group), add to scene. Nested for-loops x,y,z from -1 to 1, skip center. For EACH cubie create its OWN array of 6 new MeshLambertMaterial with per-face colors based on position (0xff0000 if x===1, 0x111111 otherwise, etc). Store userData.initialPosition and initialQuaternion. Write ONLY the new code."
+    - step: "Create cubeGroup (THREE.Group), add to scene. Nested for-loops x,y,z from -1 to 1, skip (0,0,0). For EACH cubie create its OWN array of 6 new MeshLambertMaterial with per-face colors (0xff0000 if x===1 else 0x111111, etc). Store userData.initialPosition = position.clone() and userData.initialQuaternion = quaternion.clone(). Do NOT add rotateFace, keyboard, mouse, scramble, or solve. Write ONLY cubie creation code."
       test: "THREE.Group, for, BoxGeometry, cubeGroup, MeshLambertMaterial, 0xff0000, 0x111111, initialPosition, initialQuaternion"
       diff_hint: js
     - step: "Add camera orbit with spherical coordinates and mouse drag."
-      test: "theta, phi, radius, Math.sin, Math.cos, camera.lookAt, mousedown, mousemove, mouseup"
+      test: "theta, phi, radius, Math.sin, Math.cos, camera.lookAt, mousedown, mousemove, mouseup, isDragging"
+      skip_llm: true
+      template: |
+        var theta = 0.8, phi = 1.0, radius = 7;
+        function updateCamera() {
+          camera.position.set(
+            radius * Math.sin(phi) * Math.sin(theta),
+            radius * Math.cos(phi),
+            radius * Math.sin(phi) * Math.cos(theta)
+          );
+          camera.lookAt(cubeGroup.position);
+        }
+        updateCamera();
+        var isDragging = false, prevMX = 0, prevMY = 0;
+        renderer.domElement.addEventListener('mousedown', function(e) {
+          isDragging = true; prevMX = e.clientX; prevMY = e.clientY;
+        });
+        window.addEventListener('mousemove', function(e) {
+          if (!isDragging) return;
+          theta += (e.clientX - prevMX) * 0.01;
+          phi -= (e.clientY - prevMY) * 0.01;
+          phi = Math.max(0.1, Math.min(Math.PI - 0.1, phi));
+          prevMX = e.clientX; prevMY = e.clientY;
+          updateCamera();
+        });
+        window.addEventListener('mouseup', function() { isDragging = false; });
       diff_hint: js
     - step: "Implement rotateFace(axis, layer, direction) function."
       test: "rotateFace, Math.round, applyAxisAngle, premultiply, setFromAxisAngle"
