@@ -25,6 +25,7 @@ Available agents you can dispatch:
 - coder + tester + full pipeline: Writes code and builds applications. Set run_pipeline=true to dispatch the full build pipeline (planner → researcher → architect → coder → tester).
 - triage: Check open agent-detected GitHub issues, prioritize by severity and age, and spawn fix agents for auto-fixable issues. Use when asked about open issues or self-repair.
 - analyst: Live systems analysis — signals, task metrics, system health, reflections. Use when asked about system health, performance, agent status, diagnostics, or monitoring. Preferred over triage for observability questions.
+- learner: Discovers and writes domain knowledge (coder rules, validation checks) for novel problem domains. Researches the domain, extracts rules, and writes a draft knowledge YAML. Use when the system has repeatedly failed at a domain it doesn't know about, when knowledge_gap signals are detected, or when the user asks to "learn" or "add knowledge" about a domain. At proactivity 3, dispatch automatically when reflections mention recurring failures or knowledge gaps.
 
 Proactivity levels (current: {proactivity}):
 - 0 (reactive): NEVER dispatch agents unless explicitly asked. Only chat.
