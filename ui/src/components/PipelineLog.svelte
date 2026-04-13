@@ -25,7 +25,17 @@
 
   function truncate(text, max = 80) {
     if (!text) return '';
-    const first = text.split('\n')[0];
+    let first = text.split('\n')[0];
+    // Strip markdown code fence markers (e.g. "```python", "```latex") from display
+    first = first.replace(/^```\w*\s*$/, '').trim();
+    if (!first) {
+      // First line was just a fence — grab the next non-empty line
+      const lines = text.split('\n');
+      for (let i = 1; i < lines.length; i++) {
+        const l = lines[i].trim();
+        if (l && l !== '```') { first = l; break; }
+      }
+    }
     return first.length > max ? first.slice(0, max) + '…' : first;
   }
 
