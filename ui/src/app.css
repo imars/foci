@@ -112,3 +112,39 @@ body {
   animation: root-glow-pulse 2s ease-in-out infinite;
   letter-spacing: 0.05em;
 }
+
+/* Pipeline Gantt — active bar pulse */
+@keyframes gantt-active {
+  0%, 100% { opacity: 0.7; }
+  50% { opacity: 1; }
+}
+.gantt-active {
+  animation: gantt-active 1.5s ease-in-out infinite;
+}
+
+/* Pipeline Gantt — now cursor blink */
+@keyframes gantt-now {
+  0%, 100% { opacity: 0.4; }
+  50% { opacity: 1; }
+}
+.gantt-now-cursor {
+  animation: gantt-now 2s ease-in-out infinite;
+}
+
+/* Agent card — error state pulse */
+@keyframes error-pulse {
+  0%, 100% { border-color: var(--error); }
+  50% { border-color: transparent; }
+}
+.agent-error {
+  animation: error-pulse 1s ease-in-out infinite;
+}
+
+/* Agent card — completion flash */
+@keyframes complete-flash {
+  0% { background-color: color-mix(in srgb, var(--success) 20%, var(--bg-primary)); }
+  100% { background-color: var(--bg-primary); }
+}
+.agent-complete-flash {
+  animation: complete-flash 0.6s ease-out forwards;
+}
