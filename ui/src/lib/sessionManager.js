@@ -255,6 +255,20 @@ export function reorderSessions(fromIndex, toIndex) {
 }
 
 /**
+ * Rename a session.
+ */
+export async function renameSession(sessionId, title) {
+  try {
+    await updateSessionApi(sessionId, { title });
+    sessions.update(list =>
+      list.map(s => s.id === sessionId ? { ...s, title } : s)
+    );
+  } catch (e) {
+    console.error('[sessionManager] renameSession failed:', e);
+  }
+}
+
+/**
  * Toggle pin state for a session. Pinned sessions sort first in the sidebar.
  */
 export function togglePin(sessionId) {
