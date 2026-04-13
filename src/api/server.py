@@ -631,6 +631,39 @@ async def serve_dashboard():
     raise HTTPException(status_code=404, detail="Dashboard not found — build it first")
 
 
+# --- LaTeX compilation endpoint ---
+
+@app.post("/api/latex/compile")
+async def compile_latex(body: dict):
+    """Compile LaTeX source to PDF using latex.ytotech.com API."""
+    import httpx
+
+    source = body.get("source", "")
+    if not source:
+        raise HTTPException(status_code=400, detail="Missing 'source' field")
+
+    try:
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            resp = await client.post(
+                "https://latex.ytotech.com/builds/sync",
+                json={
+                    "compiler": "pdflatex",
+                    "resources": [{"main": True, "content": source}],
+                },
+            )
+        if resp.status_code == 201:
+            import base64
+            pdf_b64 = base64.b64encode(resp.content).decode()
+            return {"status": 0, "pdf_base64": pdf_b64}
+        else:
+            return {
+                "status": 1,
+                "log": resp.text[:2000],
+            }
+    except Exception as e:
+        return {"status": -1, "log": f"Compilation service error: {e}"}
+
+
 # Serve built Svelte app in production
 if UI_DIST.exists():
     app.mount("/", StaticFiles(directory=str(UI_DIST), html=True), name="ui")
