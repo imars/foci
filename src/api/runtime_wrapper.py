@@ -341,17 +341,38 @@ class EventEmittingRuntime(PARuntime):
                                if s.signal_type == "knowledge_gap"]
                 if gap_signals:
                     gap_context = gap_signals[-1].context
+            # Check if neural/combined mode requested
+            mode = action.get("mode", None) if isinstance(action, dict) else None
             # Research the domain first
             report = self.researcher.research(task, task_id="learner", task_slug="learner")
             result = learner.learn(query=task, research_report=report, gap_context=gap_context)
-            if result:
+            if result is None:
+                return "Could not generate valid domain knowledge from research."
+            # Neural/combined results include a pipeline_query for transformer training
+            if result.get("mode") == "neural" and result.get("pipeline_query"):
+                spec = result["spec"]
+                pipeline_query = result["pipeline_query"]
+                # Register spec as draft in model registry
+                from src.transformers.registry import get_model_registry
+                registry = get_model_registry()
+                registry.register(spec, f"models/{spec['name']}.pth")
+                # Trigger pipeline to build the transformer
+                bus.emit(event_type="agent_message", agent="learner",
+                         content=f"Designing transformer: {spec['name']} — "
+                                 f"triggering pipeline to build and train.")
+                # Return pipeline query for dispatch
+                return (f"PIPELINE_DISPATCH: {pipeline_query}\n"
+                        f"Transformer spec '{spec['name']}' registered as draft. "
+                        f"Pipeline will build {spec['framework']} model: {spec['purpose']}")
+            # Symbolic result
+            if isinstance(result, dict) and "name" in result:
                 name = result["name"]
                 n_rules = len(result.get("coder_rules", []))
                 n_checks = len(result.get("tester_checks", []))
                 kws = result.get("detect_keywords", [])
                 return (f"Draft knowledge '{name}' written with {n_rules} coder rules, "
                         f"{n_checks} tester checks. Keywords: {kws}")
-            return "Could not generate valid domain knowledge from research."
+            return str(result)
         elif agent_name == "emailer":
             return self._execute_email_action(task)
         else:
@@ -768,7 +789,9 @@ class EventEmittingRuntime(PARuntime):
 
             _build_keywords = ("build", "create", "produce", "make", "implement",
                                "generate", "write", "develop", "code", "output",
-                               "pdf", "script", "app", "program", "file")
+                               "pdf", "script", "app", "program", "file",
+                               "upgrade", "integrate", "hot-swap", "train model",
+                               "transformer")
             # Iterative keywords only trigger pipeline when there's prior output in session
             _iterative_keywords = ("add", "change", "update", "modify", "refactor",
                                    "fix", "improve", "redesign", "restyle", "remove",
@@ -862,6 +885,18 @@ class EventEmittingRuntime(PARuntime):
                     last_action_result = result
                 except Exception as e:
                     self._emit_to_ctx(ctx, "error", agent=agent_name, content=str(e))
+
+            # Check if learner requested a pipeline dispatch (neural training)
+            if (last_action_result
+                    and isinstance(last_action_result, str)
+                    and last_action_result.startswith("PIPELINE_DISPATCH:")):
+                pipeline_query = last_action_result.split("PIPELINE_DISPATCH:", 1)[1].split("\n")[0].strip()
+                print(f"🧠 [Loki] Learner triggered neural pipeline: {pipeline_query[:80]}...")
+                self._save_context(action_plan, stripped, action_plan.reply,
+                                  session_id=session_id)
+                asyncio.create_task(self._run_pipeline_background(
+                    pipeline_query, task_id, ctx, task_start))
+                return task_id
 
             # Save context
             self._save_context(action_plan, stripped, action_plan.reply, last_action_result,
