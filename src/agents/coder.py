@@ -219,6 +219,14 @@ def _validate_content(content: str, filename: str, config: dict) -> tuple[bool, 
         except SyntaxError as e:
             return False, f"Python syntax error: {e}."
     if is_latex:
+        # Reject Python code wrapped around LaTeX
+        first_line = content.strip().split("\n", 1)[0].strip()
+        if re.match(r'^(import |from |def |print\(|html\s*=)', first_line):
+            return False, (
+                "Output is Python code, not LaTeX. "
+                "Write the .tex file content directly — start with \\documentclass. "
+                "Do NOT write Python that generates or prints LaTeX."
+            )
         if "\\documentclass" not in content:
             return False, "LaTeX file missing \\documentclass declaration."
         if "\\end{document}" not in content:
