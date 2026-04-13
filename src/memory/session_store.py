@@ -107,7 +107,18 @@ class SessionStore:
         session = data["sessions"].get(session_id)
         if not session:
             return False
-        session["events"] = events  # Replace rather than append — frontend is source of truth
+        existing = session.get("events", [])
+        if len(events) >= len(existing):
+            # Frontend has more or equal events — accept as source of truth
+            session["events"] = events
+        else:
+            # Frontend has fewer events (e.g. page reload lost history).
+            # Append only the new events (by timestamp) to preserve history.
+            last_ts = existing[-1].get("timestamp", 0) if existing else 0
+            new_events = [e for e in events if e.get("timestamp", 0) > last_ts]
+            if new_events:
+                session["events"] = existing + new_events
+            # else: nothing new — keep existing, don't shrink
         session["updated_at"] = time.time()
         self._save(data)
         return True
