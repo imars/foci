@@ -1,0 +1,70 @@
+# config/knowledge/transformers.yaml
+# Domain knowledge: teaches the coder HOW to build transformer models.
+# Used when the learner triggers a neural learning pipeline run.
+
+name: transformer-models
+detect_keywords:
+  - transformer
+  - detector
+  - neural model
+  - pattern recognition
+  - train model
+  - basedetector
+  - classifier model
+
+model_hint: __cerebras__
+
+coder_rules:
+  - "CRITICAL: Import from src.transformers.base — use TransformerSpec, BaseTrainer, BaseDetector, TrainingResult."
+  - "CRITICAL: The output script MUST be self-contained — it trains AND saves the model when run as __main__."
+  - "Use BaseTrainer(spec) for PyTorch models. It handles train/predict/save/load."
+  - "For Keras models: import from src.transformers.backends.keras_backend and use KerasTrainer."
+  - "For TensorFlow SavedModel: import from src.transformers.backends.tensorflow_backend."
+  - "Always create a TransformerSpec first with all required fields: name, purpose, domain, input_dim."
+  - "Save trained models to models/{name}.pth (PyTorch) or models/{name}.keras (Keras) or models/{name}/ (TF SavedModel)."
+  - "After training, print accuracy metrics in the format: 'ACCURACY: {value:.3f}' for tester validation."
+  - "Print 'MODEL_SAVED: {path}' after saving for tester to locate the artifact."
+  - "Training data should be fetched or generated programmatically — do NOT hardcode large datasets."
+  - "Use lazy imports for torch/tensorflow/keras — import inside functions, not at module top level."
+  - "Keep models small: d_model <= 512, num_layers <= 4. These are targeted detectors, not foundation models."
+  - "Always validate the TransformerSpec before training — call spec.validate() and handle errors."
+  - "For binary classification: use BCELoss (PyTorch) or binary_crossentropy (Keras). Output is sigmoid [0,1]."
+  - "For multi-class: use CrossEntropyLoss (PyTorch) or sparse_categorical_crossentropy (Keras)."
+
+tester_checks:
+  - pattern: "from src\\.transformers\\.(base|backends)"
+    must_exist: true
+    error: "Must import from src.transformers.base or src.transformers.backends. Do NOT rewrite the transformer from scratch."
+
+  - pattern: "TransformerSpec\\("
+    must_exist: true
+    error: "Must create a TransformerSpec. This is the contract between designer and builder."
+
+  - pattern: "\\.train\\("
+    must_exist: true
+    error: "Must call .train() on the trainer to actually train the model."
+
+  - pattern: "\\.save\\(|torch\\.save\\("
+    must_exist: true
+    error: "Must save the trained model to disk after training."
+
+  - pattern: "if __name__.*==.*__main__"
+    must_exist: true
+    error: "Script must be runnable as __main__ — the tester executes it to train and validate."
+
+  - pattern: "ACCURACY:"
+    must_exist: true
+    error: "Must print 'ACCURACY: {value}' after training for tester to validate accuracy threshold."
+
+  - pattern: "MODEL_SAVED:"
+    must_exist: true
+    error: "Must print 'MODEL_SAVED: {path}' after saving for tester to locate the artifact."
+
+build_steps:
+  transformer:
+    - step: "Write transformer module extending BaseDetector"
+      test: "TransformerSpec,BaseTrainer,from src.transformers"
+    - step: "Add training pipeline with data collection"
+      test: ".train(,ACCURACY:"
+    - step: "Add model save and validation output"
+      test: "MODEL_SAVED:,.save("

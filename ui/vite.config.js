@@ -9,4 +9,7 @@ export default defineConfig({
       '/api': 'http://localhost:7860',
     },
   },
+  optimizeDeps: {
+    include: ['latex.js'],
+  },
 })

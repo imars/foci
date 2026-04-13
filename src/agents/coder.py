@@ -89,17 +89,33 @@ def _sanitize_latex(text: str) -> str:
     Only touches lines that aren't LaTeX commands/comments."""
     lines = text.split("\n")
     result = []
+    # Environments where & is a column separator — don't escape it there
+    tabular_envs = ("\\begin{tabular", "\\end{tabular",
+                     "\\begin{align", "\\end{align",
+                     "\\begin{array", "\\end{array",
+                     "\\begin{eqnarray", "\\end{eqnarray")
+    in_tabular = False
     for line in lines:
         stripped = line.lstrip()
+        # Track tabular-like environments for & escaping
+        if any(env in line for env in tabular_envs):
+            if "\\begin{" in line:
+                in_tabular = True
+            if "\\end{" in line:
+                in_tabular = False
         # Skip comment lines and \url{} lines (% in URLs is handled by hyperref)
         if stripped.startswith("%") or "\\url{" in line or "\\href{" in line:
             result.append(line)
             continue
-        # Escape unescaped % (not already \%)
-        # Only in lines that contain text content (have letters before the %)
-        if "%" in line and "\\%" not in line:
-            # Replace % with \% but only if not at start of line
+        # Escape unescaped %
+        if "%" in line:
             line = re.sub(r'(?<!\\)%', r'\\%', line)
+        # Escape unescaped & (but not inside tabular/align environments)
+        if "&" in line and not in_tabular:
+            line = re.sub(r'(?<!\\)&', r'\\&', line)
+        # Escape unescaped #
+        if "#" in line:
+            line = re.sub(r'(?<!\\)#', r'\\#', line)
         result.append(line)
     return "\n".join(result)
 
