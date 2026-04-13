@@ -442,16 +442,16 @@ async def get_agents_detail():
     from src.memory.simple_memory import memory
     from src.runtime.signal_bus import get_signal_bus
 
-    agent_names = ["loki", "planner", "researcher", "architect", "coder", "tester", "executor"]
+    agent_names = ["loki", "planner", "researcher", "architect", "coder", "tester", "executor", "learner"]
     agent_colors = {
         "loki": "#d29922", "planner": "#58a6ff", "researcher": "#bc8cff",
         "architect": "#f78166", "coder": "#3fb950", "tester": "#f85149",
-        "executor": "#f0883e",
+        "executor": "#f0883e", "learner": "#79c0ff",
     }
     agent_roles = {
         "loki": "Orchestrator", "planner": "Coordinator", "researcher": "Deep Research",
         "architect": "Focus Design", "coder": "Code Gen", "tester": "Validation",
-        "executor": "Execution",
+        "executor": "Execution", "learner": "Knowledge Extraction",
     }
 
     task_history = memory.get("task_history", [])
@@ -518,6 +518,7 @@ async def get_agents_status():
         {"name": "Architect", "role": "Focus Design", "color": "#f78166"},
         {"name": "Coder", "role": "Code Gen", "color": "#3fb950"},
         {"name": "Tester", "role": "Validation", "color": "#f85149"},
+        {"name": "Learner", "role": "Knowledge Extraction", "color": "#79c0ff"},
     ]
 
     # If any tasks are active, the pipeline is running
@@ -629,6 +630,39 @@ async def serve_dashboard():
         if p.is_file():
             return FileResponse(p, media_type="text/html")
     raise HTTPException(status_code=404, detail="Dashboard not found — build it first")
+
+
+# --- LaTeX compilation endpoint ---
+
+@app.post("/api/latex/compile")
+async def compile_latex(body: dict):
+    """Compile LaTeX source to PDF using latex.ytotech.com API."""
+    import httpx
+
+    source = body.get("source", "")
+    if not source:
+        raise HTTPException(status_code=400, detail="Missing 'source' field")
+
+    try:
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            resp = await client.post(
+                "https://latex.ytotech.com/builds/sync",
+                json={
+                    "compiler": "pdflatex",
+                    "resources": [{"main": True, "content": source}],
+                },
+            )
+        if resp.status_code == 201:
+            import base64
+            pdf_b64 = base64.b64encode(resp.content).decode()
+            return {"status": 0, "pdf_base64": pdf_b64}
+        else:
+            return {
+                "status": 1,
+                "log": resp.text[:2000],
+            }
+    except Exception as e:
+        return {"status": -1, "log": f"Compilation service error: {e}"}
 
 
 # Serve built Svelte app in production
