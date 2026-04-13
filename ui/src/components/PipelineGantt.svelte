@@ -17,6 +17,7 @@
     coder: 'var(--agent-coder)',
     tester: 'var(--agent-tester)',
     executor: 'var(--agent-executor)',
+    learner: 'var(--agent-learner)',
   };
 
   let containerEl = $state(null);
