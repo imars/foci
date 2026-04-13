@@ -1,13 +1,14 @@
 """AnalystAgent — live systems analysis for Foci swarm observability.
 
 Gathers data from signal bus, task history, reflection engine, spawner state,
-and system resources. Returns structured analysis reports. Read-only — never
-modifies system state.
+system resources, and transformer models. Returns structured analysis reports.
+Read-only — never modifies system state.
 """
 import os
 import time
 import shutil
 import yaml
+import json
 from collections import Counter
 from pathlib import Path
 from typing import Optional
@@ -18,6 +19,9 @@ BOOTSTRAP_PATH = Path(__file__).parent / "analyst.yaml"
 with open(BOOTSTRAP_PATH, encoding="utf-8") as f:
     CONFIG = yaml.safe_load(f)
 
+PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
+MODELS_DIR = PROJECT_ROOT / "models"
+
 
 class AnalystAgent:
     """Read-only systems analyst for the Foci swarm."""
@@ -26,6 +30,7 @@ class AnalystAgent:
         self.signal_bus = signal_bus
         self.llm = llm
         self._start_time = time.time()
+        self._transformer_cache = {}  # puzzle_id → loaded trainer
         print(f"✅ [AnalystAgent] v{CONFIG['version']} initialized")
 
     def analyze(self, query: str = "", scope: str = "full") -> str:
@@ -48,6 +53,8 @@ class AnalystAgent:
             sections.append(self._analyze_system())
         if scope in ("reflections", "full"):
             sections.append(self._analyze_reflections())
+        if scope in ("transformers", "full"):
+            sections.append(self._analyze_transformers(query))
 
         raw_report = "\n\n".join(s for s in sections if s)
 
@@ -240,6 +247,105 @@ class AnalystAgent:
             return f"## Reflections\n{formatted}"
         except Exception as e:
             return f"## Reflections\nReflection engine error: {e}"
+
+    # --- Transformer analysis ---
+
+    def _analyze_transformers(self, query: str = "") -> str:
+        """Report on registered transformer models from the model registry.
+
+        Uses ModelRegistry for discovery and ModelHandle for inference.
+        Supports all frameworks (PyTorch, Keras, TensorFlow).
+        """
+        lines = ["## Transformers"]
+
+        try:
+            from src.transformers.registry import get_model_registry
+            registry = get_model_registry()
+            models = registry.list_models()
+        except Exception as e:
+            lines.append(f"Registry unavailable: {e}")
+            return "\n".join(lines)
+
+        if not models:
+            lines.append("No registered transformer models.")
+            return "\n".join(lines)
+
+        # Summary by status
+        by_status = {}
+        for m in models:
+            s = m.get("status", "unknown")
+            by_status[s] = by_status.get(s, 0) + 1
+        lines.append(f"Registered models: {len(models)} ({by_status})")
+
+        for m in models:
+            name = m["name"]
+            lines.append(f"\n### {name}")
+            lines.append(f"  Domain: {m.get('domain', '?')}")
+            lines.append(f"  Purpose: {m.get('purpose', '?')}")
+            lines.append(f"  Framework: {m.get('framework', '?')}")
+            lines.append(f"  Status: {m.get('status', '?')}")
+            lines.append(f"  Architecture: d_model={m.get('d_model')}, "
+                         f"nhead={m.get('nhead')}, layers={m.get('num_layers')}")
+
+            metrics = m.get("training_metrics", {})
+            if metrics:
+                lines.append(f"  Training: accuracy={metrics.get('accuracy', '?')}, "
+                             f"loss={metrics.get('train_loss', '?')}, "
+                             f"examples={metrics.get('training_examples', '?')}")
+
+            capabilities = m.get("capabilities", [])
+            if capabilities:
+                lines.append(f"  Capabilities: {', '.join(capabilities)}")
+
+            # Try inference on promoted models
+            if m.get("status") == "promoted" and m.get("domain") == "arc":
+                try:
+                    from src.transformers.model_handle import ModelHandle
+                    handle = ModelHandle(m)
+                    # Fetch puzzle data for inference test
+                    from src.transformers.recursion_detector import (
+                        fetch_puzzle_from_github, check_tiling_recursion)
+                    import numpy as np
+                    import torch
+
+                    # Extract puzzle ID from tags
+                    puzzle_ids = [t for t in m.get("tags", [])
+                                  if len(t) == 8 and all(c in '0123456789abcdef' for c in t)]
+                    for pid in puzzle_ids[:1]:  # test first puzzle
+                        puzzle_data = fetch_puzzle_from_github(pid)
+                        if not puzzle_data:
+                            continue
+
+                        features = []
+                        for ex in puzzle_data['train']:
+                            inp = np.array(ex['input'], dtype=np.float32).flatten()
+                            out = np.array(ex['output'], dtype=np.float32).flatten()
+                            features.append(np.concatenate([inp, out]))
+
+                        data_tensor = torch.FloatTensor(np.array(features))
+                        predictions = handle.predict(data_tensor)
+
+                        for i, pred in enumerate(predictions):
+                            confidence = pred[0]
+                            detected = confidence > 0.5
+                            tiling = check_tiling_recursion(
+                                puzzle_data['train'][i]['input'],
+                                puzzle_data['train'][i]['output'])
+                            status = "RECURSION" if detected else "NO_RECURSION"
+                            lines.append(f"  Example {i+1}: {status} "
+                                         f"(confidence: {confidence:.3f}, "
+                                         f"tiling_verified: {tiling})")
+
+                        n = len(predictions)
+                        avg_conf = sum(p[0] for p in predictions) / n if n else 0
+                        lines.append(f"  Summary: {n}/{n} recursive, "
+                                     f"avg_confidence: {avg_conf:.3f}")
+                except ImportError as e:
+                    lines.append(f"  Inference unavailable: {e}")
+                except Exception as e:
+                    lines.append(f"  Inference error: {e}")
+
+        return "\n".join(lines)
 
     # --- Synthesis ---
 

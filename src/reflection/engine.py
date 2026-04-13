@@ -40,6 +40,7 @@ def analyze(max_age_days: int = 7) -> List[Reflection]:
     reflections.extend(_detect_repeated_signals(entries))
     reflections.extend(_detect_model_failures(entries))
     reflections.extend(_detect_learner_opportunities(entries))
+    reflections.extend(_detect_transformer_opportunities(entries))
     return reflections
 
 
@@ -211,4 +212,44 @@ def _detect_learner_opportunities(entries: List[Dict]) -> List[Reflection]:
                             f"and write coder rules + tester checks. "
                             f'Use: {{"agent": "learner", "task": "{ext} best practices"}}'),
             ))
+    return results
+
+
+# ---------------------------------------------------------------------------
+# Heuristic 6: Transformer opportunities — pattern recognition needs
+# ---------------------------------------------------------------------------
+
+def _detect_transformer_opportunities(entries: List[Dict]) -> List[Reflection]:
+    """When capability_gap or knowledge_gap signals cluster around tasks
+    involving pattern recognition, classification, or detection, suggest
+    training a transformer model via the learner's neural mode."""
+    _PATTERN_KEYWORDS = {"pattern", "detect", "classify", "recognize", "predict",
+                         "grid", "puzzle", "arc", "transform", "symmetry",
+                         "recursion", "tiling", "structure"}
+
+    gap_count = 0
+    pattern_queries: List[str] = []
+
+    for e in entries:
+        signals = e.get("signals", [])
+        has_gap = any(s in signals for s in ("knowledge_gap", "capability_gap"))
+        if not has_gap:
+            continue
+
+        query = (e.get("user_query", "") or "").lower()
+        if any(kw in query for kw in _PATTERN_KEYWORDS):
+            gap_count += 1
+            pattern_queries.append(query[:60])
+
+    results = []
+    if gap_count >= 2:
+        queries = pattern_queries[-3:]
+        results.append(Reflection(
+            category="transformer_opportunity",
+            evidence=(f"{gap_count} gap signals related to pattern recognition tasks. "
+                      f"Recent: {'; '.join(queries)}"),
+            suggestion=(f"Dispatch the learner in neural mode to train a transformer "
+                        f"for this pattern recognition domain. "
+                        f'Use: {{"agent": "learner", "task": "pattern detection", "mode": "combined"}}'),
+        ))
     return results

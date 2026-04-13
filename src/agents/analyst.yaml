@@ -1,5 +1,5 @@
 name: analyst
-version: "0.1.0"
+version: "0.2.0"
 codename: systems_analyst
 type: observability
 
@@ -16,6 +16,8 @@ system_prompt: |
   - Spawner state: active threads, capacity utilization
   - MCP infrastructure: search engine health scores, latency, effective priorities,
     and MCP server connectivity (via WebSearchSkill.health_report() and MCPClient)
+  - Transformers: trained ML models for pattern detection (recursion, tiling, etc.)
+    in ARC puzzle data. Loads models lazily, runs inference, reports confidence scores.
 
   MCP LAYER: The system has an MCP (Model Context Protocol) client that connects to external
   tool servers (configured in config/mcp_servers.yaml). When reporting system health, include
