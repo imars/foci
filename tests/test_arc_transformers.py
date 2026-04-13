@@ -101,19 +101,19 @@ def submit_puzzle(puzzle_id: str, info: dict) -> str:
     dims_str = ", ".join(info.get("dims", []))
 
     prompt = (
-        f"Write a Python script (.py file) using PyTorch and BaseTrainer to train a "
-        f"transformer detector for ARC task {puzzle_id}. "
-        f"The task has {info.get('n_train', '?')} training examples ({dims_str}). "
-        f"The Python script must: "
-        f"1) from src.transformers.base import TransformerSpec, BaseTrainer. "
-        f"2) Fetch data from https://raw.githubusercontent.com/fchollet/ARC-AGI/master/data/training/{puzzle_id}.json. "
-        f"3) Pad all input/output arrays to 30x30 zeros, flatten, concatenate → 1800-dim features. "
-        f"4) Create TransformerSpec(name='{puzzle_id}_detector', purpose='pattern detection', "
-        f"domain='arc', input_dim=1800, d_model=128, nhead=4, num_layers=2). "
-        f"5) Train with BaseTrainer for 100 epochs (all examples labeled 1.0). "
-        f"6) Save to models/{puzzle_id}_detector.pth. "
-        f"7) Print 'ACCURACY: X.XXX' and 'MODEL_SAVED: models/{puzzle_id}_detector.pth'. "
-        f"This is a .py file that runs as if __name__ == '__main__'."
+        f"Write a Python script using PyTorch BaseTrainer to train a "
+        f"transformer detector for ARC-AGI dataset ID {puzzle_id}. "
+        f"This has {info.get('n_train', '?')} training examples ({dims_str}). "
+        f"Python script requirements: "
+        f"from src.transformers.base import TransformerSpec, BaseTrainer; "
+        f"fetch JSON from https://raw.githubusercontent.com/fchollet/ARC-AGI/master/data/training/{puzzle_id}.json; "
+        f"pad arrays to 30x30, flatten, concatenate input+output → 1800-dim features; "
+        f"TransformerSpec(name='{puzzle_id}_detector', purpose='pattern detection', "
+        f"domain='arc', input_dim=1800, d_model=128, nhead=4, num_layers=2); "
+        f"train with BaseTrainer for 100 epochs (all examples labeled 1.0); "
+        f"save to models/{puzzle_id}_detector.pth; "
+        f"print ACCURACY: and MODEL_SAVED: markers. "
+        f"Output filename: {puzzle_id}_detector.py"
     )
 
     # Use !focus prefix to bypass Loki and force pipeline directly
@@ -151,7 +151,7 @@ def run_batch(puzzle_ids: list, results: dict):
     # Monitor each task
     for pid, task_id in tasks.items():
         print(f"\n--- Monitoring {pid} (task: {task_id}) ---")
-        events = stream_events(task_id, timeout=300)
+        events = stream_events(task_id, timeout=600)
 
         success = False
         error_msg = ""
@@ -170,19 +170,27 @@ def run_batch(puzzle_ids: list, results: dict):
                 # Check for success markers
                 if "MODEL_SAVED" in content:
                     model_saved = True
-                if "ACCURACY" in content:
+                if "ACCURACY:" in content:
                     success = True
+                # Check for failure markers
+                if "VALIDATION FAILED" in content:
+                    success = False
+                    error_msg = content[:200]
                 # Truncate long messages
                 short = content[:120] + ("..." if len(content) > 120 else "")
                 print(f"  [{agent}] {short}")
             elif etype == "output_written":
-                print(f"  [output] File written: {content[:80]}")
-                success = True
+                if "validation" not in content:
+                    print(f"  [output] File written: {content[:80]}")
             elif etype == "task_complete":
                 meta = evt.get("metadata", {})
-                if meta.get("success"):
-                    success = True
-                print(f"  [complete] success={meta.get('success', '?')}")
+                # Only mark success if we saw ACCURACY marker
+                if meta.get("success") and success:
+                    pass  # keep success=True
+                elif not success:
+                    success = False
+                print(f"  [complete] pipeline_success={meta.get('success', '?')}, "
+                      f"model_trained={success}")
             elif etype == "error":
                 error_msg = content
                 print(f"  [ERROR] {content[:120]}")
