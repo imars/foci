@@ -939,12 +939,16 @@ class EventEmittingRuntime(PARuntime):
 
             # Only enter iterative mode if the new task is related to the prior one.
             # Compare the new LLM-generated slug with the prior slug — if they share
-            # no words, this is a new task and should get its own slug/dir.
+            # no meaningful words, this is a new task and should get its own slug/dir.
             if is_iterative and prior_slug:
                 new_slug = init_state.get("task_slug", "")
-                prior_words = set(prior_slug.split("-"))
-                new_words = set(new_slug.split("-"))
-                overlap = prior_words & new_words - {"the", "a", "an"}
+                # Words that describe format/type rather than task content
+                _generic = {"the", "a", "an", "latex", "html", "python", "web", "app",
+                            "simple", "basic", "hello", "world", "template", "document",
+                            "file", "code", "script", "project", "new", "test"}
+                prior_words = set(prior_slug.split("-")) - _generic
+                new_words = set(new_slug.split("-")) - _generic
+                overlap = prior_words & new_words
                 if not overlap:
                     print(f"🆕 [Pipeline] New task detected: prior={prior_slug}, new={new_slug} — skipping iterative mode")
                     is_iterative = False
