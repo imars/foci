@@ -12,6 +12,7 @@
     coder: 'var(--agent-coder)',
     tester: 'var(--agent-tester)',
     executor: 'var(--agent-executor)',
+    learner: 'var(--agent-learner)',
     loki: 'var(--agent-loki)',
     learner: 'var(--agent-learner)',
   };
