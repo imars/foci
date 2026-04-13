@@ -1,7 +1,7 @@
 name: focus_001
-version: "0.6.0"
+version: "0.7.0"
 codename: foci_master_blueprint
-last_updated: "2026-04-11"
+last_updated: "2026-04-13"
 author: systems_architect (Grok)
 
 purpose: |
@@ -15,22 +15,27 @@ description: |
   self-describing agent configuration (YAML + optional code artifacts) that can be discovered, activated, suspended,
   composed, or retired at runtime by the meta_foci_agent.
   The system is designed for continuous self-improvement and protocol maturation, now incorporating hybrid LLM routing,
-  hybrid persistence, versioned output, domain knowledge base, and a chat-first Svelte 5 + FastAPI SSE frontend as canonical primitives.
+  hybrid persistence, versioned output, domain knowledge base, MCP tool integration, email automation,
+  autonomous learning (LearnerAgent), and a chat-first Svelte 5 + FastAPI SSE frontend as canonical primitives.
 
 bootstrap_strategy:
   enabled: true
   dependencies_on_existing_protocol:
-    - project.yaml (now canonical; meta_foci_agent owns it — v2.3.0+)
+    - project.yaml (now canonical; meta_foci_agent owns it — v2.4.0+)
     - agent_communication_v1 (already implemented via project.yaml)
     - state_persistence_hooks (already implemented via project.yaml)
     - yaml_schema_validator (already implemented via project.yaml)
     - collaboration_primitives (already implemented via project.yaml)
     - hybrid_llm_routing (LLMProvider + HybridLLMRouter node — remote safe personality + local full tools)
     - hybrid_persistence_hierarchy (SimpleMemory + VectorMemory ChromaDB + DbSkill SQLite with smart gating)
+    - mcp_integration (MCPClient with lazy connections to 7+ external tool servers — config/mcp_servers.yaml)
+    - email_integration (EmailSkill IMAP/SMTP provider-agnostic — loki@foqi.org via Resend)
+    - learner_agent (autonomous domain knowledge discovery — symbolic YAML + neural transformer pathways)
+    - provider_health (automatic failover, weighted round-robin rotation, per-provider metrics)
   seeding_sequence:
-    - Load current project.yaml v2.3.0 and all focus_*.yaml files via existing parser
+    - Load current project.yaml v2.4.0 and all focus_*.yaml files via existing parser
     - Instantiate meta_foci_agent using implemented agent_messaging primitives
-    - Hand meta_foci_agent this very file (focus_001.yaml v0.5.0) as its initial goal
+    - Hand meta_foci_agent this very file (focus_001.yaml v0.7.0) as its initial goal
     - Enter self-improvement loop (meta agent may propose further updates to itself, project.yaml, or any agent YAML)
     - Automatically initialise HybridLLMRouter and Hybrid Persistence Hierarchy during bootstrap
 
@@ -48,7 +53,11 @@ architecture:
     - interfaces: YAML API, chatroom, CLI, Loki front-end (Svelte 5 + Tailwind + FastAPI SSE) with View/Dash toggle, multi-session sidebar, 4-level proactivity (reactive/suggestive/active/root)
     - hybrid_llm_layer: LLMProvider + HybridLLMRouter (remote safe + local full tools + TPD resilience) + parallel provider racing (7 providers)
     - knowledge_base: domain-specific rules (config/knowledge/*.yaml) loaded at runtime
-  bootstrap: "meta_foci_agent seeded with focus_001.yaml v0.6.0 + project.yaml v2.3.0; automatically initialises hybrid routing, persistence layers, reflection engine, and knowledge base"
+    - learner_agent: autonomous knowledge discovery (symbolic YAML extraction + neural transformer training)
+    - mcp_layer: Model Context Protocol bridge to external tool servers (search, docs, browser, git, filesystem)
+    - email_layer: provider-agnostic IMAP/SMTP integration via EmailSkill
+    - provider_health: health monitoring, automatic failover, weighted round-robin rotation across all LLM providers
+  bootstrap: "meta_foci_agent seeded with focus_001.yaml v0.7.0 + project.yaml v2.4.0; automatically initialises hybrid routing, persistence layers, reflection engine, knowledge base, MCP connections, and email integration"
 
 core_components:
   - name: focus_schema
@@ -158,13 +167,13 @@ evolution_guidelines:
   - All changes are committed to the living project.yaml and focus catalog.
 
 validation_criteria:
-  - The meta_foci_agent, when seeded with this file + project.yaml v2.3.0 + existing protocol, must be able to generate a working foci system end-to-end.
+  - The meta_foci_agent, when seeded with this file + project.yaml v2.4.0 + existing protocol, must be able to generate a working foci system end-to-end.
   - Hybrid LLM routing and Hybrid Persistence Hierarchy must initialise correctly.
   - Zero manual intervention required after initial bootstrap.
   - System must remain coherent after 10+ self-improvement cycles.
   - No infinite loops under any condition (loop-breakers and safety_nets enforced).
 
 references:
-  - project.yaml (living protocol definition — single source of truth, v2.3.0+)
+  - project.yaml (living protocol definition — single source of truth, v2.4.0+)
   - Implemented primitives: chatroom_send, wait, code_execution, browse_page, etc.
-  - Emergent primitives now canonical: YAML-driven bootstrap, hybrid_llm_routing, hybrid_persistence_hierarchy, knowledge_base, versioned_output, cross_session_reflection, parallel_provider_racing, multi_session_management, analyst_agent
+  - Emergent primitives now canonical: YAML-driven bootstrap, hybrid_llm_routing, hybrid_persistence_hierarchy, knowledge_base, versioned_output, cross_session_reflection, parallel_provider_racing, multi_session_management, analyst_agent, mcp_integration, email_integration, learner_agent, provider_health, iterative_refinement

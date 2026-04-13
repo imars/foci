@@ -35,6 +35,7 @@ python src/main.py --mode api
 | POST | `/api/tasks` | Submit a pipeline task (body: `{"prompt": "..."}`) |
 | GET | `/api/tasks/{id}/events` | SSE stream of pipeline events |
 | POST | `/api/tasks/{id}/cancel` | Cancel a running task |
+| POST | `/api/tasks/{id}/message` | Send iterative refinement message to Loki |
 | GET | `/api/tasks/history` | Recent task history |
 | GET | `/api/output/{path}` | Serve files from `out/` directory |
 
@@ -159,6 +160,7 @@ Set in `.env` or export directly:
 - `DEEPINFRA_API_KEY` — DeepInfra API key (optional)
 - `CLOUDFLARE_API_KEY` — Cloudflare Workers AI key (optional)
 - `HF_TOKEN` — HuggingFace token (optional)
+- `RESEND_API_KEY` — Resend API key (for EmailSkill sending via loki@foqi.org)
 
 ## Tests
 
@@ -174,6 +176,15 @@ pytest tests/test_loki_reflection_scenarios.py -v
 
 # Concurrent sessions — simultaneous tasks and SSE streaming
 pytest tests/test_concurrent_sessions.py -v
+
+# ARC transformer training and batch testing (20/20)
+pytest tests/test_arc_transformers.py -v
+
+# EmailSkill send/receive tests
+pytest tests/test_email_skill.py -v
+
+# LearnerAgent knowledge discovery
+pytest tests/test_learner.py -v
 
 # All unit tests (excludes live LLM tests)
 pytest tests/ -v -m "not live"
