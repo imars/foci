@@ -4,7 +4,7 @@
  */
 
 /** Pipeline agent order for Gantt layout */
-export const PIPELINE_AGENTS = ['planner', 'researcher', 'architect', 'coder', 'tester', 'executor'];
+export const PIPELINE_AGENTS = ['planner', 'researcher', 'architect', 'coder', 'tester', 'executor', 'learner'];
 
 /** Agents to exclude from span building (not pipeline agents) */
 const EXCLUDED_AGENTS = new Set(['user', 'system']);
