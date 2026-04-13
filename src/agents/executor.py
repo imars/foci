@@ -166,7 +166,9 @@ class ExecutorAgent:
             return final_message, next_role
             
         except Exception as e:
+            import traceback
             print(f"⚠️ CoderAgent error: {e} — falling back to legacy Executor path")
+            traceback.print_exc()
             return self._fallback_execute(state, focus_manifest)
 
     def _fallback_execute(self, state: Dict[str, Any], focus_manifest: Any) -> Tuple[str, str]:

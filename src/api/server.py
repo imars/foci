@@ -518,6 +518,7 @@ async def get_agents_status():
         {"name": "Architect", "role": "Focus Design", "color": "#f78166"},
         {"name": "Coder", "role": "Code Gen", "color": "#3fb950"},
         {"name": "Tester", "role": "Validation", "color": "#f85149"},
+        {"name": "Executor", "role": "Execution", "color": "#f0883e"},
         {"name": "Learner", "role": "Knowledge Extraction", "color": "#79c0ff"},
     ]
 

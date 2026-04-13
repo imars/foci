@@ -935,12 +935,26 @@ class EventEmittingRuntime(PARuntime):
             prior_output = mem.get(self._ctx_key("loki_last_output_path", ctx.session_id), "")
 
             is_iterative = prior_source and len(prior_source) > 20
-            if is_iterative:
-                print(f"🔄 [Pipeline] Iterative mode: reusing slug={prior_slug}, injecting {len(prior_source)} chars of prior source")
-
             _, init_state = self.add_task(query)
 
+            # Only enter iterative mode if the new task is related to the prior one.
+            # Compare the new LLM-generated slug with the prior slug — if they share
+            # no meaningful words, this is a new task and should get its own slug/dir.
+            if is_iterative and prior_slug:
+                new_slug = init_state.get("task_slug", "")
+                # Words that describe format/type rather than task content
+                _generic = {"the", "a", "an", "latex", "html", "python", "web", "app",
+                            "simple", "basic", "hello", "world", "template", "document",
+                            "file", "code", "script", "project", "new", "test"}
+                prior_words = set(prior_slug.split("-")) - _generic
+                new_words = set(new_slug.split("-")) - _generic
+                overlap = prior_words & new_words
+                if not overlap:
+                    print(f"🆕 [Pipeline] New task detected: prior={prior_slug}, new={new_slug} — skipping iterative mode")
+                    is_iterative = False
+
             if is_iterative:
+                print(f"🔄 [Pipeline] Iterative mode: reusing slug={prior_slug}, injecting {len(prior_source)} chars of prior source")
                 # Reuse the prior task slug and filename so output stays in the same dir
                 if prior_slug:
                     init_state["task_slug"] = prior_slug
