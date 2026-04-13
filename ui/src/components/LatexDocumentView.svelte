@@ -2,17 +2,11 @@
   /** @type {{ source: string, onerror?: (msg: string) => void }} */
   let { source, onerror } = $props();
 
+  import { parse, HtmlGenerator } from 'latex.js';
+
   let containerEl = $state(null);
   let rendering = $state(false);
   let renderError = $state(null);
-  let latexModule = null;
-
-  async function getLatexModule() {
-    if (!latexModule) {
-      latexModule = await import('latex.js');
-    }
-    return latexModule;
-  }
 
   $effect(() => {
     const src = source;
@@ -22,7 +16,7 @@
     rendering = true;
     renderError = null;
 
-    getLatexModule().then(({ parse, HtmlGenerator }) => {
+    try {
       // Clear previous render
       el.replaceChildren();
 
@@ -42,11 +36,11 @@
       if (content) el.appendChild(content);
 
       rendering = false;
-    }).catch(err => {
+    } catch (err) {
       rendering = false;
       renderError = err.message || 'Failed to render LaTeX';
       onerror?.(renderError);
-    });
+    }
   });
 </script>
 
