@@ -20,9 +20,35 @@
       // Clear previous render
       el.replaceChildren();
 
-      // Strip \usepackage lines for packages latex.js can't load in browser
-      // (they use require() which isn't available in ESM bundles)
-      const cleaned = src.replace(/^\\usepackage(?:\[.*?\])?\{.*?\}.*$/gm, '');
+      // latex.js only supports a subset of LaTeX. Strip unsupported preamble
+      // commands that cause parse failures before \begin{document}.
+      let cleaned = src;
+      // Remove \usepackage lines (latex.js can't load packages via require())
+      cleaned = cleaned.replace(/^\\usepackage(?:\[.*?\])?\{.*?\}.*$/gm, '');
+      // Remove unsupported preamble commands that crash the parser
+      const unsupported = [
+        /^\\usetikzlibrary\{.*?\}.*$/gm,
+        /^\\geometry\{.*?\}.*$/gm,
+        /^\\definecolor\{.*?\}\{.*?\}\{.*?\}.*$/gm,
+        /^\\pagecolor\{.*?\}.*$/gm,
+        /^\\backgroundsetup\{[\s\S]*?\}$/gm,
+        /^\\setlength\{.*?\}\{.*?\}.*$/gm,
+        /^\\pagestyle\{.*?\}.*$/gm,
+        /^\\fancyhf.*$/gm,
+        /^\\renewcommand\{.*?\}.*$/gm,
+        /^\\newcommand\{.*?\}.*$/gm,
+      ];
+      for (const re of unsupported) {
+        cleaned = cleaned.replace(re, '');
+      }
+      // Replace unsupported inline commands with their content
+      cleaned = cleaned.replace(/\\textquotesingle\b\s*/g, "'");
+      cleaned = cleaned.replace(/\\textquotedblleft\b\s*/g, '\u201C');
+      cleaned = cleaned.replace(/\\textquotedblright\b\s*/g, '\u201D');
+      cleaned = cleaned.replace(/\\scalebox\{[^}]*\}\{/g, '{');
+      cleaned = cleaned.replace(/\\fontsize\{[^}]*\}\{[^}]*\}\\selectfont\s*/g, '');
+      cleaned = cleaned.replace(/\\pagebreak\b/g, '');
+      cleaned = cleaned.replace(/\\vspace\*?\{[^}]*\}/g, '');
 
       const generator = new HtmlGenerator({ hyphenate: false });
       const doc = parse(cleaned, { generator });
