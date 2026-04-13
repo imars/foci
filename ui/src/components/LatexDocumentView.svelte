@@ -29,6 +29,8 @@
     await loadScript();
     engine = new window.PdfTeXEngine();
     await engine.loadEngine();
+    // Connect to TeX Live CDN so packages (geometry, hyperref, beamer, tikz, etc.) are fetched on demand
+    engine.setTexliveEndpoint('https://texlive2.swiftlatex.com/');
     engineReady = true;
     return engine;
   }
