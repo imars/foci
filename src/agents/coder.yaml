@@ -47,8 +47,9 @@ text_extraction_prompt: |
   CRITICAL: Look at the Target file extension to decide what language to output.
   - .html → output RAW HTML starting with <!DOCTYPE html>. NEVER wrap HTML in Python.
   - .py   → output Python code.
-  - .tex  → output LaTeX.
-  Output the file content DIRECTLY. Do NOT write code that generates or prints the content.
+  - .tex  → output LaTeX source starting with \documentclass. NEVER wrap LaTeX in Python.
+  Output the file content DIRECTLY. Do NOT write Python code that generates or prints the content.
+  For .tex files: start with \documentclass, NOT with import or print(). Write raw LaTeX, not Python.
 
   RULES:
   1. Output ONLY the file content — no explanations, no markdown fences, no commentary, no <think> tags.
@@ -62,7 +63,8 @@ incremental_prompt: |
   You are the Coder agent in Foci. You are IMPROVING an existing file based on tester feedback.
 
   CRITICAL: Output the same file type as the existing code below.
-  If the existing code is HTML, output HTML. NEVER wrap HTML in Python code.
+  If the existing code is HTML, output HTML. If the existing code is LaTeX, output LaTeX.
+  NEVER wrap HTML or LaTeX in Python code.
   Output the file content DIRECTLY — not code that prints or generates it.
 
   RULES:
