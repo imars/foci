@@ -6,6 +6,14 @@
   let width = $derived(widths[$sessionSidebarState] || 0);
   let isWide = $derived($sessionSidebarState === 'wide');
 
+  // Search filter
+  let searchQuery = $state('');
+  let filteredSessions = $derived(
+    searchQuery.trim()
+      ? $sessions.filter(s => (s.title || '').toLowerCase().includes(searchQuery.trim().toLowerCase()))
+      : $sessions
+  );
+
   // Long-press delete: armed session ID (null = none armed)
   let deleteArmedId = $state(null);
   let longPressTimer = null;
@@ -102,21 +110,22 @@
   style="width: {width}px"
 >
   <div class="w-[200px] h-full flex flex-col">
-    <!-- New session button -->
-    <button
-      onclick={() => createSession()}
-      class="flex items-center gap-2 px-2 {isWide ? 'py-1' : 'py-2'} {isWide ? 'min-h-0' : 'min-h-[41px]'} border-b border-[var(--border)] text-[var(--text-muted)] hover:text-[var(--accent)] transition-all duration-300 ease-in-out cursor-pointer shrink-0"
-      title="New session"
-    >
-      <span class="w-8 text-center text-base shrink-0">+</span>
+    <!-- Search / narrow icon -->
+    <div class="flex items-center px-2 {isWide ? 'py-1' : 'py-2'} {isWide ? 'min-h-0' : 'min-h-[41px]'} border-b border-[var(--border)] transition-all duration-300 ease-in-out shrink-0">
+      <span class="w-8 text-center text-base shrink-0 text-[var(--text-muted)]">⌕</span>
       {#if isWide}
-        <span class="text-xs truncate">New session</span>
+        <input
+          type="text"
+          bind:value={searchQuery}
+          placeholder="Search sessions..."
+          class="flex-1 bg-transparent text-xs text-[var(--text-secondary)] placeholder-[var(--text-muted)] outline-none border-none min-w-0"
+        />
       {/if}
-    </button>
+    </div>
 
     <!-- Session list -->
     <div class="flex-1 overflow-y-auto">
-      {#each $sessions as session (session.id)}
+      {#each filteredSessions as session (session.id)}
         {@const isActive = session.id === $activeSessionId}
         {@const isArmed = session.id === deleteArmedId}
         {@const isPinned = $pinnedSessions.has(session.id)}
