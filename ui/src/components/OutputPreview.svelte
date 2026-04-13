@@ -3,14 +3,16 @@
   import { events, latestOutput, sidebarOpen, panelMode } from '../lib/stores.js';
   import { getOutputUrl } from '../lib/api.js';
   import DashPanel from './DashPanel.svelte';
+  import LatexDocumentView from './LatexDocumentView.svelte';
 
   let iframeKey = $state(0);
   let prevVersion = null;
 
   // LaTeX viewer state
-  let viewMode = $state('preview'); // 'preview' | 'source'
+  let viewMode = $state('preview'); // 'preview' | 'source' | 'document'
   let texSource = $state('');
   let texLoading = $state(false);
+  let docRenderError = $state(null);
 
   // Resize state
   let panelWidth = $state(400);
@@ -217,7 +219,7 @@
 
   // Fetch full .tex source when switching to source view or when .tex is primary
   $effect(() => {
-    const needsSource = (viewMode === 'source' && texSourceUrl)
+    const needsSource = ((viewMode === 'source' || viewMode === 'document') && texSourceUrl)
       || ($latestOutput?.filename?.endsWith('.tex') && previewUrl);
     const url = texSourceUrl || (previewUrl?.replace(/\?v=\d+$/, ''));
     if (needsSource && url) {
@@ -236,22 +238,31 @@
     }
   });
 
-  /** Basic LaTeX syntax highlighting — returns HTML */
+  /** LaTeX syntax highlighting — returns HTML with line numbers */
   function highlightLatex(src) {
     const esc = s => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-    return esc(src)
-      // Comments (% to end of line, but not \%)
-      .replace(/((?:^|[^\\]))(%.*$)/gm, '$1<span class="tex-comment">$2</span>')
-      // Math: $...$ and $$...$$
-      .replace(/(\$\$[\s\S]*?\$\$)/g, '<span class="tex-math">$1</span>')
-      .replace(/(\$[^$\n]+?\$)/g, '<span class="tex-math">$1</span>')
-      // Commands: \word
-      .replace(/(\\[a-zA-Z@]+\*?)/g, '<span class="tex-cmd">$1</span>')
-      // Braces
-      .replace(/([{}])/g, '<span class="tex-brace">$1</span>')
-      // Environment names inside begin/end
-      .replace(/(\\(?:begin|end))\{(<span class="tex-brace">\{<\/span>)?([^}<]+)/g,
-        '$1{$2<span class="tex-env">$3</span>');
+    let r = esc(src);
+    // Neutralise \\\\ so \\% is recognised as comment start
+    const BP = '\u0000BP\u0000';
+    r = r.replace(/\\\\/g, BP);
+    // Comments (% to end of line, but not \%)
+    r = r.replace(/((?:^|[^\\]))(%.*$)/gm, '$1<span class="tex-comment">$2</span>');
+    r = r.replaceAll(BP, '\\\\');
+    // Math: $$...$$, $...$, \[...\], \(...\)
+    r = r.replace(/(\$\$[\s\S]*?\$\$)/g, '<span class="tex-math">$1</span>');
+    r = r.replace(/(\$[^$\n]+?\$)/g, '<span class="tex-math">$1</span>');
+    r = r.replace(/(\\[\[\]])/g, '<span class="tex-math">$1</span>');
+    r = r.replace(/(\\[()])/g, '<span class="tex-math">$1</span>');
+    // Environment names (BEFORE braces so {name} is still intact)
+    r = r.replace(/(\\(?:begin|end))\{([^}]+)\}/g,
+      '$1{<span class="tex-env">$2</span>}');
+    // Commands: \word
+    r = r.replace(/(\\[a-zA-Z@]+\*?)/g, '<span class="tex-cmd">$1</span>');
+    // Braces (last — doesn't interfere with env names)
+    r = r.replace(/([{}])/g, '<span class="tex-brace">$1</span>');
+    // Wrap lines for line-number gutter
+    r = r.split('\n').map(l => `<span class="tex-line">${l}</span>`).join('\n');
+    return r;
   }
 </script>
 
@@ -278,16 +289,34 @@
   <span class="text-base font-bold whitespace-nowrap leading-none">{$panelMode === 'dash' ? 'Dash' : 'View'}</span>
   {#if $sidebarOpen === 'open' && $panelMode === 'view' && $latestOutput}
     {#if hasTexSource}
-      <button
-        onclick={(e) => { e.stopPropagation(); viewMode = viewMode === 'source' ? 'preview' : 'source'; }}
-        class="ml-2 inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold transition-colors leading-none"
-        class:bg-[var(--accent-dim)]={viewMode === 'source'}
-        class:text-[var(--accent)]={viewMode === 'source'}
-        class:text-[var(--text-muted)]={viewMode !== 'source'}
-        title="Toggle LaTeX source / PDF preview"
-      >
-        {viewMode === 'source' ? 'PDF' : 'TeX'}
-      </button>
+      <div class="ml-2 inline-flex items-center rounded overflow-hidden border border-[var(--border)]">
+        <button
+          onclick={(e) => { e.stopPropagation(); viewMode = 'source'; }}
+          class="px-1.5 py-0.5 text-[10px] font-bold transition-colors leading-none"
+          class:bg-[var(--accent-dim)]={viewMode === 'source'}
+          class:text-[var(--accent)]={viewMode === 'source'}
+          class:text-[var(--text-muted)]={viewMode !== 'source'}
+          title="LaTeX source code"
+        >SRC</button>
+        <button
+          onclick={(e) => { e.stopPropagation(); viewMode = 'document'; docRenderError = null; }}
+          class="px-1.5 py-0.5 text-[10px] font-bold transition-colors leading-none border-x border-[var(--border)]"
+          class:bg-[var(--accent-dim)]={viewMode === 'document'}
+          class:text-[var(--accent)]={viewMode === 'document'}
+          class:text-[var(--text-muted)]={viewMode !== 'document'}
+          title="Rendered document view"
+        >DOC</button>
+        {#if $latestOutput?.filename?.endsWith('.pdf')}
+          <button
+            onclick={(e) => { e.stopPropagation(); viewMode = 'preview'; }}
+            class="px-1.5 py-0.5 text-[10px] font-bold transition-colors leading-none"
+            class:bg-[var(--accent-dim)]={viewMode === 'preview'}
+            class:text-[var(--accent)]={viewMode === 'preview'}
+            class:text-[var(--text-muted)]={viewMode !== 'preview'}
+            title="PDF preview"
+          >PDF</button>
+        {/if}
+      </div>
     {/if}
     <div class="flex-1"></div>
     <button
@@ -432,6 +461,31 @@
               </div>
             {/if}
           </div>
+        {:else if viewMode === 'document' && hasTexSource}
+          <div class="w-full h-full overflow-hidden bg-[var(--bg-primary)]">
+            <div class="flex items-center gap-2 px-4 py-2 border-b border-[var(--border)] bg-[var(--bg-secondary)]">
+              <span class="text-sm font-bold text-[var(--text-primary)] font-[var(--font-mono)]">
+                {$latestOutput.sourceFilename || $latestOutput.filename}
+              </span>
+              <span class="text-[10px] px-1.5 py-0.5 rounded bg-[var(--accent-dim)] text-[var(--accent)] font-bold">rendered</span>
+            </div>
+            {#if texLoading}
+              <div class="flex items-center justify-center h-32 text-[var(--text-muted)] text-sm">Loading source...</div>
+            {:else if texSource}
+              <div class="flex-1 overflow-auto" style="height: calc(100% - 41px)">
+                <LatexDocumentView
+                  source={texSource}
+                  onerror={(msg) => { docRenderError = msg; }}
+                />
+              </div>
+              {#if docRenderError}
+                <button
+                  onclick={() => { viewMode = 'source'; docRenderError = null; }}
+                  class="absolute bottom-12 left-1/2 -translate-x-1/2 px-3 py-1 rounded bg-red-600 text-white text-[11px] font-bold z-10"
+                >Render failed — view source</button>
+              {/if}
+            {/if}
+          </div>
         {:else if previewUrl}
           {#key iframeKey}
             {#if $latestOutput?.filename?.endsWith('.pdf')}
@@ -502,6 +556,21 @@
   }
   .tex-source code {
     font-family: inherit;
+  }
+  :global(.tex-line) {
+    display: block;
+    counter-increment: line;
+  }
+  :global(.tex-line)::before {
+    content: counter(line);
+    display: inline-block;
+    width: 3em;
+    margin-right: 1em;
+    text-align: right;
+    color: var(--text-muted);
+    user-select: none;
+    font-size: 11px;
+    opacity: 0.5;
   }
 
   /* Syntax tokens */
