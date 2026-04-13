@@ -6,6 +6,7 @@ import {
   sessions, activeSessionId,
   events, currentTaskId, isRunning, latestOutput,
   sessionStates, detailLevel, proactivityLevel,
+  pinnedSessions,
 } from './stores.js';
 import {
   fetchSessions, createSessionApi, fetchSession,
@@ -141,9 +142,15 @@ export async function initSessions() {
       activeSessionId.set(session.id);
       return;
     }
-    sessions.set(list);
+    // Sort pinned sessions first on load
+    const pinned = get(pinnedSessions);
+    const sorted = [
+      ...list.filter(s => pinned.has(s.id)),
+      ...list.filter(s => !pinned.has(s.id)),
+    ];
+    sessions.set(sorted);
     // Restore the most recently updated session
-    const activeId = list[0].id;
+    const activeId = sorted[0].id;
     activeSessionId.set(activeId);
     // Load events for the active session
     await restoreFromCache(activeId);
@@ -244,6 +251,18 @@ export function reorderSessions(fromIndex, toIndex) {
     const [moved] = updated.splice(fromIndex, 1);
     updated.splice(toIndex, 0, moved);
     return updated;
+  });
+}
+
+/**
+ * Toggle pin state for a session. Pinned sessions sort first in the sidebar.
+ */
+export function togglePin(sessionId) {
+  pinnedSessions.update(set => {
+    const next = new Set(set);
+    if (next.has(sessionId)) next.delete(sessionId);
+    else next.add(sessionId);
+    return next;
   });
 }
 

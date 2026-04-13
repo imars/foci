@@ -15,6 +15,8 @@
   --success: #3fb950;
   --warning: #d29922;
   --error: #f85149;
+  --pinned: #c084fc;
+  --pinned-text: #d8b4fe;
 
   /* Agent badge colors */
   --agent-planner: #bc8cff;
@@ -89,6 +91,15 @@ body {
   border-radius: 50%;
   background: var(--warning);
   animation: attention-glow 2s ease-in-out infinite;
+}
+
+/* Pinned session — subtle purple glow on Greek letter */
+@keyframes pinned-glow {
+  0%, 100% { text-shadow: 0 0 4px rgba(192, 132, 252, 0.4); }
+  50% { text-shadow: 0 0 8px rgba(192, 132, 252, 0.7), 0 0 16px rgba(192, 132, 252, 0.3); }
+}
+.pinned-glow {
+  animation: pinned-glow 3s ease-in-out infinite;
 }
 
 /* Root mode — dangerous red glow on Loki title */

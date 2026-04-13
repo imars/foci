@@ -1,6 +1,6 @@
 <script>
-  import { sessions, activeSessionId, sessionSidebarState, sessionStates, isRunning } from '../lib/stores.js';
-  import { switchSession, createSession, deleteSession, reorderSessions, getGreekLetter } from '../lib/sessionManager.js';
+  import { sessions, activeSessionId, sessionSidebarState, sessionStates, isRunning, pinnedSessions } from '../lib/stores.js';
+  import { switchSession, createSession, deleteSession, reorderSessions, getGreekLetter, togglePin } from '../lib/sessionManager.js';
 
   const widths = { closed: 0, narrow: 40, wide: 200 };
   let width = $derived(widths[$sessionSidebarState] || 0);
@@ -10,6 +10,11 @@
   let deleteArmedId = $state(null);
   let longPressTimer = null;
   let didLongPress = false;
+
+  // Double-tap detection for pin toggle
+  let lastTapTime = 0;
+  let lastTapId = null;
+  const DOUBLE_TAP_MS = 350;
 
   function onPointerDown(sessionId) {
     didLongPress = false;
@@ -27,6 +32,19 @@
       didLongPress = false;
       return;
     }
+
+    // Double-tap detection
+    const now = Date.now();
+    if (lastTapId === sessionId && now - lastTapTime < DOUBLE_TAP_MS) {
+      // Double tap — toggle pin
+      lastTapId = null;
+      lastTapTime = 0;
+      togglePin(sessionId);
+      return;
+    }
+    lastTapId = sessionId;
+    lastTapTime = now;
+
     // Normal click
     if (deleteArmedId === sessionId) {
       // Armed — delete it
@@ -101,6 +119,7 @@
       {#each $sessions as session (session.id)}
         {@const isActive = session.id === $activeSessionId}
         {@const isArmed = session.id === deleteArmedId}
+        {@const isPinned = $pinnedSessions.has(session.id)}
         {@const sState = $sessionStates[session.id]}
         {@const isSessionRunning = isActive ? $isRunning : sState?.isRunning}
         {@const needsAttention = sState?.needsAttention && !isActive}
@@ -121,18 +140,20 @@
                    ? 'bg-red-900/30 border-l-2 border-red-500'
                    : isActive
                      ? 'bg-[var(--bg-tertiary)] border-l-2 border-[var(--accent)]'
-                     : 'border-l-2 border-transparent hover:bg-[var(--bg-primary)]'}"
-          title={isArmed ? 'Click to delete' : session.title || `Session ${getGreekLetter(session.index)}`}
+                     : isPinned
+                       ? 'border-l-2 border-[var(--pinned)] hover:bg-[var(--bg-primary)]'
+                       : 'border-l-2 border-transparent hover:bg-[var(--bg-primary)]'}"
+          title={isArmed ? 'Click to delete' : isPinned ? `📌 ${session.title || `Session ${getGreekLetter(session.index)}`}` : session.title || `Session ${getGreekLetter(session.index)}`}
         >
           <span
-            class="w-8 text-center text-lg shrink-0 select-none {isSessionRunning ? 'session-pulse' : ''}"
-            style="font-family: 'Times New Roman', 'Georgia', serif; color: {isArmed ? '#f85149' : isActive ? 'var(--accent)' : 'var(--text-secondary)'}"
+            class="w-8 text-center text-lg shrink-0 select-none {isSessionRunning ? 'session-pulse' : ''} {isPinned && !isArmed ? 'pinned-glow' : ''}"
+            style="font-family: 'Times New Roman', 'Georgia', serif; color: {isArmed ? '#f85149' : isPinned ? 'var(--pinned)' : isActive ? 'var(--accent)' : 'var(--text-secondary)'}"
           >{isArmed ? '×' : getGreekLetter(session.index)}</span>
           {#if needsAttention}
             <span class="attention-dot"></span>
           {/if}
           {#if isWide}
-            <span class="text-xs truncate {isArmed ? 'text-red-400' : isActive ? 'text-[var(--text-primary)]' : 'text-[var(--text-secondary)]'}">
+            <span class="text-xs truncate {isArmed ? 'text-red-400' : isActive ? 'text-[var(--text-primary)]' : isPinned ? 'text-[var(--pinned-text)]' : 'text-[var(--text-secondary)]'}">
               {isArmed ? 'Click to delete' : session.title || 'New session'}
             </span>
           {/if}

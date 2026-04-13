@@ -57,6 +57,21 @@ export const sessions = writable([]);
 export const activeSessionId = writable(null);
 
 /**
+ * Pinned session IDs — persisted in localStorage.
+ * @type {import('svelte/store').Writable<Set<string>>}
+ */
+function loadPinnedSessions() {
+  try {
+    const raw = localStorage.getItem('foci:pinnedSessions');
+    return raw ? new Set(JSON.parse(raw)) : new Set();
+  } catch { return new Set(); }
+}
+export const pinnedSessions = writable(loadPinnedSessions());
+pinnedSessions.subscribe(set => {
+  try { localStorage.setItem('foci:pinnedSessions', JSON.stringify([...set])); } catch {}
+});
+
+/**
  * Session sidebar state: 'closed' | 'narrow' | 'wide'
  * @type {import('svelte/store').Writable<string>}
  */
