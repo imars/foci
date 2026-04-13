@@ -101,20 +101,28 @@ def submit_puzzle(puzzle_id: str, info: dict) -> str:
     dims_str = ", ".join(info.get("dims", []))
 
     prompt = (
-        f"Train a transformer pattern detector for ARC puzzle {puzzle_id}. "
-        f"The puzzle has {info.get('n_train', '?')} training examples with dimensions: {dims_str}. "
-        f"Fetch the puzzle data from GitHub (fchollet/ARC-AGI/data/training/{puzzle_id}.json). "
-        f"Design a transformer that learns the input→output transformation pattern. "
-        f"Pad all grids to a uniform size, flatten and concatenate input+output as features. "
-        f"Use the BaseDetector from src/transformers/base.py. "
-        f"Train on the training examples (label all as pattern=1.0 for this puzzle). "
-        f"Save the model to models/{puzzle_id}_detector.pth. "
-        f"Print ACCURACY and MODEL_SAVED markers."
+        f"Write a Python script (.py file) using PyTorch and BaseTrainer to train a "
+        f"transformer detector for ARC task {puzzle_id}. "
+        f"The task has {info.get('n_train', '?')} training examples ({dims_str}). "
+        f"The Python script must: "
+        f"1) from src.transformers.base import TransformerSpec, BaseTrainer. "
+        f"2) Fetch data from https://raw.githubusercontent.com/fchollet/ARC-AGI/master/data/training/{puzzle_id}.json. "
+        f"3) Pad all input/output arrays to 30x30 zeros, flatten, concatenate → 1800-dim features. "
+        f"4) Create TransformerSpec(name='{puzzle_id}_detector', purpose='pattern detection', "
+        f"domain='arc', input_dim=1800, d_model=128, nhead=4, num_layers=2). "
+        f"5) Train with BaseTrainer for 100 epochs (all examples labeled 1.0). "
+        f"6) Save to models/{puzzle_id}_detector.pth. "
+        f"7) Print 'ACCURACY: X.XXX' and 'MODEL_SAVED: models/{puzzle_id}_detector.pth'. "
+        f"This is a .py file that runs as if __name__ == '__main__'."
     )
 
+    # Use !focus prefix to bypass Loki and force pipeline directly
+    # Use unique session to avoid prior output contamination
+    import hashlib
+    session_id = f"arc-{puzzle_id}-{hashlib.md5(str(time.time()).encode()).hexdigest()[:6]}"
     result = api_post("/api/tasks", {
-        "prompt": prompt,
-        "session_id": f"arc-test-{puzzle_id}",
+        "prompt": f"!focus {prompt}",
+        "session_id": session_id,
     })
     return result.get("task_id", "unknown")
 
