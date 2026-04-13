@@ -1,14 +1,17 @@
 codename: Loki
 final_product_name: Foci
-version: "2.3.0"
+version: "2.4.0"
 format: yaml
 document_date: "2026-02-21"
-last_updated: "2026-04-08"
+last_updated: "2026-04-13"
 status: living_protocol_definition
 maintained_by: meta_foci_agent (with systems_architect oversight)
 license: MIT
 
 changelog:
+  - version: "2.4.0"
+    date: "2026-04-13"
+    summary: "EmailSkill with Loki integration (Resend provider, loki@foqi.org), MCP client layer with health-based search engine prioritization and 10 wired services, LearnerAgent for autonomous domain knowledge discovery (symbolic + neural pathways), ARC puzzle solver with swarm coordination and 20/20 batch test pass rate, iterative multi-turn refinement within sessions, Loki soul files (Loki.yaml identity + önd.yaml spirit), provider health monitoring with automatic failover, task-aware model routing for API-submitted tasks, weighted round-robin provider rotation with connection modes. All focus_*.yaml versions bumped."
   - version: "2.3.0"
     date: "2026-04-08"
     summary: "Diff-based code generation for small models (1.7B-8B), model preference threading from Loki UI through pipeline via SimpleMemory, knowledge-driven decomposition with YAML build steps (12-step Rubik's cube proven with qwen3:4b), FociAgent v2.0 self-improvement cycle with feedback accumulation, integration test suites (decomposition hypothesis + Rubik cube), Loki level-1 decisive behavior (proposes plans instead of asking), VectorMemory auto-recovery from corrupt ChromaDB, smart build-step routing (tester-first on step advance), agent status API endpoint, coder retry with model escalation. All focus_*.yaml versions bumped."
