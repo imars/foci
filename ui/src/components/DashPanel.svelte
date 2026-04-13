@@ -1,7 +1,11 @@
 <script>
   import { onMount } from 'svelte';
-  import { proactivityLevel } from '../lib/stores.js';
+  import { proactivityLevel, events, isRunning } from '../lib/stores.js';
   import { fetchAgentStatus, fetchMemoryStats, fetchTaskHistory, fetchSignals, fetchSystemHealth, fetchAgentDetail, runAnalystReport } from '../lib/dashApi.js';
+  import { buildSpans, computeEta, currentAgentState } from '../lib/pipelineSpans.js';
+  import PipelineGantt from './PipelineGantt.svelte';
+  import AgentCard from './AgentCard.svelte';
+  import TaskDrilldown from './TaskDrilldown.svelte';
 
   /** @type {{ thumbnail: boolean }} */
   let { thumbnail = false } = $props();
@@ -18,6 +22,29 @@
   let analystScope = $state('full');
   let analystRunning = $state(false);
   let analystReport = $state(null);  // { report, timestamp, scope }
+
+  // Pipeline span computation from SSE events
+  let allEvents = $state([]);
+  $effect(() => {
+    const unsub = events.subscribe(v => { allEvents = v; });
+    return unsub;
+  });
+  let pipelineActive = $state(false);
+  $effect(() => {
+    const unsub = isRunning.subscribe(v => { pipelineActive = v; });
+    return unsub;
+  });
+
+  let spans = $derived(buildSpans(allEvents));
+  let pipelineStart = $derived(spans.length > 0 ? spans[0].startTime : null);
+  let activeState = $derived(currentAgentState(spans));
+  let agentDetailMap = $derived(
+    Object.fromEntries(agentDetail.map(a => [a.key, a]))
+  );
+  let eta = $derived(computeEta(spans, agentDetailMap));
+
+  // Task drill-down state
+  let expandedTaskId = $state(null);
 
   // Derived live metrics from polled data
   const failedTasks = $derived(tasks.filter(t => t.status === 'failed').length);
@@ -125,6 +152,27 @@
       {/if}
     </div>
 
+    <!-- Mini pipeline progress -->
+    {#if pipelineActive && activeState}
+      <div class="px-1">
+        <div class="flex items-center gap-1 mb-0.5">
+          <span class="w-1.5 h-1.5 rounded-full dash-pulse" style="background: var(--agent-{activeState.agent})"></span>
+          <span class="text-[7px] font-bold capitalize" style="color: var(--agent-{activeState.agent})">{activeState.agent}</span>
+        </div>
+        <div class="h-1 bg-[var(--bg-primary)] rounded-full overflow-hidden border border-[var(--border-light)]">
+          {#each spans as span}
+            {@const totalDur = (Date.now() / 1000) - (pipelineStart || Date.now() / 1000)}
+            {@const spanDur = ((span.endTime || Date.now() / 1000) - span.startTime)}
+            {@const widthPct = totalDur > 0 ? (spanDur / totalDur) * 100 : 0}
+            <div
+              class="h-full inline-block {span.endTime === null ? 'gantt-active' : ''}"
+              style="width: {widthPct}%; background: var(--agent-{span.agent}); opacity: {span.endTime === null ? 1 : 0.6};"
+            ></div>
+          {/each}
+        </div>
+      </div>
+    {/if}
+
     <!-- Active tasks -->
     {#if runningTasks.length > 0}
       <div class="flex flex-col gap-1">
@@ -202,36 +250,30 @@
       </section>
     {/if}
 
+    <!-- Pipeline Gantt Chart -->
+    <PipelineGantt
+      {spans}
+      etaSeconds={eta?.etaSeconds ?? null}
+      {pipelineStart}
+      isActive={pipelineActive}
+      onSelectTask={(id) => { if (id) expandedTaskId = id; }}
+    />
+
     <!-- Agent Detail (always shown when data available) -->
     {#if agentDetail.length > 0}
       <section>
         <div class="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)] mb-2">Agent Detail</div>
         <div class="grid grid-cols-2 gap-2">
           {#each agentDetail as agent}
-            <div class="bg-[var(--bg-primary)] border border-[var(--border)] rounded-lg p-3 flex flex-col gap-1 hover:border-[var(--accent)] transition-colors">
-              <div class="flex items-center justify-between">
-                <span class="text-xs font-semibold" style="color: {agent.color}">{agent.name}</span>
-                <div class="flex items-center gap-1.5">
-                  {#if agent.critical_signals > 0}
-                    <span class="w-2 h-2 rounded-full bg-[#f85149]" title="{agent.critical_signals} critical signals"></span>
-                  {/if}
-                  <span
-                    class="w-2 h-2 rounded-full {agent.status === 'busy' ? 'dash-pulse' : ''}"
-                    style="background: {statusColors[agent.status] || 'var(--text-muted)'}; box-shadow: 0 0 6px {statusColors[agent.status] || 'transparent'}60"
-                  ></span>
-                </div>
-              </div>
-              <div class="text-[10px] text-[var(--text-muted)]">{agent.role}</div>
-              <div class="text-[10px] text-[var(--accent)]">{agent.tasks} tasks &middot; {agent.failed} failed</div>
-              <div class="text-[9px] text-[var(--text-muted)]">
-                avg {agent.avg_duration_s}s &middot; {agent.signals} signals
-              </div>
-            </div>
+            <AgentCard
+              {agent}
+              currentAction={activeState?.agent === agent.key ? activeState.content : null}
+              isActiveAgent={activeState?.agent === agent.key}
+            />
           {/each}
         </div>
       </section>
     {:else}
-      <!-- Fallback if detail endpoint hasn't responded yet -->
       <section>
         <div class="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)] mb-2">Agent Status</div>
         <div class="grid grid-cols-2 gap-2">
@@ -396,7 +438,10 @@
           </thead>
           <tbody>
             {#each tasks as task}
-              <tr class="border-b border-[var(--border-light)] hover:bg-[var(--bg-tertiary)] transition-colors">
+              <tr
+                class="border-b border-[var(--border-light)] hover:bg-[var(--bg-tertiary)] transition-colors cursor-pointer"
+                onclick={() => expandedTaskId = expandedTaskId === task.id ? null : task.id}
+              >
                 <td class="px-2 py-1.5 text-[var(--accent)] font-[var(--font-mono)] text-[10px] whitespace-nowrap">{task.id}</td>
                 <td class="px-2 py-1.5 text-[var(--text-secondary)] max-w-[200px] truncate">{task.prompt}</td>
                 <td class="px-2 py-1.5">
@@ -408,6 +453,25 @@
                 </td>
                 <td class="px-2 py-1.5 text-[var(--text-muted)] font-[var(--font-mono)] text-[10px] whitespace-nowrap">{task.time}</td>
               </tr>
+              {#if expandedTaskId === task.id}
+                <tr>
+                  <td colspan="4" class="p-0">
+                    <TaskDrilldown
+                      {task}
+                      {spans}
+                      taskEvents={allEvents.filter(e => e.metadata?.task_id?.startsWith(task.id) || false)}
+                      signals={signals.signals.filter(s => {
+                        const taskSpans = spans.filter(sp => sp.metadata?.task_id?.startsWith(task.id));
+                        if (taskSpans.length === 0) return false;
+                        const start = taskSpans[0].startTime;
+                        const end = taskSpans[taskSpans.length - 1]?.endTime || Date.now() / 1000;
+                        return s.timestamp >= start && s.timestamp <= end;
+                      })}
+                      onclose={() => expandedTaskId = null}
+                    />
+                  </td>
+                </tr>
+              {/if}
             {/each}
             {#if tasks.length === 0}
               <tr>
