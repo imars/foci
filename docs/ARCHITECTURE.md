@@ -15,10 +15,17 @@ Coordination
   LangGraph state machine (PARuntime) + conditional routing + HybridLLMRouter
 
 Agent Runtime
-  YAML-driven agents + centralised skills (FileSkill, GitSkill, DbSkill)
+  YAML-driven agents + centralised skills (10 skills including Email, MCP, Browser, WebSearch)
 
 LLM Providers
   Parallel racing across 7 providers (OpenRouter, Cerebras, Mistral, Google, NVIDIA, DeepInfra, Cloudflare) + Ollama local
+  Provider health monitoring with automatic failover + weighted round-robin rotation
+
+External Services (MCP)
+  DuckDuckGo, Context7, Sequential Thinking, Git, Filesystem, Fetch, Playwright
+
+Email Integration
+  EmailSkill (IMAP/SMTP, provider-agnostic) — loki@foqi.org via Resend
 
 Specification Layer
   ArchitectAgent (researcher delegation + static fallbacks)
@@ -28,6 +35,7 @@ Knowledge & Decomposition
 
 Reflection & Learning
   Cross-session heuristic pattern detection (reflection engine + journal with 7-day TTL)
+  LearnerAgent for autonomous knowledge discovery (symbolic YAML extraction + neural transformer training)
 
 Observability
   Analyst agent, DbSkill logs, vector snapshots, memory inspector, versioned output folders, agent status API
@@ -45,6 +53,7 @@ Observability
 | Executor | `src/agents/executor.py` | -- | Executes sandboxed code |
 | Analyst | `src/agents/analyst.py` | 0.1.0 | Read-only systems analyst; gathers signal bus, task history, reflections, system resources |
 | Assistant | `src/agents/assistant/` | 0.2.3 | User-facing frontend (CLI + Gradio); level-1 proposes plans decisively |
+| Learner | `src/agents/learner.py` | 0.1.0 | Autonomous domain knowledge discovery (symbolic YAML extraction + neural transformer training) |
 | Meta (Foci) | `src/agents/meta/` | 2.0.0 | Self-improvement cycle with feedback accumulation (max 5 cycles) |
 
 Most agents load configuration from a companion `.yaml` file (no hard-coded prompts). Executor and Meta agents are configured programmatically.
@@ -98,17 +107,44 @@ User-specified model preferences flow from Loki UI through the full pipeline:
 
 ## Skills
 
-All I/O is centralised through three skills:
+Agent I/O is centralised through skills in `src/skills/`:
 
-- **FileSkill** (`src/skills/file_skill.py`) -- atomic file writes, JSON helpers, directory listing
-- **GitSkill** (`src/skills/git_skill.py`) -- commits, branches, focus branch creation
-- **DbSkill** (`src/skills/db_skill.py`) -- SQLite facts, vector snapshots, research logging
+| Skill | File | Role |
+|-------|------|------|
+| FileSkill | `file_skill.py` | Atomic file writes, JSON helpers, directory listing |
+| GitSkill | `git_skill.py` | Commits, branches, focus branch creation |
+| DbSkill | `db_skill.py` | SQLite facts, vector snapshots, research logging |
+| EmailSkill | `email_skill.py` | IMAP/SMTP email (provider-agnostic: Zoho, Migadu, Fastmail, Gmail); zero external deps |
+| WebSearchSkill | `web_search_skill.py` | Per-engine health tracking, dynamic priority routing, rolling performance metrics |
+| BrowserSkill | `browser_skill.py` | Browser automation (navigation, clicks, form filling, screenshots) |
+| GitHubSkill | `github_skill.py` | Issue creation from signals, PR management |
+| MCPClient | `mcp_client.py` | Model Context Protocol bridge — lazy connections, tool discovery, async invocation |
+| PageExtractor | `page_extractor.py` | Structured data extraction from web pages |
+| DependencySkill | `dependency_skill.py` | Package resolution, installation verification |
 
 ## Hybrid LLM Routing
 
 Remote models (Groq, Anthropic, OpenRouter) handle personality and reasoning with a safe read-only tool subset. Local Ollama handles tool execution, memory operations, and summaries. The `HybridLLMRouter` LangGraph node manages selection.
 
 Fallback chain: Remote → Local → MockLLM (guaranteed output under rate limits).
+
+## MCP Integration
+
+The Model Context Protocol layer (`src/skills/mcp_client.py`) connects agents to external tool servers configured in `config/mcp_servers.yaml`:
+
+- **DuckDuckGo Search** -- Web search with health-based priority routing
+- **Context7** -- Live documentation for 9,000+ libraries
+- **Sequential Thinking** -- Structured reasoning tool
+- **Git** -- Repository operations via MCP
+- **Filesystem** -- Sandboxed file access (scoped to `out/`)
+- **Fetch** -- URL content retrieval
+- **Playwright** -- Headless browser automation
+
+MCP awareness is injected into all agent system prompts. Connections are established lazily and health-monitored.
+
+## Iterative Refinement
+
+Multi-turn refinement within a single session allows progressive improvement of pipeline outputs. Users can send follow-up messages via `POST /api/tasks/{id}/message` to refine results without restarting the pipeline. The Loki assistant maintains conversation context across turns.
 
 ## Parallel Provider Racing
 
@@ -181,6 +217,9 @@ Test suites covering the core systems:
 - `tests/test_model_selector.py` -- Complexity classification and LLM escalation
 - `tests/test_feedback_loop.py` -- Feedback loop convergence and step advancement
 - `tests/test_knowledge.py` -- Domain matching, build steps, and validation
+- `tests/test_arc_transformers.py` -- ARC puzzle transformer training and batch testing (20/20 pass rate)
+- `tests/test_email_skill.py` -- EmailSkill send/receive and provider fallback
+- `tests/test_learner.py` -- LearnerAgent symbolic and neural learning pathways
 
 ## Focus Protocol
 

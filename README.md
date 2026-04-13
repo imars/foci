@@ -7,7 +7,7 @@ Foci enables groups of AI agents to form temporary, tightly scoped swarms that w
 ## Features
 
 - **Focus Protocol** -- Versioned, immutable goals with success criteria and dependency graphs
-- **Multi-Agent Pipeline** -- Planner, Architect, Coder, Researcher, Tester, Executor, Analyst agents
+- **Multi-Agent Pipeline** -- Planner, Architect, Coder, Researcher, Tester, Executor, Analyst, Learner agents
 - **Hybrid LLM Routing** -- Remote models for reasoning, local Ollama for tool execution
 - **Parallel Provider Racing** -- 7 free/low-cost LLM providers raced in parallel with automatic fallback
 - **Hybrid Persistence** -- SimpleMemory + ChromaDB + SQLite with smart gating
@@ -21,6 +21,13 @@ Foci enables groups of AI agents to form temporary, tightly scoped swarms that w
 - **Proactivity Levels** -- Four levels (reactive, suggestive, active, root) with Analyst-driven autonomous monitoring
 - **Multi-Session Management** -- Concurrent isolated sessions with per-session activity indicators
 - **Self-Improving** -- FociAgent v2.0 meta-focus cycle with feedback accumulation
+- **MCP Integration** -- Model Context Protocol layer with 7+ external tool servers (search, docs, browser, git)
+- **Email Integration** -- Provider-agnostic IMAP/SMTP via EmailSkill (loki@foqi.org, Resend)
+- **Autonomous Learning** -- LearnerAgent discovers domain knowledge via symbolic (YAML) and neural (transformer) pathways
+- **ARC Puzzle Solver** -- Swarm-coordinated solver with 20/20 batch test pass rate
+- **Iterative Refinement** -- Multi-turn refinement within sessions for progressive improvement
+- **Loki Identity** -- Soul files (Loki.yaml + önd.yaml) for persistent personality and identity
+- **Provider Health** -- Automatic failover, weighted round-robin rotation, per-provider metrics
 
 ## Quick Start
 
@@ -54,7 +61,7 @@ See [docs/QUICKSTART.md](docs/QUICKSTART.md) for detailed setup.
 - [Quick Start](docs/QUICKSTART.md) -- Installation and first run
 - [Architecture](docs/ARCHITECTURE.md) -- System design and agent pipeline
 - [CLI Reference](docs/CLI.md) -- All modes, flags, and endpoints
-- [Protocol Definition](docs/project.yaml) -- Complete living protocol (v2.3.0)
+- [Protocol Definition](docs/project.yaml) -- Complete living protocol (v2.4.0)
 
 ## License
 
