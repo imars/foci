@@ -13,6 +13,7 @@
     tester: 'var(--agent-tester)',
     executor: 'var(--agent-executor)',
     loki: 'var(--agent-loki)',
+    learner: 'var(--agent-learner)',
   };
 
   const severityColors = { critical: '#f85149', high: '#f0883e', medium: '#d29922', low: '#8b949e' };
