@@ -83,6 +83,7 @@ lang_extensions:
   .groovy: [groovy]
   .asm: [assembly, "8086", "x86 asm", nasm, masm, tasm, "asm "]
 
+  .py: [python script, ".py file", ".py ", pytorch, torch, basedetector, basetrainer, transformer detector, train a transformer, train model]
   .tex: [latex, " tex ", "tex,", "tex.", typeset, "tex document", "latex document", "math document", "academic paper", "research paper", " use tex"]
 web_keywords: [web, html, website, page, browser, canvas, dom,
   three.js, threejs, webgl, p5.js, d3.js, phaser,
