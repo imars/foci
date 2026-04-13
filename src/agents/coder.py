@@ -158,13 +158,20 @@ def _extract_code(text: str) -> str | None:
 
     blocks = re.findall(r"```\w*\s*\n?(.*?)```", text, re.DOTALL)
     if blocks:
+        block = blocks[0].strip()
         # Check inside the code block too
-        inner_unwrap = _unwrap_python_html(blocks[0])
+        inner_unwrap = _unwrap_python_html(block)
         if inner_unwrap:
             return _sanitize_cjk(inner_unwrap)
-        return _sanitize_cjk(blocks[0].strip())
+        # LaTeX inside a code fence (model may use ```python or ```latex)
+        if "\\documentclass" in block:
+            latex_match = re.search(
+                r"(\\documentclass.*?\\end\{document\})", block, re.DOTALL)
+            if latex_match:
+                return _sanitize_latex(latex_match.group(1).strip())
+        return _sanitize_cjk(block)
     # For LaTeX: extract from \documentclass to \end{document} if present
-    # Handles LaTeX embedded in Python strings, markdown fences, or tool-call wrappers
+    # Handles LaTeX embedded in Python strings or tool-call wrappers
     latex_match = re.search(
         r"(\\documentclass.*?\\end\{document\})", text, re.DOTALL)
     if latex_match:
