@@ -54,6 +54,8 @@ class TesterAgent:
         content = re.sub(r"<think>.*?</think>\s*", "", content, flags=re.DOTALL)
 
         is_python = filename.endswith(".py")
+        is_latex = filename.endswith(".tex")
+        tex_cfg = self.config.get("validation", {}).get("latex", {})
 
         if is_html:
             if html_cfg.get("require_doctype", True) and "<!DOCTYPE" not in content.upper()[:50]:
@@ -67,7 +69,21 @@ class TesterAgent:
                     ast.parse(content)
                 except SyntaxError as e:
                     issues.append(f"Python syntax error at line {e.lineno}: {e.msg}.")
-        # Non-Python, non-HTML files: no language-specific structural checks
+        elif is_latex:
+            # Reject Python code masquerading as LaTeX
+            first_line = content.strip().split("\n", 1)[0].strip()
+            if re.match(r'^(import |from |def |print\()', first_line):
+                issues.append("File contains Python code, not LaTeX. Output raw LaTeX starting with \\documentclass.")
+                return issues  # fatal
+            if tex_cfg.get("require_documentclass", True) and "\\documentclass" not in content:
+                issues.append("LaTeX file missing \\documentclass declaration.")
+            if tex_cfg.get("require_end_document", True) and "\\end{document}" not in content:
+                issues.append("LaTeX file missing \\end{document} — output the COMPLETE file.")
+            # Check brace balance
+            open_b = content.count("{")
+            close_b = content.count("}")
+            if open_b != close_b:
+                issues.append(f"LaTeX has mismatched braces: {open_b} open vs {close_b} close.")
         return issues
 
     def _check_js_syntax(self, content: str, filename: str) -> List[str]:

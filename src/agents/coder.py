@@ -219,6 +219,14 @@ def _validate_content(content: str, filename: str, config: dict) -> tuple[bool, 
         except SyntaxError as e:
             return False, f"Python syntax error: {e}."
     if is_latex:
+        # Reject Python code wrapped around LaTeX
+        first_line = content.strip().split("\n", 1)[0].strip()
+        if re.match(r'^(import |from |def |print\(|html\s*=)', first_line):
+            return False, (
+                "Output is Python code, not LaTeX. "
+                "Write the .tex file content directly — start with \\documentclass. "
+                "Do NOT write Python that generates or prints LaTeX."
+            )
         if "\\documentclass" not in content:
             return False, "LaTeX file missing \\documentclass declaration."
         if "\\end{document}" not in content:
@@ -552,13 +560,13 @@ class CoderAgent:
         # Incremental if we have tester feedback OR if a prior build step already wrote code
         # (e.g. Step 1 wrote a template via skip_llm, and Step 2 needs to extend it)
         # Also incremental if this is an iterative refinement (prior build in session)
-        step_idx = state.get("current_step_index", 0)
+        step_idx = state.get("current_step_index") or 0
         is_incremental = bool(existing_code and (tester_feedback or step_idx > 0 or is_iterative_refinement))
 
         # Get current build step (if using test-based decomposition)
         current_step = state.get("current_step")
         if current_step:
-            step_idx = state.get("current_step_index", 0)
+            step_idx = state.get("current_step_index") or 0
             total = len(state.get("build_steps", []))
             print(f"📋 [CoderAgent] Build step {step_idx + 1}/{total}: {current_step.get('step', '')[:60]}...")
             # Per-step filename override (enables multi-file builds)
@@ -883,7 +891,7 @@ class CoderAgent:
             exec_result = {"artifacts": [], "error": None}
             _has_dep_failures = target_filename.endswith(".py") and dep_result.get("failed", [])
             build_steps = state.get("build_steps") or []
-            step_idx = state.get("current_step_index", 0)
+            step_idx = state.get("current_step_index") or 0
             is_final_step = not build_steps or step_idx >= len(build_steps) - 1
             if target_filename.endswith(".py") and not _has_dep_failures and is_final_step:
                 exec_result = self._try_execute_script(output_path, version_dir)

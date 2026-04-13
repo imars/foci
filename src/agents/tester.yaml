@@ -13,8 +13,12 @@ validation:
   python:
     require_parseable: true
     min_bytes: 100
+  latex:
+    require_documentclass: true
+    require_end_document: true
+    min_bytes: 100
   max_iterations: 5
-  supported_filetypes: [".html", ".htm", ".py"]
+  supported_filetypes: [".html", ".htm", ".py", ".tex"]
 
 system_prompt: |
   You are the Tester agent in Foci. Your job is to validate generated code files.
