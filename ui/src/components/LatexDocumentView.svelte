@@ -29,8 +29,10 @@
     await loadScript();
     engine = new window.PdfTeXEngine();
     await engine.loadEngine();
-    // Connect to TeX Live CDN so packages (geometry, hyperref, beamer, tikz, etc.) are fetched on demand
-    engine.setTexliveEndpoint('https://texlive2.swiftlatex.com/');
+    // Note: SwiftLaTeX CDN (texlive2.swiftlatex.com) is offline/unmaintained.
+    // The WASM pdfTeX engine includes article.cls and basic fonts built-in.
+    // Packages like geometry, hyperref, beamer, tikz are NOT available — compilation
+    // will fail for those, which is handled gracefully by the error UI.
     engineReady = true;
     return engine;
   }
@@ -49,9 +51,16 @@
     }
 
     getEngine().then(async (eng) => {
-      eng.writeMemFSFile("main.tex", src);
+      // Strip double-escaped backslashes that some models produce
+      const cleaned = src.replace(/\\\\/g, '\\');
+      eng.writeMemFSFile("main.tex", cleaned);
       eng.setEngineMainFile("main.tex");
-      const result = await eng.compileLaTeX();
+
+      // Timeout to prevent Chrome from hanging if WASM gets stuck
+      const timeout = new Promise((_, reject) =>
+        setTimeout(() => reject(new Error('Compilation timed out (15s). The document may use packages not available in the browser engine.')), 15000)
+      );
+      const result = await Promise.race([eng.compileLaTeX(), timeout]);
 
       if (result.status === 0 && result.pdf) {
         const blob = new Blob([result.pdf], { type: 'application/pdf' });
@@ -59,12 +68,16 @@
         compiling = false;
       } else {
         compiling = false;
-        // Extract last few lines of log for error display
         const logLines = (result.log || '').split('\n');
-        const errorLines = logLines.filter(l => l.startsWith('!') || l.includes('Error'));
-        const msg = errorLines.length > 0
+        const errorLines = logLines.filter(l => l.startsWith('!') || l.includes('Error') || l.includes('not found'));
+        let msg = errorLines.length > 0
           ? errorLines.slice(0, 5).join('\n')
           : 'Compilation failed (see log)';
+        // Hint about missing packages
+        const missingPkg = logLines.find(l => l.includes('File') && l.includes('not found'));
+        if (missingPkg) {
+          msg += '\n\nNote: The browser LaTeX engine only supports basic article/report classes. Packages like beamer, tikz, and hyperref are not available in-browser.';
+        }
         compileError = msg;
         onerror?.(msg);
       }
