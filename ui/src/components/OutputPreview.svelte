@@ -289,7 +289,10 @@
   <span class="text-base font-bold whitespace-nowrap leading-none">{$panelMode === 'dash' ? 'Dash' : 'View'}</span>
   {#if $sidebarOpen === 'open' && $panelMode === 'view' && $latestOutput}
     {#if hasTexSource}
-      <div class="ml-2 inline-flex items-center rounded overflow-hidden border border-[var(--border)]">
+      <div class="ml-2 inline-flex items-center rounded overflow-hidden border border-[var(--border)]"
+        onpointerdown={(e) => e.stopPropagation()}
+        onpointerup={(e) => e.stopPropagation()}
+      >
         <button
           onclick={(e) => { e.stopPropagation(); viewMode = 'source'; }}
           class="px-1.5 py-0.5 text-[10px] font-bold transition-colors leading-none"
