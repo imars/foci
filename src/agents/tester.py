@@ -165,7 +165,12 @@ class TesterAgent:
 
         js_keywords = ["three.js", "threejs", "webgl", "javascript", "p5.js", "d3.js", "phaser", ".js"]
         web_keywords = ["web", "html", "browser", "canvas", "simulation", "interactive"]
-        expects_html = any(kw in query_lower for kw in js_keywords + web_keywords)
+        # Python-explicit keywords override HTML detection
+        py_keywords = ["python script", ".py file", "pytorch", "basetrainer",
+                       "basedetector", "transformerspec", "torch"]
+        expects_python = any(kw in query_lower for kw in py_keywords)
+        expects_html = (any(kw in query_lower for kw in js_keywords + web_keywords)
+                        and not expects_python)
 
         if expects_html and not is_html:
             issues.append(f"Task requires HTML/JavaScript but file is {Path(filename).suffix}. Output .html instead.")
