@@ -2,9 +2,40 @@
   /** @type {{ source: string, onerror?: (msg: string) => void }} */
   let { source, onerror } = $props();
 
+  let containerEl = $state(null);
   let compiling = $state(false);
   let compileError = $state(null);
   let pdfUrl = $state(null);
+
+  // Cached engine instance — survives re-renders
+  let engine = null;
+  let engineReady = false;
+  let scriptLoaded = false;
+
+  function loadScript() {
+    if (scriptLoaded) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+      if (window.PdfTeXEngine) { scriptLoaded = true; resolve(); return; }
+      const s = document.createElement('script');
+      s.src = '/swiftlatex/PdfTeXEngine.js';
+      s.onload = () => { scriptLoaded = true; resolve(); };
+      s.onerror = () => reject(new Error('Failed to load PdfTeXEngine.js'));
+      document.head.appendChild(s);
+    });
+  }
+
+  async function getEngine() {
+    if (engineReady && engine?.isReady()) return engine;
+    await loadScript();
+    engine = new window.PdfTeXEngine();
+    await engine.loadEngine();
+    // Note: SwiftLaTeX CDN (texlive2.swiftlatex.com) is offline/unmaintained.
+    // The WASM pdfTeX engine includes article.cls and basic fonts built-in.
+    // Packages like geometry, hyperref, beamer, tikz are NOT available — compilation
+    // will fail for those, which is handled gracefully by the error UI.
+    engineReady = true;
+    return engine;
+  }
 
   $effect(() => {
     const src = source;
@@ -19,32 +50,42 @@
       pdfUrl = null;
     }
 
-    fetch('/api/latex/compile', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ source: src }),
-    })
-      .then(r => r.json())
-      .then(result => {
-        if (result.status === 0 && result.pdf_base64) {
-          const binary = atob(result.pdf_base64);
-          const bytes = new Uint8Array(binary.length);
-          for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-          const blob = new Blob([bytes], { type: 'application/pdf' });
-          pdfUrl = URL.createObjectURL(blob);
-          compiling = false;
-        } else {
-          compiling = false;
-          const msg = result.log || 'Compilation failed';
-          compileError = msg;
-          onerror?.(msg);
-        }
-      })
-      .catch(err => {
+    getEngine().then(async (eng) => {
+      // Strip double-escaped backslashes that some models produce
+      const cleaned = src.replace(/\\\\/g, '\\');
+      eng.writeMemFSFile("main.tex", cleaned);
+      eng.setEngineMainFile("main.tex");
+
+      // Timeout to prevent Chrome from hanging if WASM gets stuck
+      const timeout = new Promise((_, reject) =>
+        setTimeout(() => reject(new Error('Compilation timed out (15s). The document may use packages not available in the browser engine.')), 15000)
+      );
+      const result = await Promise.race([eng.compileLaTeX(), timeout]);
+
+      if (result.status === 0 && result.pdf) {
+        const blob = new Blob([result.pdf], { type: 'application/pdf' });
+        pdfUrl = URL.createObjectURL(blob);
         compiling = false;
-        compileError = err.message || 'Failed to compile LaTeX';
-        onerror?.(compileError);
-      });
+      } else {
+        compiling = false;
+        const logLines = (result.log || '').split('\n');
+        const errorLines = logLines.filter(l => l.startsWith('!') || l.includes('Error') || l.includes('not found'));
+        let msg = errorLines.length > 0
+          ? errorLines.slice(0, 5).join('\n')
+          : 'Compilation failed (see log)';
+        // Hint about missing packages
+        const missingPkg = logLines.find(l => l.includes('File') && l.includes('not found'));
+        if (missingPkg) {
+          msg += '\n\nNote: The browser LaTeX engine only supports basic article/report classes. Packages like beamer, tikz, and hyperref are not available in-browser.';
+        }
+        compileError = msg;
+        onerror?.(msg);
+      }
+    }).catch(err => {
+      compiling = false;
+      compileError = err.message || 'Failed to initialize LaTeX engine';
+      onerror?.(compileError);
+    });
   });
 </script>
 
@@ -54,7 +95,7 @@
       <div class="text-center space-y-2">
         <div class="text-2xl opacity-40">&#9881;</div>
         <p>Compiling LaTeX...</p>
-        <p class="text-[10px] opacity-50">Compiling via server</p>
+        <p class="text-[10px] opacity-50">First compile may take a few seconds</p>
       </div>
     </div>
   {:else if pdfUrl}
