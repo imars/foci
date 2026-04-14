@@ -875,6 +875,7 @@ class LearnerAgent:
             # hint for the LLM. Common pattern: 3x3 → 9x9 where the
             # output tiles copies of the input.
             recursion_partial = None
+            tiling_candidate = None
             recursion_info = profile.get("recursion_detector") if profile else None
             if recursion_info and isinstance(recursion_info, dict):
                 rec_class = recursion_info.get("class", "")
@@ -886,6 +887,39 @@ class LearnerAgent:
                         print(f"  🔄 [Recursion] partial tiling hint "
                               f"computed ({len(recursion_partial)}x"
                               f"{len(recursion_partial[0])})")
+                    # Attempt rule-executor solve
+                    tiling_candidate = self._solve_tiling_puzzle(
+                        test_input, train_examples)
+                    if tiling_candidate is not None:
+                        shape = (f"{len(tiling_candidate['predicted_output'])}x"
+                                  f"{len(tiling_candidate['predicted_output'][0])}")
+                        match = tiling_candidate.get("_training_match", False)
+                        print(f"  🧪 [RuleExecutor] tiling candidate "
+                              f"ready ({shape}, training_match={match})")
+
+                        # Short-circuit: if the rule executor's solution
+                        # matches ALL training pairs exactly, trust it.
+                        # This is a high-confidence symbolic solve and
+                        # our feature-based validator sometimes ranks the
+                        # correct tiling lower than LLM plausible-wrong.
+                        if match:
+                            print(f"  🎯 [RuleExecutor] training_match=True "
+                                  f"— short-circuiting with rule-executor "
+                                  f"answer")
+                            pred = tiling_candidate["predicted_output"]
+                            result["predicted"] = pred
+                            result["rule_description"] = tiling_candidate["rule"]
+                            result["best_score"] = 1.0
+                            result["best_iteration"] = -1  # no iteration
+                            result["iterations"] = []
+                            result["model_used"] = "tiling_rule_executor"
+                            if expected and self._grids_equal(pred, expected):
+                                result["status"] = "correct"
+                            else:
+                                result["status"] = "wrong"
+                            result["elapsed_s"] = round(
+                                time.time() - start, 1)
+                            return result
 
             # Concept transformer for per-iteration hints
             ct = get_concept_transformer()
@@ -1024,6 +1058,16 @@ class LearnerAgent:
 
                 candidates = parsed["candidates"]
                 status = parsed.get("status", "refining")
+
+                # Rule-executor injection: on the FIRST iteration only,
+                # if we have a tiling-rule candidate, append it as an
+                # extra candidate. If the rule executor's training-match
+                # check passed, this is a high-confidence seed.
+                if iteration == 0 and tiling_candidate is not None:
+                    match_flag = tiling_candidate.get("_training_match", False)
+                    print(f"  🧪 [RuleExecutor] injecting tiling candidate "
+                          f"(training_match={match_flag})")
+                    candidates = list(candidates) + [tiling_candidate]
 
                 # Score each candidate — self_consistency primary, structural fallback
                 # Self-consistency won the validator comparison (AUC 0.847 vs
@@ -1355,6 +1399,155 @@ class LearnerAgent:
         parts.append(action)
 
         return "\n".join(parts)
+
+    def _solve_tiling_puzzle(self,
+                              test_input: List[List[int]],
+                              train_examples: List[dict]
+                              ) -> Optional[Dict[str, Any]]:
+        """Rule executor for recursive tiling puzzles.
+
+        Uses training pairs to learn a per-sub-tile fill function,
+        then applies it to the test input to produce a candidate output.
+
+        The family of puzzles this handles:
+          - Output dimensions are an integer multiple of input dimensions
+          - Each output sub-tile at (r, c) is determined by input[r][c]
+            via a consistent mapping across training pairs
+          - Examples: "keep sub-tile only if input[r][c] != 0",
+            "fill sub-tile with input pattern if input[r][c] matches X"
+
+        Returns a candidate dict on success (ready to inject into the
+        iterative solver), or None if this family doesn't apply.
+
+        The returned candidate uses the same format as LLM candidates,
+        so it can be scored and ranked alongside them.
+        """
+        import numpy as np
+
+        if not train_examples or not test_input or not test_input[0]:
+            return None
+
+        # Step 1: infer consistent tile factor from training
+        factors = []
+        for ex in train_examples:
+            ih = len(ex["input"])
+            iw = len(ex["input"][0]) if ih > 0 else 0
+            oh = len(ex["output"])
+            ow = len(ex["output"][0]) if oh > 0 else 0
+            if ih == 0 or iw == 0:
+                continue
+            if oh % ih != 0 or ow % iw != 0:
+                return None  # not a clean tile
+            factors.append((oh // ih, ow // iw, ih, iw))
+
+        if not factors:
+            return None
+        # All training pairs must agree on factor
+        tile_factors = {(f[0], f[1]) for f in factors}
+        if len(tile_factors) != 1:
+            return None
+        fh, fw = next(iter(tile_factors))
+        if fh * fw == 1:
+            return None  # no actual tiling
+
+        # Step 2: Classify each input value → sub-tile relationship.
+        # Two common cases for self-similar tiling puzzles:
+        #   (a) "copy_input": sub-tile equals the entire current input
+        #   (b) "zero":       sub-tile is all zeros
+        #   (c) "constant":   sub-tile is a constant pattern across pairs
+        # We determine which per input value.
+        from collections import defaultdict
+
+        # For each value, collect: does the sub-tile always == current input?
+        # Always == zero? Or is it a consistent pattern across pairs?
+        per_val_sub_types: Dict[int, List[str]] = defaultdict(list)
+        per_val_constant: Dict[int, List[Tuple]] = defaultdict(list)
+
+        for ex in train_examples:
+            inp = np.array(ex["input"], dtype=np.int64)
+            out = np.array(ex["output"], dtype=np.int64)
+            ih, iw = inp.shape
+            sth = out.shape[0] // ih
+            stw = out.shape[1] // iw
+            if sth != fh or stw != fw:
+                return None
+
+            for r in range(ih):
+                for c in range(iw):
+                    val = int(inp[r, c])
+                    sub = out[r * sth:(r + 1) * sth,
+                              c * stw:(c + 1) * stw]
+                    if np.all(sub == 0):
+                        per_val_sub_types[val].append("zero")
+                    elif np.array_equal(sub, inp):
+                        per_val_sub_types[val].append("copy_input")
+                    else:
+                        per_val_sub_types[val].append("constant")
+                        per_val_constant[val].append(
+                            tuple(sub.flatten().tolist()))
+
+        # Step 3: Resolve each value to a single rule
+        # If all observations agree on a type, use that type
+        resolved: Dict[int, Tuple[str, Optional[Tuple]]] = {}
+        for val, types in per_val_sub_types.items():
+            if all(t == "zero" for t in types):
+                resolved[val] = ("zero", None)
+            elif all(t == "copy_input" for t in types):
+                resolved[val] = ("copy_input", None)
+            elif all(t == "constant" for t in types):
+                constants = per_val_constant[val]
+                if len(set(constants)) == 1:
+                    resolved[val] = ("constant", constants[0])
+                else:
+                    return None  # inconsistent
+            else:
+                return None  # mixed — rule isn't this simple
+
+        # Step 4: Apply the mapping to test_input
+        def apply_mapping(source_inp: np.ndarray) -> np.ndarray:
+            sh, sw = source_inp.shape
+            out_arr = np.zeros((sh * fh, sw * fw), dtype=np.int64)
+            for r in range(sh):
+                for c in range(sw):
+                    val = int(source_inp[r, c])
+                    rule = resolved.get(val)
+                    if rule is None:
+                        continue  # leave zeros
+                    rule_type, rule_data = rule
+                    if rule_type == "zero":
+                        pass  # already zero
+                    elif rule_type == "copy_input":
+                        out_arr[r * fh:(r + 1) * fh,
+                                c * fw:(c + 1) * fw] = source_inp
+                    elif rule_type == "constant":
+                        sub = np.array(rule_data,
+                                       dtype=np.int64).reshape(fh, fw)
+                        out_arr[r * fh:(r + 1) * fh,
+                                c * fw:(c + 1) * fw] = sub
+            return out_arr
+
+        test_arr = np.array(test_input, dtype=np.int64)
+        result = apply_mapping(test_arr)
+
+        # Step 5: Validate against training pairs
+        all_match = True
+        for ex in train_examples:
+            inp = np.array(ex["input"], dtype=np.int64)
+            expected = np.array(ex["output"], dtype=np.int64)
+            check = apply_mapping(inp)
+            if not np.array_equal(check, expected):
+                all_match = False
+                break
+
+        return {
+            "rule": (f"Rule executor: tile test input by ({fh},{fw}); "
+                     "each sub-tile is determined by input value via "
+                     "training-derived mapping"),
+            "dsl_tokens": ["tile", "map", str(fh), str(fw), "recursive"],
+            "predicted_output": result.tolist(),
+            "_training_match": all_match,
+            "_source": "tiling_rule_executor",
+        }
 
     def _compute_recursion_partial(self,
                                     test_input: List[List[int]],
