@@ -639,18 +639,26 @@ class LearnerAgent:
                         f"Focus on what you might have missed."
                     )
 
-                response = llm.invoke(
-                    f"{_ARC_ANALYSIS_SYSTEM}\n\n{analysis_prompt}")
-                rule_description = response.content.strip()
+                from src.runtime.arc_data_store import get_store
+                store = get_store()
+
+                # Bust cache on retry by including attempt number in key
+                analysis_key = None if attempt == 0 else f"retry-{attempt}"
+                analysis_full = f"{_ARC_ANALYSIS_SYSTEM}\n\n{analysis_prompt}"
+                rule_description = store.llm_call(
+                    llm, analysis_full,
+                    cache_key=(analysis_key + "-" + str(hash(analysis_full)))
+                              if analysis_key else None,
+                ).strip()
 
                 # Stage 2: Apply rule to test input
                 test_input = test_cases[0]["input"]
                 apply_prompt = self._build_arc_apply_prompt(
                     rule_description, test_input, train_examples)
-                response = llm.invoke(
-                    f"{_ARC_APPLICATION_SYSTEM}\n\n{apply_prompt}")
+                apply_full = f"{_ARC_APPLICATION_SYSTEM}\n\n{apply_prompt}"
+                apply_response = store.llm_call(llm, apply_full).strip()
 
-                predicted = self._parse_grid_from_llm(response.content.strip())
+                predicted = self._parse_grid_from_llm(apply_response)
                 if predicted is None:
                     continue  # retry on parse failure
 
@@ -1243,10 +1251,9 @@ class LearnerAgent:
 
     @staticmethod
     def _fetch_arc_puzzle(puzzle_id: str) -> dict:
-        """Fetch ARC puzzle JSON from GitHub."""
-        url = f"{_ARC_BASE_URL}/{puzzle_id}.json"
-        with urllib.request.urlopen(url, timeout=15) as resp:
-            return json.loads(resp.read().decode())
+        """Fetch ARC puzzle via the cached data store."""
+        from src.runtime.arc_data_store import get_store
+        return get_store().get_puzzle(puzzle_id)
 
     # --- ARC prompt builders ---
 
