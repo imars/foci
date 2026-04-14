@@ -887,23 +887,34 @@ class LearnerAgent:
                 candidates = parsed["candidates"]
                 status = parsed.get("status", "refining")
 
-                # Score each candidate — structural + binary detector
+                # Score each candidate — self_consistency primary, structural fallback
+                # Self-consistency won the validator comparison (AUC 0.847 vs
+                # structural's 0.649, ensemble's 0.468). See PR #233/#234.
                 from src.transformers.structural_scorer import structural_score
+                from src.transformers.validators import SelfConsistencyValidator
+                self_consist = SelfConsistencyValidator()
                 iter_scores = []
+                iter_breakdown = []
                 for cand in candidates:
                     pred = cand.get("predicted_output")
                     if not pred or not self._valid_grid(pred):
                         iter_scores.append(-1.0)
+                        iter_breakdown.append(None)
                         continue
-                    # Graded structural score (0-1, continuous)
+                    # Primary: self-consistency (transformation delta matching)
+                    consist = self_consist.score(
+                        pred, train_examples, test_input)
+                    # Secondary: structural plausibility
                     struct = structural_score(
                         pred, train_examples, test_input)
-                    # Binary detector for secondary signal
-                    binary = self._score_arc_prediction(
-                        trainer, test_input, pred, pad_size=PAD_SIZE)
-                    # Combine: 70% structural (graded), 30% binary (learned)
-                    combined = 0.7 * struct + 0.3 * binary
+                    # 70% self-consistency (best-performing validator)
+                    # 30% structural (plausibility filter)
+                    combined = 0.7 * consist + 0.3 * struct
                     iter_scores.append(float(combined))
+                    iter_breakdown.append({
+                        "consistency": round(consist, 3),
+                        "structural": round(struct, 3),
+                    })
 
                 # Pick best of this iteration
                 llm_pick = int(parsed.get("best", 0))
@@ -938,9 +949,16 @@ class LearnerAgent:
                 # Telemetry
                 score_str = ", ".join(f"{s:.2f}" for s in iter_scores)
                 stag = " 🌀" if diversity_nudge else ""
+                # Show sub-score breakdown for the best candidate
+                best_brk = iter_breakdown[best_of_iter_idx] \
+                    if best_of_iter_idx < len(iter_breakdown) else None
+                brk_str = ""
+                if best_brk:
+                    brk_str = (f" [consist={best_brk['consistency']:.2f} "
+                               f"struct={best_brk['structural']:.2f}]")
                 print(f"  🔁 [Iter {iteration}] "
                       f"scores=[{score_str}] "
-                      f"best={best_of_iter_score:.3f} "
+                      f"best={best_of_iter_score:.3f}{brk_str} "
                       f"status={status}{stag}")
 
                 # Append iteration log to JSONL
