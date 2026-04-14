@@ -2383,7 +2383,7 @@ class LearnerAgent:
                 source_agent="learner",
                 title=f"ARC solver failed: {result['puzzle_id']}",
                 description=(f"Status: {result['status']}. "
-                             f"Rule: {result['rule_description'][:150]}"),
+                             f"Rule: {(result.get('rule_description') or '')[:150]}"),
                 context={
                     "puzzle_id": result["puzzle_id"],
                     "status": result["status"],
