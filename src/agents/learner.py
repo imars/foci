@@ -811,6 +811,7 @@ class LearnerAgent:
                             score_threshold: float = 0.95,
                             diversity_window: int = 2,
                             consistency_weight: float = 0.8,
+                            llm_validator_floor: float = 0.80,
                             llm_override=None) -> Dict[str, Any]:
         """Solve an ARC puzzle via an LLM↔transformer conversation loop.
 
@@ -867,6 +868,24 @@ class LearnerAgent:
             # (validator comparison showed AUC 0.468, worse than random).
             # See PR #234. Scoring now uses self_consistency + structural,
             # both of which are training-free.
+
+            # Recursion partial: if the recursion_detector flags this
+            # puzzle as recursive with high confidence, compute a
+            # self-tiling of the test input as a structural skeleton
+            # hint for the LLM. Common pattern: 3x3 → 9x9 where the
+            # output tiles copies of the input.
+            recursion_partial = None
+            recursion_info = profile.get("recursion_detector") if profile else None
+            if recursion_info and isinstance(recursion_info, dict):
+                rec_class = recursion_info.get("class", "")
+                rec_conf = recursion_info.get("confidence", 0.0)
+                if rec_class == "recursive" and rec_conf >= 0.7:
+                    recursion_partial = self._compute_recursion_partial(
+                        test_input, train_examples)
+                    if recursion_partial is not None:
+                        print(f"  🔄 [Recursion] partial tiling hint "
+                              f"computed ({len(recursion_partial)}x"
+                              f"{len(recursion_partial[0])})")
 
             # Concept transformer for per-iteration hints
             ct = get_concept_transformer()
@@ -978,6 +997,7 @@ class LearnerAgent:
                     best_sub_scores=best_sub_scores_for_prompt,
                     feature_diagnostics=feature_diagnostics,
                     seq2seq_tokens=seq2seq_tokens,
+                    recursion_partial=recursion_partial,
                 )
 
                 full_prompt = f"{_ARC_ITERATIVE_SYSTEM}\n\n{user_msg}"
@@ -1108,54 +1128,64 @@ class LearnerAgent:
                 self._append_iteration_log(puzzle_id, iteration, iter_record,
                                             candidates, iter_scores)
 
-                # Stop conditions
+                # LLM validator trigger conditions (in priority order):
+                #  1. score >= score_threshold (high-confidence commit)
+                #  2. score >= llm_validator_floor AND stagnated (plausible
+                #     but not improving — check before giving up)
+                #  3. LLM voluntarily committed
+                llm_check_triggered = False
+                trigger_reason = None
                 if best_of_iter_score >= score_threshold:
-                    # LLM validator fallback: before committing on a
-                    # threshold hit, ask the LLM to second-check the best
-                    # prediction. This catches false positives from the
-                    # feature-based validator.
+                    llm_check_triggered = True
+                    trigger_reason = "threshold"
+                elif (best_of_iter_score >= llm_validator_floor
+                      and iters_since_improvement >= diversity_window):
+                    llm_check_triggered = True
+                    trigger_reason = "stagnation"
+                elif status == "committed":
+                    llm_check_triggered = True
+                    trigger_reason = "llm_commit"
+
+                if llm_check_triggered:
+                    # Ask the LLM to second-check. This catches feature-
+                    # based validator false positives AND gives us a yes
+                    # signal when scoring is stuck below threshold but
+                    # the prediction happens to be correct.
                     verdict = self._llm_validator_check(
-                        llm, train_examples, test_input, best_of_iter["predicted_output"])
+                        llm, train_examples, test_input,
+                        best_of_iter["predicted_output"])
                     v_label = verdict.get("verdict", "unsure")
                     v_conf = verdict.get("confidence", 0.0)
                     v_reason = verdict.get("reason", "")[:100]
-                    print(f"    🧑‍⚖️ [LLMValidator] verdict={v_label} "
-                          f"conf={v_conf:.2f} reason={v_reason!r}")
+                    print(f"    🧑‍⚖️ [LLMValidator] trigger={trigger_reason} "
+                          f"verdict={v_label} conf={v_conf:.2f} "
+                          f"reason={v_reason!r}")
 
-                    if v_label == "no":
-                        # Validator rejects: override the threshold hit
+                    if v_label == "yes":
+                        print(f"  ✅ [Iter {iteration}] LLM validator "
+                              f"confirmed ({trigger_reason})")
+                        committed = True
+                        break
+                    if v_label == "no" and trigger_reason == "threshold":
+                        # Penalize score to avoid re-committing immediately
                         print(f"  ⛔ [Iter {iteration}] threshold "
                               f"({best_of_iter_score:.3f}) overridden "
                               f"by LLM validator")
-                        # Penalize this score so we don't re-commit
                         best_of_iter_score = min(best_of_iter_score,
                                                   score_threshold - 0.05)
-                        # Continue the loop
-                    else:
-                        # yes or unsure → accept the threshold hit
-                        print(f"  🎯 [Iter {iteration}] threshold hit "
-                              f"({best_of_iter_score:.3f} >= "
-                              f"{score_threshold}) — LLM validator: {v_label}")
-                        committed = True
-                        break
-
-                if status == "committed":
-                    # Same LLM validator check for voluntary commits
-                    verdict = self._llm_validator_check(
-                        llm, train_examples, test_input, best_of_iter["predicted_output"])
-                    v_label = verdict.get("verdict", "unsure")
-                    v_reason = verdict.get("reason", "")[:100]
-                    print(f"    🧑‍⚖️ [LLMValidator] verdict={v_label} "
-                          f"reason={v_reason!r}")
-                    if v_label == "no":
+                    elif v_label == "no" and trigger_reason == "llm_commit":
                         print(f"  ⛔ [Iter {iteration}] LLM commit "
                               f"overridden by LLM validator")
-                        # Don't break; force another iteration
-                    else:
-                        print(f"  ✋ [Iter {iteration}] LLM committed "
-                              f"(validator: {v_label})")
+                    elif v_label == "no" and trigger_reason == "stagnation":
+                        print(f"  🔁 [Iter {iteration}] LLM validator "
+                              f"rejected stagnated best; keep trying")
+                    elif v_label == "unsure" and trigger_reason == "threshold":
+                        # Unsure + hit threshold → accept (conservative)
+                        print(f"  🎯 [Iter {iteration}] threshold hit "
+                              f"({best_of_iter_score:.3f}) — unsure verdict")
                         committed = True
                         break
+                    # For 'unsure' at stagnation or llm_commit → continue loop
 
             # Finalize
             result["iterations"] = history
@@ -1224,6 +1254,7 @@ class LearnerAgent:
                                  best_sub_scores: Optional[Dict[str, float]] = None,
                                  feature_diagnostics: Optional[Dict[str, Any]] = None,
                                  seq2seq_tokens: Optional[List[str]] = None,
+                                 recursion_partial: Optional[List[List[int]]] = None,
                                  ) -> str:
         """Build the user-message prompt for an iterative round."""
         parts = []
@@ -1236,6 +1267,20 @@ class LearnerAgent:
             parts.append(f"Output:\n{self._format_grid_ascii(ex['output'])}")
 
         parts.append(f"\nTest input:\n{self._format_grid_ascii(test_input)}")
+
+        # Recursion partial hint: self-tiled test input at the inferred
+        # training factor. Acts as a structural skeleton the LLM can
+        # refine (e.g., "here's the 9x9 tiling; now figure out which
+        # cells should be zeroed/recolored").
+        if recursion_partial is not None:
+            parts.append(
+                f"\n🔄 Recursion hint (test input tiled at the training "
+                f"dimension ratio — use as a structural skeleton):\n"
+                f"{self._format_grid_ascii(recursion_partial)}"
+            )
+            parts.append("(The output's shape matches this tiling. "
+                          "Identify which cells of the tiling should be "
+                          "kept/changed/removed based on the training rule.)")
 
         # Concept hints from INPUT (top 6 only)
         if concept_hints:
@@ -1310,6 +1355,55 @@ class LearnerAgent:
         parts.append(action)
 
         return "\n".join(parts)
+
+    def _compute_recursion_partial(self,
+                                    test_input: List[List[int]],
+                                    train_examples: List[dict]
+                                    ) -> Optional[List[List[int]]]:
+        """Compute one level of self-tiling as a structural skeleton.
+
+        Looks at the training pairs to infer the tiling factor
+        (e.g., 3x3 → 9x9 means 3x tile), then tiles test_input at
+        that factor. Returns the tiled grid, or None if no consistent
+        tiling ratio can be inferred.
+
+        This gives the LLM a concrete starting point for recursive
+        puzzles: "the shape SHOULD look like this, now figure out
+        which cells to keep/remove/recolor."
+        """
+        if not train_examples or not test_input or not test_input[0]:
+            return None
+
+        # Infer tile factor from training input→output dimensions
+        factors = []
+        for ex in train_examples:
+            ih = len(ex["input"])
+            iw = len(ex["input"][0]) if ih > 0 else 0
+            oh = len(ex["output"])
+            ow = len(ex["output"][0]) if oh > 0 else 0
+            if ih == 0 or iw == 0:
+                continue
+            if oh % ih == 0 and ow % iw == 0:
+                factors.append((oh // ih, ow // iw))
+
+        if not factors:
+            return None
+        # Require consistent factors across training pairs
+        if len(set(factors)) != 1:
+            return None
+        fh, fw = factors[0]
+        if fh < 1 or fw < 1 or fh * fw == 1:
+            # Nothing to tile
+            return None
+
+        # Tile test_input fh times vertically, fw times horizontally
+        try:
+            import numpy as _np
+            arr = _np.array(test_input, dtype=_np.int64)
+            tiled = _np.tile(arr, (fh, fw))
+            return tiled.tolist()
+        except Exception:
+            return None
 
     def _llm_validator_check(self, llm,
                               train_examples: List[dict],
