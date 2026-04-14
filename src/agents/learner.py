@@ -1244,36 +1244,46 @@ class LearnerAgent:
         """
         import numpy as np
         import torch
+        from src.transformers.augment import (
+            build_augmented_dataset, is_color_semantic,
+        )
 
-        # Prepare data: positive pairs (correct input→output) + negative pairs
+        # Detect color-semantic puzzles (skip color permutation if so)
+        color_semantic = is_color_semantic(train_examples)
+        if color_semantic:
+            print(f"  🎨 [Augment] color-semantic puzzle detected — "
+                  f"skipping color permutation")
+
+        positives, negatives = build_augmented_dataset(
+            train_examples, n_pos_per=6, n_neg_per=8, seed=42,
+            allow_color_aug=not color_semantic)
+
         features = []
         labels = []
 
-        # Positive examples: correct input→output pairs
-        for ex in train_examples:
-            inp_flat = self._pad_grid(ex["input"], pad_size)
-            out_flat = self._pad_grid(ex["output"], pad_size)
-            combined = np.concatenate([inp_flat, out_flat])
-            features.append(combined)
+        for inp, out in positives:
+            inp_flat = self._pad_grid(inp, pad_size)
+            out_flat = self._pad_grid(out, pad_size)
+            features.append(np.concatenate([inp_flat, out_flat]))
             labels.append(1.0)
 
-        # Negative examples: mismatched pairs (input_i → output_j where i≠j)
-        # Plus shuffled/random outputs to teach the detector what's wrong
-        n = len(train_examples)
-        for i in range(n):
-            # Mismatch: pair input_i with output of a different example
-            j = (i + 1) % n
-            inp_flat = self._pad_grid(train_examples[i]["input"], pad_size)
-            out_flat = self._pad_grid(train_examples[j]["output"], pad_size)
-            combined = np.concatenate([inp_flat, out_flat])
-            features.append(combined)
+        for inp, out in negatives:
+            inp_flat = self._pad_grid(inp, pad_size)
+            out_flat = self._pad_grid(out, pad_size)
+            features.append(np.concatenate([inp_flat, out_flat]))
             labels.append(0.0)
 
-            # Random noise output
-            noise_out = np.random.randint(0, 10, size=(pad_size, pad_size)
-                                          ).astype(np.float32).flatten()
-            combined_noise = np.concatenate([inp_flat, noise_out])
-            features.append(combined_noise)
+        # Add pure noise negatives too (outputs that can't possibly be valid)
+        n_noise = 4
+        for _ in range(n_noise):
+            noise_shape = train_examples[0]["output"]
+            noise_h = len(noise_shape)
+            noise_w = len(noise_shape[0]) if noise_h > 0 else pad_size
+            inp_flat = self._pad_grid(train_examples[0]["input"], pad_size)
+            noise_out = np.random.randint(
+                0, 10, size=(pad_size, pad_size)
+            ).astype(np.float32).flatten()
+            features.append(np.concatenate([inp_flat, noise_out]))
             labels.append(0.0)
 
         features = np.array(features, dtype=np.float32)
