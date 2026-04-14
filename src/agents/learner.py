@@ -1005,6 +1005,60 @@ class LearnerAgent:
                     result["elapsed_s"] = round(time.time() - start, 1)
                     return result
 
+            # Gravity rule executor: slide non-zero cells to an edge.
+            gravity_candidate = self._solve_gravity_puzzle(
+                test_input, train_examples)
+            if gravity_candidate is not None:
+                shape = (f"{len(gravity_candidate['predicted_output'])}x"
+                          f"{len(gravity_candidate['predicted_output'][0])}")
+                match = gravity_candidate.get("_training_match", False)
+                direction = gravity_candidate.get("_direction", "?")
+                print(f"  🧪 [RuleExecutor] gravity candidate ready "
+                      f"dir={direction} ({shape}, training_match={match})")
+                if match:
+                    print(f"  🎯 [RuleExecutor] gravity training_match=True "
+                          f"— short-circuiting with {direction}")
+                    pred = gravity_candidate["predicted_output"]
+                    result["predicted"] = pred
+                    result["rule_description"] = gravity_candidate["rule"]
+                    result["best_score"] = 1.0
+                    result["best_iteration"] = -1
+                    result["iterations"] = []
+                    result["model_used"] = "gravity_rule_executor"
+                    if expected and self._grids_equal(pred, expected):
+                        result["status"] = "correct"
+                    else:
+                        result["status"] = "wrong"
+                    result["elapsed_s"] = round(time.time() - start, 1)
+                    return result
+
+            # Marker-crop rule executor: bbox of a marker color.
+            marker_crop_candidate = self._solve_marker_crop_puzzle(
+                test_input, train_examples)
+            if marker_crop_candidate is not None:
+                shape = (f"{len(marker_crop_candidate['predicted_output'])}x"
+                          f"{len(marker_crop_candidate['predicted_output'][0])}")
+                match = marker_crop_candidate.get("_training_match", False)
+                strat = marker_crop_candidate.get("_strategy", "?")
+                print(f"  🧪 [RuleExecutor] marker_crop candidate ready "
+                      f"strategy={strat} ({shape}, training_match={match})")
+                if match:
+                    print(f"  🎯 [RuleExecutor] marker_crop training_match="
+                          f"True — short-circuiting with {strat}")
+                    pred = marker_crop_candidate["predicted_output"]
+                    result["predicted"] = pred
+                    result["rule_description"] = marker_crop_candidate["rule"]
+                    result["best_score"] = 1.0
+                    result["best_iteration"] = -1
+                    result["iterations"] = []
+                    result["model_used"] = "marker_crop_rule_executor"
+                    if expected and self._grids_equal(pred, expected):
+                        result["status"] = "correct"
+                    else:
+                        result["status"] = "wrong"
+                    result["elapsed_s"] = round(time.time() - start, 1)
+                    return result
+
             # Concept transformer for per-iteration hints
             ct = get_concept_transformer()
             if not ct.is_loaded:
@@ -1169,6 +1223,16 @@ class LearnerAgent:
                     print(f"  🧪 [RuleExecutor] injecting crop "
                           f"candidate strategy={strat}")
                     candidates = list(candidates) + [crop_candidate]
+                if iteration == 0 and gravity_candidate is not None:
+                    direction = gravity_candidate.get("_direction", "?")
+                    print(f"  🧪 [RuleExecutor] injecting gravity "
+                          f"candidate dir={direction}")
+                    candidates = list(candidates) + [gravity_candidate]
+                if iteration == 0 and marker_crop_candidate is not None:
+                    strat = marker_crop_candidate.get("_strategy", "?")
+                    print(f"  🧪 [RuleExecutor] injecting marker_crop "
+                          f"candidate strategy={strat}")
+                    candidates = list(candidates) + [marker_crop_candidate]
 
                 # Score each candidate — self_consistency primary, structural fallback
                 # Self-consistency won the validator comparison (AUC 0.847 vs
@@ -1957,6 +2021,249 @@ class LearnerAgent:
                     "_training_match": True,
                     "_source": "crop_rule_executor",
                     "_strategy": "bbox_nonzero",
+                }
+
+        return None
+
+    def _solve_gravity_puzzle(self,
+                               test_input: List[List[int]],
+                               train_examples: List[dict]
+                               ) -> Optional[Dict[str, Any]]:
+        """Rule executor for gravity puzzles.
+
+        Non-zero cells slide toward one edge (up / down / left / right),
+        preserving their within-column or within-row order; emptied
+        cells become 0. Tries all 4 directions; returns the first that
+        maps every training input to its output exactly.
+
+        Follows the 5-step rule-executor pattern.
+        """
+        import numpy as np
+
+        if not train_examples or not test_input or not test_input[0]:
+            return None
+
+        def grav_down(a: np.ndarray) -> np.ndarray:
+            h, w = a.shape
+            out = np.zeros_like(a)
+            for c in range(w):
+                col = a[:, c]
+                nz = col[col != 0]
+                if nz.size:
+                    out[h - nz.size:, c] = nz
+            return out
+
+        def grav_up(a: np.ndarray) -> np.ndarray:
+            h, w = a.shape
+            out = np.zeros_like(a)
+            for c in range(w):
+                col = a[:, c]
+                nz = col[col != 0]
+                if nz.size:
+                    out[:nz.size, c] = nz
+            return out
+
+        def grav_left(a: np.ndarray) -> np.ndarray:
+            h, w = a.shape
+            out = np.zeros_like(a)
+            for r in range(h):
+                row = a[r, :]
+                nz = row[row != 0]
+                if nz.size:
+                    out[r, :nz.size] = nz
+            return out
+
+        def grav_right(a: np.ndarray) -> np.ndarray:
+            h, w = a.shape
+            out = np.zeros_like(a)
+            for r in range(h):
+                row = a[r, :]
+                nz = row[row != 0]
+                if nz.size:
+                    out[r, w - nz.size:] = nz
+            return out
+
+        ops = [
+            ("down",  grav_down,  "gravity pulls non-zero cells down",
+             ["gravity", "down"]),
+            ("up",    grav_up,    "gravity pulls non-zero cells up",
+             ["gravity", "up"]),
+            ("left",  grav_left,  "gravity pulls non-zero cells left",
+             ["gravity", "left"]),
+            ("right", grav_right, "gravity pulls non-zero cells right",
+             ["gravity", "right"]),
+        ]
+
+        pairs = []
+        for ex in train_examples:
+            if not ex.get("input") or not ex.get("output"):
+                return None
+            try:
+                inp = np.array(ex["input"], dtype=np.int64)
+                out = np.array(ex["output"], dtype=np.int64)
+            except Exception:
+                return None
+            if inp.ndim != 2 or out.ndim != 2 or inp.shape != out.shape:
+                return None
+            pairs.append((inp, out))
+
+        matching = None
+        for name, fn, rule_text, tokens in ops:
+            ok = True
+            for inp, expected in pairs:
+                if not np.array_equal(fn(inp), expected):
+                    ok = False
+                    break
+            if ok:
+                matching = (name, fn, rule_text, tokens)
+                break
+
+        if matching is None:
+            return None
+
+        name, fn, rule_text, tokens = matching
+
+        # Require that gravity actually moves something on at least one
+        # training pair — otherwise all-zero or already-gravitated
+        # inputs would spuriously match via the identity.
+        moved = any(not np.array_equal(inp, expected)
+                    for inp, expected in pairs)
+        if not moved:
+            return None
+
+        try:
+            test_arr = np.array(test_input, dtype=np.int64)
+            predicted = fn(test_arr)
+        except Exception:
+            return None
+
+        return {
+            "rule": f"Rule executor: {rule_text}",
+            "dsl_tokens": tokens,
+            "predicted_output": predicted.tolist(),
+            "_training_match": True,
+            "_source": "gravity_rule_executor",
+            "_direction": name,
+        }
+
+    def _solve_marker_crop_puzzle(self,
+                                   test_input: List[List[int]],
+                                   train_examples: List[dict]
+                                   ) -> Optional[Dict[str, Any]]:
+        """Rule executor for marker-color bounding-box crops.
+
+        Strategy: output == bounding box of the cells matching a
+        "marker color" in the input, where the marker is chosen by one
+        consistent rule across every training pair. Tries two rules:
+            (a) rarest_nonzero: the non-zero color with the smallest
+                count in the input
+            (b) fixed_color:    the same specific color value across
+                all training pairs
+
+        Follows the 5-step rule-executor pattern.
+        """
+        import numpy as np
+
+        if not train_examples or not test_input or not test_input[0]:
+            return None
+
+        pairs = []
+        for ex in train_examples:
+            if not ex.get("input") or not ex.get("output"):
+                return None
+            try:
+                inp = np.array(ex["input"], dtype=np.int64)
+                out = np.array(ex["output"], dtype=np.int64)
+            except Exception:
+                return None
+            if inp.ndim != 2 or out.ndim != 2:
+                return None
+            if out.shape[0] > inp.shape[0] or out.shape[1] > inp.shape[1]:
+                return None
+            pairs.append((inp, out))
+
+        def bbox_of_color(a: np.ndarray, color: int) -> Optional[np.ndarray]:
+            ys, xs = np.where(a == color)
+            if ys.size == 0:
+                return None
+            y0, y1 = int(ys.min()), int(ys.max())
+            x0, x1 = int(xs.min()), int(xs.max())
+            return a[y0:y1 + 1, x0:x1 + 1]
+
+        def rarest_nonzero(a: np.ndarray) -> Optional[int]:
+            vals, counts = np.unique(a, return_counts=True)
+            cand = [(int(v), int(c)) for v, c in zip(vals, counts)
+                    if int(v) != 0]
+            if not cand:
+                return None
+            cand.sort(key=lambda x: (x[1], x[0]))
+            return cand[0][0]
+
+        # Strategy (a): rarest non-zero color per pair
+        rarest_ok = True
+        for inp, out in pairs:
+            color = rarest_nonzero(inp)
+            if color is None:
+                rarest_ok = False
+                break
+            box = bbox_of_color(inp, color)
+            if box is None or box.shape != out.shape or not np.array_equal(
+                    box, out):
+                rarest_ok = False
+                break
+
+        if rarest_ok:
+            test_arr = np.array(test_input, dtype=np.int64)
+            color = rarest_nonzero(test_arr)
+            if color is not None:
+                predicted = bbox_of_color(test_arr, color)
+                if predicted is not None:
+                    return {
+                        "rule": ("Rule executor: crop to bounding box of "
+                                 "the rarest non-zero color"),
+                        "dsl_tokens": ["crop", "bbox", "rarest"],
+                        "predicted_output": predicted.tolist(),
+                        "_training_match": True,
+                        "_source": "marker_crop_rule_executor",
+                        "_strategy": "rarest_nonzero",
+                    }
+
+        # Strategy (b): same fixed color value across all training pairs
+        fixed_color: Optional[int] = None
+        fixed_ok = True
+        for inp, out in pairs:
+            # Find any color whose bbox matches the output exactly
+            found_for_pair = None
+            for v in np.unique(inp):
+                v = int(v)
+                box = bbox_of_color(inp, v)
+                if box is not None and box.shape == out.shape and np.array_equal(
+                        box, out):
+                    found_for_pair = v
+                    break
+            if found_for_pair is None:
+                fixed_ok = False
+                break
+            if fixed_color is None:
+                fixed_color = found_for_pair
+            elif fixed_color != found_for_pair:
+                fixed_ok = False
+                break
+
+        if fixed_ok and fixed_color is not None:
+            test_arr = np.array(test_input, dtype=np.int64)
+            predicted = bbox_of_color(test_arr, fixed_color)
+            if predicted is not None:
+                return {
+                    "rule": (f"Rule executor: crop to bounding box of "
+                             f"color {fixed_color}"),
+                    "dsl_tokens": ["crop", "bbox", "color",
+                                    str(fixed_color)],
+                    "predicted_output": predicted.tolist(),
+                    "_training_match": True,
+                    "_source": "marker_crop_rule_executor",
+                    "_strategy": "fixed_color",
+                    "_color": fixed_color,
                 }
 
         return None
