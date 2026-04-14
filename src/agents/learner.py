@@ -998,9 +998,12 @@ class LearnerAgent:
                         if normalized is not None and self._valid_grid(normalized):
                             pred = normalized
                             cand["predicted_output"] = normalized
+                            self._log_parse("grid_repair",
+                                             repaired_shape=f"{len(normalized)}x{len(normalized[0])}")
                     if not pred or not self._valid_grid(pred):
                         iter_scores.append(-1.0)
                         iter_breakdown.append(None)
+                        self._log_parse("invalid_grid")
                         continue
                     # Primary: self-consistency (transformation delta matching)
                     consist = self_consist.score(
@@ -1262,18 +1265,14 @@ class LearnerAgent:
     def _parse_iterative_response(self, text: str) -> Optional[Dict[str, Any]]:
         """Parse LLM response into a candidates dict.
 
-        Tries, in order:
-          1. Direct JSON parse (with code fence strip)
-          2. Strip prose before first { and after matching }
-          3. Fix common JSON errors (trailing commas, unquoted keys)
-          4. Regex extraction of a candidates object + length search
-          5. Last-ditch: extract any [[...]] grid and wrap as a single candidate
-        Prints a diagnostic preview on total failure so we can debug.
+        Tries a cascade of recovery strategies and logs which one
+        (if any) succeeded via the transformer telemetry system.
         """
         if not text:
+            self._log_parse("empty_input")
             return None
 
-        candidates_tried = []
+        tried = []
 
         # Strategy 1: direct parse after fence strip
         cleaned = text.strip()
@@ -1283,9 +1282,10 @@ class LearnerAgent:
         try:
             data = json.loads(cleaned)
             if isinstance(data, dict) and "candidates" in data:
+                self._log_parse("direct")
                 return data
         except json.JSONDecodeError:
-            candidates_tried.append("direct")
+            tried.append("direct")
 
         # Strategy 2: extract balanced JSON object
         balanced = self._extract_balanced_json(text)
@@ -1293,9 +1293,10 @@ class LearnerAgent:
             try:
                 data = json.loads(balanced)
                 if isinstance(data, dict) and "candidates" in data:
+                    self._log_parse("balanced")
                     return data
             except json.JSONDecodeError:
-                candidates_tried.append("balanced")
+                tried.append("balanced")
 
             # Strategy 3: fix common JSON errors
             fixed = self._fix_json_common_errors(balanced)
@@ -1303,9 +1304,31 @@ class LearnerAgent:
                 try:
                     data = json.loads(fixed)
                     if isinstance(data, dict) and "candidates" in data:
+                        self._log_parse("fixed")
                         return data
                 except json.JSONDecodeError:
-                    candidates_tried.append("fixed")
+                    tried.append("fixed")
+
+            # Strategy 3b: strip JS-style comments and retry
+            stripped_comments = self._strip_json_comments(balanced)
+            if stripped_comments != balanced:
+                try:
+                    data = json.loads(stripped_comments)
+                    if isinstance(data, dict) and "candidates" in data:
+                        self._log_parse("comments_stripped")
+                        return data
+                except json.JSONDecodeError:
+                    tried.append("comments_stripped")
+
+            # Strategy 3c: fix comments AND common errors
+            combined = self._fix_json_common_errors(stripped_comments)
+            try:
+                data = json.loads(combined)
+                if isinstance(data, dict) and "candidates" in data:
+                    self._log_parse("comments_plus_fixed")
+                    return data
+            except json.JSONDecodeError:
+                tried.append("comments_plus_fixed")
 
         # Strategy 4: regex for candidates object + length search
         match = re.search(r'\{[\s\S]*?"candidates"[\s\S]*\}', text)
@@ -1315,29 +1338,27 @@ class LearnerAgent:
                 try:
                     data = json.loads(snippet[:end])
                     if isinstance(data, dict) and "candidates" in data:
+                        self._log_parse("regex")
                         return data
                 except json.JSONDecodeError:
                     continue
-            candidates_tried.append("regex")
+            tried.append("regex")
 
-        # Strategy 5: truncation repair — close open brackets.
-        # LLMs often run out of num_predict tokens mid-JSON; we can
-        # salvage by counting open [ and { and closing them.
+        # Strategy 5: truncation repair
         repaired = self._repair_truncated_json(text)
         if repaired is not None:
             try:
                 data = json.loads(repaired)
                 if isinstance(data, dict) and "candidates" in data:
-                    candidates_tried.append("truncation_repair")
+                    self._log_parse("truncation_repair")
                     return data
             except json.JSONDecodeError:
-                candidates_tried.append("repair_failed")
+                tried.append("repair_failed")
 
-        # Strategy 6: last-ditch — find any [[...]] grid in the response
-        # and wrap it as a synthetic single-candidate structure
+        # Strategy 6: last-ditch — find any [[...]] grid
         grid = self._extract_grid_fallback(text)
         if grid is not None:
-            candidates_tried.append("grid_fallback")
+            self._log_parse("grid_fallback")
             return {
                 "candidates": [{
                     "rule": "(recovered from unstructured response)",
@@ -1348,11 +1369,66 @@ class LearnerAgent:
                 "status": "refining",
             }
 
-        # Total failure — print preview for debugging
+        # Total failure
+        self._log_parse("failed", strategies_tried=tried)
         preview = text.strip()[:240].replace("\n", " ")
-        print(f"    ↳ parse failed; tried {candidates_tried}; "
-              f"raw: {preview!r}")
+        print(f"    ↳ parse failed; tried {tried}; raw: {preview!r}")
         return None
+
+    @staticmethod
+    def _log_parse(strategy: str, **fields) -> None:
+        """Record a parse attempt outcome via transformer telemetry."""
+        try:
+            from src.transformers.telemetry import log_event
+            log_event("parse", "iterative_solver",
+                      strategy=strategy, **fields)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _strip_json_comments(text: str) -> str:
+        """Remove // line and /* block */ comments outside of strings."""
+        out = []
+        i = 0
+        in_str = False
+        escape = False
+        while i < len(text):
+            ch = text[i]
+            if escape:
+                out.append(ch)
+                escape = False
+                i += 1
+                continue
+            if ch == "\\" and in_str:
+                out.append(ch)
+                escape = True
+                i += 1
+                continue
+            if ch == '"':
+                in_str = not in_str
+                out.append(ch)
+                i += 1
+                continue
+            if in_str:
+                out.append(ch)
+                i += 1
+                continue
+            # Outside string — check for comments
+            if ch == "/" and i + 1 < len(text):
+                nxt = text[i + 1]
+                if nxt == "/":
+                    # Line comment — skip to end of line
+                    j = text.find("\n", i)
+                    i = j if j >= 0 else len(text)
+                    continue
+                if nxt == "*":
+                    # Block comment — skip to */
+                    j = text.find("*/", i + 2)
+                    i = j + 2 if j >= 0 else len(text)
+                    continue
+            out.append(ch)
+            i += 1
+        return "".join(out)
 
     @staticmethod
     def _repair_truncated_json(text: str) -> Optional[str]:
