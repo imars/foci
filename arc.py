@@ -19,6 +19,8 @@ COMMANDS:
   arc.py replay             Re-run the last command verbatim
   arc.py status             Show current results + fleet health
   arc.py tiers              List available transformer tiers
+  arc.py concepts           Show DSL vocabulary + dataset stats
+  arc.py train-concepts     Retrain ConceptTransformer on accumulated data
   arc.py help               This help
 
 EXAMPLES:
@@ -348,6 +350,67 @@ def cmd_last(args):
     return 0
 
 
+def cmd_concepts(args):
+    """Show DSL vocabulary and dataset stats."""
+    from src.transformers.concept_transformer import (
+        VOCAB, get_concept_dataset, get_concept_transformer,
+    )
+
+    dataset = get_concept_dataset()
+    n_examples = dataset.count()
+
+    ct = get_concept_transformer()
+    loaded = ct.load() if not ct.is_loaded else True
+
+    print("=== ConceptTransformer DSL ===\n")
+    print(f"Vocabulary: {len(VOCAB)} tokens")
+    print(f"Training examples: {n_examples}")
+    print(f"Model loaded: {loaded}")
+
+    # Group vocab by category for readability
+    cats = [
+        ("Operations (15)", VOCAB[:15]),
+        ("Spatial properties (10)", VOCAB[15:25]),
+        ("Object types (10)", VOCAB[25:35]),
+        ("Colors (10)", VOCAB[35:45]),
+        ("Size relations (5)", VOCAB[45:50]),
+        ("Spatial relations (8)", VOCAB[50:58]),
+        ("Quantity/structure (6)", VOCAB[58:64]),
+    ]
+    print("\nVocabulary by category:")
+    for label, toks in cats:
+        print(f"  {label}: {', '.join(toks)}")
+    return 0
+
+
+def cmd_train_concepts(args):
+    """Retrain the ConceptTransformer on accumulated examples."""
+    from src.transformers.concept_transformer import (
+        get_concept_dataset, get_concept_transformer,
+    )
+
+    dataset = get_concept_dataset()
+    n = dataset.count()
+    if n < 5:
+        print(f"Need at least 5 examples to train (have {n}).")
+        print("Solve more puzzles successfully to accumulate training data.")
+        return 1
+
+    print(f"Loading {n} training examples...")
+    examples = dataset.load_all()
+    if not examples:
+        print("Failed to load examples.")
+        return 1
+
+    ct = get_concept_transformer()
+    metrics = ct.train(examples, epochs=args.epochs, verbose=True)
+
+    print(f"\nDone. Model saved to models/concept_transformer.pth")
+    print(f"  Final loss: {metrics.get('train_loss', 0):.4f}")
+    print(f"  Examples:   {metrics.get('n_examples', 0)}")
+    return 0
+
+
 def cmd_replay(args):
     """Re-run the last command with the same arguments."""
     last = _load_last_run()
@@ -582,6 +645,17 @@ def build_parser():
     # tiers
     p_tiers = sub.add_parser("tiers", help="List transformer tiers")
     p_tiers.set_defaults(func=cmd_tiers)
+
+    # concepts
+    p_concepts = sub.add_parser("concepts",
+                                 help="Show DSL vocabulary + dataset stats")
+    p_concepts.set_defaults(func=cmd_concepts)
+
+    # train-concepts
+    p_train = sub.add_parser("train-concepts",
+                              help="Retrain ConceptTransformer on accumulated data")
+    p_train.add_argument("--epochs", type=int, default=200)
+    p_train.set_defaults(func=cmd_train_concepts)
 
     # help
     p_help = sub.add_parser("help", help="Show detailed help")
