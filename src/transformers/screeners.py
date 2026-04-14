@@ -13,6 +13,7 @@ examples concatenated into a fixed-size feature vector.
 
 The Learner trains screeners; the Analyst monitors them; solve_arc() queries them.
 """
+import hashlib
 import json
 import numpy as np
 from pathlib import Path
@@ -380,6 +381,17 @@ class ScreenerFleet:
                       f"loss={train_result.train_loss:.4f}")
 
         self._loaded = True
+
+        # Auto-refresh the data store cache after retraining
+        try:
+            from src.runtime.arc_data_store import get_store
+            actions = get_store().refresh()
+            if actions.get("screener_invalidated"):
+                print(f"\n  🔄 Auto-refresh: invalidated "
+                      f"{actions['screener_invalidated']} stale screener cache entries")
+        except Exception as e:
+            print(f"  ⚠️ auto-refresh failed: {e}")
+
         return results
 
     def load_all(self) -> bool:
@@ -408,7 +420,8 @@ class ScreenerFleet:
     def screen(self, puzzle_data: dict) -> Dict[str, dict]:
         """Run all loaded screeners on a puzzle. Returns a profile dict.
 
-        Includes the 4 trained screeners plus the recursion detector if available.
+        Cached via ArcDataStore — same puzzle + same screener version returns
+        instantly. Cache auto-invalidates when screener .pth files change.
         """
         import torch
         import time as _time
@@ -416,6 +429,42 @@ class ScreenerFleet:
 
         if not self._trainers:
             self.load_all()
+
+        # Try the cache first (keyed by puzzle ID hash + screener version)
+        puzzle_key = ""
+        try:
+            puzzle_str = json.dumps(puzzle_data.get("train", []),
+                                    sort_keys=True)
+            puzzle_key = hashlib.sha1(puzzle_str.encode()).hexdigest()[:16]
+        except Exception:
+            puzzle_key = ""
+
+        if puzzle_key:
+            try:
+                from src.runtime.arc_data_store import get_store, ArcDataStore
+                store = get_store()
+                version = ArcDataStore._compute_screener_version()
+
+                def _compute():
+                    return self._screen_compute(puzzle_data)
+
+                cached = store.get_screener_profile(
+                    puzzle_key, version, _compute)
+                if cached:
+                    # Cached profile — log a hit and return
+                    n_screeners = len(cached)
+                    print(f"  🔍 [Screen] cached ({n_screeners} screeners)")
+                    return cached
+            except Exception as e:
+                pass  # fall through to live compute
+
+        return self._screen_compute(puzzle_data)
+
+    def _screen_compute(self, puzzle_data: dict) -> Dict[str, dict]:
+        """Live screener computation (cache miss or no caching)."""
+        import torch
+        import time as _time
+        from src.transformers.telemetry import log_event
 
         features = extract_puzzle_features(puzzle_data)
         tensor = torch.FloatTensor(features).unsqueeze(0)

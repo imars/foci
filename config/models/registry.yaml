@@ -1180,24 +1180,24 @@ models:
   framework: pytorch
   model_file: models/99fa7670_detector.pth
   input_dim: 1800
-  d_model: 32
-  nhead: 2
+  d_model: 64
+  nhead: 4
   num_layers: 1
   num_classes: 1
   task_type: binary_classification
   status: draft
-  created_at: '2026-04-14T01:26:14'
+  created_at: '2026-04-14T03:12:45'
   tags:
   - 99fa7670
   - arc
   training_metrics:
     accuracy: 0.3333333333333333
-    train_loss: 0.006880927598103881
+    train_loss: 0.002780150854960084
     epochs: 100
-    d_model: 32
-    nhead: 2
+    d_model: 64
+    nhead: 4
     num_layers: 1
-    n_params: 195169
+    n_params: 396481
 - name: 73251a56_detector
   domain: arc
   purpose: Pattern detection for ARC puzzle 73251a56

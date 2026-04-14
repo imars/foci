@@ -25,8 +25,7 @@ from src.transformers.concept_seq2seq import (
 from src.transformers.screeners import (
     get_screener_fleet, encode_screener_profile,
 )
-
-ARC_BASE = "https://raw.githubusercontent.com/fchollet/ARC-AGI/master/data/training"
+from src.runtime.arc_data_store import get_store
 
 
 PROMPT_SYSTEM = """You are translating ARC-AGI puzzle transformation rules into a fixed DSL token vocabulary.
@@ -57,9 +56,8 @@ Format rules:
 
 
 def fetch_puzzle(puzzle_id: str) -> dict:
-    url = f"{ARC_BASE}/{puzzle_id}.json"
-    with urllib.request.urlopen(url, timeout=15) as resp:
-        return json.loads(resp.read().decode())
+    """Fetch via the cached data store (skips repeat GitHub requests)."""
+    return get_store().get_puzzle(puzzle_id)
 
 
 def format_puzzle_for_llm(puzzle: dict) -> str:
@@ -148,11 +146,10 @@ def main():
         profile = fleet.screen(puzzle) if fleet.is_loaded else {}
         profile_vec = encode_screener_profile(profile)
 
-        # LLM translation
+        # LLM translation (cached by prompt hash)
         try:
             prompt = build_translation_prompt(puzzle)
-            response = llm.invoke(prompt)
-            text = response.content.strip()
+            text = get_store().llm_call(llm, prompt).strip()
         except Exception as e:
             print(f"  [{i+1}/{len(puzzle_ids)}] {pid}: LLM failed ({e})")
             failed += 1
