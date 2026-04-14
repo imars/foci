@@ -1302,3 +1302,28 @@ models:
     nhead: 5
     num_layers: 1
     n_params: 500209
+- name: concept_transformer
+  domain: arc
+  purpose: Emit DSL concept tokens describing ARC puzzles for LLM consumption
+  capabilities:
+  - concept_emission
+  - dsl_description
+  framework: pytorch
+  model_file: models/concept_transformer.pth
+  input_dim: 916
+  d_model: 64
+  nhead: 4
+  num_layers: 2
+  num_classes: 64
+  task_type: regression
+  status: draft
+  created_at: '2026-04-14T10:35:56'
+  tags:
+  - arc
+  - concepts
+  - dsl
+  training_metrics:
+    train_loss: 0.0109824538230896
+    epochs: 200
+    n_examples: 10
+    vocab_size: 64

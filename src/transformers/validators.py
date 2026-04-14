@@ -24,8 +24,10 @@ interface so they can be benchmarked head-to-head by the comparison harness.
                             Mean prediction is more stable than single model
                             ~5s training per puzzle, variance gives uncertainty
 """
+import json
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -250,6 +252,10 @@ def score_change_ratio(predicted: List[List[int]],
 
     Normalizes by grid area so big grids don't dominate. Compares the
     fraction of cells that differ between input and output.
+
+    Hard-penalizes predictions that don't change the input at all when
+    training pairs always do — this is the common "LLM returns test_input"
+    failure mode.
     """
     def ratio(inp, out):
         inp_arr = np.array(inp, dtype=np.int64) if inp else np.zeros((0, 0))
@@ -267,6 +273,13 @@ def score_change_ratio(predicted: List[List[int]],
         return 0.5
     avg = float(np.mean(train_ratios))
     pred_ratio = ratio(test_input, predicted)
+
+    # Hard penalty for "no deviation" when training clearly deviates.
+    # The common LLM failure mode is returning test_input unchanged or
+    # nearly so. Training pairs with ≥5% cell change rule this out.
+    if pred_ratio < 0.01 and avg >= 0.05:
+        return 0.0
+
     return max(0.0, 1.0 - abs(pred_ratio - avg))
 
 
@@ -287,6 +300,74 @@ def score_non_zero_delta(predicted: List[List[int]],
     avg = float(np.mean(train_deltas))
     pred_delta = delta(test_input, predicted)
     return max(0.0, 1.0 - abs(pred_delta - avg))
+
+
+def score_position_map(predicted: List[List[int]],
+                        train_examples: List[dict],
+                        test_input: List[List[int]]) -> float:
+    """Per-position mapping: for each (r, c), look at what training pairs
+    did to the cell — if the mapping (input_val → output_val) is consistent
+    across training, check whether the prediction applies that same
+    mapping to the test input's value at (r, c).
+
+    Rewards predictions that follow position-specific rules the training
+    establishes, regardless of absolute color identity.
+    """
+    if not predicted or not predicted[0] or not test_input:
+        return 0.5
+
+    # Align on minimum shape
+    min_h = min((len(e["input"]) for e in train_examples), default=0)
+    min_h = min(min_h, len(test_input), len(predicted))
+    min_w_train = min(
+        (len(e["input"][0]) if e["input"] else 0 for e in train_examples),
+        default=0,
+    )
+    min_w = min(
+        min_w_train,
+        len(test_input[0]) if test_input else 0,
+        len(predicted[0]) if predicted[0] else 0,
+    )
+    if min_h == 0 or min_w == 0:
+        return 0.5
+
+    # Build per-position mapping table from training pairs.
+    # For each (r, c), mapping[(r,c)] = {input_val: Counter of output_vals}
+    from collections import Counter, defaultdict
+    position_maps: Dict[Tuple[int, int], Dict[int, Counter]] = defaultdict(
+        lambda: defaultdict(Counter))
+
+    for ex in train_examples:
+        inp = np.array(ex["input"], dtype=np.int64)
+        out = np.array(ex["output"], dtype=np.int64)
+        h = min(inp.shape[0], out.shape[0], min_h)
+        w = min(inp.shape[1], out.shape[1], min_w)
+        for r in range(h):
+            for c in range(w):
+                position_maps[(r, c)][int(inp[r, c])][int(out[r, c])] += 1
+
+    # Score: for each position in the test grid, find the most-common
+    # output given test_input[r,c] at that position; check if prediction
+    # matches.
+    matching = 0
+    informative = 0
+    for r in range(min_h):
+        for c in range(min_w):
+            inp_val = test_input[r][c]
+            pos_map = position_maps.get((r, c))
+            if not pos_map or inp_val not in pos_map:
+                continue  # no data for this position+input
+            expected_counter = pos_map[inp_val]
+            if not expected_counter:
+                continue
+            informative += 1
+            expected_val = expected_counter.most_common(1)[0][0]
+            if predicted[r][c] == expected_val:
+                matching += 1
+
+    if informative == 0:
+        return 0.5
+    return matching / informative
 
 
 def score_change_locus(predicted: List[List[int]],
@@ -407,12 +488,15 @@ def cell_level_score(predicted: List[List[int]],
         return _bigram_histogram(g).reshape(1, -1)
     bigram_score = compare_deltas("bigram", _bigram_fn, 100)
 
-    # New delta-based sensitivity features (transformation-aware)
+    # Delta-based sensitivity features (transformation-aware)
     change_score = score_change_ratio(
         predicted, train_examples, test_input)
     nonzero_score = score_non_zero_delta(
         predicted, train_examples, test_input)
     locus_score = score_change_locus(
+        predicted, train_examples, test_input)
+    # Per-position mapping from training pairs
+    posmap_score = score_position_map(
         predicted, train_examples, test_input)
 
     return {
@@ -423,20 +507,243 @@ def cell_level_score(predicted: List[List[int]],
         "change_ratio": change_score,
         "non_zero_delta": nonzero_score,
         "change_locus": locus_score,
+        "position_map": posmap_score,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Dynamic weight profiles — choose validator weighting by puzzle type
+# ---------------------------------------------------------------------------
+
+# Rule-based profiles. Key = screener puzzle_type class, value = weights
+# that control how aggregate vs cell-level features combine AND how
+# individual cell sub-features are weighted within the cell bundle.
+DEFAULT_PROFILE = {
+    "agg_weight": 0.7,
+    "cell_weight": 0.3,
+    "cell_sub_weights": None,  # None = equal weighting
+}
+
+WEIGHT_PROFILES: Dict[str, Dict[str, Any]] = {
+    # color_map puzzles: rule is about color transformations at specific
+    # positions. Cell-level position_map and change_locus dominate.
+    "color_map": {
+        "agg_weight": 0.4,
+        "cell_weight": 0.6,
+        "cell_sub_weights": {
+            "position_map": 0.30,
+            "change_locus": 0.20,
+            "change_ratio": 0.15,
+            "row_delta": 0.10,
+            "col_delta": 0.10,
+            "bigram_delta": 0.05,
+            "non_zero_delta": 0.05,
+            "border_delta": 0.05,
+        },
+    },
+    # spatial puzzles: rotation, reflection, translation. Row/col deltas
+    # matter more than exact position match.
+    "spatial": {
+        "agg_weight": 0.5,
+        "cell_weight": 0.5,
+        "cell_sub_weights": {
+            "row_delta": 0.20,
+            "col_delta": 0.20,
+            "bigram_delta": 0.15,
+            "change_locus": 0.15,
+            "change_ratio": 0.10,
+            "position_map": 0.10,
+            "border_delta": 0.05,
+            "non_zero_delta": 0.05,
+        },
+    },
+    # extraction puzzles: output is a sub-region. Shape and density
+    # matter most; cell-level is less reliable on different shapes.
+    "extraction": {
+        "agg_weight": 0.8,
+        "cell_weight": 0.2,
+        "cell_sub_weights": None,
+    },
+    # pattern_fill: filling gaps with a pattern. Non-zero density and
+    # position mapping are key.
+    "pattern_fill": {
+        "agg_weight": 0.4,
+        "cell_weight": 0.6,
+        "cell_sub_weights": {
+            "position_map": 0.25,
+            "non_zero_delta": 0.20,
+            "change_locus": 0.15,
+            "change_ratio": 0.10,
+            "row_delta": 0.10,
+            "col_delta": 0.10,
+            "bigram_delta": 0.05,
+            "border_delta": 0.05,
+        },
+    },
+    # object_manip: broad catch-all, slightly cell-heavy
+    "object_manip": {
+        "agg_weight": 0.5,
+        "cell_weight": 0.5,
+        "cell_sub_weights": None,
+    },
+}
+
+
+# ---------------------------------------------------------------------------
+# Feedback-driven weight learning
+# ---------------------------------------------------------------------------
+
+WEIGHTS_PATH = Path("data/validator_weights.json")
+
+
+def load_learned_weights() -> Dict[str, Dict[str, float]]:
+    """Load feedback-learned weights, grouped by puzzle type."""
+    if not WEIGHTS_PATH.exists():
+        return {}
+    try:
+        with open(WEIGHTS_PATH) as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save_learned_weights(weights: Dict[str, Dict[str, float]]) -> None:
+    WEIGHTS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with open(WEIGHTS_PATH, "w") as f:
+        json.dump(weights, f, indent=2)
+
+
+def record_solve_outcome(puzzle_type: str,
+                          correct: bool,
+                          best_breakdown: Dict[str, float]) -> None:
+    """Append a solve outcome to the feedback log so future runs can
+    learn which features correlate with correctness.
+
+    Stores running counts of (correct, incorrect) observations per
+    (puzzle_type, feature_name) and the mean score on correct vs
+    incorrect predictions.
+    """
+    data = load_learned_weights()
+    ptype_data = data.setdefault(puzzle_type, {
+        "n_correct": 0,
+        "n_wrong": 0,
+        "feature_stats": {},  # feature → {correct_sum, correct_n, wrong_sum, wrong_n}
+    })
+
+    if correct:
+        ptype_data["n_correct"] += 1
+    else:
+        ptype_data["n_wrong"] += 1
+
+    stats = ptype_data["feature_stats"]
+    for feature, score in best_breakdown.items():
+        if not isinstance(score, (int, float)):
+            continue
+        fstat = stats.setdefault(feature, {
+            "correct_sum": 0.0, "correct_n": 0,
+            "wrong_sum": 0.0, "wrong_n": 0,
+        })
+        if correct:
+            fstat["correct_sum"] += score
+            fstat["correct_n"] += 1
+        else:
+            fstat["wrong_sum"] += score
+            fstat["wrong_n"] += 1
+
+    save_learned_weights(data)
+
+
+def get_profile(puzzle_type: Optional[str] = None,
+                feedback_enabled: bool = True) -> Dict[str, Any]:
+    """Return weight profile for the puzzle type.
+
+    Priority:
+      1. Feedback-learned weights (if ≥ 5 observations for this type)
+      2. Rule-based WEIGHT_PROFILES lookup
+      3. DEFAULT_PROFILE
+    """
+    if puzzle_type is None:
+        return DEFAULT_PROFILE
+
+    # Try feedback-learned
+    if feedback_enabled:
+        learned = load_learned_weights().get(puzzle_type)
+        if learned and (learned.get("n_correct", 0) +
+                        learned.get("n_wrong", 0)) >= 5:
+            derived = _derive_weights_from_feedback(learned)
+            if derived:
+                return derived
+
+    # Rule-based
+    return WEIGHT_PROFILES.get(puzzle_type, DEFAULT_PROFILE)
+
+
+def _derive_weights_from_feedback(learned: Dict[str, Any]
+                                    ) -> Optional[Dict[str, Any]]:
+    """Compute feature weights from correct-vs-wrong score separation.
+
+    A feature whose mean on correct predictions is much higher than its
+    mean on wrong predictions is a good discriminator and should be
+    weighted higher.
+    """
+    stats = learned.get("feature_stats", {})
+    if not stats:
+        return None
+
+    separations = {}
+    for feature, s in stats.items():
+        cn = s.get("correct_n", 0)
+        wn = s.get("wrong_n", 0)
+        if cn == 0 or wn == 0:
+            continue
+        c_mean = s.get("correct_sum", 0.0) / cn
+        w_mean = s.get("wrong_sum", 0.0) / wn
+        separations[feature] = max(0.0, c_mean - w_mean)
+
+    if not separations:
+        return None
+
+    # Only derive cell_sub_weights; keep agg_weight/cell_weight from
+    # rule-based DEFAULT_PROFILE
+    cell_features = [f for f in separations if not f.startswith("agg")]
+    total = sum(separations[f] for f in cell_features)
+    if total <= 0:
+        return None
+
+    sub_weights = {f: separations[f] / total for f in cell_features}
+    return {
+        "agg_weight": DEFAULT_PROFILE["agg_weight"],
+        "cell_weight": DEFAULT_PROFILE["cell_weight"],
+        "cell_sub_weights": sub_weights,
+        "_source": "feedback",
     }
 
 
 class SelfConsistencyValidator(BaseValidator):
-    """Self-consistency scorer — now includes cell-level spatial features.
+    """Self-consistency scorer — delta features + dynamic weighting.
 
-    Composite:
-      70% transformation-delta features  (h_ratio, colors_added, etc.)
-      30% cell-level spatial features    (row/col/border/bigram histograms)
+    Composite weights are selected via get_profile() which looks at:
+      1. Feedback-learned weights (when ≥5 solves on this puzzle type)
+      2. Rule-based profile for the puzzle type
+      3. Default 70/30 weighting
     """
     name = "self_consistency"
 
-    AGG_WEIGHT = 0.7
+    AGG_WEIGHT = 0.7    # default, overridden by profile
     CELL_WEIGHT = 0.3
+
+    def __init__(self, puzzle_type: Optional[str] = None,
+                 profile: Optional[Dict[str, Any]] = None):
+        """Initialize with an optional puzzle type for profile selection.
+
+        If profile is explicit, it overrides puzzle_type lookup.
+        """
+        if profile is not None:
+            self.profile = profile
+        elif puzzle_type is not None:
+            self.profile = get_profile(puzzle_type)
+        else:
+            self.profile = DEFAULT_PROFILE
 
     def score(self, predicted, train_examples, test_input):
         if not predicted or not predicted[0]:
@@ -462,11 +769,24 @@ class SelfConsistencyValidator(BaseValidator):
             agg_subs.append(min(s, 1.0))
         agg_score = float(np.mean(agg_subs)) if agg_subs else 0.0
 
-        # Cell-level DELTA features (compare transformations, not outputs)
+        # Cell-level DELTA features with optional per-sub weighting
         cell_subs = cell_level_score(predicted, train_examples, test_input)
-        cell_score = float(np.mean(list(cell_subs.values())))
+        sub_weights = self.profile.get("cell_sub_weights")
+        if sub_weights:
+            total_w = sum(sub_weights.get(k, 0) for k in cell_subs)
+            if total_w > 0:
+                cell_score = sum(
+                    sub_weights.get(k, 0) * cell_subs[k]
+                    for k in cell_subs
+                ) / total_w
+            else:
+                cell_score = float(np.mean(list(cell_subs.values())))
+        else:
+            cell_score = float(np.mean(list(cell_subs.values())))
 
-        combined = self.AGG_WEIGHT * agg_score + self.CELL_WEIGHT * cell_score
+        agg_w = self.profile.get("agg_weight", self.AGG_WEIGHT)
+        cell_w = self.profile.get("cell_weight", self.CELL_WEIGHT)
+        combined = agg_w * agg_score + cell_w * cell_score
         return float(combined)
 
     def score_with_breakdown(self, predicted, train_examples,
@@ -495,9 +815,23 @@ class SelfConsistencyValidator(BaseValidator):
         cell_breakdown = cell_level_score(
             predicted, train_examples, test_input)
         cell_breakdown = {k: round(v, 3) for k, v in cell_breakdown.items()}
-        cell_score = float(np.mean(list(cell_breakdown.values())))
 
-        combined = self.AGG_WEIGHT * agg_score + self.CELL_WEIGHT * cell_score
+        sub_weights = self.profile.get("cell_sub_weights")
+        if sub_weights:
+            total_w = sum(sub_weights.get(k, 0) for k in cell_breakdown)
+            if total_w > 0:
+                cell_score = sum(
+                    sub_weights.get(k, 0) * cell_breakdown[k]
+                    for k in cell_breakdown
+                ) / total_w
+            else:
+                cell_score = float(np.mean(list(cell_breakdown.values())))
+        else:
+            cell_score = float(np.mean(list(cell_breakdown.values())))
+
+        agg_w = self.profile.get("agg_weight", self.AGG_WEIGHT)
+        cell_w = self.profile.get("cell_weight", self.CELL_WEIGHT)
+        combined = agg_w * agg_score + cell_w * cell_score
 
         breakdown = {
             "agg": round(agg_score, 3),
