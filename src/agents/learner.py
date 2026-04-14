@@ -25,6 +25,9 @@ from src.transformers.registry import get_model_registry
 from src.transformers.model_handle import ModelHandle
 from src.transformers.base import TransformerSpec, BaseTrainer
 from src.transformers.screeners import get_screener_fleet, get_solver_transformer
+from src.transformers.concept_transformer import (
+    get_concept_transformer, get_concept_dataset, extract_concepts,
+)
 
 # ---------------------------------------------------------------------------
 # LLM prompts
@@ -575,6 +578,19 @@ class LearnerAgent:
                 screener_hints = ""
                 recommended_heads = 4  # default
 
+            # --- Phase 0.25: ConceptTransformer DSL hints ---
+            concept_hints = ""
+            try:
+                ct = get_concept_transformer()
+                if ct.is_loaded or ct.load():
+                    if profile and test_cases:
+                        concept_hints = ct.format_for_llm(
+                            profile, test_cases[0]["input"], top_k=8)
+                        if concept_hints:
+                            print(f"  💬 [DSL] {concept_hints.split(chr(10))[-1].strip()}")
+            except Exception as e:
+                print(f"  ⚠️ [DSL] ConceptTransformer error: {e}")
+
             # --- Phase 0.5: Try solver transformer (direct prediction) ---
             solver_tx = get_solver_transformer()
             if not solver_tx.is_loaded:
@@ -611,7 +627,8 @@ class LearnerAgent:
             for attempt in range(max_llm_attempts):
                 # Stage 1: Analyze the transformation rule
                 analysis_prompt = self._build_arc_analysis_prompt(
-                    train_examples, strategies, screener_hints)
+                    train_examples, strategies, screener_hints,
+                    concept_hints=concept_hints)
 
                 # On retry, add feedback about previous attempt
                 if attempt > 0 and best_prediction is not None:
@@ -670,11 +687,55 @@ class LearnerAgent:
 
         result["elapsed_s"] = round(time.time() - start, 1)
 
+        # Continual learning: record successful solves as concept training data
+        if result["status"] == "correct" and profile and result.get("rule_description"):
+            try:
+                self._record_concept_example(
+                    profile, test_cases[0]["input"],
+                    result["rule_description"])
+            except Exception as e:
+                print(f"  ⚠️ [DSL] Could not record example: {e}")
+
         # Emit signal on failure
         if result["status"] != "correct" and self.signal_bus:
             self._emit_arc_signal(result)
 
         return result
+
+    def _record_concept_example(self, profile: Dict[str, dict],
+                                input_grid: List[List[int]],
+                                rule_description: str) -> None:
+        """Append a training example to the concept dataset.
+
+        Extracts concept tokens from the rule description via keyword matching,
+        and triggers retraining when enough new examples accumulate.
+        """
+        dataset = get_concept_dataset()
+        concept_indices = extract_concepts(rule_description)
+        if not concept_indices:
+            return  # Nothing learned
+
+        before = dataset.count()
+        dataset.append(profile, input_grid, concept_indices, rule_description)
+        after = dataset.count()
+
+        # Show what concepts were extracted
+        from src.transformers.concept_transformer import VOCAB
+        tokens = [VOCAB[i] for i in concept_indices[:6]]
+        print(f"  📝 [DSL] Recorded example #{after}: "
+              f"concepts={tokens}{'...' if len(concept_indices) > 6 else ''}")
+
+        # Auto-retrain trigger: every 5 new examples once we have ≥10 total
+        if after >= 10 and after % 5 == 0:
+            print(f"  🔄 [DSL] Retraining ConceptTransformer "
+                  f"on {after} examples...")
+            try:
+                ct = get_concept_transformer()
+                examples = dataset.load_all()
+                ct.train(examples, epochs=200, verbose=False)
+                print(f"  ✅ [DSL] Retrained successfully")
+            except Exception as e:
+                print(f"  ⚠️ [DSL] Retrain failed: {e}")
 
     # Architecture tiers (d_model, nhead, num_layers)
     TRANSFORMER_TIERS = {
@@ -1191,7 +1252,8 @@ class LearnerAgent:
 
     def _build_arc_analysis_prompt(self, train_examples: List[dict],
                                    strategies: List[str],
-                                   screener_hints: str = "") -> str:
+                                   screener_hints: str = "",
+                                   concept_hints: str = "") -> str:
         """Build the Stage 1 analysis prompt with all training pairs."""
         parts = [f"Here are {len(train_examples)} training examples "
                  "for an ARC puzzle.\n"]
@@ -1204,6 +1266,13 @@ class LearnerAgent:
 
         if screener_hints:
             parts.append(screener_hints)
+            parts.append("")
+
+        if concept_hints:
+            parts.append(concept_hints)
+            parts.append("(These concept tokens come from a transformer that "
+                         "learns its own description language. Use them as "
+                         "soft hints, not constraints.)")
             parts.append("")
 
         if strategies:
