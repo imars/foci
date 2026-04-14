@@ -221,21 +221,146 @@ def _hist_diff(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     return np.zeros_like(a if a.size else b)
 
 
+def _change_count(inp: List[List[int]], out: List[List[int]]) -> float:
+    """Count cells that differ between aligned input and output.
+
+    When shapes differ, compare at the min shape intersection.
+    Returns raw count (not normalized).
+    """
+    inp_arr = np.array(inp, dtype=np.int64) if inp else np.zeros((0, 0))
+    out_arr = np.array(out, dtype=np.int64) if out else np.zeros((0, 0))
+    if inp_arr.size == 0 or out_arr.size == 0:
+        return 0.0
+    h = min(inp_arr.shape[0], out_arr.shape[0])
+    w = min(inp_arr.shape[1], out_arr.shape[1])
+    if h == 0 or w == 0:
+        return 0.0
+    return float(np.sum(inp_arr[:h, :w] != out_arr[:h, :w]))
+
+
+def _non_zero_ratio(grid: List[List[int]]) -> float:
+    arr = np.array(grid, dtype=np.int64) if grid else np.zeros((0, 0))
+    return float(np.count_nonzero(arr)) / max(arr.size, 1)
+
+
+def score_change_ratio(predicted: List[List[int]],
+                        train_examples: List[dict],
+                        test_input: List[List[int]]) -> float:
+    """Delta feature: does the (test→pred) change FRACTION match training?
+
+    Normalizes by grid area so big grids don't dominate. Compares the
+    fraction of cells that differ between input and output.
+    """
+    def ratio(inp, out):
+        inp_arr = np.array(inp, dtype=np.int64) if inp else np.zeros((0, 0))
+        out_arr = np.array(out, dtype=np.int64) if out else np.zeros((0, 0))
+        if inp_arr.size == 0 or out_arr.size == 0:
+            return 0.0
+        h = min(inp_arr.shape[0], out_arr.shape[0])
+        w = min(inp_arr.shape[1], out_arr.shape[1])
+        if h == 0 or w == 0:
+            return 0.0
+        return float(np.sum(inp_arr[:h, :w] != out_arr[:h, :w])) / max(h * w, 1)
+
+    train_ratios = [ratio(e["input"], e["output"]) for e in train_examples]
+    if not train_ratios:
+        return 0.5
+    avg = float(np.mean(train_ratios))
+    pred_ratio = ratio(test_input, predicted)
+    return max(0.0, 1.0 - abs(pred_ratio - avg))
+
+
+def score_non_zero_delta(predicted: List[List[int]],
+                          train_examples: List[dict],
+                          test_input: List[List[int]]) -> float:
+    """Delta feature: does (test→pred) non-zero fill change match training?
+
+    Training pairs have a specific pattern of how non-zero cell count
+    changes from input to output. Check if the prediction follows it.
+    """
+    def delta(inp, out):
+        return _non_zero_ratio(out) - _non_zero_ratio(inp)
+
+    train_deltas = [delta(e["input"], e["output"]) for e in train_examples]
+    if not train_deltas:
+        return 0.5
+    avg = float(np.mean(train_deltas))
+    pred_delta = delta(test_input, predicted)
+    return max(0.0, 1.0 - abs(pred_delta - avg))
+
+
+def score_change_locus(predicted: List[List[int]],
+                        train_examples: List[dict],
+                        test_input: List[List[int]]) -> float:
+    """Delta feature: where do changes happen?
+
+    For each training pair, build a binary mask of which cells change
+    (input[r,c] != output[r,c]). Average the masks to get a "change
+    frequency map". Then score the prediction by how well its change
+    mask aligns with the average.
+    """
+    if not predicted or not predicted[0] or not test_input:
+        return 0.5
+
+    # Build training change masks, aligned on min shape
+    min_h = min(len(e["input"]) for e in train_examples)
+    min_w = min(len(e["input"][0]) if e["input"] else 0
+                for e in train_examples)
+    if min_h == 0 or min_w == 0:
+        return 0.5
+
+    train_masks = []
+    for ex in train_examples:
+        inp = np.array(ex["input"], dtype=np.int64)
+        out = np.array(ex["output"], dtype=np.int64)
+        h = min(inp.shape[0], out.shape[0], min_h)
+        w = min(inp.shape[1], out.shape[1], min_w)
+        if h == 0 or w == 0:
+            continue
+        mask = (inp[:h, :w] != out[:h, :w]).astype(np.float32)
+        train_masks.append(mask)
+
+    if not train_masks:
+        return 0.5
+
+    # Average training change mask (same shape, shrunk to min)
+    avg_mask = np.mean(train_masks, axis=0)
+
+    # Prediction change mask, aligned on same dims
+    test_arr = np.array(test_input, dtype=np.int64)
+    pred_arr = np.array(predicted, dtype=np.int64)
+    ph = min(test_arr.shape[0], pred_arr.shape[0], min_h)
+    pw = min(test_arr.shape[1], pred_arr.shape[1], min_w)
+    if ph == 0 or pw == 0:
+        return 0.5
+    pred_mask = (test_arr[:ph, :pw] != pred_arr[:ph, :pw]).astype(np.float32)
+
+    # Align both to (ph, pw) — avg_mask might be bigger
+    avg_cropped = avg_mask[:ph, :pw]
+    if avg_cropped.shape != pred_mask.shape:
+        return 0.5
+
+    # Cosine similarity between the masks
+    return _cosine(pred_mask.flatten(), avg_cropped.flatten())
+
+
 def cell_level_score(predicted: List[List[int]],
                       train_examples: List[dict],
                       test_input: List[List[int]]) -> Dict[str, float]:
-    """Cell-level DELTA features.
+    """Cell-level DELTA features + new sensitivity features.
 
-    Compares the (test_input → predicted_output) transformation at
-    cell level against the (training input → training output)
-    transformations. Rewards outputs whose transformation pattern
-    matches training, not outputs that merely look like training outputs.
+    Combines 4 delta features (transformation match) with 3 new
+    sensitivity features that help distinguish local optima from
+    correct answers.
 
-    Returns four sub-scores in [0, 1]:
-      row_delta:    row-histogram delta similarity
-      col_delta:    column-histogram delta similarity
-      border_delta: border-histogram delta similarity
-      bigram_delta: bigram-histogram delta similarity
+    Returns 7 sub-scores in [0, 1]:
+      row_delta:      row-histogram delta similarity
+      col_delta:      column-histogram delta similarity
+      border_delta:   border-histogram delta similarity
+      bigram_delta:   bigram-histogram delta similarity
+      change_ratio:   fraction of changed cells matches training pattern
+      non_zero_delta: delta in non-background fill matches training
+      change_locus:   where changes happen matches training change mask
     """
     if not predicted or not predicted[0] or not train_examples:
         return {"row_delta": 0.5, "col_delta": 0.5,
@@ -282,11 +407,22 @@ def cell_level_score(predicted: List[List[int]],
         return _bigram_histogram(g).reshape(1, -1)
     bigram_score = compare_deltas("bigram", _bigram_fn, 100)
 
+    # New delta-based sensitivity features (transformation-aware)
+    change_score = score_change_ratio(
+        predicted, train_examples, test_input)
+    nonzero_score = score_non_zero_delta(
+        predicted, train_examples, test_input)
+    locus_score = score_change_locus(
+        predicted, train_examples, test_input)
+
     return {
         "row_delta": row_score,
         "col_delta": col_score,
         "border_delta": border_score,
         "bigram_delta": bigram_score,
+        "change_ratio": change_score,
+        "non_zero_delta": nonzero_score,
+        "change_locus": locus_score,
     }
 
 
