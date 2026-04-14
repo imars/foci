@@ -1,0 +1,352 @@
+"""Executable DSL for ARC rule executors.
+
+A DSL *program* is a list of ops, applied sequentially to the input
+grid. Each op is a plain dict with a required "op" key naming the
+primitive and an optional "params" dict for its arguments. Primitives
+operate on `numpy.ndarray` grids of dtype int64 and return one.
+
+Why a dict and not a flat string list:
+  The stagnation detector wants a flat token set for Jaccard overlap
+  (see solve_arc_iterative). Programs serialize cleanly into such a
+  list via program_tokens(). But rule executors like the tiling one
+  need structured per-value rules that don't fit as bare strings, so
+  the program itself is a dict and `program_tokens` is a one-way view
+  used only as a descriptive hint.
+
+This module is intentionally small and dependency-free (numpy only).
+Each primitive is a top-level function `_op_<name>` registered in the
+OPS dict at the bottom. Adding a primitive means: write the function,
+register it in OPS, add its tokens serialization to _op_tokens.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Callable, Dict, List, Optional
+
+import numpy as np
+
+
+# ---------------------------------------------------------------------------
+# Types
+# ---------------------------------------------------------------------------
+
+# An op is {"op": name, "params": {...}}. A program is [op, op, ...].
+DslOp = Dict[str, Any]
+DslProgram = List[DslOp]
+
+
+# ---------------------------------------------------------------------------
+# Primitives — geometric
+# ---------------------------------------------------------------------------
+
+def _op_flip_h(grid: np.ndarray, params: Dict[str, Any]) -> np.ndarray:
+    return np.fliplr(grid)
+
+
+def _op_flip_v(grid: np.ndarray, params: Dict[str, Any]) -> np.ndarray:
+    return np.flipud(grid)
+
+
+def _op_rot90(grid: np.ndarray, params: Dict[str, Any]) -> np.ndarray:
+    return np.rot90(grid, k=1)
+
+
+def _op_rot180(grid: np.ndarray, params: Dict[str, Any]) -> np.ndarray:
+    return np.rot90(grid, k=2)
+
+
+def _op_rot270(grid: np.ndarray, params: Dict[str, Any]) -> np.ndarray:
+    return np.rot90(grid, k=3)
+
+
+def _op_transpose(grid: np.ndarray, params: Dict[str, Any]) -> np.ndarray:
+    return grid.T
+
+
+def _op_anti_transpose(grid: np.ndarray,
+                        params: Dict[str, Any]) -> np.ndarray:
+    return np.rot90(np.rot90(grid.T, k=1), k=1)
+
+
+# ---------------------------------------------------------------------------
+# Primitives — gravity
+# ---------------------------------------------------------------------------
+
+def _op_gravity(grid: np.ndarray, params: Dict[str, Any]) -> np.ndarray:
+    direction = params.get("direction")
+    h, w = grid.shape
+    out = np.zeros_like(grid)
+    if direction == "down":
+        for c in range(w):
+            col = grid[:, c]
+            nz = col[col != 0]
+            if nz.size:
+                out[h - nz.size:, c] = nz
+    elif direction == "up":
+        for c in range(w):
+            col = grid[:, c]
+            nz = col[col != 0]
+            if nz.size:
+                out[:nz.size, c] = nz
+    elif direction == "left":
+        for r in range(h):
+            row = grid[r, :]
+            nz = row[row != 0]
+            if nz.size:
+                out[r, :nz.size] = nz
+    elif direction == "right":
+        for r in range(h):
+            row = grid[r, :]
+            nz = row[row != 0]
+            if nz.size:
+                out[r, w - nz.size:] = nz
+    else:
+        raise ValueError(f"gravity: unknown direction {direction!r}")
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Primitives — color map
+# ---------------------------------------------------------------------------
+
+def _op_color_map(grid: np.ndarray, params: Dict[str, Any]) -> np.ndarray:
+    mapping: Dict[int, int] = {
+        int(k): int(v) for k, v in params.get("mapping", {}).items()
+    }
+    if not mapping:
+        return grid.copy()
+    # vectorized remap with pass-through for unseen values
+    result = np.vectorize(
+        lambda v: mapping.get(int(v), int(v)))(grid)
+    return result.astype(np.int64)
+
+
+# ---------------------------------------------------------------------------
+# Primitives — crops
+# ---------------------------------------------------------------------------
+
+def _op_crop_fixed(grid: np.ndarray, params: Dict[str, Any]) -> np.ndarray:
+    y = int(params["y"])
+    x = int(params["x"])
+    h = int(params["h"])
+    w = int(params["w"])
+    return grid[y:y + h, x:x + w].copy()
+
+
+def _op_crop_bbox_nonzero(grid: np.ndarray,
+                           params: Dict[str, Any]) -> np.ndarray:
+    ys, xs = np.nonzero(grid)
+    if ys.size == 0:
+        raise ValueError("crop_bbox_nonzero: grid has no non-zero cells")
+    y0, y1 = int(ys.min()), int(ys.max())
+    x0, x1 = int(xs.min()), int(xs.max())
+    return grid[y0:y1 + 1, x0:x1 + 1].copy()
+
+
+def _op_crop_bbox_color(grid: np.ndarray,
+                         params: Dict[str, Any]) -> np.ndarray:
+    color = int(params["color"])
+    ys, xs = np.where(grid == color)
+    if ys.size == 0:
+        raise ValueError(
+            f"crop_bbox_color: color {color} not present in grid")
+    y0, y1 = int(ys.min()), int(ys.max())
+    x0, x1 = int(xs.min()), int(xs.max())
+    return grid[y0:y1 + 1, x0:x1 + 1].copy()
+
+
+def _op_crop_bbox_rarest(grid: np.ndarray,
+                          params: Dict[str, Any]) -> np.ndarray:
+    vals, counts = np.unique(grid, return_counts=True)
+    cand = [(int(v), int(c)) for v, c in zip(vals, counts)
+            if int(v) != 0]
+    if not cand:
+        raise ValueError("crop_bbox_rarest: no non-zero colors in grid")
+    cand.sort(key=lambda x: (x[1], x[0]))
+    color = cand[0][0]
+    return _op_crop_bbox_color(
+        grid, {"color": color})
+
+
+# ---------------------------------------------------------------------------
+# Primitives — tiling rule executor
+# ---------------------------------------------------------------------------
+
+def _op_tile_map(grid: np.ndarray, params: Dict[str, Any]) -> np.ndarray:
+    fh = int(params["fh"])
+    fw = int(params["fw"])
+    # rules: Dict[int, Tuple[str, Optional[Tuple]]]
+    rules = params.get("rules", {})
+    sh, sw = grid.shape
+    out = np.zeros((sh * fh, sw * fw), dtype=np.int64)
+    for r in range(sh):
+        for c in range(sw):
+            val = int(grid[r, c])
+            rule = rules.get(val)
+            if rule is None:
+                continue  # leave zeros
+            rule_type = rule[0]
+            rule_data = rule[1] if len(rule) > 1 else None
+            if rule_type == "zero":
+                pass
+            elif rule_type == "copy_input":
+                out[r * fh:(r + 1) * fh,
+                    c * fw:(c + 1) * fw] = grid
+            elif rule_type == "constant":
+                sub = np.array(rule_data, dtype=np.int64).reshape(fh, fw)
+                out[r * fh:(r + 1) * fh,
+                    c * fw:(c + 1) * fw] = sub
+            else:
+                raise ValueError(
+                    f"tile_map: unknown rule_type {rule_type!r}")
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Dispatcher
+# ---------------------------------------------------------------------------
+
+OPS: Dict[str, Callable[[np.ndarray, Dict[str, Any]], np.ndarray]] = {
+    # geometric
+    "flip_h": _op_flip_h,
+    "flip_v": _op_flip_v,
+    "rot90": _op_rot90,
+    "rot180": _op_rot180,
+    "rot270": _op_rot270,
+    "transpose": _op_transpose,
+    "anti_transpose": _op_anti_transpose,
+    # movement
+    "gravity": _op_gravity,
+    # color
+    "color_map": _op_color_map,
+    # crops
+    "crop_fixed": _op_crop_fixed,
+    "crop_bbox_nonzero": _op_crop_bbox_nonzero,
+    "crop_bbox_color": _op_crop_bbox_color,
+    "crop_bbox_rarest": _op_crop_bbox_rarest,
+    # tiling
+    "tile_map": _op_tile_map,
+}
+
+
+def dsl_apply(program: DslProgram,
+               grid: List[List[int]]
+               ) -> List[List[int]]:
+    """Apply a DSL program to a grid, returning a nested-list grid.
+
+    Ops are applied left-to-right. Raises ValueError on unknown op
+    name or invalid params. Accepts and returns plain Python lists
+    so callers don't need to touch numpy.
+    """
+    arr = np.array(grid, dtype=np.int64)
+    if arr.ndim != 2:
+        raise ValueError(f"dsl_apply: expected 2D grid, got shape {arr.shape}")
+    for op in program:
+        name = op.get("op")
+        if name not in OPS:
+            raise ValueError(f"dsl_apply: unknown op {name!r}")
+        arr = OPS[name](arr, op.get("params", {}))
+    return arr.tolist()
+
+
+# ---------------------------------------------------------------------------
+# Token view — for stagnation detection and human-readable logging
+# ---------------------------------------------------------------------------
+
+def _op_tokens(op: DslOp) -> List[str]:
+    name = op.get("op", "?")
+    params = op.get("params", {}) or {}
+    if name == "gravity":
+        return ["gravity", str(params.get("direction", "?"))]
+    if name == "color_map":
+        mapping = params.get("mapping", {}) or {}
+        if not mapping:
+            return ["color_map"]
+        pairs = sorted(
+            ((int(k), int(v)) for k, v in mapping.items() if int(k) != int(v)),
+            key=lambda kv: kv[0],
+        )
+        return ["color_map"] + [f"{k}->{v}" for k, v in pairs]
+    if name == "crop_fixed":
+        return [
+            "crop_fixed",
+            f"y={params.get('y')}",
+            f"x={params.get('x')}",
+            f"h={params.get('h')}",
+            f"w={params.get('w')}",
+        ]
+    if name == "crop_bbox_nonzero":
+        return ["crop", "bbox", "nonzero"]
+    if name == "crop_bbox_color":
+        return ["crop", "bbox", "color", str(params.get("color"))]
+    if name == "crop_bbox_rarest":
+        return ["crop", "bbox", "rarest"]
+    if name == "tile_map":
+        fh = params.get("fh")
+        fw = params.get("fw")
+        rules = params.get("rules", {}) or {}
+        tokens = ["tile_map", f"fh={fh}", f"fw={fw}"]
+        for v in sorted(rules.keys()):
+            rt = rules[v][0] if rules[v] else "?"
+            tokens.append(f"{v}:{rt}")
+        return tokens
+    # geometric ops are self-describing
+    return [name]
+
+
+def program_tokens(program: DslProgram) -> List[str]:
+    """Flat string view of a program for the stagnation detector."""
+    out: List[str] = []
+    for op in program:
+        out.extend(_op_tokens(op))
+    return out
+
+
+def program_rule_text(program: DslProgram) -> str:
+    """Human-readable one-line description of a program."""
+    parts: List[str] = []
+    for op in program:
+        name = op.get("op", "?")
+        params = op.get("params", {}) or {}
+        if name == "gravity":
+            parts.append(f"gravity pulls non-zero cells {params.get('direction')}")
+        elif name == "color_map":
+            mapping = params.get("mapping", {}) or {}
+            changes = ",".join(
+                f"{k}→{v}" for k, v in sorted(mapping.items()) if k != v)
+            parts.append(f"per-cell color remap ({changes})")
+        elif name == "crop_fixed":
+            parts.append(
+                f"crop at fixed offset (y={params.get('y')}, "
+                f"x={params.get('x')}, h={params.get('h')}, "
+                f"w={params.get('w')})")
+        elif name == "crop_bbox_nonzero":
+            parts.append("crop to bounding box of non-zero cells")
+        elif name == "crop_bbox_color":
+            parts.append(
+                f"crop to bounding box of color {params.get('color')}")
+        elif name == "crop_bbox_rarest":
+            parts.append(
+                "crop to bounding box of the rarest non-zero color")
+        elif name == "tile_map":
+            parts.append(
+                f"tile by ({params.get('fh')},{params.get('fw')}) with "
+                f"per-value training-derived mapping")
+        elif name == "flip_h":
+            parts.append("flip horizontally (left-right mirror)")
+        elif name == "flip_v":
+            parts.append("flip vertically (up-down mirror)")
+        elif name == "rot90":
+            parts.append("rotate 90 degrees counter-clockwise")
+        elif name == "rot180":
+            parts.append("rotate 180 degrees")
+        elif name == "rot270":
+            parts.append("rotate 270 degrees counter-clockwise (90 cw)")
+        elif name == "transpose":
+            parts.append("transpose (reflect across main diagonal)")
+        elif name == "anti_transpose":
+            parts.append(
+                "anti-transpose (reflect across anti-diagonal)")
+        else:
+            parts.append(name)
+    return " then ".join(parts) if parts else "(empty program)"
