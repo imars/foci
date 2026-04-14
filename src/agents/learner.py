@@ -565,6 +565,7 @@ class LearnerAgent:
 
             # --- Phase 0: Screen the puzzle ---
             fleet = get_screener_fleet()
+            profile = None
             if fleet.is_loaded or fleet.load_all():
                 profile = fleet.screen(puzzle_data)
                 screener_hints = fleet.format_hints(puzzle_data)
@@ -594,7 +595,9 @@ class LearnerAgent:
             # --- Phase 1: Train transformer on training pairs ---
             trainer, train_metrics = self._train_arc_transformer(
                 puzzle_id, train_examples, pad_size=PAD_SIZE,
-                nhead_override=recommended_heads, tier=tier)
+                nhead_override=None,  # defer to dimension analysis
+                tier=tier, puzzle_data=puzzle_data,
+                screener_profile=profile)
             result["training_metrics"] = train_metrics
 
             # Load strategy hints
@@ -683,19 +686,119 @@ class LearnerAgent:
     }
     DEFAULT_TIER = "tiny"
 
+    # Per-head capacity (d_model dims allocated per attention head)
+    DIMS_PER_HEAD = 16
+
+    def _analyze_problem_dimensions(
+            self, puzzle_data: Dict[str, Any],
+            screener_profile: Optional[Dict[str, dict]] = None
+    ) -> Dict[str, Any]:
+        """Count second-order dimensions of the problem space.
+
+        A "second-order dimension" is an independent axis of variation in the
+        transformation rule (color, shape, position, symmetry, recursion, etc.).
+        We use the screener fleet outputs as evidence and add raw grid stats
+        when screeners aren't available.
+
+        Returns dict with: dimensions (int), reasons (list of strings),
+        recommended_heads (int = dimensions + 1).
+        """
+        dims = 0
+        reasons: List[str] = []
+
+        # Screener-derived dimensions
+        if screener_profile:
+            complexity = screener_profile.get(
+                "complexity_estimator", {}).get("class")
+            if complexity == "complex":
+                dims += 2
+                reasons.append("complex puzzle (+2)")
+            elif complexity == "medium":
+                dims += 1
+                reasons.append("medium puzzle (+1)")
+
+            ptype = screener_profile.get(
+                "puzzle_type_classifier", {}).get("class")
+            if ptype:
+                dims += 1
+                reasons.append(f"type={ptype} (+1)")
+
+            sym = screener_profile.get(
+                "symmetry_detector", {}).get("class")
+            if sym in ("horizontal", "vertical"):
+                dims += 1
+                reasons.append(f"symmetry={sym} (+1)")
+            elif sym == "both":
+                dims += 2
+                reasons.append("symmetry=both (+2)")
+
+            dim_change = screener_profile.get(
+                "dimension_change_detector", {}).get("class")
+            if dim_change in ("shrink", "grow", "reshape"):
+                dims += 1
+                reasons.append(f"dim_change={dim_change} (+1)")
+
+            recursion = screener_profile.get(
+                "recursion_detector", {}).get("class")
+            if recursion == "recursive":
+                dims += 1
+                reasons.append("recursive (+1)")
+
+        # Fallback / supplemental: grid statistics
+        try:
+            from src.transformers.screeners import extract_grid_stats
+            stats = extract_grid_stats(puzzle_data)
+
+            # Color complexity: each new color in output = a mapping dim
+            new_colors = int(stats.get("new_colors", 0))
+            if new_colors > 0:
+                dims += min(new_colors, 2)
+                reasons.append(f"new_colors={new_colors} (+{min(new_colors, 2)})")
+
+            # If no screener profile was given, also count input color count
+            if not screener_profile:
+                n_in = int(stats.get("n_inp_colors", 1))
+                if n_in > 3:
+                    dims += 1
+                    reasons.append(f"n_inp_colors={n_in} (+1)")
+                if stats.get("dim_changes"):
+                    dims += 1
+                    reasons.append("dim_changes (+1)")
+                if stats.get("inp_h_sym") or stats.get("inp_v_sym"):
+                    dims += 1
+                    reasons.append("input_symmetry (+1)")
+        except Exception:
+            pass
+
+        # Floor at 1 dimension (so heads ≥ 2)
+        dims = max(1, dims)
+        # Cap at 7 dims so heads stay ≤ 8 for sanity
+        dims = min(7, dims)
+
+        return {
+            "dimensions": dims,
+            "reasons": reasons,
+            "recommended_heads": dims + 1,  # heuristic: 1 head per dim, + 1
+        }
+
     def _train_arc_transformer(self, puzzle_id: str,
                                train_examples: List[dict],
                                pad_size: int = 30,
                                epochs: int = 100,
                                nhead_override: Optional[int] = None,
-                               tier: Optional[str] = None) -> tuple:
+                               tier: Optional[str] = None,
+                               puzzle_data: Optional[Dict[str, Any]] = None,
+                               screener_profile: Optional[Dict[str, dict]] = None
+                               ) -> tuple:
         """Train a pattern detector on the puzzle's training pairs.
 
         Returns (trainer, metrics_dict). The trainer can score new pairs.
 
         Args:
-            nhead_override: If provided (from complexity estimator), use this
-                head count instead of the grid-size heuristic.
+            nhead_override: explicit head count override
+            tier: named tier (overrides dimension analysis)
+            puzzle_data: full puzzle dict (enables dimension analysis)
+            screener_profile: screener fleet output (enables dimension analysis)
         """
         import numpy as np
         import torch
@@ -735,11 +838,36 @@ class LearnerAgent:
         labels = np.array(labels, dtype=np.float32)
         input_dim = features.shape[1]  # pad_size*pad_size*2
 
-        # Architecture from tier (defaults to TINY)
-        active_tier = tier or self.DEFAULT_TIER
-        if active_tier not in self.TRANSFORMER_TIERS:
-            active_tier = self.DEFAULT_TIER
-        d_model, nhead, n_layers = self.TRANSFORMER_TIERS[active_tier]
+        # Architecture selection (priority order):
+        #   1. Explicit tier name
+        #   2. nhead_override
+        #   3. Dimension analysis (heads = dims + 1)
+        #   4. Default tier
+        dim_analysis = None
+
+        if tier and tier in self.TRANSFORMER_TIERS:
+            d_model, nhead, n_layers = self.TRANSFORMER_TIERS[tier]
+            arch_source = f"tier={tier}"
+        elif nhead_override:
+            nhead = nhead_override
+            d_model = max(self.DIMS_PER_HEAD, nhead * self.DIMS_PER_HEAD)
+            n_layers = 1
+            arch_source = f"nhead_override={nhead}"
+        elif puzzle_data is not None:
+            dim_analysis = self._analyze_problem_dimensions(
+                puzzle_data, screener_profile)
+            nhead = dim_analysis["recommended_heads"]
+            d_model = nhead * self.DIMS_PER_HEAD
+            n_layers = 1
+            arch_source = (f"dims={dim_analysis['dimensions']}, "
+                           f"heads={nhead} (dims+1)")
+            print(f"  🧮 [Analyze] {puzzle_id}: "
+                  f"{dim_analysis['dimensions']} dimensions → "
+                  f"{nhead} heads — "
+                  f"{', '.join(dim_analysis['reasons'])}")
+        else:
+            d_model, nhead, n_layers = self.TRANSFORMER_TIERS[self.DEFAULT_TIER]
+            arch_source = f"default={self.DEFAULT_TIER}"
 
         spec = TransformerSpec(
             name=f"{puzzle_id}_detector",
