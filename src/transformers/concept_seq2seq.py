@@ -510,6 +510,9 @@ class Seq2SeqTrainer:
 EXPERIMENTS_PATH = Path("data/concept_experiments.jsonl")
 TRAINING_DATA_PATH = Path("data/concept_seq2seq_training.jsonl")
 
+# Checkpoint for "latest/best" model — used by solve_arc_iterative for hints
+LATEST_MODEL_PATH = Path("models/concept_seq2seq_latest.pth")
+
 
 @dataclass
 class ExperimentRecord:
@@ -582,8 +585,15 @@ class ExperimentRegistry:
 def run_experiment(config: Seq2SeqConfig,
                     examples: List[Tuple[np.ndarray, List[int]]],
                     notes: str = "",
-                    verbose: bool = True) -> ExperimentRecord:
-    """Train one config, log the result, save the model."""
+                    verbose: bool = True,
+                    save_latest: bool = True) -> ExperimentRecord:
+    """Train one config, log the result, save the model.
+
+    If save_latest=True, also saves a copy to concept_seq2seq_latest.pth
+    when this experiment improves on (or matches) the best exact_match
+    from prior experiments. This gives solve_arc_iterative a stable
+    checkpoint to load.
+    """
     trainer = Seq2SeqTrainer(config)
     result = trainer.train(examples, verbose=verbose)
 
@@ -612,6 +622,17 @@ def run_experiment(config: Seq2SeqConfig,
     registry = ExperimentRegistry()
     registry.append(record)
 
+    # Checkpoint latest if this run is at least as good as the best prior
+    if save_latest:
+        prior = registry.best(by="exact_match")
+        is_best = (prior is None or
+                   result.exact_match >= prior.exact_match or
+                   not LATEST_MODEL_PATH.exists())
+        if is_best:
+            trainer.save(str(LATEST_MODEL_PATH))
+            if verbose:
+                print(f"  💾 Saved to {LATEST_MODEL_PATH}")
+
     if verbose:
         print(f"\n  ✅ Experiment {exp_id} logged")
         print(f"     params={result.n_params:,}, "
@@ -622,6 +643,52 @@ def run_experiment(config: Seq2SeqConfig,
               f"time={result.train_time_s}s")
 
     return record
+
+
+# ---------------------------------------------------------------------------
+# Singleton access for inference (used by solve_arc_iterative)
+# ---------------------------------------------------------------------------
+
+_latest_trainer: Optional[Seq2SeqTrainer] = None
+_latest_config: Optional[Seq2SeqConfig] = None
+
+
+def get_latest_seq2seq() -> Optional[Seq2SeqTrainer]:
+    """Return the latest trained seq2seq trainer, or None if unavailable.
+
+    Loads from LATEST_MODEL_PATH on first call, caches afterwards.
+    """
+    global _latest_trainer, _latest_config
+    if _latest_trainer is not None:
+        return _latest_trainer
+    if not LATEST_MODEL_PATH.exists():
+        return None
+
+    import torch
+    try:
+        ckpt = torch.load(str(LATEST_MODEL_PATH), weights_only=False,
+                          map_location="cpu")
+        cfg_dict = ckpt.get("config", {})
+        config = Seq2SeqConfig(**{
+            k: v for k, v in cfg_dict.items()
+            if k in Seq2SeqConfig.__dataclass_fields__
+        })
+        trainer = Seq2SeqTrainer(config)
+        trainer.model.load_state_dict(ckpt["state_dict"])
+        trainer.model.to(trainer.device)
+        _latest_trainer = trainer
+        _latest_config = config
+        return trainer
+    except Exception as e:
+        print(f"⚠️ [seq2seq] Failed to load latest checkpoint: {e}")
+        return None
+
+
+def invalidate_latest_seq2seq() -> None:
+    """Drop the cached trainer (call after retraining)."""
+    global _latest_trainer, _latest_config
+    _latest_trainer = None
+    _latest_config = None
 
 
 # ---------------------------------------------------------------------------

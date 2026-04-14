@@ -574,6 +574,110 @@ def cmd_experiments(args):
     return 0
 
 
+def cmd_solve_iter_batch(args):
+    """Run solve-iter on a batch of randomly-selected puzzles."""
+    all_ids = _load_all_ids()
+    if all_ids is None:
+        print("Run './arc.py setup' first.")
+        return 1
+
+    random.seed(args.seed)
+    if args.n >= len(all_ids):
+        puzzle_ids = all_ids
+    else:
+        puzzle_ids = random.sample(all_ids, args.n)
+
+    print(f"=== solve-iter batch: {len(puzzle_ids)} random puzzles "
+          f"(seed={args.seed}) ===\n")
+
+    from src.runtime.llm_provider import LLMProvider, get_llm
+    from src.runtime.signal_bus import get_signal_bus
+    from src.agents.learner import LearnerAgent
+    from src.agents.analyst import AnalystAgent
+
+    signal_bus = get_signal_bus()
+    try:
+        from langchain_ollama import ChatOllama
+        llm = ChatOllama(
+            model="deepseek-v3.1:671b-cloud",
+            base_url="http://localhost:11434",
+            temperature=0.3, timeout=600, num_predict=16384,
+        )
+    except Exception:
+        llm = get_llm(remote=True)
+
+    learner = LearnerAgent(llm=llm, signal_bus=signal_bus)
+
+    results = []
+    for i, pid in enumerate(puzzle_ids):
+        print(f"\n──── [{i+1}/{len(puzzle_ids)}] {pid} ────")
+        try:
+            r = learner.solve_arc_iterative(
+                pid,
+                max_iterations=args.max_iterations,
+                parallel_candidates=args.parallel_candidates,
+                score_threshold=args.score_threshold,
+                diversity_window=args.diversity_window,
+            )
+            icon = {"correct": "✅", "wrong": "❌",
+                    "parse_error": "⚠️", "error": "💥"
+                    }.get(r["status"], "?")
+            print(f"  {icon} {r['status']} "
+                  f"(best={r['best_score']:.3f}, "
+                  f"iters={len(r['iterations'])}, "
+                  f"{r['elapsed_s']}s)")
+            results.append(r)
+        except Exception as e:
+            print(f"  💥 exception: {e}")
+            results.append({"puzzle_id": pid, "status": "error",
+                            "error": str(e)})
+
+    # Summary
+    total = len(results)
+    correct = sum(1 for r in results if r.get("status") == "correct")
+    wrong = sum(1 for r in results if r.get("status") == "wrong")
+    errors = sum(1 for r in results
+                 if r.get("status") in ("error", "parse_error"))
+    avg_t = (sum(r.get("elapsed_s", 0) for r in results) / total
+             if total else 0)
+    print(f"\n{'='*60}")
+    print(f"BATCH RESULTS")
+    print(f"{'='*60}")
+    print(f"  correct: {correct}/{total} ({correct / max(total, 1) * 100:.0f}%)")
+    print(f"  wrong:   {wrong}")
+    print(f"  errors:  {errors}")
+    print(f"  avg time: {avg_t:.0f}s/puzzle")
+
+    # Per-puzzle
+    print("\nPer-puzzle:")
+    for r in results:
+        icon = {"correct": "✅", "wrong": "❌",
+                "parse_error": "⚠️", "error": "💥"
+                }.get(r.get("status"), "?")
+        print(f"  {icon} {r.get('puzzle_id', '?')}: "
+              f"best={r.get('best_score', 0):.3f}")
+
+    # Save results
+    out_path = ROOT / "data" / "solve_iter_batch_results.json"
+    with open(out_path, "w") as f:
+        json.dump({
+            "timestamp": __import__("time").time(),
+            "seed": args.seed,
+            "n_puzzles": total,
+            "correct": correct,
+            "results": [{k: v for k, v in r.items() if k != "iterations"}
+                        for r in results],
+        }, f, indent=2, default=str)
+    print(f"\nSaved to {out_path}")
+
+    _save_last_run("solve-iter-batch",
+                    [r.get("puzzle_id", "?") for r in results],
+                    seed=args.seed,
+                    max_iterations=args.max_iterations,
+                    parallel_candidates=args.parallel_candidates)
+    return 0 if correct > 0 else 1
+
+
 def cmd_solve_iter(args):
     """Solve a puzzle using the iterative LLM↔transformer conversation loop."""
     pid = _resolve_puzzle(args.id)
@@ -976,6 +1080,21 @@ def build_parser():
     p_si.add_argument("--diversity-window", dest="diversity_window",
                        type=int, default=3)
     p_si.set_defaults(func=cmd_solve_iter)
+
+    # solve-iter-batch
+    p_sib = sub.add_parser("solve-iter-batch",
+                            help="Iterative solver on N random puzzles")
+    p_sib.add_argument("--n", type=int, default=20)
+    p_sib.add_argument("--seed", type=int, default=42)
+    p_sib.add_argument("--max-iterations", dest="max_iterations",
+                        type=int, default=5)
+    p_sib.add_argument("--parallel-candidates", dest="parallel_candidates",
+                        type=int, default=3)
+    p_sib.add_argument("--score-threshold", dest="score_threshold",
+                        type=float, default=0.9)
+    p_sib.add_argument("--diversity-window", dest="diversity_window",
+                        type=int, default=2)
+    p_sib.set_defaults(func=cmd_solve_iter_batch)
 
     # data
     p_data = sub.add_parser("data",
