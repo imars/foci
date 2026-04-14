@@ -921,6 +921,37 @@ class LearnerAgent:
                                 time.time() - start, 1)
                             return result
 
+            # Geometric rule executor: reflection/rotation/transpose.
+            # Cheap (7 transforms to try) and unconditional — no screener
+            # gate. If any single geometric op maps every training input
+            # to its output exactly, apply it to the test input and
+            # short-circuit. Same 5-step pattern as _solve_tiling_puzzle.
+            geometric_candidate = self._solve_geometric_puzzle(
+                test_input, train_examples)
+            if geometric_candidate is not None:
+                shape = (f"{len(geometric_candidate['predicted_output'])}x"
+                          f"{len(geometric_candidate['predicted_output'][0])}")
+                match = geometric_candidate.get("_training_match", False)
+                op = geometric_candidate.get("_op", "?")
+                print(f"  🧪 [RuleExecutor] geometric candidate "
+                      f"ready op={op} ({shape}, training_match={match})")
+                if match:
+                    print(f"  🎯 [RuleExecutor] geometric training_match=True "
+                          f"— short-circuiting with {op}")
+                    pred = geometric_candidate["predicted_output"]
+                    result["predicted"] = pred
+                    result["rule_description"] = geometric_candidate["rule"]
+                    result["best_score"] = 1.0
+                    result["best_iteration"] = -1
+                    result["iterations"] = []
+                    result["model_used"] = "geometric_rule_executor"
+                    if expected and self._grids_equal(pred, expected):
+                        result["status"] = "correct"
+                    else:
+                        result["status"] = "wrong"
+                    result["elapsed_s"] = round(time.time() - start, 1)
+                    return result
+
             # Concept transformer for per-iteration hints
             ct = get_concept_transformer()
             if not ct.is_loaded:
@@ -1068,6 +1099,14 @@ class LearnerAgent:
                     print(f"  🧪 [RuleExecutor] injecting tiling candidate "
                           f"(training_match={match_flag})")
                     candidates = list(candidates) + [tiling_candidate]
+                if iteration == 0 and geometric_candidate is not None:
+                    match_flag = geometric_candidate.get(
+                        "_training_match", False)
+                    op = geometric_candidate.get("_op", "?")
+                    print(f"  🧪 [RuleExecutor] injecting geometric "
+                          f"candidate op={op} "
+                          f"(training_match={match_flag})")
+                    candidates = list(candidates) + [geometric_candidate]
 
                 # Score each candidate — self_consistency primary, structural fallback
                 # Self-consistency won the validator comparison (AUC 0.847 vs
@@ -1547,6 +1586,126 @@ class LearnerAgent:
             "predicted_output": result.tolist(),
             "_training_match": all_match,
             "_source": "tiling_rule_executor",
+        }
+
+    def _solve_geometric_puzzle(self,
+                                 test_input: List[List[int]],
+                                 train_examples: List[dict]
+                                 ) -> Optional[Dict[str, Any]]:
+        """Rule executor for reflection/rotation/transpose puzzles.
+
+        Enumerates the 7 non-identity geometric ops (flip_h, flip_v,
+        rot90, rot180, rot270, transpose, anti_transpose) and returns
+        the first one that maps every training input to its output
+        exactly. Returns a candidate dict ready for the iterative
+        solver, or None if no single geometric op fits.
+
+        Follows the same 5-step pattern as _solve_tiling_puzzle:
+            1. infer — collect candidate ops
+            2. classify — filter to ops that could match shape-wise
+            3. resolve — find the one that matches all training pairs
+            4. apply — run that op on the test input
+            5. validate — re-check against training (sets _training_match)
+        """
+        import numpy as np
+
+        if not train_examples or not test_input or not test_input[0]:
+            return None
+
+        # Step 1: define candidate ops as (name, fn, rule_text, dsl_tokens)
+        ops = [
+            ("flip_h",
+             lambda a: np.fliplr(a),
+             "flip horizontally (left-right mirror)",
+             ["flip", "horizontal", "mirror"]),
+            ("flip_v",
+             lambda a: np.flipud(a),
+             "flip vertically (up-down mirror)",
+             ["flip", "vertical", "mirror"]),
+            ("rot90",
+             lambda a: np.rot90(a, k=1),
+             "rotate 90 degrees counter-clockwise",
+             ["rotate", "90", "ccw"]),
+            ("rot180",
+             lambda a: np.rot90(a, k=2),
+             "rotate 180 degrees",
+             ["rotate", "180"]),
+            ("rot270",
+             lambda a: np.rot90(a, k=3),
+             "rotate 270 degrees counter-clockwise (90 cw)",
+             ["rotate", "270", "cw"]),
+            ("transpose",
+             lambda a: a.T,
+             "transpose (reflect across main diagonal)",
+             ["transpose", "diagonal"]),
+            ("anti_transpose",
+             lambda a: np.rot90(np.rot90(a.T, k=1), k=1),
+             "anti-transpose (reflect across anti-diagonal)",
+             ["transpose", "anti-diagonal"]),
+        ]
+
+        # Convert training pairs once
+        pairs = []
+        for ex in train_examples:
+            if not ex.get("input") or not ex.get("output"):
+                return None
+            try:
+                inp = np.array(ex["input"], dtype=np.int64)
+                out = np.array(ex["output"], dtype=np.int64)
+            except Exception:
+                return None
+            if inp.ndim != 2 or out.ndim != 2:
+                return None
+            pairs.append((inp, out))
+
+        # Step 2 + 3: find the first op that matches all pairs
+        matching_op = None
+        for name, fn, rule_text, tokens in ops:
+            ok = True
+            for inp, expected in pairs:
+                try:
+                    result = fn(inp)
+                except Exception:
+                    ok = False
+                    break
+                if result.shape != expected.shape:
+                    ok = False
+                    break
+                if not np.array_equal(result, expected):
+                    ok = False
+                    break
+            if ok:
+                matching_op = (name, fn, rule_text, tokens)
+                break
+
+        if matching_op is None:
+            return None
+
+        name, fn, rule_text, tokens = matching_op
+
+        # Step 4: apply to test input
+        try:
+            test_arr = np.array(test_input, dtype=np.int64)
+            predicted = fn(test_arr)
+        except Exception:
+            return None
+
+        # Step 5: re-validate (defensive — should always be True here)
+        all_match = True
+        for inp, expected in pairs:
+            check = fn(inp)
+            if check.shape != expected.shape or not np.array_equal(
+                    check, expected):
+                all_match = False
+                break
+
+        return {
+            "rule": f"Rule executor: {rule_text}",
+            "dsl_tokens": tokens,
+            "predicted_output": predicted.tolist(),
+            "_training_match": all_match,
+            "_source": "geometric_rule_executor",
+            "_op": name,
         }
 
     def _compute_recursion_partial(self,
