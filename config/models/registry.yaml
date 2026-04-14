@@ -1224,3 +1224,29 @@ models:
     nhead: 4
     num_layers: 1
     n_params: 396481
+- name: 6855a6e4_detector
+  domain: arc
+  purpose: Pattern detection for ARC puzzle 6855a6e4
+  capabilities:
+  - pattern_detection
+  framework: pytorch
+  model_file: models/6855a6e4_detector.pth
+  input_dim: 1800
+  d_model: 64
+  nhead: 4
+  num_layers: 1
+  num_classes: 1
+  task_type: binary_classification
+  status: draft
+  created_at: '2026-04-14T02:16:44'
+  tags:
+  - 6855a6e4
+  - arc
+  training_metrics:
+    accuracy: 0.3333333333333333
+    train_loss: 0.0021849077893421054
+    epochs: 100
+    d_model: 64
+    nhead: 4
+    num_layers: 1
+    n_params: 396481
