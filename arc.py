@@ -1072,7 +1072,7 @@ def build_parser():
                            help="Iterative LLM↔transformer solve loop")
     p_si.add_argument("id", help="Puzzle ID or index")
     p_si.add_argument("--max-iterations", dest="max_iterations",
-                       type=int, default=16)
+                       type=int, default=8)
     p_si.add_argument("--parallel-candidates", dest="parallel_candidates",
                        type=int, default=3)
     p_si.add_argument("--score-threshold", dest="score_threshold",
