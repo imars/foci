@@ -1198,3 +1198,29 @@ models:
     nhead: 2
     num_layers: 1
     n_params: 195169
+- name: 73251a56_detector
+  domain: arc
+  purpose: Pattern detection for ARC puzzle 73251a56
+  capabilities:
+  - pattern_detection
+  framework: pytorch
+  model_file: models/73251a56_detector.pth
+  input_dim: 1800
+  d_model: 64
+  nhead: 4
+  num_layers: 1
+  num_classes: 1
+  task_type: binary_classification
+  status: draft
+  created_at: '2026-04-14T02:03:15'
+  tags:
+  - 73251a56
+  - arc
+  training_metrics:
+    accuracy: 0.6666666666666666
+    train_loss: 0.3362211820979913
+    epochs: 100
+    d_model: 64
+    nhead: 4
+    num_layers: 1
+    n_params: 396481
