@@ -752,7 +752,7 @@ class LearnerAgent:
     def solve_arc_iterative(self, puzzle_id: str,
                             max_iterations: int = 16,
                             parallel_candidates: int = 3,
-                            score_threshold: float = 0.9,
+                            score_threshold: float = 0.95,
                             diversity_window: int = 3,
                             llm_override=None) -> Dict[str, Any]:
         """Solve an ARC puzzle via an LLM↔transformer conversation loop.
@@ -887,16 +887,23 @@ class LearnerAgent:
                 candidates = parsed["candidates"]
                 status = parsed.get("status", "refining")
 
-                # Score each candidate
+                # Score each candidate — structural + binary detector
+                from src.transformers.structural_scorer import structural_score
                 iter_scores = []
                 for cand in candidates:
                     pred = cand.get("predicted_output")
                     if not pred or not self._valid_grid(pred):
                         iter_scores.append(-1.0)
                         continue
-                    score = self._score_arc_prediction(
+                    # Graded structural score (0-1, continuous)
+                    struct = structural_score(
+                        pred, train_examples, test_input)
+                    # Binary detector for secondary signal
+                    binary = self._score_arc_prediction(
                         trainer, test_input, pred, pad_size=PAD_SIZE)
-                    iter_scores.append(float(score))
+                    # Combine: 70% structural (graded), 30% binary (learned)
+                    combined = 0.7 * struct + 0.3 * binary
+                    iter_scores.append(float(combined))
 
                 # Pick best of this iteration
                 llm_pick = int(parsed.get("best", 0))
