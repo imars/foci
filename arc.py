@@ -587,8 +587,11 @@ def cmd_solve_iter_batch(args):
     else:
         puzzle_ids = random.sample(all_ids, args.n)
 
+    use_seq2seq = not getattr(args, "no_seq2seq_hint", False)
+    tag = getattr(args, "tag", None)
+    hint_label = "seq2seq=on" if use_seq2seq else "seq2seq=OFF"
     print(f"=== solve-iter batch: {len(puzzle_ids)} random puzzles "
-          f"(seed={args.seed}) ===\n")
+          f"(seed={args.seed}, {hint_label}) ===\n")
 
     from src.runtime.llm_provider import LLMProvider, get_llm
     from src.runtime.signal_bus import get_signal_bus
@@ -618,6 +621,7 @@ def cmd_solve_iter_batch(args):
                 parallel_candidates=args.parallel_candidates,
                 score_threshold=args.score_threshold,
                 diversity_window=args.diversity_window,
+                use_seq2seq_hint=use_seq2seq,
             )
             icon = {"correct": "✅", "wrong": "❌",
                     "parse_error": "⚠️", "error": "💥"
@@ -657,14 +661,19 @@ def cmd_solve_iter_batch(args):
         print(f"  {icon} {r.get('puzzle_id', '?')}: "
               f"best={r.get('best_score', 0):.3f}")
 
-    # Save results
-    out_path = ROOT / "data" / "solve_iter_batch_results.json"
+    # Save results — tag keeps ablation runs in separate files
+    if tag:
+        out_path = ROOT / "data" / f"solve_iter_batch_results_{tag}.json"
+    else:
+        out_path = ROOT / "data" / "solve_iter_batch_results.json"
     with open(out_path, "w") as f:
         json.dump({
             "timestamp": __import__("time").time(),
             "seed": args.seed,
             "n_puzzles": total,
             "correct": correct,
+            "use_seq2seq_hint": use_seq2seq,
+            "tag": tag,
             "results": [{k: v for k, v in r.items() if k != "iterations"}
                         for r in results],
         }, f, indent=2, default=str)
@@ -1094,6 +1103,12 @@ def build_parser():
                         type=float, default=0.95)
     p_sib.add_argument("--diversity-window", dest="diversity_window",
                         type=int, default=2)
+    p_sib.add_argument("--no-seq2seq-hint", dest="no_seq2seq_hint",
+                        action="store_true",
+                        help="Disable the ConceptSeq2Seq DSL hint in the "
+                             "iterative prompt (for ablation runs)")
+    p_sib.add_argument("--tag", dest="tag", type=str, default=None,
+                        help="Tag appended to the results JSON filename")
     p_sib.set_defaults(func=cmd_solve_iter_batch)
 
     # data

@@ -812,7 +812,8 @@ class LearnerAgent:
                             diversity_window: int = 2,
                             consistency_weight: float = 0.8,
                             llm_validator_floor: float = 0.80,
-                            llm_override=None) -> Dict[str, Any]:
+                            llm_override=None,
+                            use_seq2seq_hint: bool = True) -> Dict[str, Any]:
         """Solve an ARC puzzle via an LLM↔transformer conversation loop.
 
         The LLM proposes candidate rules + output grids. The transformer scores
@@ -1091,23 +1092,26 @@ class LearnerAgent:
                 # errors. See PR #239 findings.)
 
                 # ConceptSeq2Seq DSL sequence hint (trained on
-                # bootstrap corpus; produces an ordered rule description)
+                # bootstrap corpus; produces an ordered rule description).
+                # Gated by use_seq2seq_hint so ablation runs can disable it
+                # without code changes.
                 seq2seq_tokens: List[str] = []
-                try:
-                    from src.transformers.concept_seq2seq import (
-                        get_latest_seq2seq, build_encoder_input,
-                    )
-                    from src.transformers.screeners import (
-                        encode_screener_profile,
-                    )
-                    s2s = get_latest_seq2seq()
-                    if s2s is not None and profile:
-                        profile_vec = encode_screener_profile(profile)
-                        enc_input = build_encoder_input(
-                            profile_vec, test_input)
-                        seq2seq_tokens = s2s.predict_sequence(enc_input)
-                except Exception:
-                    pass
+                if use_seq2seq_hint:
+                    try:
+                        from src.transformers.concept_seq2seq import (
+                            get_latest_seq2seq, build_encoder_input,
+                        )
+                        from src.transformers.screeners import (
+                            encode_screener_profile,
+                        )
+                        s2s = get_latest_seq2seq()
+                        if s2s is not None and profile:
+                            profile_vec = encode_screener_profile(profile)
+                            enc_input = build_encoder_input(
+                                profile_vec, test_input)
+                            seq2seq_tokens = s2s.predict_sequence(enc_input)
+                    except Exception:
+                        pass
 
                 # Stagnation detection: two independent signals
                 #   (a) score stagnation — no improvement in best for N iters
