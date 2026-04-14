@@ -173,6 +173,29 @@ Example format:
 [[0, 1, 2], [3, 4, 5], [6, 7, 8]]
 ```"""
 
+_ARC_LLM_VALIDATOR_SYSTEM = """\
+You are a strict validator for an ARC-AGI puzzle solver. Given a puzzle's
+training examples, a test input, and a proposed output grid, your job is
+to decide whether the proposed output is correct.
+
+Reason step-by-step:
+1. What transformation rule do the training examples demonstrate?
+2. Apply that rule mentally to the test input.
+3. Compare your expected result to the proposed output.
+
+Output ONLY a JSON object:
+{
+  "verdict": "yes" | "no" | "unsure",
+  "confidence": 0.0 to 1.0,
+  "reason": "one-sentence explanation"
+}
+
+Use "yes" only if you are confident the output is exactly correct.
+Use "no" if the output is clearly wrong.
+Use "unsure" if you can't tell (ambiguous rule, unfamiliar pattern).
+"""
+
+
 _ARC_ITERATIVE_SYSTEM = """\
 You are solving an ARC-AGI puzzle iteratively, with validator tools that
 score your proposals. You refine based on quantitative feedback until the
@@ -985,9 +1008,16 @@ class LearnerAgent:
                 # Score each candidate — self_consistency primary, structural fallback
                 # Self-consistency won the validator comparison (AUC 0.847 vs
                 # structural's 0.649, ensemble's 0.468). See PR #233/#234.
+                # Profile selection: use the screener's puzzle_type to pick
+                # a weight profile (see WEIGHT_PROFILES in validators.py).
                 from src.transformers.structural_scorer import structural_score
                 from src.transformers.validators import SelfConsistencyValidator
-                self_consist = SelfConsistencyValidator()
+                puzzle_type = None
+                if profile:
+                    pt = profile.get("puzzle_type_classifier", {})
+                    if isinstance(pt, dict):
+                        puzzle_type = pt.get("class")
+                self_consist = SelfConsistencyValidator(puzzle_type=puzzle_type)
                 iter_scores = []
                 iter_breakdown = []
                 for cand in candidates:
@@ -1080,15 +1110,52 @@ class LearnerAgent:
 
                 # Stop conditions
                 if best_of_iter_score >= score_threshold:
-                    print(f"  🎯 [Iter {iteration}] threshold hit "
-                          f"({best_of_iter_score:.3f} >= {score_threshold})")
-                    committed = True
-                    break
+                    # LLM validator fallback: before committing on a
+                    # threshold hit, ask the LLM to second-check the best
+                    # prediction. This catches false positives from the
+                    # feature-based validator.
+                    verdict = self._llm_validator_check(
+                        llm, train_examples, test_input, best_of_iter["predicted_output"])
+                    v_label = verdict.get("verdict", "unsure")
+                    v_conf = verdict.get("confidence", 0.0)
+                    v_reason = verdict.get("reason", "")[:100]
+                    print(f"    🧑‍⚖️ [LLMValidator] verdict={v_label} "
+                          f"conf={v_conf:.2f} reason={v_reason!r}")
+
+                    if v_label == "no":
+                        # Validator rejects: override the threshold hit
+                        print(f"  ⛔ [Iter {iteration}] threshold "
+                              f"({best_of_iter_score:.3f}) overridden "
+                              f"by LLM validator")
+                        # Penalize this score so we don't re-commit
+                        best_of_iter_score = min(best_of_iter_score,
+                                                  score_threshold - 0.05)
+                        # Continue the loop
+                    else:
+                        # yes or unsure → accept the threshold hit
+                        print(f"  🎯 [Iter {iteration}] threshold hit "
+                              f"({best_of_iter_score:.3f} >= "
+                              f"{score_threshold}) — LLM validator: {v_label}")
+                        committed = True
+                        break
 
                 if status == "committed":
-                    print(f"  ✋ [Iter {iteration}] LLM committed")
-                    committed = True
-                    break
+                    # Same LLM validator check for voluntary commits
+                    verdict = self._llm_validator_check(
+                        llm, train_examples, test_input, best_of_iter["predicted_output"])
+                    v_label = verdict.get("verdict", "unsure")
+                    v_reason = verdict.get("reason", "")[:100]
+                    print(f"    🧑‍⚖️ [LLMValidator] verdict={v_label} "
+                          f"reason={v_reason!r}")
+                    if v_label == "no":
+                        print(f"  ⛔ [Iter {iteration}] LLM commit "
+                              f"overridden by LLM validator")
+                        # Don't break; force another iteration
+                    else:
+                        print(f"  ✋ [Iter {iteration}] LLM committed "
+                              f"(validator: {v_label})")
+                        committed = True
+                        break
 
             # Finalize
             result["iterations"] = history
@@ -1117,6 +1184,28 @@ class LearnerAgent:
                     profile, test_input, best_rule)
             except Exception:
                 pass
+
+        # Feedback-driven validator weight learning.
+        # Record the outcome so future runs on this puzzle type can use
+        # learned weights from the observed correct/wrong feature patterns.
+        try:
+            from src.transformers.validators import (
+                record_solve_outcome, SelfConsistencyValidator,
+            )
+            if best_pred is not None and profile:
+                pt_info = profile.get("puzzle_type_classifier", {})
+                ptype = (pt_info.get("class") if isinstance(pt_info, dict)
+                         else None) or "unknown"
+                v = SelfConsistencyValidator(puzzle_type=ptype)
+                _, breakdown = v.score_with_breakdown(
+                    best_pred, train_examples, test_input)
+                record_solve_outcome(
+                    ptype,
+                    correct=(result["status"] == "correct"),
+                    best_breakdown=breakdown,
+                )
+        except Exception as e:
+            print(f"  ⚠️ [Feedback] failed to record: {e}")
 
         if result["status"] != "correct" and self.signal_bus:
             self._emit_arc_signal(result)
@@ -1221,6 +1310,54 @@ class LearnerAgent:
         parts.append(action)
 
         return "\n".join(parts)
+
+    def _llm_validator_check(self, llm,
+                              train_examples: List[dict],
+                              test_input: List[List[int]],
+                              predicted: List[List[int]]) -> Dict[str, Any]:
+        """Ask the LLM to judge whether a predicted output is correct.
+
+        Returns dict with 'verdict' ('yes'/'no'/'unsure'), 'confidence' (0-1),
+        and 'reason'. Empty dict on failure.
+        """
+        parts = [
+            f"Training examples ({len(train_examples)}):"
+        ]
+        for i, ex in enumerate(train_examples):
+            parts.append(f"\nExample {i+1}:")
+            parts.append(f"Input ({len(ex['input'])}x{len(ex['input'][0])}):")
+            parts.append(self._format_grid_ascii(ex["input"]))
+            parts.append(f"Output ({len(ex['output'])}x{len(ex['output'][0])}):")
+            parts.append(self._format_grid_ascii(ex["output"]))
+        parts.append(f"\nTest input ({len(test_input)}x{len(test_input[0])}):")
+        parts.append(self._format_grid_ascii(test_input))
+        parts.append(f"\nProposed output "
+                      f"({len(predicted)}x{len(predicted[0])}):")
+        parts.append(self._format_grid_ascii(predicted))
+        parts.append("\nJudge the proposed output.")
+
+        prompt = f"{_ARC_LLM_VALIDATOR_SYSTEM}\n\n" + "\n".join(parts)
+
+        try:
+            from src.runtime.arc_data_store import get_store
+            store = get_store()
+            response = store.llm_call(llm, prompt).strip()
+        except Exception as e:
+            print(f"    ⚠️ [LLMValidator] call failed: {e}")
+            return {}
+
+        parsed = self._parse_json(response)
+        if not isinstance(parsed, dict) or "verdict" not in parsed:
+            # Try loose fallback
+            lower = response.lower()
+            if '"yes"' in lower or "'yes'" in lower:
+                return {"verdict": "yes", "confidence": 0.7,
+                        "reason": "regex-fallback-yes"}
+            if '"no"' in lower or "'no'" in lower:
+                return {"verdict": "no", "confidence": 0.7,
+                        "reason": "regex-fallback-no"}
+            return {}
+        return parsed
 
     def _compute_feature_diagnostics(self,
                                       predicted: List[List[int]],
