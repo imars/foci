@@ -1,0 +1,52 @@
+name: arc-solver
+detect_keywords:
+- arc solve
+- arc-solver
+- arc solution
+- predict output
+- grid transformation
+coder_rules:
+- 'Look for spatial transformations: rotation, reflection, translation, scaling, cropping.'
+- 'Check for color mapping: substitution, conditional replacement, palette rotation.'
+- 'Identify objects: connected components of same-color cells, shapes, boundaries,
+  holes.'
+- 'Consider symmetry: horizontal, vertical, diagonal, rotational.'
+- 'Look for pattern completion: filling gaps, extending sequences, tiling.'
+- "Check if output grid dimensions differ from input \u2014 may involve cropping,\
+  \ scaling, or extraction."
+- "Count occurrences of colors or shapes \u2014 output may encode counts."
+- 'Look for conditional rules: different transformations based on object properties
+  (size, color, position).'
+- 'Check for gravity-like operations: objects falling, stacking, settling.'
+- 'Examine border/edge behavior: wrapping, padding, boundary detection.'
+- Always verify grid dimensions match between input and output before applying transformations.
+- Check for color mapping patterns that may vary by position or context.
+- Look for spatial transformations that might involve shifting, rotating, or mirroring
+  elements.
+- Compare all training examples simultaneously to identify consistent patterns rather
+  than analyzing them individually.
+- Always verify object boundaries and propagation directions in transformation rules.
+- Check for pattern repetition and scaling factors when grid sizes change.
+- Validate color mapping by comparing all examples simultaneously.
+- Examine symmetry and reflection patterns across all examples before finalizing rules.
+- Test transformation rules on all provided examples to ensure consistency.
+- Ensure BaseTrainer class is properly defined before instantiation.
+- Check all required imports and class definitions are available in the solver's environment.
+- When objects are sparse, carefully track their positions and propagation patterns
+  across the grid.
+- Look for periodic repetitions in the input and maintain consistent spacing in the
+  output.
+- Verify output dimensions match input dimensions before applying transformations.
+- For object movement puzzles, identify the direction and rules of displacement from
+  training examples.
+- Verify grid parsing outputs match expected dimensions before processing.
+- Check for periodic patterns that may require modulo arithmetic or wrapping.
+- Analyze spatial transformations considering both row and column operations.
+- Validate color mappings against all example inputs to ensure consistency.
+- Test pattern rules on multiple examples to confirm generalization.
+- When downscaling grids, preserve the most frequent or dominant color in each target
+  region.
+- For sparse patterns, maintain the relative positions of non-zero elements in the
+  reduced grid.
+- Consider both color distribution and spatial arrangement when reducing grid dimensions.
+tester_checks: []

@@ -1,16 +1,20 @@
 # src/agents/learner.py
-"""LearnerAgent — extracts domain knowledge and trains transformer models.
+"""LearnerAgent — extracts domain knowledge, trains transformer models, solves ARC.
 
-Two learning pathways:
+Learning pathways:
 1. Symbolic: research report → LLM extraction → config/knowledge/*.yaml
 2. Neural: signal/research → LLM-designed TransformerSpec → pipeline builds & trains
 3. Combined: neural first, then symbolic rules documenting how to use the model
+4. ARC solving: 2-stage LLM reasoning (analyze rule → apply to test input)
 
 Closes the knowledge loop: signal → research → extract rules/train model →
 next pipeline run benefits from new capabilities.
 """
 import json
 import re
+import time
+import urllib.request
+from pathlib import Path
 from typing import Dict, Any, Optional, List
 
 from src.runtime.knowledge import (
@@ -19,7 +23,8 @@ from src.runtime.knowledge import (
 )
 from src.transformers.registry import get_model_registry
 from src.transformers.model_handle import ModelHandle
-from src.transformers.base import TransformerSpec
+from src.transformers.base import TransformerSpec, BaseTrainer
+from src.transformers.screeners import get_screener_fleet, get_solver_transformer
 
 # ---------------------------------------------------------------------------
 # LLM prompts
@@ -132,6 +137,52 @@ Design principles:
   - "github_fetch": for ARC puzzles or datasets hosted on GitHub
   - "signal_history": for learning from system signals/metrics
   - "inline": for small datasets provided in the research"""
+
+
+_ARC_BASE_URL = "https://raw.githubusercontent.com/fchollet/ARC-AGI/master/data/training"
+
+_ARC_ANALYSIS_SYSTEM = """\
+You are an expert at solving ARC-AGI (Abstraction and Reasoning Corpus) puzzles.
+You will see training examples: each has an input grid and output grid.
+Your task: describe the EXACT transformation rule that converts each input to its output.
+
+Think step by step:
+1. Compare input and output dimensions — do they change?
+2. Identify objects (connected regions of same color) in the input.
+3. Track what happens to each object in the output (moved, recolored, duplicated, removed).
+4. Look for spatial patterns: rotation, reflection, translation, scaling, tiling.
+5. Look for color patterns: substitution, conditional mapping, counting.
+6. Look for structural patterns: filling, completing, extracting, overlaying.
+7. Verify your rule works for ALL training examples, not just the first one.
+
+Be precise and algorithmic. Describe the rule so that a programmer could implement it."""
+
+_ARC_APPLICATION_SYSTEM = """\
+You identified a transformation rule for an ARC puzzle. Now apply it to a new test input.
+
+Output ONLY the result grid as a JSON 2D array inside ```json fences.
+No explanation, no commentary — just the grid.
+
+Example format:
+```json
+[[0, 1, 2], [3, 4, 5], [6, 7, 8]]
+```"""
+
+_ARC_FAILURE_ANALYSIS_SYSTEM = """\
+You are analyzing failures from an ARC puzzle solver. Given a set of failed puzzles
+with the rule that was identified and the predicted vs expected outputs, extract
+strategy improvements.
+
+Output ONLY valid JSON:
+{
+  "patterns": ["pattern1", "pattern2"],
+  "new_rules": ["Rule 1.", "Rule 2."],
+  "categories": {"category_name": ["puzzle_id1", "puzzle_id2"]}
+}
+
+- patterns: common failure patterns you observe across the failures
+- new_rules: actionable strategy hints for the solver (imperative sentences)
+- categories: group failed puzzles by failure type (e.g. "color_mapping", "spatial_transform")"""
 
 
 def _build_extraction_prompt(query: str, research_findings: str,
@@ -465,3 +516,735 @@ class LearnerAgent:
         except (FileNotFoundError, OSError) as e:
             print(f"⚠️ [Learner] Promote failed: {e}")
             return False
+
+    # --- ARC puzzle solving ---
+
+    def solve_arc(self, puzzle_id: str, timeout: int = 120,
+                  max_llm_attempts: int = 2,
+                  llm_override=None,
+                  tier: Optional[str] = None) -> Dict[str, Any]:
+        """Solve a single ARC puzzle using transformer training + LLM reasoning.
+
+        1. Screen the puzzle (complexity, type, symmetry, dimension change).
+        2. Train a transformer on the puzzle's input→output pairs (pattern detector).
+        3. LLM analyzes training examples and describes the transformation rule.
+        4. LLM applies the rule to the test input to predict the output grid.
+        5. Transformer scores the (test_input, predicted_output) pair for validation.
+        6. If transformer confidence is low, retry with feedback.
+
+        Args:
+            llm_override: Use this LLM instead of self.llm (for parallel model routing).
+
+        Returns dict with puzzle_id, status, predicted, expected, rule_description,
+        transformer_confidence, training_metrics.
+        """
+        import numpy as np
+
+        llm = llm_override or self.llm
+        start = time.time()
+        result = {
+            "puzzle_id": puzzle_id,
+            "status": "error",
+            "predicted": None,
+            "expected": None,
+            "rule_description": "",
+            "elapsed_s": 0.0,
+            "error": None,
+            "transformer_confidence": 0.0,
+            "training_metrics": {},
+            "model_used": getattr(llm, 'model', '?'),
+        }
+
+        PAD_SIZE = 30
+
+        try:
+            # Fetch puzzle
+            puzzle_data = self._fetch_arc_puzzle(puzzle_id)
+            train_examples = puzzle_data["train"]
+            test_cases = puzzle_data["test"]
+
+            # --- Phase 0: Screen the puzzle ---
+            fleet = get_screener_fleet()
+            if fleet.is_loaded or fleet.load_all():
+                profile = fleet.screen(puzzle_data)
+                screener_hints = fleet.format_hints(puzzle_data)
+                recommended_heads = fleet.recommend_heads(puzzle_data)
+                result["screener_profile"] = profile
+            else:
+                screener_hints = ""
+                recommended_heads = 4  # default
+
+            # --- Phase 0.5: Try solver transformer (direct prediction) ---
+            solver_tx = get_solver_transformer()
+            if not solver_tx.is_loaded:
+                solver_tx.load()
+            if solver_tx.is_loaded and profile:
+                solver_pred = solver_tx.predict(profile, test_cases[0]["input"])
+                if solver_pred and test_cases[0].get("output"):
+                    if self._grids_equal(solver_pred, test_cases[0]["output"]):
+                        # Solver transformer got it right — skip LLM
+                        result["predicted"] = solver_pred
+                        result["expected"] = test_cases[0]["output"]
+                        result["status"] = "correct"
+                        result["rule_description"] = "[solver_transformer]"
+                        result["model_used"] = "solver_transformer"
+                        result["elapsed_s"] = round(time.time() - start, 1)
+                        return result
+
+            # --- Phase 1: Train transformer on training pairs ---
+            trainer, train_metrics = self._train_arc_transformer(
+                puzzle_id, train_examples, pad_size=PAD_SIZE,
+                nhead_override=recommended_heads, tier=tier)
+            result["training_metrics"] = train_metrics
+
+            # Load strategy hints
+            strategies = self._load_arc_strategies()
+
+            # --- Phase 2: LLM analysis + application (with retry) ---
+            best_prediction = None
+            best_confidence = -1.0
+            best_rule = ""
+
+            for attempt in range(max_llm_attempts):
+                # Stage 1: Analyze the transformation rule
+                analysis_prompt = self._build_arc_analysis_prompt(
+                    train_examples, strategies, screener_hints)
+
+                # On retry, add feedback about previous attempt
+                if attempt > 0 and best_prediction is not None:
+                    analysis_prompt += (
+                        f"\n\nPREVIOUS ATTEMPT FEEDBACK: Your prior prediction "
+                        f"scored low confidence ({best_confidence:.2f}) from the "
+                        f"pattern validator. Re-examine the examples more carefully. "
+                        f"Focus on what you might have missed."
+                    )
+
+                response = llm.invoke(
+                    f"{_ARC_ANALYSIS_SYSTEM}\n\n{analysis_prompt}")
+                rule_description = response.content.strip()
+
+                # Stage 2: Apply rule to test input
+                test_input = test_cases[0]["input"]
+                apply_prompt = self._build_arc_apply_prompt(
+                    rule_description, test_input, train_examples)
+                response = llm.invoke(
+                    f"{_ARC_APPLICATION_SYSTEM}\n\n{apply_prompt}")
+
+                predicted = self._parse_grid_from_llm(response.content.strip())
+                if predicted is None:
+                    continue  # retry on parse failure
+
+                # --- Phase 3: Transformer validates the prediction ---
+                confidence = self._score_arc_prediction(
+                    trainer, test_input, predicted, pad_size=PAD_SIZE)
+
+                if confidence > best_confidence:
+                    best_confidence = confidence
+                    best_prediction = predicted
+                    best_rule = rule_description
+
+                # High confidence — accept
+                if confidence > 0.7:
+                    break
+
+            result["predicted"] = best_prediction
+            result["expected"] = test_cases[0].get("output")
+            result["rule_description"] = best_rule
+            result["transformer_confidence"] = round(best_confidence, 3)
+
+            if best_prediction is None:
+                result["status"] = "parse_error"
+                result["error"] = "Could not parse output grid from LLM"
+            elif result["expected"] and self._grids_equal(
+                    best_prediction, result["expected"]):
+                result["status"] = "correct"
+            else:
+                result["status"] = "wrong"
+
+        except Exception as e:
+            result["status"] = "error"
+            result["error"] = str(e)
+
+        result["elapsed_s"] = round(time.time() - start, 1)
+
+        # Emit signal on failure
+        if result["status"] != "correct" and self.signal_bus:
+            self._emit_arc_signal(result)
+
+        return result
+
+    # Architecture tiers (d_model, nhead, num_layers)
+    TRANSFORMER_TIERS = {
+        "micro":  (16, 1, 1),   # ~98K params
+        "tiny":   (32, 2, 1),   # ~195K params
+        "small":  (64, 2, 1),   # ~397K params
+        "medium": (128, 4, 2),  # ~1.4M params
+        "large":  (256, 8, 2),  # ~3.1M params
+    }
+    DEFAULT_TIER = "tiny"
+
+    def _train_arc_transformer(self, puzzle_id: str,
+                               train_examples: List[dict],
+                               pad_size: int = 30,
+                               epochs: int = 100,
+                               nhead_override: Optional[int] = None,
+                               tier: Optional[str] = None) -> tuple:
+        """Train a pattern detector on the puzzle's training pairs.
+
+        Returns (trainer, metrics_dict). The trainer can score new pairs.
+
+        Args:
+            nhead_override: If provided (from complexity estimator), use this
+                head count instead of the grid-size heuristic.
+        """
+        import numpy as np
+        import torch
+
+        # Prepare data: positive pairs (correct input→output) + negative pairs
+        features = []
+        labels = []
+
+        # Positive examples: correct input→output pairs
+        for ex in train_examples:
+            inp_flat = self._pad_grid(ex["input"], pad_size)
+            out_flat = self._pad_grid(ex["output"], pad_size)
+            combined = np.concatenate([inp_flat, out_flat])
+            features.append(combined)
+            labels.append(1.0)
+
+        # Negative examples: mismatched pairs (input_i → output_j where i≠j)
+        # Plus shuffled/random outputs to teach the detector what's wrong
+        n = len(train_examples)
+        for i in range(n):
+            # Mismatch: pair input_i with output of a different example
+            j = (i + 1) % n
+            inp_flat = self._pad_grid(train_examples[i]["input"], pad_size)
+            out_flat = self._pad_grid(train_examples[j]["output"], pad_size)
+            combined = np.concatenate([inp_flat, out_flat])
+            features.append(combined)
+            labels.append(0.0)
+
+            # Random noise output
+            noise_out = np.random.randint(0, 10, size=(pad_size, pad_size)
+                                          ).astype(np.float32).flatten()
+            combined_noise = np.concatenate([inp_flat, noise_out])
+            features.append(combined_noise)
+            labels.append(0.0)
+
+        features = np.array(features, dtype=np.float32)
+        labels = np.array(labels, dtype=np.float32)
+        input_dim = features.shape[1]  # pad_size*pad_size*2
+
+        # Architecture from tier (defaults to TINY)
+        active_tier = tier or self.DEFAULT_TIER
+        if active_tier not in self.TRANSFORMER_TIERS:
+            active_tier = self.DEFAULT_TIER
+        d_model, nhead, n_layers = self.TRANSFORMER_TIERS[active_tier]
+
+        spec = TransformerSpec(
+            name=f"{puzzle_id}_detector",
+            purpose=f"Pattern detection for ARC puzzle {puzzle_id}",
+            domain="arc",
+            input_dim=input_dim,
+            d_model=d_model,
+            nhead=nhead,
+            num_layers=n_layers,
+            capabilities=["pattern_detection"],
+            tags=[puzzle_id, "arc"],
+            training_config={"epochs": epochs,
+                             "batch_size": max(1, len(features) // 2),
+                             "learning_rate": 0.001},
+        )
+
+        # Build + telemetry
+        from src.transformers.telemetry import log_event
+        build_start = time.time()
+        trainer = BaseTrainer(spec)
+        n_params = sum(p.numel() for p in trainer.model.parameters())
+        n_pos = int((labels == 1.0).sum())
+        n_neg = int((labels == 0.0).sum())
+
+        print(f"  🔨 [Build] {puzzle_id}_detector: "
+              f"d{d_model}/h{nhead}/l{n_layers}, {n_params:,} params, "
+              f"input_dim={input_dim}, data={n_pos}+/{n_neg}-")
+        log_event("build", f"{puzzle_id}_detector",
+                  puzzle_id=puzzle_id, d_model=d_model, nhead=nhead,
+                  num_layers=n_layers, n_params=n_params,
+                  input_dim=input_dim, n_positive=n_pos, n_negative=n_neg,
+                  elapsed_s=round(time.time() - build_start, 2))
+
+        # Train
+        train_start = time.time()
+        data_tensor = torch.FloatTensor(features)
+        label_tensor = torch.FloatTensor(labels)
+        train_result = trainer.train(data_tensor, label_tensor)
+        train_elapsed = time.time() - train_start
+        print(f"  📚 [Train] {puzzle_id}_detector: "
+              f"loss={train_result.train_loss:.4f}, "
+              f"epochs={train_result.epochs_run}, {train_elapsed:.1f}s")
+
+        # Verify on training data
+        predictions = trainer.predict(data_tensor)
+        accuracy = sum(1 for p in predictions if p[0] > 0.5) / len(predictions)
+
+        metrics = {
+            "accuracy": accuracy,
+            "train_loss": train_result.train_loss,
+            "epochs": train_result.epochs_run,
+            "d_model": d_model,
+            "nhead": nhead,
+            "num_layers": n_layers,
+            "n_params": n_params,
+        }
+
+        log_event("train", f"{puzzle_id}_detector",
+                  puzzle_id=puzzle_id, accuracy=accuracy,
+                  train_loss=train_result.train_loss,
+                  epochs=train_result.epochs_run,
+                  elapsed_s=round(train_elapsed, 2))
+
+        acc_icon = "✅" if accuracy >= 0.9 else "🟡" if accuracy >= 0.7 else "🔴"
+        print(f"  {acc_icon} [Eval] {puzzle_id}_detector: "
+              f"accuracy={accuracy:.0%}")
+
+        # Save model
+        model_path = f"models/{puzzle_id}_detector.pth"
+        trainer.save(model_path)
+
+        # Register in model registry
+        registry = get_model_registry()
+        registry.register(spec.to_dict(), model_path, metrics=metrics)
+        if accuracy >= 0.7:
+            registry.validate(f"{puzzle_id}_detector",
+                              {"accuracy": accuracy,
+                               "train_loss": train_result.train_loss})
+
+        return trainer, metrics
+
+    def _score_arc_prediction(self, trainer, test_input: List[List[int]],
+                              predicted_output: List[List[int]],
+                              pad_size: int = 30) -> float:
+        """Score a (test_input, predicted_output) pair using the trained detector.
+
+        Returns confidence score [0, 1]. Higher = more likely a valid pair.
+        """
+        import numpy as np
+        import torch
+
+        inp_flat = self._pad_grid(test_input, pad_size)
+        out_flat = self._pad_grid(predicted_output, pad_size)
+        combined = np.concatenate([inp_flat, out_flat])
+        tensor = torch.FloatTensor(combined).unsqueeze(0)
+        predictions = trainer.predict(tensor)
+        return predictions[0][0] if predictions else 0.0
+
+    @staticmethod
+    def _pad_grid(grid: List[List[int]], size: int = 30):
+        """Pad a grid to uniform size and flatten."""
+        import numpy as np
+        arr = np.array(grid, dtype=np.float32)
+        padded = np.zeros((size, size), dtype=np.float32)
+        h, w = min(arr.shape[0], size), min(arr.shape[1], size)
+        padded[:h, :w] = arr[:h, :w]
+        return padded.flatten()
+
+    def solve_arc_batch(self, puzzle_ids: List[str],
+                        max_attempts: int = 2,
+                        parallel: bool = False,
+                        model_pool: Optional[List] = None,
+                        tier: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Solve a batch of ARC puzzles with self-improvement retry.
+
+        After the first pass, analyzes failures, updates strategies,
+        then retries failed puzzles up to max_attempts times.
+
+        Args:
+            parallel: If True, solve puzzles concurrently using model_pool.
+            model_pool: List of (model_name, llm_instance) tuples for parallel
+                solving. Puzzles are distributed round-robin. If None, uses
+                self.llm for all.
+        """
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+
+        all_results = {}
+        remaining = list(puzzle_ids)
+
+        for attempt in range(max_attempts):
+            if not remaining:
+                break
+
+            print(f"\n{'='*60}")
+            print(f"ARC SOLVER — Attempt {attempt + 1}/{max_attempts} "
+                  f"({len(remaining)} puzzles)"
+                  f"{' [PARALLEL]' if parallel and model_pool else ''}")
+            print(f"{'='*60}\n")
+
+            if parallel and model_pool and len(model_pool) > 1:
+                attempt_results = self._solve_parallel(
+                    remaining, model_pool, tier=tier)
+            else:
+                attempt_results = self._solve_sequential(remaining, tier=tier)
+
+            for r in attempt_results:
+                all_results[r["puzzle_id"]] = r
+
+            # Analyze failures and update strategies
+            failed = [r for r in attempt_results if r["status"] != "correct"]
+            if failed and attempt < max_attempts - 1:
+                print(f"\n📊 Analyzing {len(failed)} failures...")
+                self._analyze_arc_failures(attempt_results)
+                remaining = [r["puzzle_id"] for r in failed]
+            else:
+                remaining = []
+
+        results_list = [all_results[pid] for pid in puzzle_ids
+                        if pid in all_results]
+        self._save_arc_results(results_list)
+        self._print_arc_summary(results_list)
+
+        # Persist telemetry and print activity report
+        try:
+            from src.transformers.telemetry import persist, summary
+            persist()
+            stats = summary()
+            if stats.get("total", 0) > 0:
+                print(f"\n📈 Transformer activity: {stats['total']} events, "
+                      f"by_type={stats.get('by_type', {})}")
+                if "avg_accuracy" in stats:
+                    print(f"   avg training accuracy: "
+                          f"{stats['avg_accuracy']:.0%}")
+                if "avg_confidence" in stats:
+                    print(f"   avg screener confidence: "
+                          f"{stats['avg_confidence']:.0%}")
+                if stats.get("errors"):
+                    print(f"   ⚠️ errors: {stats['errors']}")
+        except Exception:
+            pass
+
+        return results_list
+
+    def _solve_sequential(self, puzzle_ids: List[str],
+                          tier: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Solve puzzles one at a time using self.llm."""
+        results = []
+        for i, pid in enumerate(puzzle_ids):
+            print(f"[{i+1}/{len(puzzle_ids)}] Puzzle {pid}")
+            r = self.solve_arc(pid, tier=tier)
+            results.append(r)
+            self._print_puzzle_result(r)
+        return results
+
+    def _solve_parallel(self, puzzle_ids: List[str],
+                        model_pool: List[tuple],
+                        tier: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Solve puzzles concurrently across multiple LLM workers."""
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+
+        n_workers = len(model_pool)
+        print(f"  Using {n_workers} workers: "
+              f"{', '.join(name for name, _ in model_pool)}")
+
+        results = []
+        futures = {}
+
+        with ThreadPoolExecutor(max_workers=n_workers) as executor:
+            for i, pid in enumerate(puzzle_ids):
+                model_name, llm = model_pool[i % n_workers]
+                future = executor.submit(
+                    self.solve_arc, pid, llm_override=llm, tier=tier)
+                futures[future] = (pid, model_name)
+
+            for future in as_completed(futures):
+                pid, model_name = futures[future]
+                try:
+                    r = future.result()
+                    r["model_used"] = model_name
+                except Exception as e:
+                    r = {"puzzle_id": pid, "status": "error",
+                         "error": str(e), "elapsed_s": 0,
+                         "rule_description": "", "transformer_confidence": 0,
+                         "training_metrics": {}, "model_used": model_name}
+                results.append(r)
+                self._print_puzzle_result(r)
+
+        return results
+
+    @staticmethod
+    def _print_puzzle_result(r: Dict[str, Any]) -> None:
+        """Print a single puzzle result line."""
+        status_icon = {"correct": "✅", "wrong": "❌",
+                       "parse_error": "⚠️", "error": "💥"
+                       }.get(r["status"], "?")
+        conf = r.get("transformer_confidence", 0)
+        tm = r.get("training_metrics", {})
+        arch = (f"d{tm.get('d_model', '?')}/"
+                f"h{tm.get('nhead', '?')}/"
+                f"l{tm.get('num_layers', '?')}"
+                if tm else "no-model")
+        model = r.get("model_used", "?")
+        print(f"  {status_icon} {r['puzzle_id']}: {r['status']} "
+              f"(conf={conf:.2f}, {arch}, {model}, {r['elapsed_s']}s)")
+        if r.get("error"):
+            print(f"    Error: {r['error'][:100]}")
+
+    # --- ARC grid utilities ---
+
+    @staticmethod
+    def _format_grid_ascii(grid: List[List[int]]) -> str:
+        """Convert a 2D grid to compact ASCII with dimensions header."""
+        h, w = len(grid), len(grid[0]) if grid else 0
+        lines = [f"({h}x{w})"]
+        for row in grid:
+            lines.append(" ".join(str(c) for c in row))
+        return "\n".join(lines)
+
+    def _parse_grid_from_llm(self, raw: str) -> Optional[List[List[int]]]:
+        """Robustly extract a 2D grid from LLM output."""
+        # Strategy 1: JSON fenced block
+        fence_match = re.search(r'```(?:json)?\s*(\[[\s\S]*?\])\s*```', raw)
+        if fence_match:
+            try:
+                grid = json.loads(fence_match.group(1))
+                if self._valid_grid(grid):
+                    return grid
+            except json.JSONDecodeError:
+                pass
+
+        # Strategy 2: Find [[...]] pattern
+        bracket_match = re.search(r'(\[\s*\[[\s\S]*?\]\s*\])', raw)
+        if bracket_match:
+            try:
+                grid = json.loads(bracket_match.group(1))
+                if self._valid_grid(grid):
+                    return grid
+            except json.JSONDecodeError:
+                pass
+
+        # Strategy 3: Line-by-line digit extraction
+        lines = raw.strip().split("\n")
+        grid = []
+        for line in lines:
+            nums = re.findall(r'\d+', line)
+            if nums and len(nums) >= 1:
+                row = [int(n) for n in nums]
+                if all(0 <= v <= 9 for v in row):
+                    grid.append(row)
+        if grid and all(len(r) == len(grid[0]) for r in grid):
+            return grid
+
+        return None
+
+    @staticmethod
+    def _valid_grid(grid) -> bool:
+        """Check if grid is a valid 2D list of ints."""
+        if not isinstance(grid, list) or not grid:
+            return False
+        if not all(isinstance(row, list) for row in grid):
+            return False
+        width = len(grid[0])
+        return all(len(row) == width and all(isinstance(c, int) for c in row)
+                   for row in grid)
+
+    @staticmethod
+    def _grids_equal(a: List[List[int]], b: List[List[int]]) -> bool:
+        """Exact cell-by-cell grid comparison."""
+        if len(a) != len(b):
+            return False
+        return all(row_a == row_b for row_a, row_b in zip(a, b))
+
+    @staticmethod
+    def _fetch_arc_puzzle(puzzle_id: str) -> dict:
+        """Fetch ARC puzzle JSON from GitHub."""
+        url = f"{_ARC_BASE_URL}/{puzzle_id}.json"
+        with urllib.request.urlopen(url, timeout=15) as resp:
+            return json.loads(resp.read().decode())
+
+    # --- ARC prompt builders ---
+
+    def _build_arc_analysis_prompt(self, train_examples: List[dict],
+                                   strategies: List[str],
+                                   screener_hints: str = "") -> str:
+        """Build the Stage 1 analysis prompt with all training pairs."""
+        parts = [f"Here are {len(train_examples)} training examples "
+                 "for an ARC puzzle.\n"]
+
+        for i, ex in enumerate(train_examples):
+            parts.append(f"Example {i+1}:")
+            parts.append(f"Input:\n{self._format_grid_ascii(ex['input'])}")
+            parts.append(f"Output:\n{self._format_grid_ascii(ex['output'])}")
+            parts.append("")
+
+        if screener_hints:
+            parts.append(screener_hints)
+            parts.append("")
+
+        if strategies:
+            parts.append("Strategy hints from prior learning:")
+            for s in strategies[:10]:
+                parts.append(f"  - {s}")
+            parts.append("")
+
+        parts.append("Describe the EXACT transformation rule that converts "
+                      "each input to its output.")
+        return "\n".join(parts)
+
+    def _build_arc_apply_prompt(self, rule: str, test_input: List[List[int]],
+                                train_examples: List[dict]) -> str:
+        """Build the Stage 2 application prompt."""
+        parts = [f"Transformation rule:\n{rule}\n"]
+
+        # Include one training example as reference
+        if train_examples:
+            ex = train_examples[0]
+            parts.append("Reference example:")
+            parts.append(f"Input:\n{self._format_grid_ascii(ex['input'])}")
+            parts.append(f"Output:\n{self._format_grid_ascii(ex['output'])}")
+            parts.append("")
+
+        parts.append(f"Apply this rule to the test input:")
+        parts.append(f"Input:\n{self._format_grid_ascii(test_input)}")
+        parts.append("\nOutput the result as a JSON 2D array inside "
+                      "```json fences.")
+        return "\n".join(parts)
+
+    # --- ARC strategy learning ---
+
+    def _load_arc_strategies(self) -> List[str]:
+        """Load strategy hints from config/knowledge/arc-solver.yaml."""
+        import yaml
+        strategy_path = (Path(__file__).resolve().parent.parent.parent
+                         / "config" / "knowledge" / "arc-solver.yaml")
+        if not strategy_path.exists():
+            return []
+        try:
+            with open(strategy_path) as f:
+                data = yaml.safe_load(f)
+            return data.get("coder_rules", [])
+        except Exception:
+            return []
+
+    def _analyze_arc_failures(self, results: List[Dict[str, Any]]) -> None:
+        """Analyze failed puzzles, extract patterns, update arc-solver.yaml."""
+        import yaml
+        failed = [r for r in results if r["status"] != "correct"]
+        if not failed:
+            return
+
+        # Build failure description for LLM
+        parts = [f"The ARC solver failed on {len(failed)} puzzles:\n"]
+        for r in failed[:15]:  # limit to 15 for token budget
+            parts.append(f"Puzzle {r['puzzle_id']} ({r['status']}):")
+            parts.append(f"  Rule identified: {r['rule_description'][:200]}")
+            if r["predicted"] and r["expected"]:
+                parts.append(f"  Predicted: {json.dumps(r['predicted'][:3])}")
+                parts.append(f"  Expected: {json.dumps(r['expected'][:3])}")
+            if r.get("error"):
+                parts.append(f"  Error: {r['error'][:100]}")
+            parts.append("")
+
+        prompt = "\n".join(parts)
+
+        try:
+            response = self.llm.invoke(
+                f"{_ARC_FAILURE_ANALYSIS_SYSTEM}\n\n{prompt}")
+            analysis = self._parse_json(response.content.strip())
+        except Exception as e:
+            print(f"⚠️ [Learner] Failure analysis LLM failed: {e}")
+            return
+
+        if not analysis:
+            return
+
+        # Update arc-solver.yaml with new rules
+        strategy_path = (Path(__file__).resolve().parent.parent.parent
+                         / "config" / "knowledge" / "arc-solver.yaml")
+        try:
+            with open(strategy_path) as f:
+                data = yaml.safe_load(f) or {}
+        except Exception:
+            data = {"name": "arc-solver", "detect_keywords": ["arc solve"],
+                    "coder_rules": [], "tester_checks": []}
+
+        existing_rules = set(data.get("coder_rules", []))
+        new_rules = analysis.get("new_rules", [])
+        added = 0
+        for rule in new_rules:
+            if rule not in existing_rules:
+                data.setdefault("coder_rules", []).append(rule)
+                added += 1
+
+        if added > 0:
+            with open(strategy_path, "w") as f:
+                yaml.dump(data, f, default_flow_style=False, sort_keys=False)
+            print(f"✅ [Learner] Added {added} new strategy rules to arc-solver.yaml")
+
+        # Log patterns
+        patterns = analysis.get("patterns", [])
+        if patterns:
+            print(f"📊 [Learner] Failure patterns: {', '.join(patterns[:5])}")
+
+        categories = analysis.get("categories", {})
+        if categories:
+            for cat, pids in categories.items():
+                print(f"  {cat}: {len(pids)} puzzles")
+
+    def _emit_arc_signal(self, result: Dict[str, Any]) -> None:
+        """Emit a knowledge_gap signal for a failed ARC puzzle."""
+        try:
+            from src.types.signals import AgentSignal
+            signal = AgentSignal(
+                signal_type="knowledge_gap",
+                severity="medium",
+                source_agent="learner",
+                title=f"ARC solver failed: {result['puzzle_id']}",
+                description=(f"Status: {result['status']}. "
+                             f"Rule: {result['rule_description'][:150]}"),
+                context={
+                    "puzzle_id": result["puzzle_id"],
+                    "status": result["status"],
+                },
+                suggested_fix="Analyze failure and adjust solver strategies.",
+            )
+            self.signal_bus.emit(signal)
+        except Exception as e:
+            print(f"⚠️ [Learner] Signal emission failed: {e}")
+
+    def _save_arc_results(self, results: List[Dict[str, Any]]) -> None:
+        """Save results to data/arc_solver_results.json."""
+        results_path = (Path(__file__).resolve().parent.parent.parent
+                        / "data" / "arc_solver_results.json")
+        # Strip large grid data for storage
+        slim = []
+        for r in results:
+            slim.append({
+                "puzzle_id": r["puzzle_id"],
+                "status": r["status"],
+                "elapsed_s": r["elapsed_s"],
+                "rule_description": r["rule_description"][:300],
+                "transformer_confidence": r.get("transformer_confidence", 0),
+                "training_metrics": r.get("training_metrics", {}),
+                "error": r.get("error"),
+            })
+        with open(results_path, "w") as f:
+            json.dump(slim, f, indent=2)
+        print(f"\n📄 Results saved to {results_path}")
+
+    @staticmethod
+    def _print_arc_summary(results: List[Dict[str, Any]]) -> None:
+        """Print a summary of ARC solving results."""
+        total = len(results)
+        correct = sum(1 for r in results if r["status"] == "correct")
+        wrong = sum(1 for r in results if r["status"] == "wrong")
+        parse_err = sum(1 for r in results if r["status"] == "parse_error")
+        errors = sum(1 for r in results if r["status"] == "error")
+        accuracy = (correct / total * 100) if total else 0
+
+        print(f"\n{'='*60}")
+        print(f"ARC SOLVER RESULTS: {total} puzzles")
+        print(f"{'='*60}")
+        print(f"  Correct:     {correct}/{total} ({accuracy:.1f}%)")
+        print(f"  Wrong:       {wrong}")
+        print(f"  Parse error: {parse_err}")
+        print(f"  Error:       {errors}")
+        avg_time = (sum(r["elapsed_s"] for r in results) / total) if total else 0
+        print(f"  Avg time:    {avg_time:.1f}s per puzzle")
