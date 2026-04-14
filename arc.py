@@ -10,10 +10,13 @@ A one-stop script for the full transformer pipeline:
 COMMANDS:
 
   arc.py setup              Train screener fleet + solver transformer (once)
-  arc.py solve <id>         Solve a single puzzle by ID
+  arc.py solve <id|index>   Solve a puzzle by ID, numeric index, or 'last'
   arc.py random             Solve one randomly-picked puzzle
   arc.py batch              Solve N puzzles from the curated test set
   arc.py all                Solve all 400 training puzzles (long!)
+  arc.py list               Browse cached puzzles with indices
+  arc.py last               Show the last run details
+  arc.py replay             Re-run the last command verbatim
   arc.py status             Show current results + fleet health
   arc.py tiers              List available transformer tiers
   arc.py help               This help
@@ -26,11 +29,23 @@ EXAMPLES:
   # Solve a specific puzzle
   ./arc.py solve 99fa7670
 
+  # Solve by numeric index from the cached list
+  ./arc.py solve 42
+  ./arc.py solve last           # re-solve last puzzle
+
+  # Browse available puzzles
+  ./arc.py list                 # show first 40
+  ./arc.py list --start 100 --count 50
+
   # Pick a random puzzle and solve
   ./arc.py random
 
   # Solve 5 curated puzzles with 2 retry attempts
   ./arc.py batch --puzzles 5 --attempts 2
+
+  # Re-run whatever you did last
+  ./arc.py last                 # show details
+  ./arc.py replay               # actually re-run
 
   # Use a smaller transformer tier
   ./arc.py solve 99fa7670 --tier micro
@@ -72,6 +87,73 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 
 USAGE = __doc__
+
+LAST_RUN_FILE = ROOT / "data/arc_last_run.json"
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def _load_all_ids():
+    """Load the cached 400 ARC training puzzle IDs."""
+    ids_file = ROOT / "data/arc_training_ids.json"
+    if not ids_file.exists():
+        return None
+    with open(ids_file) as f:
+        return json.load(f)
+
+
+def _resolve_puzzle(token: str):
+    """Resolve a token to a puzzle ID.
+
+    Token can be:
+      - 8-char hex puzzle ID (e.g. 99fa7670) — returned as-is
+      - integer index into the cached training set
+      - "last" — first puzzle from last run
+    """
+    token = token.strip()
+    if token == "last":
+        last = _load_last_run()
+        if last and last.get("ids"):
+            return last["ids"][0]
+        return None
+
+    # Numeric index
+    if token.isdigit():
+        idx = int(token)
+        all_ids = _load_all_ids()
+        if all_ids and 0 <= idx < len(all_ids):
+            return all_ids[idx]
+        return None
+
+    # Treat as direct ID (8 hex chars typical, but don't enforce)
+    return token
+
+
+def _save_last_run(command: str, ids, **kwargs):
+    """Persist the last run state for replay."""
+    import time as _t
+    state = {
+        "command": command,
+        "ids": list(ids) if ids else [],
+        "timestamp": _t.time(),
+        **kwargs,
+    }
+    LAST_RUN_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with open(LAST_RUN_FILE, "w") as f:
+        json.dump(state, f, indent=2)
+
+
+def _load_last_run():
+    """Load the last run state, or None."""
+    if not LAST_RUN_FILE.exists():
+        return None
+    try:
+        with open(LAST_RUN_FILE) as f:
+            return json.load(f)
+    except Exception:
+        return None
 
 
 def cmd_help(args):
@@ -149,38 +231,155 @@ def cmd_setup(args):
 
 
 def cmd_solve(args):
-    """Solve a single puzzle by ID."""
-    return _run_solver(ids=[args.id], attempts=args.attempts,
-                        tier=args.tier, parallel=False)
+    """Solve a single puzzle by ID, index, or 'last'."""
+    pid = _resolve_puzzle(args.id)
+    if pid is None:
+        print(f"❌ Could not resolve puzzle: {args.id!r}")
+        print("   Try an 8-char ID, a numeric index (0-399), or 'last'.")
+        return 1
+    print(f"🎯 Solving puzzle: {pid}\n")
+    rc = _run_solver(ids=[pid], attempts=args.attempts,
+                     tier=args.tier, parallel=False)
+    _save_last_run("solve", [pid], attempts=args.attempts, tier=args.tier)
+    return rc
 
 
 def cmd_random(args):
     """Pick a random puzzle and solve."""
-    ids_file = ROOT / "data/arc_training_ids.json"
-    if not ids_file.exists():
+    all_ids = _load_all_ids()
+    if all_ids is None:
         print("Run './arc.py setup' first to fetch puzzle IDs.")
         return 1
-    with open(ids_file) as f:
-        all_ids = json.load(f)
     random.seed(args.seed or None)
     pid = random.choice(all_ids)
     print(f"🎲 Random puzzle: {pid}\n")
-    return _run_solver(ids=[pid], attempts=args.attempts,
-                       tier=args.tier, parallel=False)
+    rc = _run_solver(ids=[pid], attempts=args.attempts,
+                     tier=args.tier, parallel=False)
+    _save_last_run("random", [pid], attempts=args.attempts, tier=args.tier)
+    return rc
 
 
 def cmd_batch(args):
     """Solve a batch of puzzles."""
-    return _run_solver(
-        ids=None, puzzles=args.puzzles, start=args.start,
-        attempts=args.attempts, tier=args.tier, parallel=args.parallel)
+    # Resolve batch puzzle IDs first so we can save them
+    all_ids = _load_all_ids() or []
+    test_file = ROOT / "data/arc_test_puzzles.json"
+    if test_file.exists():
+        with open(test_file) as f:
+            base_ids = json.load(f)
+    else:
+        base_ids = all_ids
+    batch_ids = base_ids[args.start:args.start + args.puzzles]
+    rc = _run_solver(
+        ids=batch_ids, attempts=args.attempts,
+        tier=args.tier, parallel=args.parallel)
+    _save_last_run("batch", batch_ids, start=args.start,
+                   puzzles=args.puzzles, attempts=args.attempts,
+                   tier=args.tier, parallel=args.parallel)
+    return rc
 
 
 def cmd_all(args):
     """Solve all 400 training puzzles."""
-    return _run_solver(
-        ids=None, all_puzzles=True, attempts=args.attempts,
+    all_ids = _load_all_ids() or []
+    rc = _run_solver(
+        ids=all_ids, attempts=args.attempts,
         tier=args.tier, parallel=args.parallel)
+    _save_last_run("all", all_ids, attempts=args.attempts,
+                   tier=args.tier, parallel=args.parallel)
+    return rc
+
+
+def cmd_list(args):
+    """List puzzle IDs with their indices, paginated."""
+    all_ids = _load_all_ids()
+    if all_ids is None:
+        print("Run './arc.py setup' first to fetch puzzle IDs.")
+        return 1
+
+    start = args.start
+    count = args.count
+    end = min(start + count, len(all_ids))
+
+    print(f"=== ARC training puzzles ({start}-{end - 1} of "
+          f"{len(all_ids)}) ===\n")
+
+    # Pretty-print in 4 columns
+    cols = 4
+    for i in range(start, end, cols):
+        row = []
+        for j in range(cols):
+            idx = i + j
+            if idx >= end:
+                break
+            row.append(f"  [{idx:3d}] {all_ids[idx]}")
+        print("".join(row))
+
+    print(f"\nUse: ./arc.py solve <index>  or  ./arc.py solve <id>")
+    print(f"Next page: ./arc.py list --start {end}")
+    return 0
+
+
+def cmd_last(args):
+    """Show the last run."""
+    last = _load_last_run()
+    if not last:
+        print("No previous run recorded.")
+        return 1
+
+    import time as _t
+    age = _t.time() - last.get("timestamp", 0)
+    age_str = _format_age(age)
+
+    print(f"=== Last run ({age_str} ago) ===")
+    print(f"  Command: {last.get('command', '?')}")
+    print(f"  Puzzles: {len(last.get('ids', []))}")
+    if last.get("ids"):
+        ids = last["ids"]
+        if len(ids) <= 10:
+            print(f"  IDs:     {', '.join(ids)}")
+        else:
+            print(f"  IDs:     {', '.join(ids[:5])} ... "
+                  f"({len(ids) - 5} more)")
+    for k in ("tier", "attempts", "parallel", "start", "puzzles"):
+        if k in last and last[k] is not None:
+            print(f"  {k}: {last[k]}")
+    print(f"\nReplay with: ./arc.py replay")
+    return 0
+
+
+def cmd_replay(args):
+    """Re-run the last command with the same arguments."""
+    last = _load_last_run()
+    if not last:
+        print("No previous run to replay.")
+        return 1
+
+    ids = last.get("ids", [])
+    if not ids:
+        print("Last run has no puzzle IDs to replay.")
+        return 1
+
+    print(f"🔁 Replaying last run: {last.get('command')} "
+          f"({len(ids)} puzzles)\n")
+
+    return _run_solver(
+        ids=ids,
+        attempts=last.get("attempts", 1),
+        tier=last.get("tier"),
+        parallel=last.get("parallel", False),
+    )
+
+
+def _format_age(seconds: float) -> str:
+    """Format a duration in human-readable form."""
+    if seconds < 60:
+        return f"{int(seconds)}s"
+    if seconds < 3600:
+        return f"{int(seconds / 60)}m"
+    if seconds < 86400:
+        return f"{int(seconds / 3600)}h"
+    return f"{int(seconds / 86400)}d"
 
 
 def cmd_status(args):
@@ -365,6 +564,20 @@ def build_parser():
     # status
     p_status = sub.add_parser("status", help="Show results + fleet health")
     p_status.set_defaults(func=cmd_status)
+
+    # list
+    p_list = sub.add_parser("list", help="List puzzles with indices")
+    p_list.add_argument("--start", type=int, default=0)
+    p_list.add_argument("--count", type=int, default=40)
+    p_list.set_defaults(func=cmd_list)
+
+    # last
+    p_last = sub.add_parser("last", help="Show the last run")
+    p_last.set_defaults(func=cmd_last)
+
+    # replay
+    p_replay = sub.add_parser("replay", help="Re-run the last command")
+    p_replay.set_defaults(func=cmd_replay)
 
     # tiers
     p_tiers = sub.add_parser("tiers", help="List transformer tiers")
