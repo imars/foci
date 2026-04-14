@@ -787,6 +787,7 @@ class LearnerAgent:
                             parallel_candidates: int = 3,
                             score_threshold: float = 0.95,
                             diversity_window: int = 2,
+                            consistency_weight: float = 0.8,
                             llm_override=None) -> Dict[str, Any]:
         """Solve an ARC puzzle via an LLM↔transformer conversation loop.
 
@@ -871,16 +872,11 @@ class LearnerAgent:
                     except Exception:
                         pass
 
-                # Concept hints from CURRENT BEST OUTPUT (enriches per iter)
-                output_concept_pairs = []
-                if ct.is_loaded and best_pred is not None:
-                    try:
-                        output_concept_pairs = ct.predict(
-                            profile, best_pred, top_k=8)
-                    except Exception:
-                        pass
+                # (Removed: concept hints from current best output —
+                # marginal value, contributed to prompt bloat and parse
+                # errors. See PR #239 findings.)
 
-                # NEW: ConceptSeq2Seq DSL sequence hint (trained on
+                # ConceptSeq2Seq DSL sequence hint (trained on
                 # bootstrap corpus; produces an ordered rule description)
                 seq2seq_tokens: List[str] = []
                 try:
@@ -958,7 +954,6 @@ class LearnerAgent:
                     best_rule=best_rule,
                     best_sub_scores=best_sub_scores_for_prompt,
                     feature_diagnostics=feature_diagnostics,
-                    output_concept_hints=output_concept_pairs,
                     seq2seq_tokens=seq2seq_tokens,
                 )
 
@@ -1007,9 +1002,10 @@ class LearnerAgent:
                     # Secondary: structural plausibility
                     struct = structural_score(
                         pred, train_examples, test_input)
-                    # 70% self-consistency (best-performing validator)
-                    # 30% structural (plausibility filter)
-                    combined = 0.7 * consist + 0.3 * struct
+                    # Rebalanced to give consistency more weight (structural
+                    # saturates too easily on plausible-but-wrong outputs).
+                    combined = (consistency_weight * consist +
+                                (1 - consistency_weight) * struct)
                     iter_scores.append(float(combined))
                     iter_breakdown.append({
                         "consistency": round(consist, 3),
@@ -1129,7 +1125,6 @@ class LearnerAgent:
                                  best_rule: str = "",
                                  best_sub_scores: Optional[Dict[str, float]] = None,
                                  feature_diagnostics: Optional[Dict[str, Any]] = None,
-                                 output_concept_hints: Optional[List] = None,
                                  seq2seq_tokens: Optional[List[str]] = None,
                                  ) -> str:
         """Build the user-message prompt for an iterative round."""
@@ -1144,29 +1139,16 @@ class LearnerAgent:
 
         parts.append(f"\nTest input:\n{self._format_grid_ascii(test_input)}")
 
-        # Concept hints from INPUT
+        # Concept hints from INPUT (top 6 only)
         if concept_hints:
             pairs_str = ", ".join(
-                f"{tok}({conf:.2f})" for tok, conf in concept_hints[:8])
-            parts.append(f"\nConcept hints from test input:"
-                          f"\n  {pairs_str}")
-
-        # Concept hints from BEST PREDICTED OUTPUT (if available)
-        if output_concept_hints:
-            pairs_str = ", ".join(
-                f"{tok}({conf:.2f})" for tok, conf in output_concept_hints[:8])
-            parts.append(f"\nConcept hints from your best predicted output:"
-                          f"\n  {pairs_str}")
+                f"{tok}({conf:.2f})" for tok, conf in concept_hints[:6])
+            parts.append(f"\nConcept hints: {pairs_str}")
 
         # Seq2seq DSL sequence hint (from trained ConceptSeq2Seq)
         if seq2seq_tokens:
-            tokens_str = " ".join(seq2seq_tokens[:16])
-            parts.append(f"\nLearned DSL sequence (from ConceptSeq2Seq, "
-                          f"trained on ARC bootstrap corpus):"
-                          f"\n  {tokens_str}")
-            parts.append("  (These are the transformer's best guess at an "
-                          "ordered rule description — weigh against the "
-                          "training examples.)")
+            tokens_str = " ".join(seq2seq_tokens[:12])
+            parts.append(f"\nLearned DSL sequence: {tokens_str}")
 
         # Best candidate so far (with sub-scores and grid)
         if best_prediction is not None and best_sub_scores is not None:
@@ -1177,32 +1159,32 @@ class LearnerAgent:
             parts.append(f"Predicted output:\n"
                           f"{self._format_grid_ascii(best_prediction)}")
 
-        # Feature diagnostics — what's off about the best prediction?
+        # Feature diagnostics — only show OFF features (compact)
         if feature_diagnostics:
-            parts.append("\nFeature diagnostics for best so far "
-                          "(train_avg vs your prediction):")
-            for k, (train_v, pred_v, off) in feature_diagnostics.items():
-                icon = "✅" if not off else "⚠️"
-                parts.append(f"  {icon} {k}: train_avg={train_v:.2f}, "
-                              f"you={pred_v:.2f}")
+            off_features = [
+                (k, train_v, pred_v)
+                for k, (train_v, pred_v, off) in feature_diagnostics.items()
+                if off
+            ]
+            if off_features:
+                parts.append("\nMismatched features (train_avg vs you):")
+                for k, train_v, pred_v in off_features:
+                    parts.append(f"  ⚠️ {k}: {train_v:.2f} vs {pred_v:.2f}")
 
-        # History of prior attempts with sub-scores
+        # History of prior attempts — last 3 only
         if history:
-            parts.append(f"\nYour previous attempts ({len(history)} iterations):")
-            for h in history[-6:]:  # last 6 only
-                tokens = " ".join(h.get("dsl_tokens", [])[:10])
+            parts.append(f"\nPrevious attempts:")
+            for h in history[-3:]:
+                tokens = " ".join(h.get("dsl_tokens", [])[:8])
                 subs = h.get("sub_scores", {})
                 sub_str = ""
                 if subs:
-                    sub_str = (f" [consist={subs.get('consistency', 0):.2f} "
-                               f"struct={subs.get('structural', 0):.2f}]")
+                    sub_str = (f" [cons={subs.get('consistency', 0):.2f} "
+                               f"str={subs.get('structural', 0):.2f}]")
                 parts.append(
-                    f"  Iter {h['iteration']}: "
-                    f"best={h['best_score']:.3f}{sub_str} "
-                    f"tokens=[{tokens}]"
+                    f"  i{h['iteration']}: {h['best_score']:.2f}{sub_str} "
+                    f"[{tokens}]"
                 )
-            max_so_far = max(h['best_score'] for h in history)
-            parts.append(f"  → best so far: {max_so_far:.3f}")
 
         if diversity_nudge:
             parts.append(diversity_nudge)
@@ -1272,29 +1254,277 @@ class LearnerAgent:
         return out
 
     def _parse_iterative_response(self, text: str) -> Optional[Dict[str, Any]]:
-        """Parse LLM response into a candidates dict."""
-        # Try direct JSON parse first
+        """Parse LLM response into a candidates dict.
+
+        Tries, in order:
+          1. Direct JSON parse (with code fence strip)
+          2. Strip prose before first { and after matching }
+          3. Fix common JSON errors (trailing commas, unquoted keys)
+          4. Regex extraction of a candidates object + length search
+          5. Last-ditch: extract any [[...]] grid and wrap as a single candidate
+        Prints a diagnostic preview on total failure so we can debug.
+        """
+        if not text:
+            return None
+
+        candidates_tried = []
+
+        # Strategy 1: direct parse after fence strip
         cleaned = text.strip()
         if cleaned.startswith("```"):
             cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
-            cleaned = re.sub(r"\s*```$", "", cleaned)
-
+            cleaned = re.sub(r"\s*```\s*$", "", cleaned)
         try:
             data = json.loads(cleaned)
             if isinstance(data, dict) and "candidates" in data:
                 return data
         except json.JSONDecodeError:
-            pass
+            candidates_tried.append("direct")
 
-        # Try to extract the outer object with a regex
-        match = re.search(r'\{[\s\S]*"candidates"[\s\S]*\}', text)
-        if match:
-            candidate_text = match.group()
-            for end in range(len(candidate_text), max(len(candidate_text) - 500, 0), -1):
+        # Strategy 2: extract balanced JSON object
+        balanced = self._extract_balanced_json(text)
+        if balanced is not None:
+            try:
+                data = json.loads(balanced)
+                if isinstance(data, dict) and "candidates" in data:
+                    return data
+            except json.JSONDecodeError:
+                candidates_tried.append("balanced")
+
+            # Strategy 3: fix common JSON errors
+            fixed = self._fix_json_common_errors(balanced)
+            if fixed != balanced:
                 try:
-                    return json.loads(candidate_text[:end])
+                    data = json.loads(fixed)
+                    if isinstance(data, dict) and "candidates" in data:
+                        return data
+                except json.JSONDecodeError:
+                    candidates_tried.append("fixed")
+
+        # Strategy 4: regex for candidates object + length search
+        match = re.search(r'\{[\s\S]*?"candidates"[\s\S]*\}', text)
+        if match:
+            snippet = match.group()
+            for end in range(len(snippet), max(len(snippet) - 1000, 0), -10):
+                try:
+                    data = json.loads(snippet[:end])
+                    if isinstance(data, dict) and "candidates" in data:
+                        return data
                 except json.JSONDecodeError:
                     continue
+            candidates_tried.append("regex")
+
+        # Strategy 5: truncation repair — close open brackets.
+        # LLMs often run out of num_predict tokens mid-JSON; we can
+        # salvage by counting open [ and { and closing them.
+        repaired = self._repair_truncated_json(text)
+        if repaired is not None:
+            try:
+                data = json.loads(repaired)
+                if isinstance(data, dict) and "candidates" in data:
+                    candidates_tried.append("truncation_repair")
+                    return data
+            except json.JSONDecodeError:
+                candidates_tried.append("repair_failed")
+
+        # Strategy 6: last-ditch — find any [[...]] grid in the response
+        # and wrap it as a synthetic single-candidate structure
+        grid = self._extract_grid_fallback(text)
+        if grid is not None:
+            candidates_tried.append("grid_fallback")
+            return {
+                "candidates": [{
+                    "rule": "(recovered from unstructured response)",
+                    "dsl_tokens": [],
+                    "predicted_output": grid,
+                }],
+                "best": 0,
+                "status": "refining",
+            }
+
+        # Total failure — print preview for debugging
+        preview = text.strip()[:240].replace("\n", " ")
+        print(f"    ↳ parse failed; tried {candidates_tried}; "
+              f"raw: {preview!r}")
+        return None
+
+    @staticmethod
+    def _repair_truncated_json(text: str) -> Optional[str]:
+        """Best-effort repair of truncated JSON.
+
+        LLMs often exceed num_predict mid-output, leaving dangling
+        open brackets, incomplete strings, or partial numbers. This
+        attempts to close open brackets in the right order and
+        discard any partial last element.
+
+        Returns a repaired candidate string, or None if unrepairable.
+        """
+        # Find the first {
+        start = text.find("{")
+        if start < 0:
+            return None
+        body = text[start:]
+
+        # Walk the body, tracking open brackets and string state.
+        # When we hit EOF mid-string or mid-number, truncate back to
+        # the last complete element and close everything.
+        open_stack: List[str] = []
+        in_str = False
+        escape = False
+        last_safe_pos = -1
+
+        for i, ch in enumerate(body):
+            if escape:
+                escape = False
+                continue
+            if ch == "\\":
+                escape = True
+                continue
+            if ch == '"':
+                in_str = not in_str
+                continue
+            if in_str:
+                continue
+            if ch == "{":
+                open_stack.append("}")
+            elif ch == "[":
+                open_stack.append("]")
+            elif ch == "}" or ch == "]":
+                if open_stack and open_stack[-1] == ch:
+                    open_stack.pop()
+                else:
+                    return None  # mismatched — give up
+            # A safe truncation point is after a completed value:
+            # right after a comma or a closing bracket at the outer levels
+            if not in_str and ch in (",", "}", "]"):
+                last_safe_pos = i
+
+        # If the parse was complete, we wouldn't be here, so open_stack
+        # should have remaining items. Truncate body to last safe point
+        # and close the remaining brackets.
+        if last_safe_pos < 0 or not open_stack:
+            return None
+
+        # Cut at the last safe position; strip a trailing comma if any
+        truncated = body[:last_safe_pos + 1].rstrip()
+        if truncated.endswith(","):
+            truncated = truncated[:-1]
+
+        # Recount open stack over the truncated body to get the right
+        # closing sequence
+        stack: List[str] = []
+        in_str = False
+        escape = False
+        for ch in truncated:
+            if escape:
+                escape = False
+                continue
+            if ch == "\\":
+                escape = True
+                continue
+            if ch == '"':
+                in_str = not in_str
+                continue
+            if in_str:
+                continue
+            if ch == "{":
+                stack.append("}")
+            elif ch == "[":
+                stack.append("]")
+            elif ch == "}" or ch == "]":
+                if stack and stack[-1] == ch:
+                    stack.pop()
+
+        closing = "".join(reversed(stack))
+        return truncated + closing
+
+    @staticmethod
+    def _extract_balanced_json(text: str) -> Optional[str]:
+        """Find the first balanced {...} substring in text."""
+        start = text.find("{")
+        if start < 0:
+            return None
+        depth = 0
+        in_str = False
+        escape = False
+        for i in range(start, len(text)):
+            ch = text[i]
+            if escape:
+                escape = False
+                continue
+            if ch == "\\":
+                escape = True
+                continue
+            if ch == '"':
+                in_str = not in_str
+                continue
+            if in_str:
+                continue
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return text[start:i + 1]
+        return None
+
+    @staticmethod
+    def _fix_json_common_errors(text: str) -> str:
+        """Best-effort fixes for common LLM JSON mistakes.
+
+        - Trailing commas before ] or }
+        - Python-style True/False/None → JSON equivalents
+        - Non-ASCII junk inside numeric arrays (LLMs occasionally emit
+          Unicode garbage like '极' mid-grid). We replace any non-digit,
+          non-bracket, non-comma, non-whitespace character that appears
+          between two digits or commas with a 0.
+        """
+        fixed = text
+        # Trailing commas
+        fixed = re.sub(r",\s*([\]}])", r"\1", fixed)
+        # Python literals
+        fixed = re.sub(r"\bTrue\b", "true", fixed)
+        fixed = re.sub(r"\bFalse\b", "false", fixed)
+        fixed = re.sub(r"\bNone\b", "null", fixed)
+
+        # Non-ASCII characters inside the response.
+        # LLMs occasionally emit Unicode garbage like '极' where a comma
+        # or separator should be. We replace any non-ASCII character
+        # with a comma — safe because:
+        #   - "1,极,2" → "1,,,2" — invalid but fix_trailing_commas handles
+        #   - "8,8,极2" → "8,8,,2" — trailing comma gets collapsed
+        #   - "1极2"   → "1,2" — correct interpretation
+        # Then we collapse empty values and double commas.
+        fixed = re.sub(r"[^\x00-\x7f]", ",", fixed)
+        # Collapse multiple commas (e.g. "1,,,2" → "1,2")
+        fixed = re.sub(r",\s*,+", ",", fixed)
+        # Remove comma immediately after [ (e.g. "[,1,2]" → "[1,2]")
+        fixed = re.sub(r"\[\s*,", "[", fixed)
+        # Remove comma immediately before ] (e.g. "[1,2,]" → "[1,2]")
+        fixed = re.sub(r",\s*\]", "]", fixed)
+        # Re-apply trailing comma cleanup in case any new ones emerged
+        fixed = re.sub(r",\s*([\]}])", r"\1", fixed)
+        return fixed
+
+    def _extract_grid_fallback(self, text: str) -> Optional[List[List[int]]]:
+        """Find any 2D integer array in the text and return it.
+
+        Catches the case where the LLM outputs prose + a single grid
+        (the thing it's supposed to predict) without wrapping it in
+        the expected JSON structure.
+        """
+        # Look for [[...]] pattern with digits
+        matches = re.findall(r"\[\s*\[(?:\s*\d+\s*,?\s*)+\](?:\s*,\s*\[(?:\s*\d+\s*,?\s*)+\])*\s*\]", text)
+        for m in matches:
+            try:
+                grid = json.loads(m)
+                if (isinstance(grid, list) and grid and
+                        all(isinstance(row, list) and
+                            all(isinstance(c, int) for c in row)
+                            for row in grid)):
+                    return grid
+            except json.JSONDecodeError:
+                continue
         return None
 
     def _append_iteration_log(self, puzzle_id: str, iteration: int,

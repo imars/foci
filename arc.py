@@ -1076,9 +1076,9 @@ def build_parser():
     p_si.add_argument("--parallel-candidates", dest="parallel_candidates",
                        type=int, default=3)
     p_si.add_argument("--score-threshold", dest="score_threshold",
-                       type=float, default=0.9)
+                       type=float, default=0.95)
     p_si.add_argument("--diversity-window", dest="diversity_window",
-                       type=int, default=3)
+                       type=int, default=2)
     p_si.set_defaults(func=cmd_solve_iter)
 
     # solve-iter-batch
@@ -1091,7 +1091,7 @@ def build_parser():
     p_sib.add_argument("--parallel-candidates", dest="parallel_candidates",
                         type=int, default=3)
     p_sib.add_argument("--score-threshold", dest="score_threshold",
-                        type=float, default=0.9)
+                        type=float, default=0.95)
     p_sib.add_argument("--diversity-window", dest="diversity_window",
                         type=int, default=2)
     p_sib.set_defaults(func=cmd_solve_iter_batch)
