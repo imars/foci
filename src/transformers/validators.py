@@ -115,34 +115,261 @@ FEATURE_TOLERANCE = {
 }
 
 
+def _row_histograms(grid: List[List[int]]) -> np.ndarray:
+    """Return (n_rows, 10) normalized row color histograms."""
+    arr = np.array(grid, dtype=np.int64)
+    if arr.ndim != 2 or arr.size == 0:
+        return np.zeros((0, 10), dtype=np.float32)
+    h, w = arr.shape
+    hist = np.zeros((h, 10), dtype=np.float32)
+    for r in range(h):
+        for c in arr[r]:
+            if 0 <= c <= 9:
+                hist[r, c] += 1
+        if w > 0:
+            hist[r] /= w
+    return hist
+
+
+def _col_histograms(grid: List[List[int]]) -> np.ndarray:
+    """Return (n_cols, 10) normalized column color histograms."""
+    arr = np.array(grid, dtype=np.int64)
+    if arr.ndim != 2 or arr.size == 0:
+        return np.zeros((0, 10), dtype=np.float32)
+    return _row_histograms(arr.T.tolist())
+
+
+def _border_histogram(grid: List[List[int]]) -> np.ndarray:
+    """10-dim histogram of the border (perimeter) cells only."""
+    arr = np.array(grid, dtype=np.int64)
+    if arr.ndim != 2 or arr.size == 0:
+        return np.zeros(10, dtype=np.float32)
+    h, w = arr.shape
+    border_cells = []
+    if h >= 1 and w >= 1:
+        border_cells.extend(arr[0].tolist())   # top
+        if h > 1:
+            border_cells.extend(arr[-1].tolist())  # bottom
+        if h > 2:
+            border_cells.extend(arr[1:-1, 0].tolist())   # left
+            if w > 1:
+                border_cells.extend(arr[1:-1, -1].tolist())  # right
+    hist = np.zeros(10, dtype=np.float32)
+    for c in border_cells:
+        if 0 <= c <= 9:
+            hist[c] += 1
+    total = hist.sum()
+    if total > 0:
+        hist /= total
+    return hist
+
+
+def _bigram_histogram(grid: List[List[int]]) -> np.ndarray:
+    """100-dim histogram of horizontal and vertical color bigrams."""
+    arr = np.array(grid, dtype=np.int64)
+    if arr.ndim != 2 or arr.size == 0:
+        return np.zeros(100, dtype=np.float32)
+    h, w = arr.shape
+    hist = np.zeros(100, dtype=np.float32)
+    for r in range(h):
+        for c in range(w - 1):
+            a, b = arr[r, c], arr[r, c + 1]
+            if 0 <= a <= 9 and 0 <= b <= 9:
+                hist[a * 10 + b] += 1
+    for r in range(h - 1):
+        for c in range(w):
+            a, b = arr[r, c], arr[r + 1, c]
+            if 0 <= a <= 9 and 0 <= b <= 9:
+                hist[a * 10 + b] += 1
+    total = hist.sum()
+    if total > 0:
+        hist /= total
+    return hist
+
+
+def _cosine(a: np.ndarray, b: np.ndarray) -> float:
+    na, nb = float(np.linalg.norm(a)), float(np.linalg.norm(b))
+    if na < 1e-9 or nb < 1e-9:
+        return 1.0 if (na < 1e-9 and nb < 1e-9) else 0.0
+    return float(np.clip(np.dot(a, b) / (na * nb), 0.0, 1.0))
+
+
+def _histogram_set_similarity(pred_hists: np.ndarray,
+                                avg_train_hists: np.ndarray) -> float:
+    """Average cosine similarity between a set of histograms and a reference set.
+
+    For row/column histograms: align on the shorter dimension and average
+    the per-row (per-col) cosine similarities.
+    """
+    if pred_hists.size == 0 or avg_train_hists.size == 0:
+        return 0.5
+    n = min(pred_hists.shape[0], avg_train_hists.shape[0])
+    if n == 0:
+        return 0.5
+    sims = [_cosine(pred_hists[i], avg_train_hists[i]) for i in range(n)]
+    return float(np.mean(sims))
+
+
+def _hist_diff(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Element-wise histogram delta, padded to match shape."""
+    if a.shape == b.shape:
+        return a - b
+    # Align on first dim
+    n = min(a.shape[0], b.shape[0]) if a.ndim > 1 else 0
+    if n > 0:
+        return a[:n] - b[:n]
+    return np.zeros_like(a if a.size else b)
+
+
+def cell_level_score(predicted: List[List[int]],
+                      train_examples: List[dict],
+                      test_input: List[List[int]]) -> Dict[str, float]:
+    """Cell-level DELTA features.
+
+    Compares the (test_input → predicted_output) transformation at
+    cell level against the (training input → training output)
+    transformations. Rewards outputs whose transformation pattern
+    matches training, not outputs that merely look like training outputs.
+
+    Returns four sub-scores in [0, 1]:
+      row_delta:    row-histogram delta similarity
+      col_delta:    column-histogram delta similarity
+      border_delta: border-histogram delta similarity
+      bigram_delta: bigram-histogram delta similarity
+    """
+    if not predicted or not predicted[0] or not train_examples:
+        return {"row_delta": 0.5, "col_delta": 0.5,
+                "border_delta": 0.5, "bigram_delta": 0.5}
+
+    # 1. Row histogram delta — one vector per (inp → out) transformation
+    #    Flatten to (n_rows * 10) for a fixed comparison target
+    def grid_vec(grid, fn, target_len):
+        hists = fn(grid)
+        flat = hists.flatten()
+        if flat.size < target_len:
+            flat = np.concatenate([flat, np.zeros(target_len - flat.size)])
+        elif flat.size > target_len:
+            flat = flat[:target_len]
+        return flat
+
+    # Per-feature delta = out_vec - inp_vec
+    def transformation_delta(inp_grid, out_grid, fn, target_len):
+        inp_vec = grid_vec(inp_grid, fn, target_len)
+        out_vec = grid_vec(out_grid, fn, target_len)
+        return out_vec - inp_vec
+
+    def compare_deltas(name, fn, target_len):
+        train_deltas = [
+            transformation_delta(e["input"], e["output"], fn, target_len)
+            for e in train_examples
+        ]
+        test_delta = transformation_delta(
+            test_input, predicted, fn, target_len)
+        avg_train_delta = np.mean(train_deltas, axis=0)
+        return _cosine(test_delta, avg_train_delta)
+
+    # Row deltas — fix to 30 rows × 10 colors = 300 dim
+    row_score = compare_deltas("row", _row_histograms, 300)
+    col_score = compare_deltas("col", _col_histograms, 300)
+
+    # Border delta — fixed 10 dim
+    def _border_fn(g):
+        return _border_histogram(g).reshape(1, -1)
+    border_score = compare_deltas("border", _border_fn, 10)
+
+    # Bigram delta — fixed 100 dim
+    def _bigram_fn(g):
+        return _bigram_histogram(g).reshape(1, -1)
+    bigram_score = compare_deltas("bigram", _bigram_fn, 100)
+
+    return {
+        "row_delta": row_score,
+        "col_delta": col_score,
+        "border_delta": border_score,
+        "bigram_delta": bigram_score,
+    }
+
+
 class SelfConsistencyValidator(BaseValidator):
+    """Self-consistency scorer — now includes cell-level spatial features.
+
+    Composite:
+      70% transformation-delta features  (h_ratio, colors_added, etc.)
+      30% cell-level spatial features    (row/col/border/bigram histograms)
+    """
     name = "self_consistency"
+
+    AGG_WEIGHT = 0.7
+    CELL_WEIGHT = 0.3
 
     def score(self, predicted, train_examples, test_input):
         if not predicted or not predicted[0]:
             return 0.0
 
+        # Aggregate (transformation) features
         train_feats = [
             _extract_io_features(e["input"], e["output"])
             for e in train_examples
         ]
         test_feats = _extract_io_features(test_input, predicted)
 
-        # Average training features for reference
         avg_train = {
             k: float(np.mean([tf[k] for tf in train_feats]))
             for k in test_feats
         }
 
-        # Per-feature similarity (1 - normalized distance, clipped)
-        sub_scores = []
+        agg_subs = []
         for key, val in test_feats.items():
             diff = abs(val - avg_train[key])
             tol = FEATURE_TOLERANCE.get(key, 1.0)
             s = max(0.0, 1.0 - diff / (tol + 1e-6))
-            sub_scores.append(min(s, 1.0))
+            agg_subs.append(min(s, 1.0))
+        agg_score = float(np.mean(agg_subs)) if agg_subs else 0.0
 
-        return float(np.mean(sub_scores))
+        # Cell-level DELTA features (compare transformations, not outputs)
+        cell_subs = cell_level_score(predicted, train_examples, test_input)
+        cell_score = float(np.mean(list(cell_subs.values())))
+
+        combined = self.AGG_WEIGHT * agg_score + self.CELL_WEIGHT * cell_score
+        return float(combined)
+
+    def score_with_breakdown(self, predicted, train_examples,
+                              test_input) -> Tuple[float, Dict[str, float]]:
+        """Return (total, breakdown) for debugging / telemetry."""
+        if not predicted or not predicted[0]:
+            return 0.0, {}
+
+        train_feats = [
+            _extract_io_features(e["input"], e["output"])
+            for e in train_examples
+        ]
+        test_feats = _extract_io_features(test_input, predicted)
+        avg_train = {
+            k: float(np.mean([tf[k] for tf in train_feats]))
+            for k in test_feats
+        }
+        agg_breakdown = {}
+        for key, val in test_feats.items():
+            diff = abs(val - avg_train[key])
+            tol = FEATURE_TOLERANCE.get(key, 1.0)
+            agg_breakdown[key] = round(
+                max(0.0, min(1.0, 1.0 - diff / (tol + 1e-6))), 3)
+        agg_score = float(np.mean(list(agg_breakdown.values())))
+
+        cell_breakdown = cell_level_score(
+            predicted, train_examples, test_input)
+        cell_breakdown = {k: round(v, 3) for k, v in cell_breakdown.items()}
+        cell_score = float(np.mean(list(cell_breakdown.values())))
+
+        combined = self.AGG_WEIGHT * agg_score + self.CELL_WEIGHT * cell_score
+
+        breakdown = {
+            "agg": round(agg_score, 3),
+            "cell": round(cell_score, 3),
+            **{f"agg.{k}": v for k, v in agg_breakdown.items()},
+            **{f"cell.{k}": v for k, v in cell_breakdown.items()},
+        }
+        return float(combined), breakdown
 
 
 # ---------------------------------------------------------------------------
