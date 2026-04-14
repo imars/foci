@@ -232,6 +232,10 @@ Rules:
 - predicted_output must be a 2D array of integers 0-9.
 - dsl_tokens should be lowercase concept words (rotate, swap, blue, ...).
 - Set status="committed" only when you're confident.
+- IMPORTANT: If you have a current best candidate (shown in the prompt),
+  at least one of your new candidates should be a REFINEMENT of it (same
+  rule family, minor tweaks). This prevents losing progress by abandoning
+  a good answer. Only abandon the best if its score is below 0.5.
 - Output ONLY the JSON object, no prose."""
 
 
@@ -782,7 +786,7 @@ class LearnerAgent:
                             max_iterations: int = 16,
                             parallel_candidates: int = 3,
                             score_threshold: float = 0.95,
-                            diversity_window: int = 3,
+                            diversity_window: int = 2,
                             llm_override=None) -> Dict[str, Any]:
         """Solve an ARC puzzle via an LLM↔transformer conversation loop.
 
@@ -835,11 +839,10 @@ class LearnerAgent:
             if fleet.is_loaded or fleet.load_all():
                 profile = fleet.screen(puzzle_data)
 
-            # Phase 1: train per-puzzle pattern detector
-            trainer, train_metrics = self._train_arc_transformer(
-                puzzle_id, train_examples, pad_size=PAD_SIZE,
-                nhead_override=None, tier=None,
-                puzzle_data=puzzle_data, screener_profile=profile)
+            # Per-puzzle binary detector retired from iterative scoring
+            # (validator comparison showed AUC 0.468, worse than random).
+            # See PR #234. Scoring now uses self_consistency + structural,
+            # both of which are training-free.
 
             # Concept transformer for per-iteration hints
             ct = get_concept_transformer()
@@ -855,6 +858,7 @@ class LearnerAgent:
             best_score = -1.0
             best_rule = ""
             best_iter = -1
+            iters_since_improvement = 0
             committed = False
 
             for iteration in range(max_iterations):
@@ -876,20 +880,42 @@ class LearnerAgent:
                     except Exception:
                         pass
 
-                # Diversity check: stagnation in last N iterations
+                # Stagnation detection: two independent signals
+                #   (a) score stagnation — no improvement in best for N iters
+                #   (b) token stagnation — last N candidates share similar tokens
+                # Either triggers a diversity nudge, but the coaching differs.
                 diversity_nudge = ""
+                score_stagnated = (iters_since_improvement >= diversity_window
+                                    and best_score > 0)
+                token_stagnated = False
                 if len(history) >= diversity_window:
                     recent = history[-diversity_window:]
-                    token_sets = [set(h["dsl_tokens"]) for h in recent]
-                    if all(token_sets[0] & s and
-                           len(token_sets[0] & s) / max(len(token_sets[0] | s), 1) > 0.7
-                           for s in token_sets[1:]):
-                        diversity_nudge = (
-                            "\n⚠️  STAGNATION DETECTED: your last "
-                            f"{diversity_window} attempts all used similar "
-                            "tokens. Try a fundamentally different approach — "
-                            "consider operations you haven't tried yet."
-                        )
+                    token_sets = [set(h["dsl_tokens"]) for h in recent
+                                   if h.get("dsl_tokens")]
+                    if len(token_sets) >= 2 and all(
+                        len(token_sets[0] & s) / max(len(token_sets[0] | s), 1) > 0.6
+                        for s in token_sets[1:]
+                    ):
+                        token_stagnated = True
+
+                if score_stagnated and best_score >= 0.5:
+                    diversity_nudge = (
+                        f"\n⚠️  NO IMPROVEMENT for {iters_since_improvement} "
+                        f"iterations (best={best_score:.3f}). The current best "
+                        "may be near-optimal — try a SMALL perturbation of it "
+                        "(swap one token, adjust one color, tweak one cell) "
+                        "rather than abandoning the approach. If you're "
+                        "confident the best is correct, set status=committed."
+                    )
+                elif token_stagnated:
+                    diversity_nudge = (
+                        f"\n⚠️  TOKEN STAGNATION: your last "
+                        f"{diversity_window} attempts all used similar "
+                        "tokens. Try a fundamentally different operation "
+                        "(if you've tried color ops, try spatial; if you've "
+                        "tried extraction, try duplication). Keep one "
+                        "candidate as a refinement of your best so far."
+                    )
 
                 # Feature diagnostics for best-so-far
                 feature_diagnostics = None
@@ -979,12 +1005,15 @@ class LearnerAgent:
                 best_of_iter = candidates[best_of_iter_idx]
                 best_of_iter_score = iter_scores[best_of_iter_idx]
 
-                # Update global best
+                # Update global best (and reset stagnation counter)
                 if best_of_iter_score > best_score:
                     best_score = best_of_iter_score
                     best_pred = best_of_iter.get("predicted_output")
                     best_rule = best_of_iter.get("rule", "")
                     best_iter = iteration
+                    iters_since_improvement = 0
+                else:
+                    iters_since_improvement += 1
 
                 # Log with sub-score breakdown for the best
                 best_sub = (iter_breakdown[best_of_iter_idx]
