@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <title>Rubik's Cube — AI Solver</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div id="controls">
+    <button id="scramble-btn" onclick="startScramble()">Scramble</button>
+    <button id="solve-btn" onclick="startSolve()">Solve</button>
+    <span id="status"></span>
+  </div>
+  <div id="move-count"></div>
+  <div id="help">
+    Keys: U D R L F B (Shift = reverse) | Drag to orbit
+  </div>
+
+  <!-- Three.js -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+
+  <!-- Kociemba solver (cubejs) -->
+  <script src="https://cdn.jsdelivr.net/npm/cubejs@1.1.0/lib/cube.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/cubejs@1.1.0/lib/solve.js"></script>
+
+  <!-- App modules (order matters: renderer → controls → solver) -->
+  <script src="cube-renderer.js"></script>
+  <script src="cube-controls.js"></script>
+  <script src="cube-solver.js"></script>
+</body>
+</html>

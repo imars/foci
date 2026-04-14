@@ -1,0 +1,186 @@
+@import "tailwindcss";
+
+/* Scan all HTML for class usage */
+@source "../*.html";
+
+/* ----------------------------------------------------------------- */
+/*  Theme — palette modelled on Foci UI (ui/src/app.css)              */
+/*  GitHub-dark base, Loki pink accent, bronze editorial touches.     */
+/* ----------------------------------------------------------------- */
+@theme {
+  /* Palette */
+  --color-bg:            #0d1117;
+  --color-bg-2:          #010409;
+  --color-surface:       #161b22;
+  --color-surface-2:     #1c2128;
+  --color-border:        #30363d;
+  --color-border-light:  #21262d;
+  --color-text:          #e6edf3;
+  --color-text-muted:    #8b949e;
+  --color-text-dim:      #6e7681;
+
+  /* Loki's signature — from --agent-loki in Foci UI */
+  --color-loki:          #f97583;
+  --color-loki-bright:   #ffa0ac;
+  --color-loki-dim:      #8b4049;
+
+  /* Editorial bronze — for mythic / publication touches */
+  --color-bronze:        #c9a961;
+  --color-bronze-bright: #e4c27a;
+  --color-bronze-dim:    #8a7340;
+
+  /* GitHub blue (secondary accent, used sparingly) */
+  --color-accent:        #58a6ff;
+
+  /* Fonts */
+  --font-sans: 'Inter', ui-sans-serif, system-ui, sans-serif;
+  --font-mono: 'JetBrains Mono', 'Fira Code', ui-monospace, monospace;
+  --font-display: 'Cinzel', 'Times New Roman', serif;
+  --font-rune: 'Noto Sans Runic', serif;
+}
+
+/* ----------------------------------------------------------------- */
+/*  Base layer                                                        */
+/* ----------------------------------------------------------------- */
+@layer base {
+  html { scroll-behavior: smooth; }
+
+  body {
+    background: var(--color-bg);
+    color: var(--color-text);
+    font-family: var(--font-mono);
+    font-size: 14px;
+    line-height: 1.75;
+    min-height: 100vh;
+    overflow-x: hidden;
+    position: relative;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* Huge ᛚᛟᚲᛁ rune watermark, fixed behind all content */
+  body::before {
+    content: "ᛚᛟᚲᛁ";
+    position: fixed;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    font-family: var(--font-rune);
+    font-size: clamp(18rem, 42vw, 58rem);
+    color: rgba(249, 117, 131, 0.028);
+    letter-spacing: 0.15em;
+    white-space: nowrap;
+    pointer-events: none;
+    z-index: 0;
+    user-select: none;
+    text-shadow: 0 0 120px rgba(249, 117, 131, 0.03);
+  }
+
+  /* Subtle starfield over the runes */
+  body::after {
+    content: "";
+    position: fixed;
+    inset: 0;
+    background:
+      radial-gradient(1px 1px at 20% 30%, rgba(255,255,255,0.22), transparent),
+      radial-gradient(1px 1px at 70% 60%, rgba(255,255,255,0.16), transparent),
+      radial-gradient(1px 1px at 40% 80%, rgba(255,255,255,0.13), transparent),
+      radial-gradient(2px 2px at 85% 20%, rgba(201, 169, 97, 0.18), transparent),
+      radial-gradient(1px 1px at 10% 70%, rgba(255,255,255,0.11), transparent);
+    pointer-events: none;
+    z-index: 0;
+  }
+
+  main, header, footer { position: relative; z-index: 1; }
+
+  h1, h2, h3, h4 {
+    font-family: var(--font-display);
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    color: var(--color-text);
+    line-height: 1.25;
+  }
+
+  a { color: var(--color-loki); text-decoration: none; transition: color .18s ease; }
+  a:hover { color: var(--color-loki-bright); }
+
+  ::selection { background: var(--color-loki-dim); color: var(--color-text); }
+
+  /* Scrollbar — matches Foci UI */
+  ::-webkit-scrollbar { width: 8px; height: 8px; }
+  ::-webkit-scrollbar-track { background: var(--color-bg); }
+  ::-webkit-scrollbar-thumb { background: var(--color-border); border-radius: 4px; }
+  ::-webkit-scrollbar-thumb:hover { background: var(--color-text-dim); }
+}
+
+/* ----------------------------------------------------------------- */
+/*  Components                                                        */
+/* ----------------------------------------------------------------- */
+@layer components {
+  /* Gradient wordmark used in the hero */
+  .wordmark {
+    font-family: var(--font-display);
+    font-weight: 600;
+    background: linear-gradient(180deg, var(--color-text) 0%, var(--color-loki) 100%);
+    -webkit-background-clip: text;
+    background-clip: text;
+    -webkit-text-fill-color: transparent;
+  }
+
+  /* Drop-cap on the first paragraph of an article body */
+  .article-body > p:first-of-type::first-letter {
+    font-family: var(--font-display);
+    float: left;
+    font-size: 4.4rem;
+    line-height: 0.85;
+    padding: 0.3rem 0.6rem 0 0;
+    color: var(--color-bronze);
+  }
+
+  /* Pull-quote inside articles */
+  .article-body blockquote {
+    border-left: 3px solid var(--color-loki);
+    padding: 0.3rem 1.5rem;
+    margin: 2rem 0;
+    color: var(--color-text-muted);
+    font-family: var(--font-display);
+    font-style: italic;
+    font-size: 1.25rem;
+    line-height: 1.5;
+  }
+
+  .article-body h2 {
+    font-family: var(--font-display);
+    font-size: 1.5rem;
+    margin-top: 2.5rem;
+    margin-bottom: 1rem;
+  }
+
+  .article-body p {
+    margin-bottom: 1.3em;
+    font-family: var(--font-mono);
+    font-size: 0.95rem;
+    line-height: 1.85;
+  }
+
+  /* Headliner card — the featured article block */
+  .headliner {
+    position: relative;
+    overflow: hidden;
+    background: linear-gradient(135deg, var(--color-surface) 0%, var(--color-surface-2) 100%);
+    border: 1px solid var(--color-border);
+    border-left: 3px solid var(--color-loki);
+    border-radius: 6px;
+    padding: 2.25rem 2.5rem 2.25rem 2.75rem;
+    box-shadow: 0 20px 60px rgba(0, 0, 0, 0.5);
+  }
+  .headliner::before {
+    content: "ᚱ";
+    position: absolute;
+    top: -24px;
+    right: 16px;
+    font-family: var(--font-rune);
+    font-size: 14rem;
+    color: rgba(249, 117, 131, 0.05);
+    pointer-events: none;
+  }
+}
