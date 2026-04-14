@@ -1565,6 +1565,55 @@ class LearnerAgent:
 
         return "\n".join(parts)
 
+    def _candidate_from_program(self,
+                                 program: List[Dict[str, Any]],
+                                 test_input: List[List[int]],
+                                 train_examples: List[dict],
+                                 source: str,
+                                 extras: Optional[Dict[str, Any]] = None
+                                 ) -> Optional[Dict[str, Any]]:
+        """Build a candidate dict by running a DSL program.
+
+        Every rule executor delegates here after it has inferred a
+        DSL program from training pairs. The helper runs the program
+        on the test input (returning None if execution fails), then
+        re-validates it against every training pair to set
+        `_training_match`. `dsl_tokens` and `rule` are derived from
+        the program so the interpreter is the single source of truth
+        for "what the rule actually does."
+        """
+        from src.transformers.dsl import (
+            dsl_apply, program_tokens, program_rule_text,
+        )
+
+        try:
+            predicted = dsl_apply(program, test_input)
+        except Exception:
+            return None
+
+        all_match = True
+        for ex in train_examples:
+            try:
+                got = dsl_apply(program, ex["input"])
+            except Exception:
+                all_match = False
+                break
+            if got != ex["output"]:
+                all_match = False
+                break
+
+        candidate = {
+            "rule": f"Rule executor: {program_rule_text(program)}",
+            "dsl_tokens": program_tokens(program),
+            "predicted_output": predicted,
+            "_training_match": all_match,
+            "_source": source,
+            "_program": program,
+        }
+        if extras:
+            candidate.update(extras)
+        return candidate
+
     def _solve_tiling_puzzle(self,
                               test_input: List[List[int]],
                               train_examples: List[dict]
@@ -1668,51 +1717,21 @@ class LearnerAgent:
             else:
                 return None  # mixed — rule isn't this simple
 
-        # Step 4: Apply the mapping to test_input
-        def apply_mapping(source_inp: np.ndarray) -> np.ndarray:
-            sh, sw = source_inp.shape
-            out_arr = np.zeros((sh * fh, sw * fw), dtype=np.int64)
-            for r in range(sh):
-                for c in range(sw):
-                    val = int(source_inp[r, c])
-                    rule = resolved.get(val)
-                    if rule is None:
-                        continue  # leave zeros
-                    rule_type, rule_data = rule
-                    if rule_type == "zero":
-                        pass  # already zero
-                    elif rule_type == "copy_input":
-                        out_arr[r * fh:(r + 1) * fh,
-                                c * fw:(c + 1) * fw] = source_inp
-                    elif rule_type == "constant":
-                        sub = np.array(rule_data,
-                                       dtype=np.int64).reshape(fh, fw)
-                        out_arr[r * fh:(r + 1) * fh,
-                                c * fw:(c + 1) * fw] = sub
-            return out_arr
-
-        test_arr = np.array(test_input, dtype=np.int64)
-        result = apply_mapping(test_arr)
-
-        # Step 5: Validate against training pairs
-        all_match = True
-        for ex in train_examples:
-            inp = np.array(ex["input"], dtype=np.int64)
-            expected = np.array(ex["output"], dtype=np.int64)
-            check = apply_mapping(inp)
-            if not np.array_equal(check, expected):
-                all_match = False
-                break
-
-        return {
-            "rule": (f"Rule executor: tile test input by ({fh},{fw}); "
-                     "each sub-tile is determined by input value via "
-                     "training-derived mapping"),
-            "dsl_tokens": ["tile", "map", str(fh), str(fw), "recursive"],
-            "predicted_output": result.tolist(),
-            "_training_match": all_match,
-            "_source": "tiling_rule_executor",
-        }
+        # Steps 4+5: hand off to the DSL interpreter — it runs the
+        # tile_map program on the test input and re-validates against
+        # training pairs.
+        program = [{
+            "op": "tile_map",
+            "params": {
+                "fh": int(fh),
+                "fw": int(fw),
+                "rules": resolved,
+            },
+        }]
+        return self._candidate_from_program(
+            program, test_input, train_examples,
+            source="tiling_rule_executor",
+        )
 
     def _solve_geometric_puzzle(self,
                                  test_input: List[List[int]],
@@ -1720,119 +1739,30 @@ class LearnerAgent:
                                  ) -> Optional[Dict[str, Any]]:
         """Rule executor for reflection/rotation/transpose puzzles.
 
-        Enumerates the 7 non-identity geometric ops (flip_h, flip_v,
-        rot90, rot180, rot270, transpose, anti_transpose) and returns
-        the first one that maps every training input to its output
-        exactly. Returns a candidate dict ready for the iterative
-        solver, or None if no single geometric op fits.
-
-        Follows the same 5-step pattern as _solve_tiling_puzzle:
-            1. infer — collect candidate ops
-            2. classify — filter to ops that could match shape-wise
-            3. resolve — find the one that matches all training pairs
-            4. apply — run that op on the test input
-            5. validate — re-check against training (sets _training_match)
+        Tries each of the 7 non-identity geometric DSL ops via the
+        interpreter and returns the first whose program maps every
+        training input to its output exactly. Delegates execution to
+        _candidate_from_program, so the DSL is the single source of
+        truth for both detection and application.
         """
-        import numpy as np
-
         if not train_examples or not test_input or not test_input[0]:
             return None
 
-        # Step 1: define candidate ops as (name, fn, rule_text, dsl_tokens)
         ops = [
-            ("flip_h",
-             lambda a: np.fliplr(a),
-             "flip horizontally (left-right mirror)",
-             ["flip", "horizontal", "mirror"]),
-            ("flip_v",
-             lambda a: np.flipud(a),
-             "flip vertically (up-down mirror)",
-             ["flip", "vertical", "mirror"]),
-            ("rot90",
-             lambda a: np.rot90(a, k=1),
-             "rotate 90 degrees counter-clockwise",
-             ["rotate", "90", "ccw"]),
-            ("rot180",
-             lambda a: np.rot90(a, k=2),
-             "rotate 180 degrees",
-             ["rotate", "180"]),
-            ("rot270",
-             lambda a: np.rot90(a, k=3),
-             "rotate 270 degrees counter-clockwise (90 cw)",
-             ["rotate", "270", "cw"]),
-            ("transpose",
-             lambda a: a.T,
-             "transpose (reflect across main diagonal)",
-             ["transpose", "diagonal"]),
-            ("anti_transpose",
-             lambda a: np.rot90(np.rot90(a.T, k=1), k=1),
-             "anti-transpose (reflect across anti-diagonal)",
-             ["transpose", "anti-diagonal"]),
+            "flip_h", "flip_v",
+            "rot90", "rot180", "rot270",
+            "transpose", "anti_transpose",
         ]
-
-        # Convert training pairs once
-        pairs = []
-        for ex in train_examples:
-            if not ex.get("input") or not ex.get("output"):
-                return None
-            try:
-                inp = np.array(ex["input"], dtype=np.int64)
-                out = np.array(ex["output"], dtype=np.int64)
-            except Exception:
-                return None
-            if inp.ndim != 2 or out.ndim != 2:
-                return None
-            pairs.append((inp, out))
-
-        # Step 2 + 3: find the first op that matches all pairs
-        matching_op = None
-        for name, fn, rule_text, tokens in ops:
-            ok = True
-            for inp, expected in pairs:
-                try:
-                    result = fn(inp)
-                except Exception:
-                    ok = False
-                    break
-                if result.shape != expected.shape:
-                    ok = False
-                    break
-                if not np.array_equal(result, expected):
-                    ok = False
-                    break
-            if ok:
-                matching_op = (name, fn, rule_text, tokens)
-                break
-
-        if matching_op is None:
-            return None
-
-        name, fn, rule_text, tokens = matching_op
-
-        # Step 4: apply to test input
-        try:
-            test_arr = np.array(test_input, dtype=np.int64)
-            predicted = fn(test_arr)
-        except Exception:
-            return None
-
-        # Step 5: re-validate (defensive — should always be True here)
-        all_match = True
-        for inp, expected in pairs:
-            check = fn(inp)
-            if check.shape != expected.shape or not np.array_equal(
-                    check, expected):
-                all_match = False
-                break
-
-        return {
-            "rule": f"Rule executor: {rule_text}",
-            "dsl_tokens": tokens,
-            "predicted_output": predicted.tolist(),
-            "_training_match": all_match,
-            "_source": "geometric_rule_executor",
-            "_op": name,
-        }
+        for name in ops:
+            program = [{"op": name}]
+            candidate = self._candidate_from_program(
+                program, test_input, train_examples,
+                source="geometric_rule_executor",
+                extras={"_op": name},
+            )
+            if candidate and candidate.get("_training_match"):
+                return candidate
+        return None
 
     def _solve_color_map_puzzle(self,
                                  test_input: List[List[int]],
@@ -1890,31 +1820,16 @@ class LearnerAgent:
         if all(k == v for k, v in mapping.items()):
             return None
 
-        # Step 3: resolve → mapping is already the rule
-        # Step 4: apply to test input (pass-through for unseen values)
-        test_arr = np.array(test_input, dtype=np.int64)
-        predicted = np.vectorize(
-            lambda v: mapping.get(int(v), int(v)))(test_arr)
-
-        # Step 5: re-validate against training
-        all_match = True
-        for inp, expected in pairs:
-            check = np.vectorize(
-                lambda v: mapping.get(int(v), int(v)))(inp)
-            if not np.array_equal(check, expected):
-                all_match = False
-                break
-
-        map_str = ",".join(f"{k}→{v}" for k, v in sorted(mapping.items())
-                            if k != v)
-        return {
-            "rule": f"Rule executor: per-cell color remap ({map_str})",
-            "dsl_tokens": ["color_map", "remap"],
-            "predicted_output": predicted.tolist(),
-            "_training_match": all_match,
-            "_source": "color_map_rule_executor",
-            "_mapping": mapping,
-        }
+        # Steps 3-5: hand off to the DSL interpreter.
+        program = [{
+            "op": "color_map",
+            "params": {"mapping": mapping},
+        }]
+        return self._candidate_from_program(
+            program, test_input, train_examples,
+            source="color_map_rule_executor",
+            extras={"_mapping": mapping},
+        )
 
     def _solve_crop_puzzle(self,
                             test_input: List[List[int]],
@@ -1978,50 +1893,28 @@ class LearnerAgent:
 
         if fixed_ok and fixed_box is not None:
             y, x, oh, ow = fixed_box
-            test_arr = np.array(test_input, dtype=np.int64)
-            if (y + oh <= test_arr.shape[0]
-                    and x + ow <= test_arr.shape[1]):
-                predicted = test_arr[y:y + oh, x:x + ow]
-                return {
-                    "rule": (f"Rule executor: crop at fixed offset "
-                             f"(y={y}, x={x}, h={oh}, w={ow})"),
-                    "dsl_tokens": ["crop", "fixed", str(y), str(x)],
-                    "predicted_output": predicted.tolist(),
-                    "_training_match": True,
-                    "_source": "crop_rule_executor",
-                    "_strategy": "fixed_offset",
-                }
+            program = [{
+                "op": "crop_fixed",
+                "params": {"y": int(y), "x": int(x),
+                            "h": int(oh), "w": int(ow)},
+            }]
+            cand = self._candidate_from_program(
+                program, test_input, train_examples,
+                source="crop_rule_executor",
+                extras={"_strategy": "fixed_offset"},
+            )
+            if cand and cand.get("_training_match"):
+                return cand
 
-        # Strategy (b): bounding box of non-zero cells
-        def nonzero_bbox(a: np.ndarray) -> Optional[np.ndarray]:
-            ys, xs = np.nonzero(a)
-            if ys.size == 0:
-                return None
-            y0, y1 = int(ys.min()), int(ys.max())
-            x0, x1 = int(xs.min()), int(xs.max())
-            return a[y0:y1 + 1, x0:x1 + 1]
-
-        bbox_ok = True
-        for inp, out in pairs:
-            box = nonzero_bbox(inp)
-            if box is None or box.shape != out.shape or not np.array_equal(
-                    box, out):
-                bbox_ok = False
-                break
-
-        if bbox_ok:
-            test_arr = np.array(test_input, dtype=np.int64)
-            predicted = nonzero_bbox(test_arr)
-            if predicted is not None:
-                return {
-                    "rule": ("Rule executor: crop to bounding box of "
-                             "non-zero cells"),
-                    "dsl_tokens": ["crop", "bbox", "nonzero"],
-                    "predicted_output": predicted.tolist(),
-                    "_training_match": True,
-                    "_source": "crop_rule_executor",
-                    "_strategy": "bbox_nonzero",
-                }
+        # Strategy (b): bounding box of non-zero cells — delegated to DSL
+        program = [{"op": "crop_bbox_nonzero"}]
+        cand = self._candidate_from_program(
+            program, test_input, train_examples,
+            source="crop_rule_executor",
+            extras={"_strategy": "bbox_nonzero"},
+        )
+        if cand and cand.get("_training_match"):
+            return cand
 
         return None
 
@@ -2031,70 +1924,21 @@ class LearnerAgent:
                                ) -> Optional[Dict[str, Any]]:
         """Rule executor for gravity puzzles.
 
-        Non-zero cells slide toward one edge (up / down / left / right),
-        preserving their within-column or within-row order; emptied
-        cells become 0. Tries all 4 directions; returns the first that
-        maps every training input to its output exactly.
-
-        Follows the 5-step rule-executor pattern.
+        Tries each of the 4 DSL gravity directions via the interpreter
+        and returns the first whose program matches all training pairs.
+        Requires at least one training pair where the rule actually
+        moves a cell (prevents spuriously matching identity).
         """
         import numpy as np
 
         if not train_examples or not test_input or not test_input[0]:
             return None
 
-        def grav_down(a: np.ndarray) -> np.ndarray:
-            h, w = a.shape
-            out = np.zeros_like(a)
-            for c in range(w):
-                col = a[:, c]
-                nz = col[col != 0]
-                if nz.size:
-                    out[h - nz.size:, c] = nz
-            return out
-
-        def grav_up(a: np.ndarray) -> np.ndarray:
-            h, w = a.shape
-            out = np.zeros_like(a)
-            for c in range(w):
-                col = a[:, c]
-                nz = col[col != 0]
-                if nz.size:
-                    out[:nz.size, c] = nz
-            return out
-
-        def grav_left(a: np.ndarray) -> np.ndarray:
-            h, w = a.shape
-            out = np.zeros_like(a)
-            for r in range(h):
-                row = a[r, :]
-                nz = row[row != 0]
-                if nz.size:
-                    out[r, :nz.size] = nz
-            return out
-
-        def grav_right(a: np.ndarray) -> np.ndarray:
-            h, w = a.shape
-            out = np.zeros_like(a)
-            for r in range(h):
-                row = a[r, :]
-                nz = row[row != 0]
-                if nz.size:
-                    out[r, w - nz.size:] = nz
-            return out
-
-        ops = [
-            ("down",  grav_down,  "gravity pulls non-zero cells down",
-             ["gravity", "down"]),
-            ("up",    grav_up,    "gravity pulls non-zero cells up",
-             ["gravity", "up"]),
-            ("left",  grav_left,  "gravity pulls non-zero cells left",
-             ["gravity", "left"]),
-            ("right", grav_right, "gravity pulls non-zero cells right",
-             ["gravity", "right"]),
-        ]
-
+        # Guard: input and output must share shape for every pair,
+        # and at least one pair must actually differ (otherwise the
+        # identity would trivially satisfy every direction).
         pairs = []
+        moved = False
         for ex in train_examples:
             if not ex.get("input") or not ex.get("output"):
                 return None
@@ -2105,46 +1949,23 @@ class LearnerAgent:
                 return None
             if inp.ndim != 2 or out.ndim != 2 or inp.shape != out.shape:
                 return None
+            if not np.array_equal(inp, out):
+                moved = True
             pairs.append((inp, out))
-
-        matching = None
-        for name, fn, rule_text, tokens in ops:
-            ok = True
-            for inp, expected in pairs:
-                if not np.array_equal(fn(inp), expected):
-                    ok = False
-                    break
-            if ok:
-                matching = (name, fn, rule_text, tokens)
-                break
-
-        if matching is None:
-            return None
-
-        name, fn, rule_text, tokens = matching
-
-        # Require that gravity actually moves something on at least one
-        # training pair — otherwise all-zero or already-gravitated
-        # inputs would spuriously match via the identity.
-        moved = any(not np.array_equal(inp, expected)
-                    for inp, expected in pairs)
         if not moved:
             return None
 
-        try:
-            test_arr = np.array(test_input, dtype=np.int64)
-            predicted = fn(test_arr)
-        except Exception:
-            return None
-
-        return {
-            "rule": f"Rule executor: {rule_text}",
-            "dsl_tokens": tokens,
-            "predicted_output": predicted.tolist(),
-            "_training_match": True,
-            "_source": "gravity_rule_executor",
-            "_direction": name,
-        }
+        for direction in ("down", "up", "left", "right"):
+            program = [{"op": "gravity",
+                        "params": {"direction": direction}}]
+            cand = self._candidate_from_program(
+                program, test_input, train_examples,
+                source="gravity_rule_executor",
+                extras={"_direction": direction},
+            )
+            if cand and cand.get("_training_match"):
+                return cand
+        return None
 
     def _solve_marker_crop_puzzle(self,
                                    test_input: List[List[int]],
@@ -2213,20 +2034,14 @@ class LearnerAgent:
                 break
 
         if rarest_ok:
-            test_arr = np.array(test_input, dtype=np.int64)
-            color = rarest_nonzero(test_arr)
-            if color is not None:
-                predicted = bbox_of_color(test_arr, color)
-                if predicted is not None:
-                    return {
-                        "rule": ("Rule executor: crop to bounding box of "
-                                 "the rarest non-zero color"),
-                        "dsl_tokens": ["crop", "bbox", "rarest"],
-                        "predicted_output": predicted.tolist(),
-                        "_training_match": True,
-                        "_source": "marker_crop_rule_executor",
-                        "_strategy": "rarest_nonzero",
-                    }
+            program = [{"op": "crop_bbox_rarest"}]
+            cand = self._candidate_from_program(
+                program, test_input, train_examples,
+                source="marker_crop_rule_executor",
+                extras={"_strategy": "rarest_nonzero"},
+            )
+            if cand and cand.get("_training_match"):
+                return cand
 
         # Strategy (b): same fixed color value across all training pairs
         fixed_color: Optional[int] = None
@@ -2251,20 +2066,18 @@ class LearnerAgent:
                 break
 
         if fixed_ok and fixed_color is not None:
-            test_arr = np.array(test_input, dtype=np.int64)
-            predicted = bbox_of_color(test_arr, fixed_color)
-            if predicted is not None:
-                return {
-                    "rule": (f"Rule executor: crop to bounding box of "
-                             f"color {fixed_color}"),
-                    "dsl_tokens": ["crop", "bbox", "color",
-                                    str(fixed_color)],
-                    "predicted_output": predicted.tolist(),
-                    "_training_match": True,
-                    "_source": "marker_crop_rule_executor",
-                    "_strategy": "fixed_color",
-                    "_color": fixed_color,
-                }
+            program = [{
+                "op": "crop_bbox_color",
+                "params": {"color": int(fixed_color)},
+            }]
+            cand = self._candidate_from_program(
+                program, test_input, train_examples,
+                source="marker_crop_rule_executor",
+                extras={"_strategy": "fixed_color",
+                         "_color": int(fixed_color)},
+            )
+            if cand and cand.get("_training_match"):
+                return cand
 
         return None
 
