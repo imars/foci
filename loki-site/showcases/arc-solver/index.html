@@ -1,0 +1,346 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>ARC Solver Web App</title>
+    <style>
+        body {
+            font-family: Arial, sans-serif;
+        }
+        #container {
+            width: 80%;
+            margin: 40px auto;
+            padding: 20px;
+            background-color: #f0f0f0;
+            border: 1px solid #ccc;
+            border-radius: 10px;
+            box-shadow: 0 0 10px rgba(0, 0, 0, 0.1);
+        }
+        #header {
+            background-color: #333;
+            color: #fff;
+            padding: 10px;
+            text-align: center;
+            border-bottom: 1px solid #333;
+        }
+        #header h1 {
+            margin: 0;
+        }
+        #content {
+            padding: 20px;
+        }
+        #content ul {
+            list-style: none;
+            padding: 0;
+            margin: 0;
+        }
+        #content li {
+            margin-bottom: 10px;
+        }
+        #content li label {
+            display: block;
+            margin-bottom: 5px;
+        }
+        #content li input[type="text"] {
+            width: 100%;
+            height: 30px;
+            padding: 10px;
+            margin-bottom: 10px;
+            border: 1px solid #ccc;
+        }
+        #content li button {
+            width: 100%;
+            height: 30px;
+            padding: 10px;
+            background-color: #333;
+            color: #fff;
+            border: none;
+            border-radius: 5px;
+            cursor: pointer;
+        }
+        #content li button:hover {
+            background-color: #444;
+        }
+        #footer {
+            background-color: #333;
+            color: #fff;
+            padding: 10px;
+            text-align: center;
+            border-top: 1px solid #333;
+            clear: both;
+        }
+        .grid-cell {
+            width: 20px;
+            height: 20px;
+            display: inline-block;
+            background-color: #000000;
+            border: 1px solid #333;
+            border-radius: 5px;
+            text-align: center;
+            padding: 2px;
+            margin: 2px;
+        }
+        .grid-cell.color-0 {
+            background-color: #000000;
+        }
+        .grid-cell.color-1 {
+            background-color: #0074D9;
+        }
+        .grid-cell.color-2 {
+            background-color: #FF4136;
+        }
+        .grid-cell.color-3 {
+            background-color: #2ECC40;
+        }
+        .grid-cell.color-4 {
+            background-color: #FFDC00;
+        }
+        .grid-cell.color-5 {
+            background-color: #AAAAAA;
+        }
+        .grid-cell.color-6 {
+            background-color: #F012BE;
+        }
+        .grid-cell.color-7 {
+            background-color: #FF851B;
+        }
+        .grid-cell.color-8 {
+            background-color: #7FDBFF;
+        }
+        .grid-cell.color-9 {
+            background-color: #870C25;
+        }
+        .grid-container {
+            display: inline-block;
+            margin: 10px;
+            padding: 10px;
+            border: 1px solid #ccc;
+            background-color: white;
+        }
+        .example-container {
+            margin-bottom: 20px;
+        }
+        #status-log {
+            margin-top: 20px;
+            padding: 10px;
+            border: 1px solid #ccc;
+            background-color: white;
+            min-height: 100px;
+            max-height: 300px;
+            overflow-y: auto;
+            font-family: monospace;
+        }
+    </style>
+</head>
+<body>
+    <div id="container">
+        <div id="header">
+            <h1>ARC Solver Web App</h1>
+        </div>
+        <div id="content">
+            <h2>Select the ARC series you want to solve</h2>
+            <ul>
+                <li>
+                    <label for="arc-series">ARC series:</label>
+                    <select id="arc-series">
+                        <option value="AGI-1">ARC-AGI-1</option>
+                        <option value="AGI-2">ARC-AGI-2</option>
+                    </select>
+                    <label for="puzzle-id">Puzzle ID:</label>
+                    <select id="puzzle-id">
+                        <option value="007bbfb7">007bbfb7</option>
+                        <option value="00d62c1b">00d62c1b</option>
+                        <option value="017c7c7b">017c7c7b</option>
+                        <option value="025d127b">025d127b</option>
+                        <option value="045e512c">045e512c</option>
+                        <option value="0520fde7">0520fde7</option>
+                        <option value="05f2a901">05f2a901</option>
+                        <option value="06df4c85">06df4c85</option>
+                        <option value="08ed6ac7">08ed6ac7</option>
+                        <option value="0962bcdd">0962bcdd</option>
+                        <option value="0b148d64">0b148d64</option>
+                       
+                        <option value="0ca9ddb6">0ca9ddb6</option>
+                        <option value="0d3d703e">0d3d703e</option>
+                        <option value="0e206ae">0e206a2e</option>
+                        <option value="10fcaaa3">10fcaaa3</option>
+                        <option value="11852cab">11852cab</option>
+                        <option value="1190e5a7">1190e5a7</option>
+                        <option value="12eac192">12eac192</option>
+                        <option value="137eaa46">137eaa46</option>
+                        <option value="150deff5">150deff5</option>
+                    </select>
+                    <label for="load-puzzle-btn">Load Puzzle:</label>
+                    <button id="load-puzzle-btn">Load Puzzle</button>
+                    <label for="solve-btn">Solve:</label>
+                    <button id="solve-btn">Solve</button>
+                    <label for="reset-btn">Reset:</label>
+                    <button id="reset-btn">Reset</button>
+                </li>
+            </ul>
+            
+            <div id="training-examples">
+                <h2>Training Examples</h2>
+            </div>
+            
+            <div id="test-section">
+                <h2>Test Input</h2>
+                <div id="test-input-container"></div>
+                <h2>Solver Output</h2>
+                <div id="solver-output-container"></div>
+            </div>
+            
+            <div id="status-log">
+                <h2>Status Log</h2>
+                <div id="status-messages"></div>
+            </div>
+        </div>
+        <div id="footer">
+            <p>&copy; 2024 ARC Solver Web App</p>
+        </div>
+    </div>
+
+    <script>
+        // Define ARC color palette
+        const colors = {
+            0: '#000000',
+            1: '#0074D9',
+            2: '#FF4136',
+            3: '#2ECC40',
+            4: '#FFDC00',
+            5: '#AAAAAA',
+            6: '#F012BE',
+            7: '#FF851B',
+            8: '#7FDBFF',
+            9: '#870C25'
+        };
+
+        // Function to render a grid of colored div cells
+        function renderGrid(containerId, gridData) {
+            const container = document.getElementById(containerId);
+            container.innerHTML = '';
+            
+            gridData.forEach((row, rowIndex) => {
+                const rowDiv = document.createElement('div');
+                rowDiv.style.display = 'block';
+                
+                row.forEach((cellValue, columnIndex) => {
+                    const cell = document.createElement('div');
+                    cell.classList.add('grid-cell');
+                    cell.style.backgroundColor = colors[cellValue];
+                    rowDiv.appendChild(cell);
+                });
+                
+                container.appendChild(rowDiv);
+            });
+        }
+
+        // Function to log status messages
+        function logStatus(message) {
+            const statusContainer = document.getElementById('status-messages');
+            const messageElement = document.createElement('div');
+            messageElement.textContent = new Date().toLocaleTimeString() + ': ' + message;
+            statusContainer.appendChild(messageElement);
+            statusContainer.scrollTop = statusContainer.scrollHeight;
+        }
+
+        // Fetch data for the selected puzzle
+        const loadPuzzleBtn = document.getElementById('load-puzzle-btn');
+        loadPuzzleBtn.addEventListener('click', () => {
+            const arcSeries = document.getElementById('arc-series').value;
+            const puzzleId = document.getElementById('puzzle-id').value;
+            
+            logStatus(`Loading puzzle ${puzzleId} from ARC-${arcSeries}...`);
+            
+            let url;
+            if (arcSeries === 'AGI-1') {
+                url = `https://raw.githubusercontent.com/fchollet/ARC-AGI/master/data/training/${puzzleId}.json`;
+            } else {
+                url = `https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/training/${puzzleId}.json`;
+            }
+            
+            fetch(url)
+                .then(response => {
+                    if (!response.ok) {
+                        throw new Error(`Failed to fetch puzzle: ${response.status}`);
+                    }
+                    return response.json();
+                })
+                .then(data => {
+                    logStatus('Puzzle loaded successfully');
+                    
+                    // Clear previous content
+                    document.getElementById('training-examples').innerHTML = '<h2>Training Examples</h2>';
+                    document.getElementById('test-input-container').innerHTML = '';
+                    document.getElementById('solver-output-container').innerHTML = '';
+                    
+                    // Display training examples
+                    data.train.forEach((example, index) => {
+                        const exampleContainer = document.createElement('div');
+                        exampleContainer.className = 'example-container';
+                        
+                        const title = document.createElement('h3');
+                        title.textContent = `Training Example ${index + 1}`;
+                        exampleContainer.appendChild(title);
+                        
+                        const inputContainer = document.createElement('div');
+                        inputContainer.className = 'grid-container';
+                        inputContainer.innerHTML = '<h4>Input</h4>';
+                        const inputGrid = document.createElement('div');
+                        inputGrid.id = `train-input-${index}`;
+                        inputContainer.appendChild(inputGrid);
+                        exampleContainer.appendChild(inputContainer);
+                        
+                        const outputContainer = document.createElement('div');
+                        outputContainer.className = 'grid-container';
+                        outputContainer.innerHTML = '<h4>Output</h4>';
+                        const outputGrid = document.createElement('div');
+                        outputGrid.id = `train-output-${index}`;
+                        outputContainer.appendChild(outputGrid);
+                        exampleContainer.appendChild(outputContainer);
+                        
+                        document.getElementById('training-examples').appendChild(exampleContainer);
+                        
+                        renderGrid(`train-input-${index}`, example.input);
+                        renderGrid(`train-output-${index}`, example.output);
+                    });
+                    
+                    // Display test input
+                    data.test.forEach((testCase, index) => {
+                        const testContainer = document.createElement('div');
+                        testContainer.className = 'grid-container';
+                        testContainer.innerHTML = `<h3>Test Input ${index + 1}</h3>`;
+                        const testGrid = document.createElement('div');
+                        testGrid.id = `test-input-${index}`;
+                        testContainer.appendChild(testGrid);
+                        document.getElementById('test-input-container').appendChild(testContainer);
+                        
+                        renderGrid(`test-input-${index}`, testCase.input);
+                    });
+                    
+                    logStatus('Ready for solving');
+                })
+                .catch(error => {
+                    logStatus('Error: ' + error.message);
+                    console.error('Error loading puzzle:', error);
+                });
+        });
+
+        const solveBtn = document.getElementById('solve-btn');
+        solveBtn.addEventListener('click', () => {
+            logStatus('Solving puzzle...');
+            // TO DO: implement solve logic
+        });
+
+        const resetBtn = document.getElementById('reset-btn');
+        resetBtn.addEventListener('click', () => {
+            document.getElementById('training-examples').innerHTML = '<h2>Training Examples</h2>';
+            document.getElementById('test-input-container').innerHTML = '';
+            document.getElementById('solver-output-container').innerHTML = '';
+            document.getElementById('status-messages').innerHTML = '';
+            logStatus('Application reset');
+        });
+    </script>
+</body>
+</html>

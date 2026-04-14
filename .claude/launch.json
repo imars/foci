@@ -29,6 +29,12 @@
       "port": 8000
     },
     {
+      "name": "loki-site",
+      "runtimeExecutable": "/Users/ian/.pyenv/shims/python3",
+      "runtimeArgs": ["-m", "http.server", "8002", "--directory", "loki-site"],
+      "port": 8002
+    },
+    {
       "name": "rubiks-preview",
       "runtimeExecutable": "/Users/ian/.pyenv/versions/3.11.0/bin/python3",
       "runtimeArgs": ["-m", "http.server", "8001", "--directory", "/Users/ian/dev/projects/agents/foci/out/rubiks-cube-game/v7"],
