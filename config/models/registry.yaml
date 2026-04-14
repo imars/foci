@@ -34,19 +34,23 @@ models:
   framework: pytorch
   model_file: models/d23f8c26_detector.pth
   input_dim: 1800
-  d_model: 64
-  nhead: 2
-  num_layers: 1
+  d_model: 128
+  nhead: 4
+  num_layers: 2
   num_classes: 1
   task_type: binary_classification
-  status: validated
-  created_at: '2026-04-13T02:47:19'
+  status: draft
+  created_at: '2026-04-13T17:51:12'
   tags:
   - d23f8c26
   - arc
   training_metrics:
-    accuracy: 1.0
-    train_loss: 0.0007322132199381789
+    accuracy: 0.3333333333333333
+    train_loss: 0.002239803938815991
+    epochs: 100
+    d_model: 128
+    nhead: 4
+    num_layers: 2
   validated_at: '2026-04-13T02:47:19'
 - name: 29623171_detector
   domain: arc
@@ -61,14 +65,18 @@ models:
   num_layers: 2
   num_classes: 1
   task_type: binary_classification
-  status: validated
-  created_at: '2026-04-13T02:47:35'
+  status: draft
+  created_at: '2026-04-13T17:51:11'
   tags:
   - '29623171'
   - arc
   training_metrics:
-    accuracy: 1.0
-    train_loss: 0.00011862028137935947
+    accuracy: 0.6666666666666666
+    train_loss: 0.3340512769451986
+    epochs: 100
+    d_model: 128
+    nhead: 4
+    num_layers: 2
   validated_at: '2026-04-13T02:47:35'
 - name: 0b148d64_detector
   domain: arc
@@ -78,19 +86,23 @@ models:
   framework: pytorch
   model_file: models/0b148d64_detector.pth
   input_dim: 1800
-  d_model: 256
-  nhead: 8
-  num_layers: 2
+  d_model: 64
+  nhead: 2
+  num_layers: 1
   num_classes: 1
   task_type: binary_classification
-  status: validated
-  created_at: '2026-04-13T02:47:56'
+  status: draft
+  created_at: '2026-04-13T17:51:06'
   tags:
   - 0b148d64
   - arc
   training_metrics:
-    accuracy: 1.0
-    train_loss: 2.3484505921563443e-05
+    accuracy: 0.3333333333333333
+    train_loss: 0.003285483457148075
+    epochs: 100
+    d_model: 64
+    nhead: 2
+    num_layers: 1
   validated_at: '2026-04-13T02:47:56'
 - name: ef135b50_detector
   domain: arc
@@ -105,14 +117,18 @@ models:
   num_layers: 2
   num_classes: 1
   task_type: binary_classification
-  status: validated
-  created_at: '2026-04-13T02:48:07'
+  status: draft
+  created_at: '2026-04-13T17:34:53'
   tags:
   - ef135b50
   - arc
   training_metrics:
-    accuracy: 1.0
-    train_loss: 0.0001324503100477159
+    accuracy: 0.3333333333333333
+    train_loss: 0.002612172936399778
+    epochs: 100
+    d_model: 128
+    nhead: 4
+    num_layers: 2
   validated_at: '2026-04-13T02:48:07'
 - name: 62c24649_detector
   domain: arc
@@ -122,19 +138,23 @@ models:
   framework: pytorch
   model_file: models/62c24649_detector.pth
   input_dim: 1800
-  d_model: 64
-  nhead: 2
-  num_layers: 1
+  d_model: 128
+  nhead: 4
+  num_layers: 2
   num_classes: 1
   task_type: binary_classification
-  status: validated
-  created_at: '2026-04-13T02:48:12'
+  status: draft
+  created_at: '2026-04-13T17:36:31'
   tags:
   - 62c24649
   - arc
   training_metrics:
-    accuracy: 1.0
-    train_loss: 0.0005170850199647248
+    accuracy: 0.4444444444444444
+    train_loss: 0.333882709654669
+    epochs: 100
+    d_model: 128
+    nhead: 4
+    num_layers: 2
   validated_at: '2026-04-13T02:48:12'
 - name: 54d9e175_detector
   domain: arc
@@ -144,19 +164,23 @@ models:
   framework: pytorch
   model_file: models/54d9e175_detector.pth
   input_dim: 1800
-  d_model: 64
-  nhead: 2
-  num_layers: 1
+  d_model: 128
+  nhead: 4
+  num_layers: 2
   num_classes: 1
   task_type: binary_classification
-  status: validated
-  created_at: '2026-04-13T02:48:15'
+  status: draft
+  created_at: '2026-04-13T17:38:45'
   tags:
   - 54d9e175
   - arc
   training_metrics:
-    accuracy: 1.0
-    train_loss: 0.001057573244906962
+    accuracy: 0.5
+    train_loss: 0.2967959977686405
+    epochs: 100
+    d_model: 128
+    nhead: 4
+    num_layers: 2
   validated_at: '2026-04-13T02:48:15'
 - name: 4c4377d9_detector
   domain: arc
@@ -166,19 +190,23 @@ models:
   framework: pytorch
   model_file: models/4c4377d9_detector.pth
   input_dim: 1800
-  d_model: 64
-  nhead: 2
-  num_layers: 1
+  d_model: 128
+  nhead: 4
+  num_layers: 2
   num_classes: 1
   task_type: binary_classification
-  status: validated
-  created_at: '2026-04-13T02:48:20'
+  status: draft
+  created_at: '2026-04-13T17:40:29'
   tags:
   - 4c4377d9
   - arc
   training_metrics:
-    accuracy: 1.0
-    train_loss: 0.0007505255052819848
+    accuracy: 0.3333333333333333
+    train_loss: 0.004443833837285638
+    epochs: 100
+    d_model: 128
+    nhead: 4
+    num_layers: 2
   validated_at: '2026-04-13T02:48:20'
 - name: 3618c87e_detector
   domain: arc
@@ -193,14 +221,18 @@ models:
   num_layers: 1
   num_classes: 1
   task_type: binary_classification
-  status: validated
-  created_at: '2026-04-13T02:48:25'
+  status: draft
+  created_at: '2026-04-13T17:41:02'
   tags:
   - 3618c87e
   - arc
   training_metrics:
-    accuracy: 1.0
-    train_loss: 0.0005467837133134404
+    accuracy: 0.3333333333333333
+    train_loss: 0.0043580612788597746
+    epochs: 100
+    d_model: 64
+    nhead: 2
+    num_layers: 1
   validated_at: '2026-04-13T02:48:25'
 - name: ecdecbb3_detector
   domain: arc
@@ -210,19 +242,23 @@ models:
   framework: pytorch
   model_file: models/ecdecbb3_detector.pth
   input_dim: 1800
-  d_model: 256
-  nhead: 8
+  d_model: 128
+  nhead: 4
   num_layers: 2
   num_classes: 1
   task_type: binary_classification
-  status: validated
-  created_at: '2026-04-13T02:48:40'
+  status: draft
+  created_at: '2026-04-13T17:42:09'
   tags:
   - ecdecbb3
   - arc
   training_metrics:
-    accuracy: 1.0
-    train_loss: 7.105126132955775e-05
+    accuracy: 0.3333333333333333
+    train_loss: 0.001674105452063183
+    epochs: 100
+    d_model: 128
+    nhead: 4
+    num_layers: 2
   validated_at: '2026-04-13T02:48:40'
 - name: 264363fd_detector
   domain: arc
@@ -232,19 +268,23 @@ models:
   framework: pytorch
   model_file: models/264363fd_detector.pth
   input_dim: 1800
-  d_model: 256
-  nhead: 8
+  d_model: 128
+  nhead: 4
   num_layers: 2
   num_classes: 1
   task_type: binary_classification
-  status: validated
-  created_at: '2026-04-13T02:48:54'
+  status: draft
+  created_at: '2026-04-13T17:46:11'
   tags:
   - 264363fd
   - arc
   training_metrics:
-    accuracy: 1.0
-    train_loss: 4.398919554660097e-05
+    accuracy: 0.0
+    train_loss: 0.5371236354112625
+    epochs: 100
+    d_model: 128
+    nhead: 4
+    num_layers: 2
   validated_at: '2026-04-13T02:48:55'
 - name: db3e9e38_detector
   domain: arc
@@ -466,3 +506,695 @@ models:
     accuracy: 1.0
     train_loss: 0.00023389612518561384
   validated_at: '2026-04-13T02:50:05'
+- name: d22278a0_detector
+  domain: arc
+  purpose: Pattern detection for ARC puzzle d22278a0
+  capabilities:
+  - pattern_detection
+  framework: pytorch
+  model_file: models/d22278a0_detector.pth
+  input_dim: 1800
+  d_model: 128
+  nhead: 4
+  num_layers: 2
+  num_classes: 1
+  task_type: binary_classification
+  status: draft
+  created_at: '2026-04-13T17:05:27'
+  tags:
+  - d22278a0
+  - arc
+  training_metrics:
+    accuracy: 0.3333333333333333
+    train_loss: 0.0017777685425244272
+    epochs: 100
+    d_model: 128
+    nhead: 4
+    num_layers: 2
+  validated_at: '2026-04-13T14:55:07'
+- name: 28e73c20_detector
+  domain: arc
+  purpose: Pattern detection for ARC puzzle 28e73c20
+  capabilities:
+  - pattern_detection
+  framework: pytorch
+  model_file: models/28e73c20_detector.pth
+  input_dim: 1800
+  d_model: 128
+  nhead: 4
+  num_layers: 2
+  num_classes: 1
+  task_type: binary_classification
+  status: draft
+  created_at: '2026-04-13T17:09:56'
+  tags:
+  - 28e73c20
+  - arc
+  training_metrics:
+    accuracy: 0.6666666666666666
+    train_loss: 0.314117891403536
+    epochs: 100
+    d_model: 128
+    nhead: 4
+    num_layers: 2
+  validated_at: '2026-04-13T14:57:29'
+- name: 0a938d79_detector
+  domain: arc
+  purpose: Pattern detection for ARC puzzle 0a938d79
+  capabilities:
+  - pattern_detection
+  framework: pytorch
+  model_file: models/0a938d79_detector.pth
+  input_dim: 1800
+  d_model: 256
+  nhead: 8
+  num_layers: 2
+  num_classes: 1
+  task_type: binary_classification
+  status: draft
+  created_at: '2026-04-13T17:12:39'
+  tags:
+  - 0a938d79
+  - arc
+  training_metrics:
+    accuracy: 0.16666666666666666
+    train_loss: 0.29595931246876717
+    epochs: 100
+    d_model: 256
+    nhead: 8
+    num_layers: 2
+  validated_at: '2026-04-13T14:59:24'
+- name: ed36ccf7_detector
+  domain: arc
+  purpose: Pattern detection for ARC puzzle ed36ccf7
+  capabilities:
+  - pattern_detection
+  framework: pytorch
+  model_file: models/ed36ccf7_detector.pth
+  input_dim: 1800
+  d_model: 64
+  nhead: 2
+  num_layers: 1
+  num_classes: 1
+  task_type: binary_classification
+  status: draft
+  created_at: '2026-04-13T16:58:48'
+  tags:
+  - ed36ccf7
+  - arc
+  training_metrics:
+    accuracy: 0.3333333333333333
+    train_loss: 0.00250373431481421
+    epochs: 100
+    d_model: 64
+    nhead: 2
+    num_layers: 1
+  validated_at: '2026-04-13T15:02:24'
+- name: 623ea044_detector
+  domain: arc
+  purpose: Pattern detection for ARC puzzle 623ea044
+  capabilities:
+  - pattern_detection
+  framework: pytorch
+  model_file: models/623ea044_detector.pth
+  input_dim: 1800
+  d_model: 128
+  nhead: 4
+  num_layers: 2
+  num_classes: 1
+  task_type: binary_classification
+  status: draft
+  created_at: '2026-04-13T17:00:14'
+  tags:
+  - 623ea044
+  - arc
+  training_metrics:
+    accuracy: 0.2222222222222222
+    train_loss: 0.11084534740075469
+    epochs: 100
+    d_model: 128
+    nhead: 4
+    num_layers: 2
+  validated_at: '2026-04-13T15:05:02'
+- name: complexity_estimator
+  domain: arc
+  purpose: Estimate ARC puzzle complexity to determine solver architecture
+  capabilities:
+  - complexity_estimation
+  framework: pytorch
+  model_file: models/complexity_estimator.pth
+  input_dim: 9000
+  d_model: 32
+  nhead: 2
+  num_layers: 1
+  num_classes: 3
+  task_type: multi_class
+  status: validated
+  created_at: '2026-04-14T01:08:26'
+  tags:
+  - arc
+  - screener
+  - complexity_estimator
+  training_metrics:
+    accuracy: 1.0
+  validated_at: '2026-04-14T01:08:26'
+- name: puzzle_type_classifier
+  domain: arc
+  purpose: Classify ARC puzzle transformation type
+  capabilities:
+  - puzzle_classification
+  framework: pytorch
+  model_file: models/puzzle_type_classifier.pth
+  input_dim: 9000
+  d_model: 32
+  nhead: 2
+  num_layers: 1
+  num_classes: 5
+  task_type: multi_class
+  status: validated
+  created_at: '2026-04-14T01:08:37'
+  tags:
+  - arc
+  - screener
+  - puzzle_type_classifier
+  training_metrics:
+    accuracy: 1.0
+  validated_at: '2026-04-14T01:08:38'
+- name: symmetry_detector
+  domain: arc
+  purpose: Detect symmetry patterns in ARC puzzles
+  capabilities:
+  - symmetry_detection
+  framework: pytorch
+  model_file: models/symmetry_detector.pth
+  input_dim: 9000
+  d_model: 32
+  nhead: 2
+  num_layers: 1
+  num_classes: 4
+  task_type: multi_class
+  status: validated
+  created_at: '2026-04-14T01:08:49'
+  tags:
+  - arc
+  - screener
+  - symmetry_detector
+  training_metrics:
+    accuracy: 0.99
+  validated_at: '2026-04-14T01:08:49'
+- name: dimension_change_detector
+  domain: arc
+  purpose: Detect grid dimension changes in ARC puzzles
+  capabilities:
+  - dimension_detection
+  framework: pytorch
+  model_file: models/dimension_change_detector.pth
+  input_dim: 9000
+  d_model: 32
+  nhead: 2
+  num_layers: 1
+  num_classes: 4
+  task_type: multi_class
+  status: validated
+  created_at: '2026-04-14T01:09:01'
+  tags:
+  - arc
+  - screener
+  - dimension_change_detector
+  training_metrics:
+    accuracy: 0.97
+  validated_at: '2026-04-14T01:09:02'
+- name: arc_solver_transformer
+  domain: arc
+  purpose: Predict ARC output grids from screener profile + input grid
+  capabilities:
+  - grid_prediction
+  framework: pytorch
+  model_file: models/arc_solver_transformer.pth
+  input_dim: 916
+  d_model: 32
+  nhead: 2
+  num_layers: 1
+  num_classes: 900
+  task_type: regression
+  status: draft
+  created_at: '2026-04-14T01:09:38'
+  tags:
+  - arc
+  - solver
+  training_metrics:
+    train_loss: 0.2600993134436153
+    epochs: 300
+    n_puzzles: 100
+    n_examples: 323
+- name: 88a62173_detector
+  domain: arc
+  purpose: Pattern detection for ARC puzzle 88a62173
+  capabilities:
+  - pattern_detection
+  framework: pytorch
+  model_file: models/88a62173_detector.pth
+  input_dim: 1800
+  d_model: 128
+  nhead: 4
+  num_layers: 2
+  num_classes: 1
+  task_type: binary_classification
+  status: draft
+  created_at: '2026-04-13T18:20:33'
+  tags:
+  - 88a62173
+  - arc
+  training_metrics:
+    accuracy: 0.3333333333333333
+    train_loss: 0.0009172918895880381
+    epochs: 100
+    d_model: 128
+    nhead: 4
+    num_layers: 2
+- name: 80af3007_detector
+  domain: arc
+  purpose: Pattern detection for ARC puzzle 80af3007
+  capabilities:
+  - pattern_detection
+  framework: pytorch
+  model_file: models/80af3007_detector.pth
+  input_dim: 1800
+  d_model: 128
+  nhead: 4
+  num_layers: 2
+  num_classes: 1
+  task_type: binary_classification
+  status: draft
+  created_at: '2026-04-13T18:24:15'
+  tags:
+  - 80af3007
+  - arc
+  training_metrics:
+    accuracy: 0.3333333333333333
+    train_loss: 0.005781758110970259
+    epochs: 100
+    d_model: 128
+    nhead: 4
+    num_layers: 2
+- name: 44f52bb0_detector
+  domain: arc
+  purpose: Pattern detection for ARC puzzle 44f52bb0
+  capabilities:
+  - pattern_detection
+  framework: pytorch
+  model_file: models/44f52bb0_detector.pth
+  input_dim: 1800
+  d_model: 128
+  nhead: 4
+  num_layers: 2
+  num_classes: 1
+  task_type: binary_classification
+  status: draft
+  created_at: '2026-04-13T18:26:04'
+  tags:
+  - 44f52bb0
+  - arc
+  training_metrics:
+    accuracy: 0.2222222222222222
+    train_loss: 0.14390642195940018
+    epochs: 100
+    d_model: 128
+    nhead: 4
+    num_layers: 2
+- name: 50846271_detector
+  domain: arc
+  purpose: Pattern detection for ARC puzzle 50846271
+  capabilities:
+  - pattern_detection
+  framework: pytorch
+  model_file: models/50846271_detector.pth
+  input_dim: 1800
+  d_model: 128
+  nhead: 4
+  num_layers: 2
+  num_classes: 1
+  task_type: binary_classification
+  status: draft
+  created_at: '2026-04-14T00:39:14'
+  tags:
+  - '50846271'
+  - arc
+  training_metrics:
+    accuracy: 0.3333333333333333
+    train_loss: 0.001142769819125533
+    epochs: 100
+    d_model: 128
+    nhead: 4
+    num_layers: 2
+- name: 9565186b_detector
+  domain: arc
+  purpose: Pattern detection for ARC puzzle 9565186b
+  capabilities:
+  - pattern_detection
+  framework: pytorch
+  model_file: models/9565186b_detector.pth
+  input_dim: 1800
+  d_model: 128
+  nhead: 4
+  num_layers: 2
+  num_classes: 1
+  task_type: binary_classification
+  status: draft
+  created_at: '2026-04-14T00:39:14'
+  tags:
+  - 9565186b
+  - arc
+  training_metrics:
+    accuracy: 0.16666666666666666
+    train_loss: 0.10074472427368164
+    epochs: 100
+    d_model: 128
+    nhead: 4
+    num_layers: 2
+- name: 7c008303_detector
+  domain: arc
+  purpose: Pattern detection for ARC puzzle 7c008303
+  capabilities:
+  - pattern_detection
+  framework: pytorch
+  model_file: models/7c008303_detector.pth
+  input_dim: 1800
+  d_model: 128
+  nhead: 4
+  num_layers: 2
+  num_classes: 1
+  task_type: binary_classification
+  status: draft
+  created_at: '2026-04-14T00:39:16'
+  tags:
+  - 7c008303
+  - arc
+  training_metrics:
+    accuracy: 0.4444444444444444
+    train_loss: 0.23738215832660595
+    epochs: 100
+    d_model: 128
+    nhead: 4
+    num_layers: 2
+- name: bbc9ae5d_detector
+  domain: arc
+  purpose: Pattern detection for ARC puzzle bbc9ae5d
+  capabilities:
+  - pattern_detection
+  framework: pytorch
+  model_file: models/bbc9ae5d_detector.pth
+  input_dim: 1800
+  d_model: 128
+  nhead: 4
+  num_layers: 2
+  num_classes: 1
+  task_type: binary_classification
+  status: draft
+  created_at: '2026-04-13T18:45:13'
+  tags:
+  - bbc9ae5d
+  - arc
+  training_metrics:
+    accuracy: 0.5333333333333333
+    train_loss: 0.11377312956998746
+    epochs: 100
+    d_model: 128
+    nhead: 4
+    num_layers: 2
+- name: 60b61512_detector
+  domain: arc
+  purpose: Pattern detection for ARC puzzle 60b61512
+  capabilities:
+  - pattern_detection
+  framework: pytorch
+  model_file: models/60b61512_detector.pth
+  input_dim: 1800
+  d_model: 128
+  nhead: 4
+  num_layers: 2
+  num_classes: 1
+  task_type: binary_classification
+  status: draft
+  created_at: '2026-04-13T18:47:01'
+  tags:
+  - 60b61512
+  - arc
+  training_metrics:
+    accuracy: 0.3333333333333333
+    train_loss: 0.007576973643153906
+    epochs: 100
+    d_model: 128
+    nhead: 4
+    num_layers: 2
+- name: 72322fa7_detector
+  domain: arc
+  purpose: Pattern detection for ARC puzzle 72322fa7
+  capabilities:
+  - pattern_detection
+  framework: pytorch
+  model_file: models/72322fa7_detector.pth
+  input_dim: 1800
+  d_model: 128
+  nhead: 4
+  num_layers: 2
+  num_classes: 1
+  task_type: binary_classification
+  status: draft
+  created_at: '2026-04-13T18:50:25'
+  tags:
+  - 72322fa7
+  - arc
+  training_metrics:
+    accuracy: 0.3333333333333333
+    train_loss: 0.0026801476875940957
+    epochs: 100
+    d_model: 128
+    nhead: 4
+    num_layers: 2
+- name: b1948b0a_detector
+  domain: arc
+  purpose: Pattern detection for ARC puzzle b1948b0a
+  capabilities:
+  - pattern_detection
+  framework: pytorch
+  model_file: models/b1948b0a_detector.pth
+  input_dim: 1800
+  d_model: 128
+  nhead: 4
+  num_layers: 2
+  num_classes: 1
+  task_type: binary_classification
+  status: draft
+  created_at: '2026-04-13T18:52:42'
+  tags:
+  - b1948b0a
+  - arc
+  training_metrics:
+    accuracy: 0.5555555555555556
+    train_loss: 0.2828116038193305
+    epochs: 100
+    d_model: 128
+    nhead: 4
+    num_layers: 2
+- name: f2829549_detector
+  domain: arc
+  purpose: Pattern detection for ARC puzzle f2829549
+  capabilities:
+  - pattern_detection
+  framework: pytorch
+  model_file: models/f2829549_detector.pth
+  input_dim: 1800
+  d_model: 128
+  nhead: 4
+  num_layers: 2
+  num_classes: 1
+  task_type: binary_classification
+  status: draft
+  created_at: '2026-04-13T18:55:14'
+  tags:
+  - f2829549
+  - arc
+  training_metrics:
+    accuracy: 0.6666666666666666
+    train_loss: 0.3112103065165381
+    epochs: 100
+    d_model: 128
+    nhead: 4
+    num_layers: 2
+- name: 1190e5a7_detector
+  domain: arc
+  purpose: Pattern detection for ARC puzzle 1190e5a7
+  capabilities:
+  - pattern_detection
+  framework: pytorch
+  model_file: models/1190e5a7_detector.pth
+  input_dim: 1800
+  d_model: 128
+  nhead: 4
+  num_layers: 2
+  num_classes: 1
+  task_type: binary_classification
+  status: draft
+  created_at: '2026-04-13T18:58:02'
+  tags:
+  - 1190e5a7
+  - arc
+  training_metrics:
+    accuracy: 0.1111111111111111
+    train_loss: 0.22349175671115518
+    epochs: 100
+    d_model: 128
+    nhead: 4
+    num_layers: 2
+- name: d8c310e9_detector
+  domain: arc
+  purpose: Pattern detection for ARC puzzle d8c310e9
+  capabilities:
+  - pattern_detection
+  framework: pytorch
+  model_file: models/d8c310e9_detector.pth
+  input_dim: 1800
+  d_model: 128
+  nhead: 4
+  num_layers: 2
+  num_classes: 1
+  task_type: binary_classification
+  status: draft
+  created_at: '2026-04-13T19:01:23'
+  tags:
+  - d8c310e9
+  - arc
+  training_metrics:
+    accuracy: 0.2222222222222222
+    train_loss: 0.16781344140569368
+    epochs: 100
+    d_model: 128
+    nhead: 4
+    num_layers: 2
+- name: 017c7c7b_detector
+  domain: arc
+  purpose: Pattern detection for ARC puzzle 017c7c7b
+  capabilities:
+  - pattern_detection
+  framework: pytorch
+  model_file: models/017c7c7b_detector.pth
+  input_dim: 1800
+  d_model: 128
+  nhead: 4
+  num_layers: 2
+  num_classes: 1
+  task_type: binary_classification
+  status: draft
+  created_at: '2026-04-14T00:43:37'
+  tags:
+  - 017c7c7b
+  - arc
+  training_metrics:
+    accuracy: 0.0
+    train_loss: 0.3309940593317151
+    epochs: 100
+    d_model: 128
+    nhead: 4
+    num_layers: 2
+- name: 007bbfb7_detector
+  domain: arc
+  purpose: Pattern detection for ARC puzzle 007bbfb7
+  capabilities:
+  - pattern_detection
+  framework: pytorch
+  model_file: models/007bbfb7_detector.pth
+  input_dim: 1800
+  d_model: 128
+  nhead: 4
+  num_layers: 2
+  num_classes: 1
+  task_type: binary_classification
+  status: draft
+  created_at: '2026-04-14T01:00:54'
+  tags:
+  - 007bbfb7
+  - arc
+  training_metrics:
+    accuracy: 0.3333333333333333
+    train_loss: 0.006768053552756707
+    epochs: 100
+    d_model: 128
+    nhead: 4
+    num_layers: 2
+- name: 00d62c1b_detector
+  domain: arc
+  purpose: Pattern detection for ARC puzzle 00d62c1b
+  capabilities:
+  - pattern_detection
+  framework: pytorch
+  model_file: models/00d62c1b_detector.pth
+  input_dim: 1800
+  d_model: 128
+  nhead: 4
+  num_layers: 2
+  num_classes: 1
+  task_type: binary_classification
+  status: draft
+  created_at: '2026-04-14T01:00:54'
+  tags:
+  - 00d62c1b
+  - arc
+  training_metrics:
+    accuracy: 0.3333333333333333
+    train_loss: 0.0046242710668593645
+    epochs: 100
+    d_model: 128
+    nhead: 4
+    num_layers: 2
+- name: 7ddcd7ec_detector
+  domain: arc
+  purpose: Pattern detection for ARC puzzle 7ddcd7ec
+  capabilities:
+  - pattern_detection
+  framework: pytorch
+  model_file: models/7ddcd7ec_detector.pth
+  input_dim: 1800
+  d_model: 32
+  nhead: 2
+  num_layers: 1
+  num_classes: 1
+  task_type: binary_classification
+  status: draft
+  created_at: '2026-04-14T01:10:07'
+  tags:
+  - 7ddcd7ec
+  - arc
+  training_metrics:
+    accuracy: 0.3333333333333333
+    train_loss: 0.0054630750479797525
+    epochs: 100
+    d_model: 32
+    nhead: 2
+    num_layers: 1
+- name: 99fa7670_detector
+  domain: arc
+  purpose: Pattern detection for ARC puzzle 99fa7670
+  capabilities:
+  - pattern_detection
+  framework: pytorch
+  model_file: models/99fa7670_detector.pth
+  input_dim: 1800
+  d_model: 32
+  nhead: 2
+  num_layers: 1
+  num_classes: 1
+  task_type: binary_classification
+  status: draft
+  created_at: '2026-04-14T01:26:14'
+  tags:
+  - 99fa7670
+  - arc
+  training_metrics:
+    accuracy: 0.3333333333333333
+    train_loss: 0.006880927598103881
+    epochs: 100
+    d_model: 32
+    nhead: 2
+    num_layers: 1
+    n_params: 195169

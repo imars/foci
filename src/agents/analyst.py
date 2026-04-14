@@ -55,6 +55,12 @@ class AnalystAgent:
             sections.append(self._analyze_reflections())
         if scope in ("transformers", "full"):
             sections.append(self._analyze_transformers(query))
+        if scope in ("arc_results", "full"):
+            sections.append(self._analyze_arc_results())
+        if scope in ("screeners", "full"):
+            sections.append(self._analyze_screener_fleet())
+        if scope in ("transformer_activity", "full"):
+            sections.append(self._analyze_transformer_activity())
 
         raw_report = "\n\n".join(s for s in sections if s)
 
@@ -344,6 +350,186 @@ class AnalystAgent:
                     lines.append(f"  Inference unavailable: {e}")
                 except Exception as e:
                     lines.append(f"  Inference error: {e}")
+
+        return "\n".join(lines)
+
+    # --- Transformer activity (live telemetry) ---
+
+    def _analyze_transformer_activity(self) -> str:
+        """Report on recent transformer build/train/screen/predict activity."""
+        try:
+            from src.transformers.telemetry import get_events, summary
+        except Exception as e:
+            return f"## Transformer Activity\nTelemetry unavailable: {e}"
+
+        stats = summary()
+        lines = ["## Transformer Activity"]
+
+        if stats.get("total", 0) == 0:
+            lines.append("  No recent events.")
+            return "\n".join(lines)
+
+        lines.append(f"  Total events: {stats['total']}")
+        lines.append(f"  By type: {stats.get('by_type', {})}")
+        if "avg_duration_s" in stats:
+            lines.append(f"  Avg duration: {stats['avg_duration_s']}s "
+                         f"(max {stats['max_duration_s']}s)")
+        if "avg_accuracy" in stats:
+            lines.append(f"  Avg training accuracy: "
+                         f"{stats['avg_accuracy']:.1%}")
+        if "avg_confidence" in stats:
+            lines.append(f"  Avg screener confidence: "
+                         f"{stats['avg_confidence']:.1%}")
+        if stats.get("errors", 0) > 0:
+            lines.append(f"  ⚠️ Errors: {stats['errors']}")
+
+        # Recent build events
+        builds = get_events(limit=5, event_type="build")
+        if builds:
+            lines.append("\n  Recent builds:")
+            for e in builds:
+                lines.append(f"    🔨 {e['name']}: "
+                             f"d{e.get('d_model', '?')}/"
+                             f"h{e.get('nhead', '?')}/"
+                             f"l{e.get('num_layers', '?')}, "
+                             f"{e.get('n_params', 0):,} params")
+
+        # Recent train events
+        trains = get_events(limit=5, event_type="train")
+        if trains:
+            lines.append("\n  Recent training:")
+            for e in trains:
+                acc = e.get("accuracy", 0)
+                loss = e.get("train_loss", 0)
+                icon = "✅" if acc >= 0.9 else "🟡" if acc >= 0.7 else "🔴"
+                lines.append(f"    {icon} {e['name']}: "
+                             f"acc={acc:.0%}, loss={loss:.4f}, "
+                             f"{e.get('elapsed_s', 0)}s")
+
+        # Recent screen events grouped by screener
+        screens = get_events(limit=20, event_type="screen")
+        if screens:
+            by_name: dict = {}
+            for e in screens:
+                by_name.setdefault(e["name"], []).append(e)
+            lines.append("\n  Screener invocations:")
+            for name, events in by_name.items():
+                confs = [e.get("confidence", 0) for e in events]
+                avg_conf = sum(confs) / len(confs) if confs else 0
+                lines.append(f"    🔍 {name}: {len(events)} calls, "
+                             f"avg_conf={avg_conf:.0%}")
+
+        # Recent predict events
+        preds = get_events(limit=5, event_type="predict")
+        if preds:
+            lines.append("\n  Solver predictions:")
+            for e in preds:
+                shape = e.get("output_shape", "?")
+                lines.append(f"    🧩 {e['name']}: {shape} "
+                             f"({e.get('elapsed_s', 0) * 1000:.0f}ms)")
+
+        return "\n".join(lines)
+
+    # --- Screener fleet analysis ---
+
+    def _analyze_screener_fleet(self) -> str:
+        """Report on ARC screening transformer fleet health."""
+        lines = ["## Screener Fleet"]
+
+        # Check trained screener models in registry
+        try:
+            from src.transformers.registry import get_model_registry
+            registry = get_model_registry()
+            screener_names = ["complexity_estimator", "puzzle_type_classifier",
+                              "symmetry_detector", "dimension_change_detector"]
+            for name in screener_names:
+                entry = registry.get(name)
+                if entry:
+                    metrics = entry.get("training_metrics", {})
+                    status = entry.get("status", "?")
+                    acc = metrics.get("accuracy", 0)
+                    n = metrics.get("n_puzzles", 0)
+                    lines.append(f"  {name}: {status} "
+                                 f"(accuracy={acc:.1%}, trained on {n} puzzles)")
+                else:
+                    lines.append(f"  {name}: NOT TRAINED")
+        except Exception as e:
+            lines.append(f"  Registry error: {e}")
+
+        # Check screener training results file
+        results_path = PROJECT_ROOT / "data" / "screener_training_results.json"
+        if results_path.exists():
+            try:
+                with open(results_path) as f:
+                    results = json.load(f)
+                lines.append(f"\nTraining results on file: {len(results)} screeners")
+            except Exception:
+                pass
+
+        # Check model files on disk
+        models_dir = PROJECT_ROOT / "models"
+        for name in ["complexity_estimator", "puzzle_type_classifier",
+                     "symmetry_detector", "dimension_change_detector"]:
+            path = models_dir / f"{name}.pth"
+            if path.exists():
+                size_kb = path.stat().st_size / 1024
+                lines.append(f"  {name}.pth: {size_kb:.0f} KB")
+
+        return "\n".join(lines)
+
+    # --- ARC results analysis ---
+
+    def _analyze_arc_results(self) -> str:
+        """Report on ARC solver performance from results file."""
+        results_path = PROJECT_ROOT / "data" / "arc_solver_results.json"
+        if not results_path.exists():
+            return "## ARC Solver\nNo results file found."
+
+        try:
+            with open(results_path) as f:
+                results = json.load(f)
+        except Exception as e:
+            return f"## ARC Solver\nCould not read results: {e}"
+
+        if not results:
+            return "## ARC Solver\nNo results recorded."
+
+        total = len(results)
+        by_status = Counter(r.get("status", "unknown") for r in results)
+        correct = by_status.get("correct", 0)
+        accuracy = (correct / total * 100) if total else 0
+
+        lines = ["## ARC Solver"]
+        lines.append(f"Total puzzles: {total}")
+        lines.append(f"Accuracy: {correct}/{total} ({accuracy:.1f}%)")
+        lines.append(f"By status: {dict(by_status)}")
+
+        # Timing stats
+        times = [r.get("elapsed_s", 0) for r in results if r.get("elapsed_s")]
+        if times:
+            avg_t = sum(times) / len(times)
+            lines.append(f"Avg solve time: {avg_t:.1f}s "
+                         f"(min: {min(times):.1f}s, max: {max(times):.1f}s)")
+
+        # Recent failures
+        failed = [r for r in results if r.get("status") != "correct"]
+        if failed:
+            lines.append(f"\nFailed puzzles ({len(failed)}):")
+            for r in failed[:10]:
+                rule_preview = r.get("rule_description", "")[:60]
+                lines.append(f"  {r['puzzle_id']}: {r['status']} — {rule_preview}")
+
+        # Strategy file status
+        strategy_path = PROJECT_ROOT / "config" / "knowledge" / "arc-solver.yaml"
+        if strategy_path.exists():
+            try:
+                import yaml as _yaml
+                with open(strategy_path) as f:
+                    strat = _yaml.safe_load(f)
+                n_rules = len(strat.get("coder_rules", []))
+                lines.append(f"\nStrategy rules: {n_rules} in arc-solver.yaml")
+            except Exception:
+                pass
 
         return "\n".join(lines)
 
