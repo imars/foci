@@ -880,6 +880,25 @@ class LearnerAgent:
                     except Exception:
                         pass
 
+                # NEW: ConceptSeq2Seq DSL sequence hint (trained on
+                # bootstrap corpus; produces an ordered rule description)
+                seq2seq_tokens: List[str] = []
+                try:
+                    from src.transformers.concept_seq2seq import (
+                        get_latest_seq2seq, build_encoder_input,
+                    )
+                    from src.transformers.screeners import (
+                        encode_screener_profile,
+                    )
+                    s2s = get_latest_seq2seq()
+                    if s2s is not None and profile:
+                        profile_vec = encode_screener_profile(profile)
+                        enc_input = build_encoder_input(
+                            profile_vec, test_input)
+                        seq2seq_tokens = s2s.predict_sequence(enc_input)
+                except Exception:
+                    pass
+
                 # Stagnation detection: two independent signals
                 #   (a) score stagnation — no improvement in best for N iters
                 #   (b) token stagnation — last N candidates share similar tokens
@@ -940,6 +959,7 @@ class LearnerAgent:
                     best_sub_scores=best_sub_scores_for_prompt,
                     feature_diagnostics=feature_diagnostics,
                     output_concept_hints=output_concept_pairs,
+                    seq2seq_tokens=seq2seq_tokens,
                 )
 
                 full_prompt = f"{_ARC_ITERATIVE_SYSTEM}\n\n{user_msg}"
@@ -1110,6 +1130,7 @@ class LearnerAgent:
                                  best_sub_scores: Optional[Dict[str, float]] = None,
                                  feature_diagnostics: Optional[Dict[str, Any]] = None,
                                  output_concept_hints: Optional[List] = None,
+                                 seq2seq_tokens: Optional[List[str]] = None,
                                  ) -> str:
         """Build the user-message prompt for an iterative round."""
         parts = []
@@ -1136,6 +1157,16 @@ class LearnerAgent:
                 f"{tok}({conf:.2f})" for tok, conf in output_concept_hints[:8])
             parts.append(f"\nConcept hints from your best predicted output:"
                           f"\n  {pairs_str}")
+
+        # Seq2seq DSL sequence hint (from trained ConceptSeq2Seq)
+        if seq2seq_tokens:
+            tokens_str = " ".join(seq2seq_tokens[:16])
+            parts.append(f"\nLearned DSL sequence (from ConceptSeq2Seq, "
+                          f"trained on ARC bootstrap corpus):"
+                          f"\n  {tokens_str}")
+            parts.append("  (These are the transformer's best guess at an "
+                          "ordered rule description — weigh against the "
+                          "training examples.)")
 
         # Best candidate so far (with sub-scores and grid)
         if best_prediction is not None and best_sub_scores is not None:
