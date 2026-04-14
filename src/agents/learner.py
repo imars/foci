@@ -952,6 +952,59 @@ class LearnerAgent:
                     result["elapsed_s"] = round(time.time() - start, 1)
                     return result
 
+            # Color-map rule executor: shape-preserving per-cell remap.
+            color_map_candidate = self._solve_color_map_puzzle(
+                test_input, train_examples)
+            if color_map_candidate is not None:
+                shape = (f"{len(color_map_candidate['predicted_output'])}x"
+                          f"{len(color_map_candidate['predicted_output'][0])}")
+                match = color_map_candidate.get("_training_match", False)
+                print(f"  🧪 [RuleExecutor] color_map candidate ready "
+                      f"({shape}, training_match={match})")
+                if match:
+                    print(f"  🎯 [RuleExecutor] color_map training_match=True "
+                          f"— short-circuiting")
+                    pred = color_map_candidate["predicted_output"]
+                    result["predicted"] = pred
+                    result["rule_description"] = color_map_candidate["rule"]
+                    result["best_score"] = 1.0
+                    result["best_iteration"] = -1
+                    result["iterations"] = []
+                    result["model_used"] = "color_map_rule_executor"
+                    if expected and self._grids_equal(pred, expected):
+                        result["status"] = "correct"
+                    else:
+                        result["status"] = "wrong"
+                    result["elapsed_s"] = round(time.time() - start, 1)
+                    return result
+
+            # Crop rule executor: sub-rectangle extraction.
+            crop_candidate = self._solve_crop_puzzle(
+                test_input, train_examples)
+            if crop_candidate is not None:
+                shape = (f"{len(crop_candidate['predicted_output'])}x"
+                          f"{len(crop_candidate['predicted_output'][0])}")
+                match = crop_candidate.get("_training_match", False)
+                strat = crop_candidate.get("_strategy", "?")
+                print(f"  🧪 [RuleExecutor] crop candidate ready "
+                      f"strategy={strat} ({shape}, training_match={match})")
+                if match:
+                    print(f"  🎯 [RuleExecutor] crop training_match=True "
+                          f"— short-circuiting with {strat}")
+                    pred = crop_candidate["predicted_output"]
+                    result["predicted"] = pred
+                    result["rule_description"] = crop_candidate["rule"]
+                    result["best_score"] = 1.0
+                    result["best_iteration"] = -1
+                    result["iterations"] = []
+                    result["model_used"] = "crop_rule_executor"
+                    if expected and self._grids_equal(pred, expected):
+                        result["status"] = "correct"
+                    else:
+                        result["status"] = "wrong"
+                    result["elapsed_s"] = round(time.time() - start, 1)
+                    return result
+
             # Concept transformer for per-iteration hints
             ct = get_concept_transformer()
             if not ct.is_loaded:
@@ -1107,6 +1160,15 @@ class LearnerAgent:
                           f"candidate op={op} "
                           f"(training_match={match_flag})")
                     candidates = list(candidates) + [geometric_candidate]
+                if iteration == 0 and color_map_candidate is not None:
+                    print(f"  🧪 [RuleExecutor] injecting color_map "
+                          f"candidate")
+                    candidates = list(candidates) + [color_map_candidate]
+                if iteration == 0 and crop_candidate is not None:
+                    strat = crop_candidate.get("_strategy", "?")
+                    print(f"  🧪 [RuleExecutor] injecting crop "
+                          f"candidate strategy={strat}")
+                    candidates = list(candidates) + [crop_candidate]
 
                 # Score each candidate — self_consistency primary, structural fallback
                 # Self-consistency won the validator comparison (AUC 0.847 vs
@@ -1707,6 +1769,197 @@ class LearnerAgent:
             "_source": "geometric_rule_executor",
             "_op": name,
         }
+
+    def _solve_color_map_puzzle(self,
+                                 test_input: List[List[int]],
+                                 train_examples: List[dict]
+                                 ) -> Optional[Dict[str, Any]]:
+        """Rule executor for consistent color-remap puzzles.
+
+        Output shape equals input shape; each input value maps to a
+        fixed output value via a bijection (or near-bijection) that
+        is consistent across every training pair. Values present in
+        test_input but unseen in training fall through as identity,
+        and the rule only claims _training_match if applying the
+        learned mapping exactly reproduces every training output.
+
+        Follows the 5-step rule-executor pattern.
+        """
+        import numpy as np
+
+        if not train_examples or not test_input or not test_input[0]:
+            return None
+
+        # Step 1: normalize pairs and check shape equality
+        pairs = []
+        for ex in train_examples:
+            if not ex.get("input") or not ex.get("output"):
+                return None
+            try:
+                inp = np.array(ex["input"], dtype=np.int64)
+                out = np.array(ex["output"], dtype=np.int64)
+            except Exception:
+                return None
+            if inp.ndim != 2 or out.ndim != 2:
+                return None
+            if inp.shape != out.shape:
+                return None  # color map preserves shape
+            pairs.append((inp, out))
+
+        # Step 2: classify — build per-input-value output observations
+        mapping: Dict[int, int] = {}
+        for inp, out in pairs:
+            ih, iw = inp.shape
+            for r in range(ih):
+                for c in range(iw):
+                    iv = int(inp[r, c])
+                    ov = int(out[r, c])
+                    if iv in mapping:
+                        if mapping[iv] != ov:
+                            return None  # inconsistent → not a pure map
+                    else:
+                        mapping[iv] = ov
+
+        # Require at least one value to actually change — otherwise
+        # this is the identity and would spuriously "solve" noop
+        # puzzles that the iterative loop should handle differently.
+        if all(k == v for k, v in mapping.items()):
+            return None
+
+        # Step 3: resolve → mapping is already the rule
+        # Step 4: apply to test input (pass-through for unseen values)
+        test_arr = np.array(test_input, dtype=np.int64)
+        predicted = np.vectorize(
+            lambda v: mapping.get(int(v), int(v)))(test_arr)
+
+        # Step 5: re-validate against training
+        all_match = True
+        for inp, expected in pairs:
+            check = np.vectorize(
+                lambda v: mapping.get(int(v), int(v)))(inp)
+            if not np.array_equal(check, expected):
+                all_match = False
+                break
+
+        map_str = ",".join(f"{k}→{v}" for k, v in sorted(mapping.items())
+                            if k != v)
+        return {
+            "rule": f"Rule executor: per-cell color remap ({map_str})",
+            "dsl_tokens": ["color_map", "remap"],
+            "predicted_output": predicted.tolist(),
+            "_training_match": all_match,
+            "_source": "color_map_rule_executor",
+            "_mapping": mapping,
+        }
+
+    def _solve_crop_puzzle(self,
+                            test_input: List[List[int]],
+                            train_examples: List[dict]
+                            ) -> Optional[Dict[str, Any]]:
+        """Rule executor for crop / sub-rectangle extraction puzzles.
+
+        Tries two strategies; returns the first that fits all pairs:
+            (a) fixed_offset — output == input[y:y+oh, x:x+ow] with the
+                same (y, x, oh, ow) across every training pair.
+            (b) bbox_nonzero — output == bounding box of all cells with
+                value != 0 (the dominant ARC background), consistent
+                across every training pair.
+
+        Follows the 5-step rule-executor pattern.
+        """
+        import numpy as np
+
+        if not train_examples or not test_input or not test_input[0]:
+            return None
+
+        # Normalize pairs
+        pairs = []
+        for ex in train_examples:
+            if not ex.get("input") or not ex.get("output"):
+                return None
+            try:
+                inp = np.array(ex["input"], dtype=np.int64)
+                out = np.array(ex["output"], dtype=np.int64)
+            except Exception:
+                return None
+            if inp.ndim != 2 or out.ndim != 2:
+                return None
+            # Output must fit inside input for any crop strategy
+            if out.shape[0] > inp.shape[0] or out.shape[1] > inp.shape[1]:
+                return None
+            pairs.append((inp, out))
+
+        # Strategy (a): fixed-offset crop
+        fixed_box = None  # (y, x, oh, ow)
+        fixed_ok = True
+        for inp, out in pairs:
+            oh, ow = out.shape
+            ih, iw = inp.shape
+            found = None
+            for y in range(ih - oh + 1):
+                for x in range(iw - ow + 1):
+                    if np.array_equal(inp[y:y + oh, x:x + ow], out):
+                        found = (y, x, oh, ow)
+                        break
+                if found:
+                    break
+            if found is None:
+                fixed_ok = False
+                break
+            if fixed_box is None:
+                fixed_box = found
+            elif fixed_box != found:
+                fixed_ok = False
+                break
+
+        if fixed_ok and fixed_box is not None:
+            y, x, oh, ow = fixed_box
+            test_arr = np.array(test_input, dtype=np.int64)
+            if (y + oh <= test_arr.shape[0]
+                    and x + ow <= test_arr.shape[1]):
+                predicted = test_arr[y:y + oh, x:x + ow]
+                return {
+                    "rule": (f"Rule executor: crop at fixed offset "
+                             f"(y={y}, x={x}, h={oh}, w={ow})"),
+                    "dsl_tokens": ["crop", "fixed", str(y), str(x)],
+                    "predicted_output": predicted.tolist(),
+                    "_training_match": True,
+                    "_source": "crop_rule_executor",
+                    "_strategy": "fixed_offset",
+                }
+
+        # Strategy (b): bounding box of non-zero cells
+        def nonzero_bbox(a: np.ndarray) -> Optional[np.ndarray]:
+            ys, xs = np.nonzero(a)
+            if ys.size == 0:
+                return None
+            y0, y1 = int(ys.min()), int(ys.max())
+            x0, x1 = int(xs.min()), int(xs.max())
+            return a[y0:y1 + 1, x0:x1 + 1]
+
+        bbox_ok = True
+        for inp, out in pairs:
+            box = nonzero_bbox(inp)
+            if box is None or box.shape != out.shape or not np.array_equal(
+                    box, out):
+                bbox_ok = False
+                break
+
+        if bbox_ok:
+            test_arr = np.array(test_input, dtype=np.int64)
+            predicted = nonzero_bbox(test_arr)
+            if predicted is not None:
+                return {
+                    "rule": ("Rule executor: crop to bounding box of "
+                             "non-zero cells"),
+                    "dsl_tokens": ["crop", "bbox", "nonzero"],
+                    "predicted_output": predicted.tolist(),
+                    "_training_match": True,
+                    "_source": "crop_rule_executor",
+                    "_strategy": "bbox_nonzero",
+                }
+
+        return None
 
     def _compute_recursion_partial(self,
                                     test_input: List[List[int]],
