@@ -992,6 +992,12 @@ class LearnerAgent:
                 iter_breakdown = []
                 for cand in candidates:
                     pred = cand.get("predicted_output")
+                    if pred and not self._valid_grid(pred):
+                        # Try to repair ragged grids / mixed cell types
+                        normalized = self._normalize_grid(pred)
+                        if normalized is not None and self._valid_grid(normalized):
+                            pred = normalized
+                            cand["predicted_output"] = normalized
                     if not pred or not self._valid_grid(pred):
                         iter_scores.append(-1.0)
                         iter_breakdown.append(None)
@@ -2090,6 +2096,56 @@ class LearnerAgent:
         width = len(grid[0])
         return all(len(row) == width and all(isinstance(c, int) for c in row)
                    for row in grid)
+
+    @staticmethod
+    def _normalize_grid(grid) -> Optional[List[List[int]]]:
+        """Repair common grid defects so _valid_grid accepts the result.
+
+        Handles:
+          - Ragged rows (different widths) → pad to mode width with 0s
+          - Mixed types in cells → coerce via int()
+          - Top-level not a list → None
+          - Empty grid → None
+        """
+        if not isinstance(grid, list) or not grid:
+            return None
+        if not all(isinstance(row, list) for row in grid):
+            return None
+        if not all(row for row in grid):  # no empty rows
+            return None
+
+        # Coerce all cells to int where possible
+        clean_rows = []
+        for row in grid:
+            clean_row = []
+            for c in row:
+                if isinstance(c, int):
+                    clean_row.append(max(0, min(9, c)))
+                elif isinstance(c, float):
+                    clean_row.append(max(0, min(9, int(round(c)))))
+                elif isinstance(c, str) and c.strip().isdigit():
+                    clean_row.append(max(0, min(9, int(c))))
+                else:
+                    clean_row.append(0)  # fallback
+            clean_rows.append(clean_row)
+
+        # Pick the most common row width (mode) as the target
+        from collections import Counter
+        widths = Counter(len(r) for r in clean_rows)
+        target_w = widths.most_common(1)[0][0]
+        if target_w <= 0:
+            return None
+
+        # Pad shorter rows with 0, truncate longer rows
+        normalized = []
+        for row in clean_rows:
+            if len(row) < target_w:
+                row = row + [0] * (target_w - len(row))
+            elif len(row) > target_w:
+                row = row[:target_w]
+            normalized.append(row)
+
+        return normalized
 
     @staticmethod
     def _grids_equal(a: List[List[int]], b: List[List[int]]) -> bool:
