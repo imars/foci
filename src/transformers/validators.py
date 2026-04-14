@@ -161,15 +161,24 @@ def _pad_grid_flat(grid, size=PAD_SIZE_CL):
 
 
 class CellLikelihoodValidator(BaseValidator):
-    """Trains a tiny MLP to predict each output cell given input + position.
+    """Trains an MLP to predict each output cell given input + position.
 
-    Uses pure PyTorch without going through BaseTrainer — trivially small.
+    Uses pure PyTorch without going through BaseTrainer.
+
+    Args:
+        hidden: hidden layer size (default 32 = tiny)
+        n_layers: number of hidden layers (default 1)
+        epochs: training epochs (default 80)
     """
     name = "cell_likelihood"
 
-    def __init__(self):
+    def __init__(self, hidden: int = 32, n_layers: int = 1,
+                 epochs: int = 80):
         self._model = None
         self._device = None
+        self.hidden = hidden
+        self.n_layers = n_layers
+        self.epochs = epochs
 
     def fit(self, train_examples, test_input):
         import torch
@@ -194,16 +203,16 @@ class CellLikelihoodValidator(BaseValidator):
         y = torch.LongTensor(labels).to(self._device)
 
         input_dim = X.shape[1]
-        hidden = 32
-        self._model = nn.Sequential(
-            nn.Linear(input_dim, hidden),
-            nn.ReLU(),
-            nn.Linear(hidden, 10),
-        ).to(self._device)
+        # Build configurable MLP stack
+        layers = [nn.Linear(input_dim, self.hidden), nn.ReLU()]
+        for _ in range(self.n_layers - 1):
+            layers += [nn.Linear(self.hidden, self.hidden), nn.ReLU()]
+        layers += [nn.Linear(self.hidden, 10)]
+        self._model = nn.Sequential(*layers).to(self._device)
 
         optimizer = torch.optim.Adam(self._model.parameters(), lr=5e-3)
         criterion = nn.CrossEntropyLoss()
-        for _ in range(80):
+        for _ in range(self.epochs):
             optimizer.zero_grad()
             logits = self._model(X)
             loss = criterion(logits, y)
@@ -253,16 +262,29 @@ class CellLikelihoodValidator(BaseValidator):
 # ---------------------------------------------------------------------------
 
 class EnsembleDetectorValidator(BaseValidator):
-    """Trains N tiny binary pattern detectors with different seeds.
+    """Trains N binary pattern detectors with different seeds.
 
     Mean of their predictions is the score; variance measures uncertainty.
     Reuses build_augmented_dataset (with safe color-semantic gating).
+
+    Args:
+        n_models: ensemble size (default 5)
+        d_model: transformer hidden dim (default 32 = tiny)
+        nhead: attention heads
+        num_layers: transformer layers
+        epochs: training epochs per model
     """
     name = "ensemble"
 
-    def __init__(self, n_models: int = 5, pad_size: int = 30):
+    def __init__(self, n_models: int = 5, pad_size: int = 30,
+                 d_model: int = 32, nhead: int = 2, num_layers: int = 1,
+                 epochs: int = 60):
         self.n_models = n_models
         self.pad_size = pad_size
+        self.d_model = d_model
+        self.nhead = nhead
+        self.num_layers = num_layers
+        self.epochs = epochs
         self._trainers = []
 
     def _pad(self, grid):
@@ -304,8 +326,9 @@ class EnsembleDetectorValidator(BaseValidator):
                 purpose="pattern detection",
                 domain="arc",
                 input_dim=X_i.shape[1],
-                d_model=32, nhead=2, num_layers=1,
-                training_config={"epochs": 60, "batch_size": 8,
+                d_model=self.d_model, nhead=self.nhead,
+                num_layers=self.num_layers,
+                training_config={"epochs": self.epochs, "batch_size": 8,
                                  "learning_rate": 0.001},
             )
             trainer = BaseTrainer(spec)
