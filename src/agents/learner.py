@@ -171,6 +171,41 @@ Example format:
 [[0, 1, 2], [3, 4, 5], [6, 7, 8]]
 ```"""
 
+_ARC_ITERATIVE_SYSTEM = """\
+You are solving an ARC-AGI puzzle iteratively, with a pattern-detection
+transformer as your tool. You propose candidate rules + output grids; the
+transformer scores each proposal. You refine based on the scores and
+concept hints until you're confident or the validator confirms the match.
+
+On each iteration, output a JSON object with this exact schema:
+{
+  "candidates": [
+    {
+      "rule": "natural language description of the transformation",
+      "dsl_tokens": ["token1", "token2", ...],
+      "predicted_output": [[row0], [row1], ...]
+    },
+    ... (1-3 candidates, diverse approaches preferred)
+  ],
+  "best": 0,              // index of your preferred candidate
+  "status": "refining"    // "refining" to continue, "committed" to stop
+}
+
+Rules:
+- Produce 1-3 diverse candidates per iteration. Explore different hypotheses
+  when scores are low; converge on one when scores are high.
+- The "predicted_output" must be a 2D array of integers 0-9.
+- "dsl_tokens" should be lowercase concept words (rotate, reflect, swap,
+  blue, rectangle, etc.)
+- Set status="committed" only when you're confident in your answer.
+- You will see previous iterations' scores from the validator (0.0-1.0,
+  higher = better match). Use them to steer your refinement.
+- Concept hints come from a separate learned model; treat them as soft
+  priors, not constraints.
+
+Output ONLY the JSON object, no prose."""
+
+
 _ARC_FAILURE_ANALYSIS_SYSTEM = """\
 You are analyzing failures from an ARC puzzle solver. Given a set of failed puzzles
 with the rule that was identified and the predicted vs expected outputs, extract
@@ -709,6 +744,344 @@ class LearnerAgent:
             self._emit_arc_signal(result)
 
         return result
+
+    # ========================================================================
+    # Iterative solver — LLM as driver, transformer as tool
+    # ========================================================================
+
+    def solve_arc_iterative(self, puzzle_id: str,
+                            max_iterations: int = 16,
+                            parallel_candidates: int = 3,
+                            score_threshold: float = 0.9,
+                            diversity_window: int = 3,
+                            llm_override=None) -> Dict[str, Any]:
+        """Solve an ARC puzzle via an LLM↔transformer conversation loop.
+
+        The LLM proposes candidate rules + output grids. The transformer scores
+        each proposal (cheap ms-level inference). The LLM refines based on the
+        scores until committed or early-stopped.
+
+        Args:
+            max_iterations: hard ceiling on iteration count.
+            parallel_candidates: number of diverse candidates per iteration.
+            score_threshold: early-stop when best validator score exceeds this.
+            diversity_window: look back this many iterations to detect stagnation.
+        """
+        import numpy as np
+        from src.runtime.arc_data_store import get_store
+        from src.transformers.screeners import get_screener_fleet
+        from src.transformers.concept_transformer import (
+            get_concept_transformer,
+        )
+
+        llm = llm_override or self.llm
+        start = time.time()
+        result = {
+            "puzzle_id": puzzle_id,
+            "status": "error",
+            "predicted": None,
+            "expected": None,
+            "iterations": [],
+            "best_iteration": -1,
+            "best_score": -1.0,
+            "elapsed_s": 0.0,
+            "model_used": getattr(llm, "model", "?"),
+            "error": None,
+        }
+
+        PAD_SIZE = 30
+        store = get_store()
+
+        try:
+            puzzle_data = self._fetch_arc_puzzle(puzzle_id)
+            train_examples = puzzle_data["train"]
+            test_cases = puzzle_data["test"]
+            test_input = test_cases[0]["input"]
+            expected = test_cases[0].get("output")
+            result["expected"] = expected
+
+            # Phase 0: screen
+            fleet = get_screener_fleet()
+            profile = {}
+            if fleet.is_loaded or fleet.load_all():
+                profile = fleet.screen(puzzle_data)
+
+            # Phase 1: train per-puzzle pattern detector
+            trainer, train_metrics = self._train_arc_transformer(
+                puzzle_id, train_examples, pad_size=PAD_SIZE,
+                nhead_override=None, tier=None,
+                puzzle_data=puzzle_data, screener_profile=profile)
+
+            # Concept transformer for per-iteration hints
+            ct = get_concept_transformer()
+            if not ct.is_loaded:
+                ct.load()
+
+            # Iteration loop
+            print(f"  🔁 [Iterative] starting, max={max_iterations}, "
+                  f"candidates/iter={parallel_candidates}")
+
+            history: List[Dict[str, Any]] = []
+            best_pred = None
+            best_score = -1.0
+            best_rule = ""
+            best_iter = -1
+            committed = False
+
+            for iteration in range(max_iterations):
+                # Concept hints — re-run each iteration (cheap)
+                concept_pairs = []
+                if ct.is_loaded:
+                    try:
+                        concept_pairs = ct.predict(profile, test_input, top_k=8)
+                    except Exception:
+                        pass
+
+                # Diversity check: stagnation in last N iterations
+                diversity_nudge = ""
+                if len(history) >= diversity_window:
+                    recent = history[-diversity_window:]
+                    token_sets = [set(h["dsl_tokens"]) for h in recent]
+                    if all(token_sets[0] & s and
+                           len(token_sets[0] & s) / max(len(token_sets[0] | s), 1) > 0.7
+                           for s in token_sets[1:]):
+                        diversity_nudge = (
+                            "\n⚠️  STAGNATION DETECTED: your last "
+                            f"{diversity_window} attempts all used similar "
+                            "tokens. Try a fundamentally different approach — "
+                            "consider operations you haven't tried yet."
+                        )
+
+                # Build iteration prompt
+                user_msg = self._build_iterative_prompt(
+                    train_examples=train_examples,
+                    test_input=test_input,
+                    history=history,
+                    concept_hints=concept_pairs,
+                    parallel_candidates=parallel_candidates,
+                    diversity_nudge=diversity_nudge,
+                )
+
+                full_prompt = f"{_ARC_ITERATIVE_SYSTEM}\n\n{user_msg}"
+
+                # Invoke LLM (cached per distinct prompt)
+                try:
+                    response_text = store.llm_call(llm, full_prompt).strip()
+                except Exception as e:
+                    print(f"  ❌ [Iter {iteration}] LLM error: {e}")
+                    break
+
+                # Parse candidates
+                parsed = self._parse_iterative_response(response_text)
+                if not parsed or not parsed.get("candidates"):
+                    print(f"  ⚠️  [Iter {iteration}] parse error, skipping")
+                    history.append({
+                        "iteration": iteration,
+                        "dsl_tokens": [],
+                        "scores": [],
+                        "best_score": -1.0,
+                        "status": "parse_error",
+                    })
+                    continue
+
+                candidates = parsed["candidates"]
+                status = parsed.get("status", "refining")
+
+                # Score each candidate
+                iter_scores = []
+                for cand in candidates:
+                    pred = cand.get("predicted_output")
+                    if not pred or not self._valid_grid(pred):
+                        iter_scores.append(-1.0)
+                        continue
+                    score = self._score_arc_prediction(
+                        trainer, test_input, pred, pad_size=PAD_SIZE)
+                    iter_scores.append(float(score))
+
+                # Pick best of this iteration
+                llm_pick = int(parsed.get("best", 0))
+                best_of_iter_idx = max(
+                    range(len(candidates)),
+                    key=lambda i: iter_scores[i] if iter_scores[i] >= 0 else -1,
+                )
+                best_of_iter = candidates[best_of_iter_idx]
+                best_of_iter_score = iter_scores[best_of_iter_idx]
+
+                # Update global best
+                if best_of_iter_score > best_score:
+                    best_score = best_of_iter_score
+                    best_pred = best_of_iter.get("predicted_output")
+                    best_rule = best_of_iter.get("rule", "")
+                    best_iter = iteration
+
+                # Log
+                iter_record = {
+                    "iteration": iteration,
+                    "n_candidates": len(candidates),
+                    "dsl_tokens": best_of_iter.get("dsl_tokens", []),
+                    "scores": [round(s, 3) for s in iter_scores],
+                    "best_score": round(best_of_iter_score, 3),
+                    "llm_pick": llm_pick,
+                    "best_idx": best_of_iter_idx,
+                    "status": status,
+                    "stagnation": bool(diversity_nudge),
+                }
+                history.append(iter_record)
+
+                # Telemetry
+                score_str = ", ".join(f"{s:.2f}" for s in iter_scores)
+                stag = " 🌀" if diversity_nudge else ""
+                print(f"  🔁 [Iter {iteration}] "
+                      f"scores=[{score_str}] "
+                      f"best={best_of_iter_score:.3f} "
+                      f"status={status}{stag}")
+
+                # Append iteration log to JSONL
+                self._append_iteration_log(puzzle_id, iteration, iter_record,
+                                            candidates, iter_scores)
+
+                # Stop conditions
+                if best_of_iter_score >= score_threshold:
+                    print(f"  🎯 [Iter {iteration}] threshold hit "
+                          f"({best_of_iter_score:.3f} >= {score_threshold})")
+                    committed = True
+                    break
+
+                if status == "committed":
+                    print(f"  ✋ [Iter {iteration}] LLM committed")
+                    committed = True
+                    break
+
+            # Finalize
+            result["iterations"] = history
+            result["best_iteration"] = best_iter
+            result["best_score"] = round(best_score, 3)
+            result["predicted"] = best_pred
+            result["rule_description"] = best_rule
+
+            if best_pred is None:
+                result["status"] = "parse_error"
+                result["error"] = "No valid candidate produced"
+            elif expected and self._grids_equal(best_pred, expected):
+                result["status"] = "correct"
+            else:
+                result["status"] = "wrong"
+
+        except Exception as e:
+            result["status"] = "error"
+            result["error"] = str(e)
+
+        result["elapsed_s"] = round(time.time() - start, 1)
+
+        if result["status"] == "correct" and profile and best_rule:
+            try:
+                self._record_concept_example(
+                    profile, test_input, best_rule)
+            except Exception:
+                pass
+
+        if result["status"] != "correct" and self.signal_bus:
+            self._emit_arc_signal(result)
+
+        return result
+
+    def _build_iterative_prompt(self,
+                                 train_examples: List[dict],
+                                 test_input: List[List[int]],
+                                 history: List[Dict[str, Any]],
+                                 concept_hints: List,
+                                 parallel_candidates: int,
+                                 diversity_nudge: str = "") -> str:
+        """Build the user-message prompt for an iterative round."""
+        parts = []
+
+        # Training examples
+        parts.append(f"Training examples ({len(train_examples)}):")
+        for i, ex in enumerate(train_examples):
+            parts.append(f"\nExample {i+1}:")
+            parts.append(f"Input:\n{self._format_grid_ascii(ex['input'])}")
+            parts.append(f"Output:\n{self._format_grid_ascii(ex['output'])}")
+
+        parts.append(f"\nTest input:\n{self._format_grid_ascii(test_input)}")
+
+        # Concept hints
+        if concept_hints:
+            pairs_str = ", ".join(
+                f"{tok}({conf:.2f})" for tok, conf in concept_hints[:8])
+            parts.append(f"\nConcept hints (soft priors from ConceptTransformer):"
+                          f"\n  {pairs_str}")
+
+        # History of prior attempts
+        if history:
+            parts.append(f"\nYour previous attempts ({len(history)} iterations):")
+            for h in history[-5:]:  # last 5 only
+                tokens = " ".join(h.get("dsl_tokens", [])[:10])
+                parts.append(
+                    f"  Iter {h['iteration']}: "
+                    f"best_score={h['best_score']:.3f}, "
+                    f"tokens=[{tokens}]"
+                )
+            max_so_far = max(h['best_score'] for h in history)
+            parts.append(f"  → best so far: {max_so_far:.3f}")
+
+        if diversity_nudge:
+            parts.append(diversity_nudge)
+
+        parts.append(
+            f"\nPropose {parallel_candidates} diverse candidate rule+output "
+            "combinations. Remember: the validator uses a pattern detector "
+            "trained on these examples — higher scores mean your proposal "
+            "matches the puzzle's pattern. Output the JSON object."
+        )
+        return "\n".join(parts)
+
+    def _parse_iterative_response(self, text: str) -> Optional[Dict[str, Any]]:
+        """Parse LLM response into a candidates dict."""
+        # Try direct JSON parse first
+        cleaned = text.strip()
+        if cleaned.startswith("```"):
+            cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+            cleaned = re.sub(r"\s*```$", "", cleaned)
+
+        try:
+            data = json.loads(cleaned)
+            if isinstance(data, dict) and "candidates" in data:
+                return data
+        except json.JSONDecodeError:
+            pass
+
+        # Try to extract the outer object with a regex
+        match = re.search(r'\{[\s\S]*"candidates"[\s\S]*\}', text)
+        if match:
+            candidate_text = match.group()
+            for end in range(len(candidate_text), max(len(candidate_text) - 500, 0), -1):
+                try:
+                    return json.loads(candidate_text[:end])
+                except json.JSONDecodeError:
+                    continue
+        return None
+
+    def _append_iteration_log(self, puzzle_id: str, iteration: int,
+                               record: Dict[str, Any],
+                               candidates: List[Dict[str, Any]],
+                               scores: List[float]) -> None:
+        """Append an iteration record to data/arc_iterations.jsonl."""
+        log_path = (Path(__file__).resolve().parent.parent.parent
+                    / "data" / "arc_iterations.jsonl")
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        entry = {
+            "ts": time.time(),
+            "puzzle_id": puzzle_id,
+            "iteration": iteration,
+            "n_candidates": len(candidates),
+            "scores": [round(s, 3) for s in scores],
+            "best_score": record["best_score"],
+            "dsl_tokens": record["dsl_tokens"],
+            "status": record["status"],
+            "stagnation": record.get("stagnation", False),
+        }
+        with open(log_path, "a") as f:
+            f.write(json.dumps(entry) + "\n")
 
     def _record_concept_example(self, profile: Dict[str, dict],
                                 input_grid: List[List[int]],

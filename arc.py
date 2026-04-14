@@ -11,6 +11,7 @@ COMMANDS:
 
   arc.py setup              Train screener fleet + solver transformer (once)
   arc.py solve <id|index>   Solve a puzzle by ID, numeric index, or 'last'
+  arc.py solve-iter <id>    Iterative LLM↔transformer conversation loop
   arc.py random             Solve one randomly-picked puzzle
   arc.py batch              Solve N puzzles from the curated test set
   arc.py all                Solve all 400 training puzzles (long!)
@@ -573,6 +574,59 @@ def cmd_experiments(args):
     return 0
 
 
+def cmd_solve_iter(args):
+    """Solve a puzzle using the iterative LLM↔transformer conversation loop."""
+    pid = _resolve_puzzle(args.id)
+    if pid is None:
+        print(f"❌ Could not resolve puzzle: {args.id!r}")
+        return 1
+    print(f"🎯 Iteratively solving puzzle: {pid}\n")
+
+    from src.runtime.llm_provider import LLMProvider, get_llm
+    from src.runtime.signal_bus import get_signal_bus
+    from src.agents.learner import LearnerAgent
+    from src.agents.analyst import AnalystAgent
+
+    signal_bus = get_signal_bus()
+    try:
+        from langchain_ollama import ChatOllama
+        llm = ChatOllama(
+            model="deepseek-v3.1:671b-cloud",
+            base_url="http://localhost:11434",
+            temperature=0.3, timeout=600, num_predict=16384,
+        )
+        print("Using DeepSeek V3.1 (671B cloud)")
+    except Exception:
+        llm = get_llm(remote=True)
+
+    learner = LearnerAgent(llm=llm, signal_bus=signal_bus)
+    analyst = AnalystAgent(signal_bus=signal_bus, llm=llm)
+
+    result = learner.solve_arc_iterative(
+        pid,
+        max_iterations=args.max_iterations,
+        parallel_candidates=args.parallel_candidates,
+        score_threshold=args.score_threshold,
+        diversity_window=args.diversity_window,
+    )
+
+    # Summary
+    icon = {"correct": "✅", "wrong": "❌", "parse_error": "⚠️",
+            "error": "💥"}.get(result["status"], "?")
+    print(f"\n{'='*60}")
+    print(f"RESULT: {icon} {result['status']}")
+    print(f"  best_iteration: {result['best_iteration']}")
+    print(f"  best_score:     {result['best_score']:.3f}")
+    print(f"  iterations:     {len(result['iterations'])}")
+    print(f"  elapsed:        {result['elapsed_s']}s")
+    print(f"  rule:           {result.get('rule_description', '')[:80]}")
+
+    _save_last_run("solve-iter", [pid],
+                   max_iterations=args.max_iterations,
+                   parallel_candidates=args.parallel_candidates)
+    return 0 if result["status"] == "correct" else 1
+
+
 def cmd_data(args):
     """Show ArcDataStore stats, vacuum, or prune."""
     from src.runtime.arc_data_store import get_store
@@ -908,6 +962,20 @@ def build_parser():
     p_sweep.add_argument("--epochs", type=int, default=50)
     p_sweep.add_argument("--batch-size", dest="batch_size", type=int, default=16)
     p_sweep.set_defaults(func=cmd_sweep)
+
+    # solve-iter
+    p_si = sub.add_parser("solve-iter",
+                           help="Iterative LLM↔transformer solve loop")
+    p_si.add_argument("id", help="Puzzle ID or index")
+    p_si.add_argument("--max-iterations", dest="max_iterations",
+                       type=int, default=16)
+    p_si.add_argument("--parallel-candidates", dest="parallel_candidates",
+                       type=int, default=3)
+    p_si.add_argument("--score-threshold", dest="score_threshold",
+                       type=float, default=0.9)
+    p_si.add_argument("--diversity-window", dest="diversity_window",
+                       type=int, default=3)
+    p_si.set_defaults(func=cmd_solve_iter)
 
     # data
     p_data = sub.add_parser("data",
