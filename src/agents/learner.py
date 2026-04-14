@@ -17,6 +17,8 @@ import urllib.request
 from pathlib import Path
 from typing import Dict, Any, Optional, List
 
+import numpy as np
+
 from src.runtime.knowledge import (
     validate_domain_schema, write_domain, list_existing_keywords,
     promote_draft, invalidate_cache,
@@ -172,38 +174,65 @@ Example format:
 ```"""
 
 _ARC_ITERATIVE_SYSTEM = """\
-You are solving an ARC-AGI puzzle iteratively, with a pattern-detection
-transformer as your tool. You propose candidate rules + output grids; the
-transformer scores each proposal. You refine based on the scores and
-concept hints until you're confident or the validator confirms the match.
+You are solving an ARC-AGI puzzle iteratively, with validator tools that
+score your proposals. You refine based on quantitative feedback until the
+validators confirm a match.
 
-On each iteration, output a JSON object with this exact schema:
+═══════════════════════════════════════════════════════════════════
+HOW SCORING WORKS
+
+Each candidate gets two sub-scores (both 0.0-1.0, higher = better):
+
+  consistency  Measures whether your (test_input → predicted_output)
+               transformation matches the training pairs' transformations.
+               Specifically, it compares features like:
+                 - shape ratios (how does output size relate to input?)
+                 - colors added / removed / preserved
+                 - density changes
+                 - distinct color counts
+               If this score is LOW, your rule changes the wrong things.
+
+  structural   Measures whether predicted_output "looks like" a valid ARC
+               output — right shape, right color palette, right density,
+               reasonable component count.
+               If this score is LOW, your output grid is malformed or
+               uses the wrong colors/dimensions.
+
+Combined = 0.7 * consistency + 0.3 * structural
+
+Diagnostic rules:
+  high structural + low consistency  → output is plausible but wrong
+                                       transformation. Re-read the training
+                                       pairs and try a different rule.
+  low structural + high consistency  → rule may be right but your grid
+                                       is mis-sized or uses wrong colors.
+  both high                          → close to correct, minor refinements.
+  both low                           → start over with a fresh hypothesis.
+
+═══════════════════════════════════════════════════════════════════
+OUTPUT SCHEMA
+
+Return a JSON object:
 {
   "candidates": [
     {
-      "rule": "natural language description of the transformation",
+      "rule": "natural language description",
       "dsl_tokens": ["token1", "token2", ...],
       "predicted_output": [[row0], [row1], ...]
     },
-    ... (1-3 candidates, diverse approaches preferred)
+    ...
   ],
   "best": 0,              // index of your preferred candidate
-  "status": "refining"    // "refining" to continue, "committed" to stop
+  "status": "refining"    // "refining" or "committed"
 }
 
 Rules:
-- Produce 1-3 diverse candidates per iteration. Explore different hypotheses
-  when scores are low; converge on one when scores are high.
-- The "predicted_output" must be a 2D array of integers 0-9.
-- "dsl_tokens" should be lowercase concept words (rotate, reflect, swap,
-  blue, rectangle, etc.)
-- Set status="committed" only when you're confident in your answer.
-- You will see previous iterations' scores from the validator (0.0-1.0,
-  higher = better match). Use them to steer your refinement.
-- Concept hints come from a separate learned model; treat them as soft
-  priors, not constraints.
-
-Output ONLY the JSON object, no prose."""
+- Produce 1-3 diverse candidates. Explore hypotheses when scores are low;
+  converge when scores are high.
+- predicted_output must be a 2D array of integers 0-9.
+- dsl_tokens should be lowercase concept words (rotate, swap, blue, ...).
+- Set status="committed" only when you're confident.
+- Output ONLY the JSON object, no prose."""
 
 
 _ARC_FAILURE_ANALYSIS_SYSTEM = """\
@@ -829,11 +858,21 @@ class LearnerAgent:
             committed = False
 
             for iteration in range(max_iterations):
-                # Concept hints — re-run each iteration (cheap)
+                # Concept hints from test input (every iteration)
                 concept_pairs = []
                 if ct.is_loaded:
                     try:
-                        concept_pairs = ct.predict(profile, test_input, top_k=8)
+                        concept_pairs = ct.predict(
+                            profile, test_input, top_k=8)
+                    except Exception:
+                        pass
+
+                # Concept hints from CURRENT BEST OUTPUT (enriches per iter)
+                output_concept_pairs = []
+                if ct.is_loaded and best_pred is not None:
+                    try:
+                        output_concept_pairs = ct.predict(
+                            profile, best_pred, top_k=8)
                     except Exception:
                         pass
 
@@ -852,6 +891,16 @@ class LearnerAgent:
                             "consider operations you haven't tried yet."
                         )
 
+                # Feature diagnostics for best-so-far
+                feature_diagnostics = None
+                best_sub_scores_for_prompt = None
+                if best_pred is not None and history:
+                    last_sub = history[-1].get("sub_scores")
+                    if last_sub:
+                        best_sub_scores_for_prompt = last_sub
+                    feature_diagnostics = self._compute_feature_diagnostics(
+                        best_pred, train_examples, test_input)
+
                 # Build iteration prompt
                 user_msg = self._build_iterative_prompt(
                     train_examples=train_examples,
@@ -860,6 +909,11 @@ class LearnerAgent:
                     concept_hints=concept_pairs,
                     parallel_candidates=parallel_candidates,
                     diversity_nudge=diversity_nudge,
+                    best_prediction=best_pred,
+                    best_rule=best_rule,
+                    best_sub_scores=best_sub_scores_for_prompt,
+                    feature_diagnostics=feature_diagnostics,
+                    output_concept_hints=output_concept_pairs,
                 )
 
                 full_prompt = f"{_ARC_ITERATIVE_SYSTEM}\n\n{user_msg}"
@@ -932,13 +986,18 @@ class LearnerAgent:
                     best_rule = best_of_iter.get("rule", "")
                     best_iter = iteration
 
-                # Log
+                # Log with sub-score breakdown for the best
+                best_sub = (iter_breakdown[best_of_iter_idx]
+                            if best_of_iter_idx < len(iter_breakdown)
+                            and iter_breakdown[best_of_iter_idx] is not None
+                            else {})
                 iter_record = {
                     "iteration": iteration,
                     "n_candidates": len(candidates),
                     "dsl_tokens": best_of_iter.get("dsl_tokens", []),
                     "scores": [round(s, 3) for s in iter_scores],
                     "best_score": round(best_of_iter_score, 3),
+                    "sub_scores": best_sub,
                     "llm_pick": llm_pick,
                     "best_idx": best_of_iter_idx,
                     "status": status,
@@ -1016,7 +1075,13 @@ class LearnerAgent:
                                  history: List[Dict[str, Any]],
                                  concept_hints: List,
                                  parallel_candidates: int,
-                                 diversity_nudge: str = "") -> str:
+                                 diversity_nudge: str = "",
+                                 best_prediction: Optional[List[List[int]]] = None,
+                                 best_rule: str = "",
+                                 best_sub_scores: Optional[Dict[str, float]] = None,
+                                 feature_diagnostics: Optional[Dict[str, Any]] = None,
+                                 output_concept_hints: Optional[List] = None,
+                                 ) -> str:
         """Build the user-message prompt for an iterative round."""
         parts = []
 
@@ -1029,21 +1094,51 @@ class LearnerAgent:
 
         parts.append(f"\nTest input:\n{self._format_grid_ascii(test_input)}")
 
-        # Concept hints
+        # Concept hints from INPUT
         if concept_hints:
             pairs_str = ", ".join(
                 f"{tok}({conf:.2f})" for tok, conf in concept_hints[:8])
-            parts.append(f"\nConcept hints (soft priors from ConceptTransformer):"
+            parts.append(f"\nConcept hints from test input:"
                           f"\n  {pairs_str}")
 
-        # History of prior attempts
+        # Concept hints from BEST PREDICTED OUTPUT (if available)
+        if output_concept_hints:
+            pairs_str = ", ".join(
+                f"{tok}({conf:.2f})" for tok, conf in output_concept_hints[:8])
+            parts.append(f"\nConcept hints from your best predicted output:"
+                          f"\n  {pairs_str}")
+
+        # Best candidate so far (with sub-scores and grid)
+        if best_prediction is not None and best_sub_scores is not None:
+            parts.append("\n─── Best candidate so far ───")
+            parts.append(f"Rule: {best_rule[:160]}")
+            parts.append(f"consistency={best_sub_scores.get('consistency', 0):.3f}, "
+                          f"structural={best_sub_scores.get('structural', 0):.3f}")
+            parts.append(f"Predicted output:\n"
+                          f"{self._format_grid_ascii(best_prediction)}")
+
+        # Feature diagnostics — what's off about the best prediction?
+        if feature_diagnostics:
+            parts.append("\nFeature diagnostics for best so far "
+                          "(train_avg vs your prediction):")
+            for k, (train_v, pred_v, off) in feature_diagnostics.items():
+                icon = "✅" if not off else "⚠️"
+                parts.append(f"  {icon} {k}: train_avg={train_v:.2f}, "
+                              f"you={pred_v:.2f}")
+
+        # History of prior attempts with sub-scores
         if history:
             parts.append(f"\nYour previous attempts ({len(history)} iterations):")
-            for h in history[-5:]:  # last 5 only
+            for h in history[-6:]:  # last 6 only
                 tokens = " ".join(h.get("dsl_tokens", [])[:10])
+                subs = h.get("sub_scores", {})
+                sub_str = ""
+                if subs:
+                    sub_str = (f" [consist={subs.get('consistency', 0):.2f} "
+                               f"struct={subs.get('structural', 0):.2f}]")
                 parts.append(
                     f"  Iter {h['iteration']}: "
-                    f"best_score={h['best_score']:.3f}, "
+                    f"best={h['best_score']:.3f}{sub_str} "
                     f"tokens=[{tokens}]"
                 )
             max_so_far = max(h['best_score'] for h in history)
@@ -1052,13 +1147,69 @@ class LearnerAgent:
         if diversity_nudge:
             parts.append(diversity_nudge)
 
-        parts.append(
-            f"\nPropose {parallel_candidates} diverse candidate rule+output "
-            "combinations. Remember: the validator uses a pattern detector "
-            "trained on these examples — higher scores mean your proposal "
-            "matches the puzzle's pattern. Output the JSON object."
-        )
+        # Action prompt with diagnostic steering
+        action = (f"\nPropose {parallel_candidates} diverse candidate rule+"
+                  "output combinations. ")
+        if best_sub_scores:
+            consist = best_sub_scores.get("consistency", 0)
+            struct = best_sub_scores.get("structural", 0)
+            if consist < 0.5 and struct > 0.7:
+                action += ("Your output LOOKS plausible but the transformation "
+                           "is wrong. Try a fundamentally different rule. ")
+            elif consist > 0.7 and struct < 0.5:
+                action += ("Your rule is close but the output grid is "
+                           "mis-sized or uses wrong colors. Fix the grid. ")
+            elif consist > 0.7 and struct > 0.7:
+                action += ("You're close. Make small refinements to the "
+                           "rule or output. ")
+            else:
+                action += ("Both scores are low. Start fresh with a "
+                           "different hypothesis. ")
+
+        action += "Output the JSON object."
+        parts.append(action)
+
         return "\n".join(parts)
+
+    def _compute_feature_diagnostics(self,
+                                      predicted: List[List[int]],
+                                      train_examples: List[dict],
+                                      test_input: List[List[int]]
+                                      ) -> Dict[str, tuple]:
+        """Compare (test_input→predicted) transformation features to training avg.
+
+        Returns dict mapping feature name → (train_avg, predicted_value, is_off).
+        'is_off' is True when |train_avg - predicted| exceeds the tolerance.
+        Used to surface specific mismatches in the iterative prompt.
+        """
+        try:
+            from src.transformers.validators import (
+                _extract_io_features, FEATURE_TOLERANCE)
+        except ImportError:
+            return {}
+
+        try:
+            train_feats = [
+                _extract_io_features(e["input"], e["output"])
+                for e in train_examples
+            ]
+            test_feats = _extract_io_features(test_input, predicted)
+        except Exception:
+            return {}
+
+        # Only show the most informative features
+        shown = ["h_ratio", "w_ratio", "colors_added", "colors_removed",
+                 "colors_preserved", "density_delta"]
+        out = {}
+        for key in shown:
+            if key not in test_feats:
+                continue
+            train_avg = float(np.mean([tf[key] for tf in train_feats]))
+            pred_val = float(test_feats[key])
+            tol = FEATURE_TOLERANCE.get(key, 1.0)
+            off = abs(train_avg - pred_val) > tol
+            out[key] = (train_avg, pred_val, off)
+        return out
 
     def _parse_iterative_response(self, text: str) -> Optional[Dict[str, Any]]:
         """Parse LLM response into a candidates dict."""
