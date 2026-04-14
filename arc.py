@@ -21,6 +21,10 @@ COMMANDS:
   arc.py tiers              List available transformer tiers
   arc.py concepts           Show DSL vocabulary + dataset stats
   arc.py train-concepts     Retrain ConceptTransformer on accumulated data
+  arc.py bootstrap          Bootstrap seq2seq dataset via LLM (one-time)
+  arc.py train-seq2seq      Train one ConceptSeq2Seq experiment
+  arc.py sweep              Sweep multiple configs, log all results
+  arc.py experiments        List + compare experiment results
   arc.py help               This help
 
 EXAMPLES:
@@ -411,6 +415,157 @@ def cmd_train_concepts(args):
     return 0
 
 
+def cmd_bootstrap(args):
+    """Bootstrap concept seq2seq training data via LLM translation."""
+    import subprocess
+    cmd = [sys.executable, "-u", "tests/bootstrap_concepts.py"]
+    if args.ids:
+        cmd += ["--ids", args.ids]
+    elif args.all:
+        cmd += ["--all"]
+    else:
+        cmd += ["--limit", str(args.limit), "--start", str(args.start)]
+    return subprocess.run(cmd, cwd=str(ROOT)).returncode
+
+
+def cmd_train_seq2seq(args):
+    """Train one ConceptSeq2Seq experiment with the given config."""
+    from src.transformers.concept_seq2seq import (
+        Seq2SeqConfig, run_experiment, load_training_data,
+        training_data_count,
+    )
+
+    n = training_data_count()
+    if n < 5:
+        print(f"Need at least 5 training examples (have {n}).")
+        print("Run: ./arc.py bootstrap --limit 50")
+        return 1
+
+    print(f"Loading {n} training examples...")
+    examples = load_training_data()
+    if not examples:
+        print("No examples loaded.")
+        return 1
+
+    config = Seq2SeqConfig(
+        d_model=args.d_model,
+        nhead=args.nhead,
+        enc_layers=args.enc_layers,
+        dec_layers=args.dec_layers,
+        dim_ff=args.dim_ff or args.d_model * 2,
+        dropout=args.dropout,
+        max_seq_len=args.max_seq_len,
+        epochs=args.epochs,
+        batch_size=args.batch_size,
+        learning_rate=args.lr,
+    )
+
+    print(f"\nConfig: {config.to_dict()}\n")
+    record = run_experiment(config, examples, notes=args.notes or "")
+    return 0
+
+
+def cmd_sweep(args):
+    """Run a sweep of ConceptSeq2Seq configurations and log all results."""
+    from src.transformers.concept_seq2seq import (
+        Seq2SeqConfig, run_experiment, load_training_data,
+        training_data_count,
+    )
+
+    n = training_data_count()
+    if n < 5:
+        print(f"Need at least 5 training examples (have {n}).")
+        return 1
+
+    examples = load_training_data()
+    print(f"Loaded {len(examples)} examples\n")
+
+    # Sweep grid: small to medium
+    sweep_configs = [
+        # (d_model, nhead, enc_layers, dec_layers, dim_ff)
+        (16,  2, 1, 1, 32),    # smallest
+        (24,  2, 1, 1, 48),
+        (32,  2, 1, 1, 64),
+        (32,  4, 1, 1, 64),
+        (32,  2, 2, 1, 64),
+        (32,  2, 1, 2, 64),
+        (48,  4, 1, 1, 96),
+        (64,  4, 2, 1, 128),
+        (64,  4, 1, 2, 128),
+        (64,  4, 2, 2, 128),
+    ]
+
+    if args.preset == "tiny":
+        sweep_configs = sweep_configs[:4]
+    elif args.preset == "full":
+        pass  # all configs
+
+    print(f"=== Running sweep of {len(sweep_configs)} configs "
+          f"({args.epochs} epochs each) ===\n")
+
+    for i, (d, h, el, dl, ff) in enumerate(sweep_configs):
+        print(f"\n--- [{i+1}/{len(sweep_configs)}] d{d}/h{h}/enc{el}/dec{dl}/ff{ff} ---")
+        cfg = Seq2SeqConfig(
+            d_model=d, nhead=h, enc_layers=el, dec_layers=dl,
+            dim_ff=ff, epochs=args.epochs,
+            batch_size=args.batch_size, max_seq_len=16,
+        )
+        try:
+            run_experiment(cfg, examples, notes=f"sweep:{args.preset}")
+        except Exception as e:
+            print(f"  ❌ Failed: {e}")
+
+    print(f"\n=== Sweep complete. Run './arc.py experiments' to compare ===")
+    return 0
+
+
+def cmd_experiments(args):
+    """List ConceptSeq2Seq experiment results."""
+    from src.transformers.concept_seq2seq import ExperimentRegistry
+
+    reg = ExperimentRegistry()
+    records = reg.all()
+
+    if not records:
+        print("No experiments yet. Run: ./arc.py train-seq2seq")
+        return 0
+
+    # Sort by chosen metric
+    sort_key = args.sort
+    records.sort(key=lambda r: getattr(r, sort_key, 0),
+                 reverse=(sort_key not in ("n_params", "train_time_s")))
+    records = records[:args.limit]
+
+    print(f"=== ConceptSeq2Seq Experiments ({len(records)} of "
+          f"{len(reg.all())}) ===\n")
+    print(f"{'id':<22} {'params':>8} {'tloss':>7} {'vloss':>7} "
+          f"{'tok%':>6} {'em%':>6} {'time':>5} {'config':<25}")
+    print("─" * 100)
+
+    for r in records:
+        cfg = r.config
+        cfg_str = (f"d{cfg['d_model']}/h{cfg['nhead']}/"
+                   f"e{cfg['enc_layers']}/d{cfg['dec_layers']}/"
+                   f"f{cfg['dim_ff']}")
+        print(f"{r.id:<22} {r.n_params:>8,} "
+              f"{r.train_loss_final:>7.4f} {r.val_loss:>7.4f} "
+              f"{r.token_accuracy:>5.1%} {r.exact_match:>5.1%} "
+              f"{r.train_time_s:>4.0f}s {cfg_str:<25}")
+
+    # Pareto frontier
+    pareto = reg.pareto()
+    if pareto:
+        print(f"\n📈 Pareto frontier (smallest model per accuracy tier):")
+        for r in pareto:
+            cfg = r.config
+            print(f"  {r.id}: {r.n_params:,} params, "
+                  f"exact_match={r.exact_match:.1%}, "
+                  f"d{cfg['d_model']}/h{cfg['nhead']}/"
+                  f"e{cfg['enc_layers']}/d{cfg['dec_layers']}")
+
+    return 0
+
+
 def cmd_replay(args):
     """Re-run the last command with the same arguments."""
     last = _load_last_run()
@@ -656,6 +811,50 @@ def build_parser():
                               help="Retrain ConceptTransformer on accumulated data")
     p_train.add_argument("--epochs", type=int, default=200)
     p_train.set_defaults(func=cmd_train_concepts)
+
+    # bootstrap (LLM → seq2seq training data)
+    p_bs = sub.add_parser("bootstrap",
+                           help="Bootstrap concept seq2seq dataset via LLM")
+    p_bs.add_argument("--limit", type=int, default=50)
+    p_bs.add_argument("--start", type=int, default=0)
+    p_bs.add_argument("--all", action="store_true")
+    p_bs.add_argument("--ids", type=str, default=None)
+    p_bs.set_defaults(func=cmd_bootstrap)
+
+    # train-seq2seq
+    p_s2s = sub.add_parser("train-seq2seq",
+                            help="Train one ConceptSeq2Seq experiment")
+    p_s2s.add_argument("--d-model", dest="d_model", type=int, default=32)
+    p_s2s.add_argument("--nhead", type=int, default=2)
+    p_s2s.add_argument("--enc-layers", dest="enc_layers", type=int, default=1)
+    p_s2s.add_argument("--dec-layers", dest="dec_layers", type=int, default=1)
+    p_s2s.add_argument("--dim-ff", dest="dim_ff", type=int, default=0)
+    p_s2s.add_argument("--dropout", type=float, default=0.1)
+    p_s2s.add_argument("--max-seq-len", dest="max_seq_len", type=int, default=16)
+    p_s2s.add_argument("--epochs", type=int, default=50)
+    p_s2s.add_argument("--batch-size", dest="batch_size", type=int, default=16)
+    p_s2s.add_argument("--lr", type=float, default=1e-3)
+    p_s2s.add_argument("--notes", type=str, default="")
+    p_s2s.set_defaults(func=cmd_train_seq2seq)
+
+    # sweep
+    p_sweep = sub.add_parser("sweep",
+                              help="Sweep configurations and log results")
+    p_sweep.add_argument("--preset", choices=["tiny", "default", "full"],
+                          default="default")
+    p_sweep.add_argument("--epochs", type=int, default=50)
+    p_sweep.add_argument("--batch-size", dest="batch_size", type=int, default=16)
+    p_sweep.set_defaults(func=cmd_sweep)
+
+    # experiments
+    p_exp = sub.add_parser("experiments",
+                            help="List ConceptSeq2Seq experiment results")
+    p_exp.add_argument("--limit", type=int, default=20)
+    p_exp.add_argument("--sort", choices=["exact_match", "token_accuracy",
+                                            "n_params", "val_loss",
+                                            "train_loss_final", "train_time_s"],
+                       default="exact_match")
+    p_exp.set_defaults(func=cmd_experiments)
 
     # help
     p_help = sub.add_parser("help", help="Show detailed help")
