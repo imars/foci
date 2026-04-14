@@ -25,6 +25,7 @@ COMMANDS:
   arc.py train-seq2seq      Train one ConceptSeq2Seq experiment
   arc.py sweep              Sweep multiple configs, log all results
   arc.py experiments        List + compare experiment results
+  arc.py data               Inspect/manage the ArcDataStore cache
   arc.py help               This help
 
 EXAMPLES:
@@ -552,17 +553,79 @@ def cmd_experiments(args):
               f"{r.token_accuracy:>5.1%} {r.exact_match:>5.1%} "
               f"{r.train_time_s:>4.0f}s {cfg_str:<25}")
 
-    # Pareto frontier
+    # Pareto frontier — the key view for finding limits
     pareto = reg.pareto()
     if pareto:
-        print(f"\n📈 Pareto frontier (smallest model per accuracy tier):")
+        print(f"\n{'='*100}")
+        print("📈 PARETO FRONTIER  (smallest model that beats every prior accuracy tier)")
+        print(f"{'='*100}")
+        print(f"{'id':<22} {'params':>8} {'em%':>6} {'tok%':>6} {'config':<25}")
+        print("─" * 70)
         for r in pareto:
             cfg = r.config
-            print(f"  {r.id}: {r.n_params:,} params, "
-                  f"exact_match={r.exact_match:.1%}, "
-                  f"d{cfg['d_model']}/h{cfg['nhead']}/"
-                  f"e{cfg['enc_layers']}/d{cfg['dec_layers']}")
+            cfg_str = (f"d{cfg['d_model']}/h{cfg['nhead']}/"
+                       f"e{cfg['enc_layers']}/d{cfg['dec_layers']}")
+            print(f"{r.id:<22} {r.n_params:>8,} "
+                  f"{r.exact_match:>5.1%} {r.token_accuracy:>5.1%} "
+                  f"{cfg_str:<25}")
+        print("\nThis is the answer to 'what's the smallest model that works?'")
 
+    return 0
+
+
+def cmd_data(args):
+    """Show ArcDataStore stats, vacuum, or prune."""
+    from src.runtime.arc_data_store import get_store
+    store = get_store()
+
+    if args.action == "vacuum":
+        print("Vacuuming database...")
+        store.vacuum()
+        print("Done.")
+        return 0
+
+    if args.action == "prune":
+        deleted = store.prune_unused(min_hits=args.min_hits)
+        print(f"Pruned LLM cache entries (≤{args.min_hits} hits): "
+              f"{deleted['llm_deleted']}")
+        return 0
+
+    if args.action == "invalidate-screeners":
+        n = store.invalidate_screener_cache()
+        print(f"Cleared {n} screener cache entries.")
+        return 0
+
+    # Default: show stats
+    stats = store.stats()
+    print("=" * 60)
+    print("ARC DATA STORE")
+    print("=" * 60)
+    print(f"\n  DB: {stats['db_path']}")
+    print(f"  Size: {stats['db_size_kb']:.1f} KB\n")
+
+    pz = stats["puzzles"]
+    print(f"📦 Puzzle cache:")
+    print(f"   {pz['count']} puzzles, {pz['bytes'] / 1024:.1f} KB, "
+          f"{pz['hits']} hits")
+
+    llm = stats["llm_cache"]
+    print(f"\n🤖 LLM cache:")
+    print(f"   {llm['count']} entries, {llm['bytes'] / 1024:.1f} KB, "
+          f"{llm['hits']} hits")
+    if llm.get("by_model"):
+        print(f"   By model:")
+        for m in llm["by_model"]:
+            print(f"     {m['model']}: {m['n']} entries, {m['hits']} hits")
+
+    scr = stats["screener_cache"]
+    print(f"\n🔍 Screener cache:")
+    print(f"   {scr['count']} entries, {scr['bytes'] / 1024:.1f} KB, "
+          f"{scr['hits']} hits")
+
+    print(f"\nCommands:")
+    print(f"  ./arc.py data vacuum                reclaim disk space")
+    print(f"  ./arc.py data prune [--min-hits N]  remove unused LLM cache entries")
+    print(f"  ./arc.py data invalidate-screeners  clear screener cache after retraining")
     return 0
 
 
@@ -845,6 +908,15 @@ def build_parser():
     p_sweep.add_argument("--epochs", type=int, default=50)
     p_sweep.add_argument("--batch-size", dest="batch_size", type=int, default=16)
     p_sweep.set_defaults(func=cmd_sweep)
+
+    # data
+    p_data = sub.add_parser("data",
+                             help="Inspect/manage the ArcDataStore cache")
+    p_data.add_argument("action", nargs="?", default="stats",
+                         choices=["stats", "vacuum", "prune",
+                                  "invalidate-screeners"])
+    p_data.add_argument("--min-hits", dest="min_hits", type=int, default=0)
+    p_data.set_defaults(func=cmd_data)
 
     # experiments
     p_exp = sub.add_parser("experiments",
