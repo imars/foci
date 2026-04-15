@@ -26,7 +26,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 load_dotenv(override=True)
 
-from fastapi import FastAPI, HTTPException, BackgroundTasks
+from fastapi import FastAPI, HTTPException, BackgroundTasks, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse, FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -906,6 +906,48 @@ async def compile_latex(body: dict):
             }
     except Exception as e:
         return {"status": -1, "log": f"Compilation service error: {e}"}
+
+
+# --- Voice transcription (OpenAI Whisper) ---
+
+@app.post("/api/transcribe")
+async def transcribe_audio(request: Request):
+    """Transcribe an audio blob via OpenAI Whisper.
+
+    Accepts raw audio (webm/ogg from MediaRecorder) as the request body.
+    Returns {"text": "transcribed words"}.
+    """
+    import tempfile
+    from openai import OpenAI
+
+    body = await request.body()
+    if not body or len(body) < 100:
+        raise HTTPException(status_code=400, detail="Empty or too-short audio body")
+
+    content_type = request.headers.get("content-type", "audio/webm")
+    # Map MIME to file extension for Whisper
+    ext = ".webm"
+    if "ogg" in content_type:
+        ext = ".ogg"
+    elif "mp4" in content_type or "m4a" in content_type:
+        ext = ".m4a"
+    elif "wav" in content_type:
+        ext = ".wav"
+
+    try:
+        client = OpenAI()  # uses OPENAI_API_KEY from env
+        with tempfile.NamedTemporaryFile(suffix=ext, delete=True) as tmp:
+            tmp.write(body)
+            tmp.flush()
+            tmp.seek(0)
+            transcription = client.audio.transcriptions.create(
+                model="whisper-1",
+                file=tmp,
+            )
+        return {"text": transcription.text}
+    except Exception as e:
+        print(f"[Transcribe] Whisper error: {e}")
+        raise HTTPException(status_code=502, detail=f"Transcription failed: {e}")
 
 
 # Serve built Svelte app in production
