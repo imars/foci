@@ -27,6 +27,11 @@ import logging
 import time
 from typing import Any, Awaitable, Callable, Dict, Optional, Protocol
 
+from src.api.scheduler_bus import (
+    get_scheduler_bus,
+    make_completed,
+    make_fired,
+)
 from src.scheduler.store import Job, JobStore
 from src.scheduler.triggers import (
     CronTrigger,
@@ -137,7 +142,19 @@ class SchedulerEngine:
         for job in due:
             # Compute next fire time BEFORE dispatch to close the race.
             next_ts = self._compute_next(job, fired_at=now)
-            self.store.mark_fired(job.id, fired_at=now, next_run_at=next_ts)
+            settled = self.store.mark_fired(
+                job.id, fired_at=now, next_run_at=next_ts
+            )
+            # Emit fire/complete events for UI consumers. "fired" marks the
+            # start of dispatch; "completed" carries the post-settle state
+            # so listeners see whether the job disabled itself or rescheduled.
+            try:
+                bus = get_scheduler_bus()
+                bus.emit(make_fired(job))
+                if settled is not None:
+                    bus.emit(make_completed(settled))
+            except Exception:
+                log.debug("scheduler bus emit from tick failed", exc_info=True)
             task = asyncio.create_task(
                 self._dispatch(job), name=f"scheduler-fire-{job.id}"
             )
