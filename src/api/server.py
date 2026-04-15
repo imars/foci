@@ -35,7 +35,7 @@ from src.api.models import (
     TaskSubmission, TaskResponse, MessageBody,
     SessionCreate, SessionUpdate, SessionResponse, SessionDetail, SessionEventsBody,
     BrowserAction,
-    ScheduleJobCreate, ScheduleJobUpdate,
+    ScheduleJobCreate, ScheduleJobUpdate, PromoteDeferBody,
 )
 from src.api.events import get_bus, remove_bus
 from src.api.runtime_wrapper import EventEmittingRuntime
@@ -396,6 +396,35 @@ async def delete_scheduled_job(job_id: str):
     if not runtime.scheduler.cancel(job_id):
         raise HTTPException(status_code=404, detail=f"Job not found: {job_id}")
     return {"status": "deleted"}
+
+
+@app.post("/api/scheduler/promote-defer")
+async def promote_defer_endpoint(body: PromoteDeferBody):
+    """Promote a session's defer backlog entry into a scheduled job.
+
+    Defer entries don't have a trigger; this endpoint gives one and
+    moves the entry from the backlog into the scheduler.
+    """
+    from src.scheduler.triggers import TriggerParseError
+    from src.skills.scheduler_skill import SchedulerGuardrailError
+    runtime = get_runtime()
+    try:
+        job = runtime.promote_defer_to_schedule(
+            session_id=body.session_id,
+            defer_index=body.defer_index,
+            trigger=body.trigger,
+            name=body.name,
+            action_type=body.action_type,
+        )
+    except IndexError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except TriggerParseError as e:
+        raise HTTPException(status_code=400, detail=f"bad trigger: {e}")
+    except SchedulerGuardrailError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return _job_to_dict(job)
 
 
 # --- Root Mode API endpoints ---

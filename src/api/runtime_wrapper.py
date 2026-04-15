@@ -165,6 +165,53 @@ class EventEmittingRuntime(PARuntime):
             creator="loki",
         )
 
+    def promote_defer_to_schedule(
+        self,
+        session_id: str,
+        defer_index: int,
+        trigger: str,
+        *,
+        name: Optional[str] = None,
+        action_type: str = "loki_prompt",
+    ):
+        """Promote a backlog defer entry into a scheduled job.
+
+        Pulls entry `defer_index` out of loki_deferred (memory, per
+        session), turns it into a scheduled job whose payload prompt is
+        the defer entry's "task" (prefixed with the agent name for
+        routing), then removes the entry from the backlog so it isn't
+        shown twice. Raises IndexError if the slot is empty.
+        """
+        mem = self._get_memory()
+        key = self._ctx_key("loki_deferred", session_id)
+        deferred: List[Dict[str, Any]] = mem.get(key, []) or []
+        if defer_index < 0 or defer_index >= len(deferred):
+            raise IndexError(
+                f"defer_index {defer_index} out of range "
+                f"(session has {len(deferred)} entries)"
+            )
+        entry = deferred[defer_index]
+        agent = str(entry.get("agent") or "").strip()
+        task = str(entry.get("task") or "").strip()
+        if not task:
+            raise ValueError("defer entry has no 'task' field to promote")
+        # Build a prompt that re-routes through Loki; the agent hint lets
+        # Loki dispatch appropriately when the scheduled fire happens.
+        payload_prompt = f"{agent}: {task}" if agent else task
+        job = self._scheduler_skill.schedule(
+            name=name or (task[:60] if task else "promoted defer"),
+            trigger=trigger,
+            owner=session_id,
+            description=f"promoted from defer #{defer_index}",
+            action_type=action_type,
+            action_payload={"prompt": payload_prompt},
+            creator="loki",
+        )
+        # Drop the promoted entry from the backlog.
+        deferred.pop(defer_index)
+        mem.set(key, deferred)
+        return job
+
     # === Agent dispatch (scheduler-side stub) ===
 
     async def dispatch_agent(
