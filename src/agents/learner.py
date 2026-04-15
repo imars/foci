@@ -876,7 +876,6 @@ class LearnerAgent:
             # hint for the LLM. Common pattern: 3x3 → 9x9 where the
             # output tiles copies of the input.
             recursion_partial = None
-            tiling_candidate = None
             recursion_info = profile.get("recursion_detector") if profile else None
             if recursion_info and isinstance(recursion_info, dict):
                 rec_class = recursion_info.get("class", "")
@@ -888,39 +887,36 @@ class LearnerAgent:
                         print(f"  🔄 [Recursion] partial tiling hint "
                               f"computed ({len(recursion_partial)}x"
                               f"{len(recursion_partial[0])})")
-                    # Attempt rule-executor solve
-                    tiling_candidate = self._solve_tiling_puzzle(
-                        test_input, train_examples)
-                    if tiling_candidate is not None:
-                        shape = (f"{len(tiling_candidate['predicted_output'])}x"
-                                  f"{len(tiling_candidate['predicted_output'][0])}")
-                        match = tiling_candidate.get("_training_match", False)
-                        print(f"  🧪 [RuleExecutor] tiling candidate "
-                              f"ready ({shape}, training_match={match})")
 
-                        # Short-circuit: if the rule executor's solution
-                        # matches ALL training pairs exactly, trust it.
-                        # This is a high-confidence symbolic solve and
-                        # our feature-based validator sometimes ranks the
-                        # correct tiling lower than LLM plausible-wrong.
-                        if match:
-                            print(f"  🎯 [RuleExecutor] training_match=True "
-                                  f"— short-circuiting with rule-executor "
-                                  f"answer")
-                            pred = tiling_candidate["predicted_output"]
-                            result["predicted"] = pred
-                            result["rule_description"] = tiling_candidate["rule"]
-                            result["best_score"] = 1.0
-                            result["best_iteration"] = -1  # no iteration
-                            result["iterations"] = []
-                            result["model_used"] = "tiling_rule_executor"
-                            if expected and self._grids_equal(pred, expected):
-                                result["status"] = "correct"
-                            else:
-                                result["status"] = "wrong"
-                            result["elapsed_s"] = round(
-                                time.time() - start, 1)
-                            return result
+            # Tiling rule executor: now unconditional — the screener
+            # gate was causing us to miss 3 puzzles the tiling executor
+            # could solve but where recursion_detector didn't fire. The
+            # executor self-guards via _training_match so there's no
+            # cost to running it on every puzzle.
+            tiling_candidate = self._solve_tiling_puzzle(
+                test_input, train_examples)
+            if tiling_candidate is not None:
+                shape = (f"{len(tiling_candidate['predicted_output'])}x"
+                          f"{len(tiling_candidate['predicted_output'][0])}")
+                match = tiling_candidate.get("_training_match", False)
+                print(f"  🧪 [RuleExecutor] tiling candidate "
+                      f"ready ({shape}, training_match={match})")
+                if match:
+                    print(f"  🎯 [RuleExecutor] tiling training_match=True "
+                          f"— short-circuiting")
+                    pred = tiling_candidate["predicted_output"]
+                    result["predicted"] = pred
+                    result["rule_description"] = tiling_candidate["rule"]
+                    result["best_score"] = 1.0
+                    result["best_iteration"] = -1
+                    result["iterations"] = []
+                    result["model_used"] = "tiling_rule_executor"
+                    if expected and self._grids_equal(pred, expected):
+                        result["status"] = "correct"
+                    else:
+                        result["status"] = "wrong"
+                    result["elapsed_s"] = round(time.time() - start, 1)
+                    return result
 
             # Geometric rule executor: reflection/rotation/transpose.
             # Cheap (7 transforms to try) and unconditional — no screener
@@ -1720,6 +1716,17 @@ class LearnerAgent:
                     return None  # inconsistent
             else:
                 return None  # mixed — rule isn't this simple
+
+        # Generalization guard: the per-value rule only covers values
+        # seen in training. If the test input contains a value we never
+        # inferred a rule for, the tile_map op silently zero-fills those
+        # sub-tiles, producing a confidently-wrong answer. Refuse the
+        # match in that case — the LLM loop is a better bet than a
+        # known-bad short-circuit.
+        test_values = {int(v) for row in test_input for v in row}
+        train_values = set(resolved.keys())
+        if not test_values.issubset(train_values):
+            return None
 
         # Steps 4+5: hand off to the DSL interpreter — it runs the
         # tile_map program on the test input and re-validates against
