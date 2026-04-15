@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import threading
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
@@ -56,12 +57,25 @@ class Job:
 
 
 class JobStore:
-    """SQLite job store. Safe for single-process use; not multi-writer."""
+    """SQLite job store. Safe for single-process use; not multi-writer.
+
+    The connection is opened with check_same_thread=False so it can
+    be shared between FastAPI request handlers (which run on the
+    event loop thread) and the scheduler engine's tick task (which
+    asyncio may schedule onto a different executor thread). All
+    access is serialized through self._lock so concurrent readers
+    and writers can't race on the shared connection.
+    """
 
     def __init__(self, db_path: Optional[Path | str] = None) -> None:
         self.db_path = Path(db_path) if db_path else DEFAULT_DB_PATH
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(str(self.db_path), isolation_level=None)
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(
+            str(self.db_path),
+            isolation_level=None,
+            check_same_thread=False,
+        )
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA synchronous=NORMAL")
@@ -105,28 +119,30 @@ class JobStore:
             job.id = uuid.uuid4().hex
         if not job.created_at:
             job.created_at = int(time.time())
-        self._conn.execute(
-            """
-            INSERT INTO jobs (
-                id, owner, creator, name, description, trigger_type, trigger_spec,
-                next_run_at, last_run_at, run_count, max_runs, enabled,
-                action_type, action_payload, generation, created_at, metadata
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                job.id, job.owner, job.creator, job.name, job.description,
-                job.trigger_type, job.trigger_spec, job.next_run_at,
-                job.last_run_at, job.run_count, job.max_runs, job.enabled,
-                job.action_type, json.dumps(job.action_payload), job.generation,
-                job.created_at, json.dumps(job.metadata),
-            ),
-        )
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO jobs (
+                    id, owner, creator, name, description, trigger_type, trigger_spec,
+                    next_run_at, last_run_at, run_count, max_runs, enabled,
+                    action_type, action_payload, generation, created_at, metadata
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    job.id, job.owner, job.creator, job.name, job.description,
+                    job.trigger_type, job.trigger_spec, job.next_run_at,
+                    job.last_run_at, job.run_count, job.max_runs, job.enabled,
+                    job.action_type, json.dumps(job.action_payload), job.generation,
+                    job.created_at, json.dumps(job.metadata),
+                ),
+            )
         return job
 
     def get(self, job_id: str) -> Optional[Job]:
-        row = self._conn.execute(
-            "SELECT * FROM jobs WHERE id = ?", (job_id,)
-        ).fetchone()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM jobs WHERE id = ?", (job_id,)
+            ).fetchone()
         return _row_to_job(row) if row else None
 
     def list(
@@ -151,27 +167,30 @@ class JobStore:
         sql = f"SELECT * FROM jobs{where} ORDER BY next_run_at ASC"
         if limit is not None:
             sql += f" LIMIT {int(limit)}"
-        rows = self._conn.execute(sql, params).fetchall()
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
         return [_row_to_job(r) for r in rows]
 
     def due(self, now_unix: int, limit: int = 100) -> List[Job]:
         """Return enabled jobs with next_run_at <= now, ordered by next_run_at."""
-        rows = self._conn.execute(
-            """
-            SELECT * FROM jobs
-            WHERE enabled = 1 AND next_run_at > 0 AND next_run_at <= ?
-            ORDER BY next_run_at ASC
-            LIMIT ?
-            """,
-            (now_unix, limit),
-        ).fetchall()
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM jobs
+                WHERE enabled = 1 AND next_run_at > 0 AND next_run_at <= ?
+                ORDER BY next_run_at ASC
+                LIMIT ?
+                """,
+                (now_unix, limit),
+            ).fetchall()
         return [_row_to_job(r) for r in rows]
 
     def count_active(self, owner: str) -> int:
-        row = self._conn.execute(
-            "SELECT COUNT(*) AS c FROM jobs WHERE owner = ? AND enabled = 1",
-            (owner,),
-        ).fetchone()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS c FROM jobs WHERE owner = ? AND enabled = 1",
+                (owner,),
+            ).fetchone()
         return int(row["c"]) if row else 0
 
     def update(self, job_id: str, **fields: Any) -> Optional[Job]:
@@ -195,14 +214,17 @@ class JobStore:
             sets.append(f"{k} = ?")
             params.append(v)
         params.append(job_id)
-        self._conn.execute(
-            f"UPDATE jobs SET {', '.join(sets)} WHERE id = ?", params
-        )
+        with self._lock:
+            self._conn.execute(
+                f"UPDATE jobs SET {', '.join(sets)} WHERE id = ?", params
+            )
         return self.get(job_id)
 
     def delete(self, job_id: str) -> bool:
-        cur = self._conn.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
-        return cur.rowcount > 0
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM jobs WHERE id = ?", (job_id,))
+            return cur.rowcount > 0
 
     def mark_fired(
         self,
@@ -215,29 +237,34 @@ class JobStore:
         If next_run_at is None, the job is disabled (one-shot exhausted or
         max_runs hit). Callers compute next_run_at from the trigger BEFORE
         calling this, so the store has no trigger-evaluation logic.
+
+        The RLock lets this function call self.get() (which also takes
+        the lock) without deadlocking.
         """
-        job = self.get(job_id)
-        if job is None:
-            return None
-        new_count = job.run_count + 1
-        hit_max = job.max_runs is not None and new_count >= job.max_runs
-        if next_run_at is None or hit_max:
-            next_run_at = 0
-            enabled = 0
-        else:
-            enabled = job.enabled
-        self._conn.execute(
-            """
-            UPDATE jobs
-               SET run_count = ?, last_run_at = ?, next_run_at = ?, enabled = ?
-             WHERE id = ?
-            """,
-            (new_count, fired_at, next_run_at, enabled, job_id),
-        )
-        return self.get(job_id)
+        with self._lock:
+            job = self.get(job_id)
+            if job is None:
+                return None
+            new_count = job.run_count + 1
+            hit_max = job.max_runs is not None and new_count >= job.max_runs
+            if next_run_at is None or hit_max:
+                next_run_at = 0
+                enabled = 0
+            else:
+                enabled = job.enabled
+            self._conn.execute(
+                """
+                UPDATE jobs
+                   SET run_count = ?, last_run_at = ?, next_run_at = ?, enabled = ?
+                 WHERE id = ?
+                """,
+                (new_count, fired_at, next_run_at, enabled, job_id),
+            )
+            return self.get(job_id)
 
     def close(self) -> None:
-        self._conn.close()
+        with self._lock:
+            self._conn.close()
 
 
 # ─── Row → Job conversion ────────────────────────────────────────────────────
