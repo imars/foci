@@ -295,7 +295,18 @@ class PARuntime:
         print(f"📁 [PA] Task slug (fallback): {slug}")
         return slug[:30]
 
-    def add_task(self, user_query: str, focus_manifest: Any = None) -> Tuple[str, AgentState]:
+    def add_task(self, user_query: str, focus_manifest: Any = None,
+                  target_mode: Optional[str] = None,
+                  target_files: Optional[list] = None) -> Tuple[str, AgentState]:
+        """Build the initial AgentState for a new pipeline task.
+
+        target_mode / target_files are the self-modify pipeline mode
+        flags. They're accepted here (not set afterward by callers)
+        so LangGraph's StateGraph sees them in init_state at
+        graph.invoke time — that's the fix for the Increment 1
+        finding that post-hoc init_state[key] = val assignments
+        were being dropped by LangGraph channel propagation.
+        """
         task_id = uuid.uuid4().hex[:12]
         focus_branch = f"agent/focus-{task_id}"
         title_for_branch = str(focus_manifest or user_query)[:100]
@@ -310,7 +321,8 @@ class PARuntime:
         task_slug = self._generate_task_slug(user_query)
         ext = self._infer_extension(user_query)
         target_filename = f"{task_slug}{ext}"
-        # Ensure output subdirectory exists
+        # Ensure output subdirectory exists (sandbox mode); in-place
+        # mode doesn't use out/{slug}/ but the dir creation is idempotent
         task_out_dir = self.out_dir / task_slug
         task_out_dir.mkdir(parents=True, exist_ok=True)
         init_state: AgentState = {
@@ -332,15 +344,27 @@ class PARuntime:
             "output_version": 0,
             "model_preference": None,
             "coding_mode": None,
+            "target_mode": target_mode,
+            "target_files": target_files or [],
         }
         print(f"[PA] Starting task {task_id} → {task_slug}/ on branch {focus_branch}")
         return task_id, init_state
 
     def _carry_preferences(self, state: AgentState, result: dict) -> dict:
-        """Forward user preferences (model_preference, coding_mode, iterative_refinement) through node results."""
-        for key in ("model_preference", "coding_mode", "iterative_refinement"):
+        """Forward user preferences through node results.
+
+        Belt-and-suspenders for LangGraph channel propagation: any
+        field that needs to survive across node hops without a
+        dedicated reducer goes here. target_mode/target_files were
+        added 2026-04-15 as part of the self-modify pipeline — they
+        were surfaced by add_task but each node still needs to carry
+        them through its return dict or LangGraph drops them.
+        """
+        for key in ("model_preference", "coding_mode",
+                    "iterative_refinement",
+                    "target_mode", "target_files"):
             val = state.get(key)
-            if val:
+            if val is not None:
                 result[key] = val
         return result
 
