@@ -562,10 +562,10 @@ class CoderAgent:
 
         # Self-modify mode observable (Increment 1 — behavior unchanged,
         # just proves the flag reaches the coder node).
-        import sys as _sys
         target_mode = state.get("target_mode")
         target_files = state.get("target_files") or []
         if target_mode == "in_place":
+            import sys as _sys
             _sys.stdout.write(
                 f"🔓 [CoderAgent] target_mode=in_place "
                 f"target_files={target_files or '(empty)'} "
