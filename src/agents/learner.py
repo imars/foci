@@ -1056,6 +1056,40 @@ class LearnerAgent:
                     result["elapsed_s"] = round(time.time() - start, 1)
                     return result
 
+            # Composition search: 2-op DSL programs built by reusing
+            # the single-op detectors on transformed training pairs.
+            # Runs only if no single-op match has short-circuited above,
+            # so cost is paid only for puzzles the cheap path missed.
+            composition_candidate = self._solve_composition_puzzle(
+                test_input, train_examples)
+            if composition_candidate is not None:
+                shape = (f"{len(composition_candidate['predicted_output'])}x"
+                          f"{len(composition_candidate['predicted_output'][0])}")
+                match = composition_candidate.get("_training_match", False)
+                variant = composition_candidate.get("_variant", "?")
+                inner = composition_candidate.get("_inner_source", "?")
+                tag = (composition_candidate.get("_first_op")
+                       or composition_candidate.get("_last_op") or "?")
+                print(f"  🧪 [RuleExecutor] composition candidate ready "
+                      f"{variant} {tag}+{inner} "
+                      f"({shape}, training_match={match})")
+                if match:
+                    print(f"  🎯 [RuleExecutor] composition training_match="
+                          f"True — short-circuiting ({variant})")
+                    pred = composition_candidate["predicted_output"]
+                    result["predicted"] = pred
+                    result["rule_description"] = composition_candidate["rule"]
+                    result["best_score"] = 1.0
+                    result["best_iteration"] = -1
+                    result["iterations"] = []
+                    result["model_used"] = "composition_rule_executor"
+                    if expected and self._grids_equal(pred, expected):
+                        result["status"] = "correct"
+                    else:
+                        result["status"] = "wrong"
+                    result["elapsed_s"] = round(time.time() - start, 1)
+                    return result
+
             # Concept transformer for per-iteration hints
             ct = get_concept_transformer()
             if not ct.is_loaded:
@@ -1233,6 +1267,11 @@ class LearnerAgent:
                     print(f"  🧪 [RuleExecutor] injecting marker_crop "
                           f"candidate strategy={strat}")
                     candidates = list(candidates) + [marker_crop_candidate]
+                if iteration == 0 and composition_candidate is not None:
+                    variant = composition_candidate.get("_variant", "?")
+                    print(f"  🧪 [RuleExecutor] injecting composition "
+                          f"candidate {variant}")
+                    candidates = list(candidates) + [composition_candidate]
 
                 # Score each candidate — self_consistency primary, structural fallback
                 # Self-consistency won the validator comparison (AUC 0.847 vs
@@ -1902,7 +1941,13 @@ class LearnerAgent:
                 fixed_ok = False
                 break
 
-        if fixed_ok and fixed_box is not None:
+        # Generalization guard: a 1×1 fixed_offset crop is almost
+        # always overfit — "always pick this cell" is a degenerate
+        # rule that matches any training set whose outputs happen to
+        # be single cells but rarely generalizes. Real ARC crop rules
+        # have non-trivial extent in at least one dimension.
+        if (fixed_ok and fixed_box is not None
+                and fixed_box[2] * fixed_box[3] > 1):
             y, x, oh, ow = fixed_box
             program = [{
                 "op": "crop_fixed",
@@ -2089,6 +2134,160 @@ class LearnerAgent:
             )
             if cand and cand.get("_training_match"):
                 return cand
+
+        return None
+
+    def _solve_composition_puzzle(self,
+                                   test_input: List[List[int]],
+                                   train_examples: List[dict]
+                                   ) -> Optional[Dict[str, Any]]:
+        """Search 2-op DSL compositions by reusing the single-op detectors.
+
+        Two symmetric directions:
+
+        F-first — apply a candidate first-op F to every training input,
+        then rerun the single-op detectors on (F(input), output) pairs.
+        If any detector D produces a training-match, the composed
+        program is [F, *D_program].
+
+        F-last — for invertible ops only: apply F⁻¹ to every training
+        output, rerun detectors on (input, F⁻¹(output)) pairs. If D
+        produces a match, the composed program is [*D_program, F].
+
+        Run after all single-op detectors in Phase 0 so we only pay
+        the composition-search cost for puzzles no single-op solved.
+        """
+        from src.transformers.dsl import dsl_apply
+
+        if not train_examples or not test_input or not test_input[0]:
+            return None
+
+        # First-op library for F-first search. Geometric ops preserve
+        # cell values (so inner detectors see the same value set, which
+        # matters for tiling's generalization guard). Gravity is also
+        # value-preserving but irreversible, so it's F-first only.
+        first_op_lib: List[Dict[str, Any]] = [
+            {"op": "flip_h"},
+            {"op": "flip_v"},
+            {"op": "rot90"},
+            {"op": "rot180"},
+            {"op": "rot270"},
+            {"op": "transpose"},
+            {"op": "anti_transpose"},
+            {"op": "gravity", "params": {"direction": "down"}},
+            {"op": "gravity", "params": {"direction": "up"}},
+            {"op": "gravity", "params": {"direction": "left"}},
+            {"op": "gravity", "params": {"direction": "right"}},
+        ]
+
+        # Last-op library for F-last search. Each entry pairs an op
+        # with its inverse, used to transform training outputs back
+        # into the inner rule's target space. Only invertible ops.
+        last_op_lib: List[tuple] = [
+            ({"op": "flip_h"},         {"op": "flip_h"}),
+            ({"op": "flip_v"},         {"op": "flip_v"}),
+            ({"op": "rot180"},         {"op": "rot180"}),
+            ({"op": "transpose"},      {"op": "transpose"}),
+            ({"op": "anti_transpose"}, {"op": "anti_transpose"}),
+            ({"op": "rot90"},          {"op": "rot270"}),
+            ({"op": "rot270"},         {"op": "rot90"}),
+        ]
+
+        # Second-op detectors — same six single-op ones the rest of
+        # Phase 0 uses. Order matters only for tie-breaking: simplest
+        # detectors first so the composed program stays minimal.
+        inner_detectors = [
+            self._solve_geometric_puzzle,
+            self._solve_color_map_puzzle,
+            self._solve_crop_puzzle,
+            self._solve_gravity_puzzle,
+            self._solve_marker_crop_puzzle,
+            self._solve_tiling_puzzle,
+        ]
+
+        # -- F-first search -------------------------------------------------
+        for first_op in first_op_lib:
+            try:
+                transformed_test = dsl_apply([first_op], test_input)
+                transformed_train = [
+                    {"input": dsl_apply([first_op], ex["input"]),
+                     "output": ex["output"]}
+                    for ex in train_examples
+                ]
+            except Exception:
+                continue
+
+            for detector in inner_detectors:
+                try:
+                    inner_cand = detector(transformed_test, transformed_train)
+                except Exception:
+                    continue
+                if not inner_cand or not inner_cand.get("_training_match"):
+                    continue
+                inner_program = inner_cand.get("_program")
+                if not inner_program:
+                    continue
+                # Skip degenerate compositions where the inner op is
+                # the same as the first op — those are single-op rules
+                # the single-op detectors would have already caught.
+                if (len(inner_program) == 1
+                        and inner_program[0].get("op") == first_op.get("op")
+                        and inner_program[0].get("params")
+                            == first_op.get("params")):
+                    continue
+
+                composed = [first_op] + list(inner_program)
+                cand = self._candidate_from_program(
+                    composed, test_input, train_examples,
+                    source="composition_rule_executor",
+                    extras={
+                        "_variant": "first-then-inner",
+                        "_first_op": first_op.get("op"),
+                        "_inner_source": inner_cand.get("_source"),
+                    },
+                )
+                if cand and cand.get("_training_match"):
+                    return cand
+
+        # -- F-last search --------------------------------------------------
+        for last_op, inverse_op in last_op_lib:
+            try:
+                transformed_train = [
+                    {"input": ex["input"],
+                     "output": dsl_apply([inverse_op], ex["output"])}
+                    for ex in train_examples
+                ]
+            except Exception:
+                continue
+
+            for detector in inner_detectors:
+                try:
+                    inner_cand = detector(test_input, transformed_train)
+                except Exception:
+                    continue
+                if not inner_cand or not inner_cand.get("_training_match"):
+                    continue
+                inner_program = inner_cand.get("_program")
+                if not inner_program:
+                    continue
+                if (len(inner_program) == 1
+                        and inner_program[0].get("op") == last_op.get("op")
+                        and inner_program[0].get("params")
+                            == last_op.get("params")):
+                    continue
+
+                composed = list(inner_program) + [last_op]
+                cand = self._candidate_from_program(
+                    composed, test_input, train_examples,
+                    source="composition_rule_executor",
+                    extras={
+                        "_variant": "inner-then-last",
+                        "_last_op": last_op.get("op"),
+                        "_inner_source": inner_cand.get("_source"),
+                    },
+                )
+                if cand and cand.get("_training_match"):
+                    return cand
 
         return None
 
