@@ -128,6 +128,12 @@ class ExecutorAgent:
             "user_query": state.get("user_query", ""),
             "task_id": state.get("task_id", ""),
             "iterative_refinement": state.get("iterative_refinement", False),
+            # Self-modify fields: required to reach CoderAgent's
+            # in_place write path via _write_and_return's target_mode
+            # check. Without these, the filter drops them and the
+            # coder silently falls back to sandbox writes.
+            "target_mode": state.get("target_mode"),
+            "target_files": state.get("target_files") or [],
         }
 
         try:
