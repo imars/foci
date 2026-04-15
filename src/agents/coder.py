@@ -520,13 +520,14 @@ class CoderAgent:
 
         # Self-modify mode observable (Increment 1 — behavior unchanged,
         # just proves the flag reaches the coder node).
+        import sys as _sys
         target_mode = state.get("target_mode")
         target_files = state.get("target_files") or []
-        if target_mode == "in_place":
-            print(
-                f"🔓 [CoderAgent] target_mode=in_place "
-                f"target_files={target_files or '(empty)'} "
-                f"(Increment 1: flag observed, behavior unchanged)")
+        _sys.stdout.write(
+            f"🔓 [CoderAgent] target_mode={target_mode!r} "
+            f"target_files={target_files or '(empty)'} "
+            f"state_keys={sorted(state.keys())[:8]}...\n")
+        _sys.stdout.flush()
 
         # === MODEL ESCALATION: switch to a larger model if stuck ===
         last_error = state.get("last_tester_error", "")
