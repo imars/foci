@@ -908,24 +908,72 @@ async def compile_latex(body: dict):
         return {"status": -1, "log": f"Compilation service error: {e}"}
 
 
-# --- Voice transcription (OpenAI Whisper) ---
+# --- Voice transcription (cascading Whisper providers) ---
+
+# Provider cascade: try each in order until one works.
+# All use OpenAI-compatible /audio/transcriptions endpoint.
+_WHISPER_PROVIDERS = [
+    {
+        "name": "Groq",
+        "env_key": "GROQ_API_KEY",
+        "base_url": "https://api.groq.com/openai/v1",
+        "model": "whisper-large-v3-turbo",
+    },
+    {
+        "name": "OpenAI",
+        "env_key": "OPENAI_API_KEY",
+        "base_url": None,  # default
+        "model": "whisper-1",
+    },
+    {
+        "name": "OpenRouter",
+        "env_key": "OPENROUTER_API_KEY",
+        "base_url": "https://openrouter.ai/api/v1",
+        "model": "openai/whisper-1",
+    },
+]
+
+
+def _get_whisper_client():
+    """Return (OpenAI_client, model_name, provider_name) for the first
+    available Whisper provider, or raise if none are configured."""
+    from openai import OpenAI
+
+    for p in _WHISPER_PROVIDERS:
+        key = os.getenv(p["env_key"], "")
+        if not key:
+            continue
+        kwargs = {"api_key": key}
+        if p["base_url"]:
+            kwargs["base_url"] = p["base_url"]
+        try:
+            client = OpenAI(**kwargs)
+            return client, p["model"], p["name"]
+        except Exception as e:
+            print(f"[Transcribe] {p['name']} client init failed: {e}")
+            continue
+
+    configured = [p["env_key"] for p in _WHISPER_PROVIDERS]
+    raise RuntimeError(
+        f"No Whisper provider configured. Set one of: {', '.join(configured)} "
+        f"in your .env file. Groq is free: https://console.groq.com"
+    )
+
 
 @app.post("/api/transcribe")
 async def transcribe_audio(request: Request):
-    """Transcribe an audio blob via OpenAI Whisper.
+    """Transcribe an audio blob via Whisper (Groq → OpenAI → OpenRouter).
 
     Accepts raw audio (webm/ogg from MediaRecorder) as the request body.
-    Returns {"text": "transcribed words"}.
+    Returns {"text": "transcribed words", "provider": "Groq"}.
     """
     import tempfile
-    from openai import OpenAI
 
     body = await request.body()
     if not body or len(body) < 100:
         raise HTTPException(status_code=400, detail="Empty or too-short audio body")
 
     content_type = request.headers.get("content-type", "audio/webm")
-    # Map MIME to file extension for Whisper
     ext = ".webm"
     if "ogg" in content_type:
         ext = ".ogg"
@@ -935,19 +983,24 @@ async def transcribe_audio(request: Request):
         ext = ".wav"
 
     try:
-        client = OpenAI()  # uses OPENAI_API_KEY from env
+        client, model, provider = _get_whisper_client()
+    except RuntimeError as e:
+        raise HTTPException(status_code=503, detail=str(e))
+
+    try:
         with tempfile.NamedTemporaryFile(suffix=ext, delete=True) as tmp:
             tmp.write(body)
             tmp.flush()
             tmp.seek(0)
             transcription = client.audio.transcriptions.create(
-                model="whisper-1",
+                model=model,
                 file=tmp,
             )
-        return {"text": transcription.text}
+        print(f"[Transcribe] {provider}/{model}: \"{transcription.text[:80]}\"")
+        return {"text": transcription.text, "provider": provider}
     except Exception as e:
-        print(f"[Transcribe] Whisper error: {e}")
-        raise HTTPException(status_code=502, detail=f"Transcription failed: {e}")
+        print(f"[Transcribe] {provider}/{model} failed: {e}")
+        raise HTTPException(status_code=502, detail=f"{provider} transcription failed: {e}")
 
 
 # Serve built Svelte app in production
