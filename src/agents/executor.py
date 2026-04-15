@@ -134,6 +134,7 @@ class ExecutorAgent:
             # coder silently falls back to sandbox writes.
             "target_mode": state.get("target_mode"),
             "target_files": state.get("target_files") or [],
+            "self_modify_worktree": state.get("self_modify_worktree"),
         }
 
         try:

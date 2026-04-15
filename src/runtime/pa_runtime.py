@@ -297,7 +297,8 @@ class PARuntime:
 
     def add_task(self, user_query: str, focus_manifest: Any = None,
                   target_mode: Optional[str] = None,
-                  target_files: Optional[list] = None) -> Tuple[str, AgentState]:
+                  target_files: Optional[list] = None,
+                  self_modify_worktree: Optional[str] = None) -> Tuple[str, AgentState]:
         """Build the initial AgentState for a new pipeline task.
 
         target_mode / target_files are the self-modify pipeline mode
@@ -355,6 +356,7 @@ class PARuntime:
             "coding_mode": None,
             "target_mode": target_mode,
             "target_files": target_files or [],
+            "self_modify_worktree": self_modify_worktree,
         }
         print(f"[PA] Starting task {task_id} → {task_slug}/ on branch {focus_branch}")
         return task_id, init_state
@@ -372,7 +374,8 @@ class PARuntime:
         for key in ("model_preference", "coding_mode",
                     "iterative_refinement",
                     "target_mode", "target_files",
-                    "target_filename"):
+                    "target_filename",
+                    "self_modify_worktree"):
             val = state.get(key)
             if val is not None:
                 result[key] = val
