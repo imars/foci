@@ -987,6 +987,24 @@ class EventEmittingRuntime(PARuntime):
         agents_used = ["loki"]
 
         try:
+            # If this task was initiated by the scheduler (creator looks
+            # like "scheduler:<job_id>"), emit a structured event FIRST so
+            # the frontend can render a "⏰ fired by scheduler" badge on
+            # the task before Loki's normal planning events start.
+            if creator and creator.startswith("scheduler:"):
+                fired_job_id = creator.split(":", 1)[1]
+                fired_job = self._scheduler_skill.get(fired_job_id)
+                self._emit_to_ctx(
+                    ctx, "scheduler_fired", agent="scheduler",
+                    content=(
+                        f"⏰ Fired by scheduled job "
+                        f"{fired_job.name if fired_job else fired_job_id[:8]}"
+                    ),
+                    job_id=fired_job_id,
+                    job_name=(fired_job.name if fired_job else ""),
+                    generation=generation,
+                )
+
             self._emit_to_ctx(ctx, "agent_start", agent="loki", content="Loki is thinking...")
 
             # Loki thinks (fast LLM call)
@@ -1004,14 +1022,26 @@ class EventEmittingRuntime(PARuntime):
             self._emit_to_ctx(ctx, "agent_message", agent="loki", content=action_plan.reply)
 
             # Scheduler intent: Loki flagged a temporal request → create the
-            # job via SchedulerSkill. Confirmation is emitted separately so
-            # the user sees what was scheduled even if the reply didn't say.
+            # job via SchedulerSkill. We emit a structured schedule_created
+            # event so the frontend can render a card inline, AND a plain
+            # agent_message so existing chat renderers that ignore unknown
+            # event types still show a human-readable confirmation.
             if action_plan.schedule:
                 try:
                     job = self._apply_schedule_intent(
                         action_plan.schedule,
                         session_id=session_id,
                         user_prompt=stripped,
+                    )
+                    self._emit_to_ctx(
+                        ctx, "schedule_created", agent="loki",
+                        content=f"📅 Scheduled: {job.name}",
+                        job_id=job.id,
+                        job_name=job.name,
+                        trigger_type=job.trigger_type,
+                        trigger_spec=job.trigger_spec,
+                        next_run_at=job.next_run_at,
+                        action_type=job.action_type,
                     )
                     self._emit_to_ctx(
                         ctx, "agent_message", agent="loki",
