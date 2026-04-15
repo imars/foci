@@ -10,6 +10,75 @@
   let textareaEl = $state(null);
   let expanded = $state(false);
 
+  // === Voice input (Web Speech API) ===
+  let isListening = $state(false);
+  let speechSupported = $state(false);
+  let recognition = null;
+  // Text committed before the current recognition session.
+  // Interim results replace only the *current utterance* portion,
+  // keeping anything the user typed before clicking the mic.
+  let preExistingText = '';
+
+  $effect(() => {
+    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    speechSupported = !!SpeechRecognition;
+    // Cleanup on unmount
+    return () => {
+      if (recognition) {
+        try { recognition.abort(); } catch (_) {}
+      }
+    };
+  });
+
+  function toggleListening() {
+    if (isListening) {
+      recognition?.stop();
+      return;
+    }
+    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SpeechRecognition) return;
+
+    recognition = new SpeechRecognition();
+    recognition.continuous = true;
+    recognition.interimResults = true;
+    recognition.lang = 'en-US';
+
+    // Snapshot whatever is already in the input so we preserve it
+    preExistingText = inputValue;
+
+    recognition.onresult = (event) => {
+      let finalTranscript = '';
+      let interimTranscript = '';
+      for (let i = 0; i < event.results.length; i++) {
+        const result = event.results[i];
+        if (result.isFinal) {
+          finalTranscript += result[0].transcript;
+        } else {
+          interimTranscript += result[0].transcript;
+        }
+      }
+      // Append new speech after any pre-existing text
+      const spacer = preExistingText && !preExistingText.endsWith(' ') ? ' ' : '';
+      inputValue = preExistingText + spacer + finalTranscript + interimTranscript;
+      autoResize();
+    };
+
+    recognition.onend = () => {
+      isListening = false;
+    };
+
+    recognition.onerror = (e) => {
+      // 'no-speech' and 'aborted' are expected non-errors
+      if (e.error !== 'no-speech' && e.error !== 'aborted') {
+        console.warn('[Voice] SpeechRecognition error:', e.error);
+      }
+      isListening = false;
+    };
+
+    recognition.start();
+    isListening = true;
+  }
+
   // Session button long-press logic
   let pressTimer = $state(null);
   let longPressed = $state(false);
@@ -88,8 +157,13 @@
   function handleSubmit() {
     const trimmed = inputValue.trim();
     if (!trimmed) return;
+    // Stop any active voice recognition before submitting
+    if (isListening && recognition) {
+      recognition.stop();
+    }
     onsubmit(trimmed);
     inputValue = '';
+    preExistingText = '';
     resetHeight();
   }
 
@@ -169,6 +243,28 @@
         </div>
       {/if}
     </div>
+
+    <!-- Mic button (Web Speech API) — hidden if browser doesn't support it -->
+    {#if speechSupported}
+      <button
+        onclick={toggleListening}
+        class="mic-btn w-9 h-9 shrink-0 flex items-center justify-center rounded-lg transition-colors select-none cursor-pointer relative"
+        class:mic-listening={isListening}
+        title={isListening ? 'Stop listening' : 'Voice input'}
+        style="background: {isListening ? 'var(--error)' : 'var(--bg-tertiary)'}; color: {isListening ? '#fff' : 'var(--text-muted)'};"
+      >
+        {#if isListening}
+          <span class="mic-pulse"></span>
+        {/if}
+        <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="relative z-10">
+          <rect x="9" y="1" width="6" height="12" rx="3" />
+          <path d="M5 10a7 7 0 0 0 14 0" />
+          <line x1="12" y1="17" x2="12" y2="21" />
+          <line x1="8" y1="21" x2="16" y2="21" />
+        </svg>
+      </button>
+    {/if}
+
     {#if $isRunning}
       <button
         onclick={handleSubmit}
@@ -194,3 +290,26 @@
     {/if}
   </div>
 </div>
+
+<style>
+  /* Pulsing ring behind the mic button when listening */
+  .mic-pulse {
+    position: absolute;
+    inset: -4px;
+    border-radius: 0.5rem;
+    border: 2px solid var(--error);
+    animation: mic-ring 1.5s ease-out infinite;
+    pointer-events: none;
+  }
+
+  @keyframes mic-ring {
+    0% {
+      opacity: 0.7;
+      transform: scale(1);
+    }
+    100% {
+      opacity: 0;
+      transform: scale(1.4);
+    }
+  }
+</style>
