@@ -933,7 +933,8 @@ class EventEmittingRuntime(PARuntime):
                         "Raise proactivity first, or use !focus for the "
                         "standard sandbox pipeline."),
                 )
-                ctx["bus"].close()
+                if ctx and ctx.bus:
+                    ctx.bus.close()
                 return task_id
             self_modify_mode = True
             body = stripped[len("!self_modify "):].strip()
