@@ -579,6 +579,16 @@ class PARuntime:
 
     def coder_node(self, state: AgentState) -> Dict[str, Any]:
         print("[PA] 🎯 CODER invoked")
+        # Diagnostic observability for self-modify mode (2026-04-15):
+        # verify target_mode/target_files are still in state at the
+        # coder entry point.
+        if state.get("target_mode"):
+            import sys as _sys
+            _sys.stdout.write(
+                f"🔓 [coder_node] state has target_mode="
+                f"{state.get('target_mode')!r} "
+                f"target_files={state.get('target_files')!r}\n")
+            _sys.stdout.flush()
         # Guard: don't produce another version if the pipeline already succeeded
         if state.get("success"):
             print("[PA] ⏹️ CODER skipped — pipeline already succeeded")
@@ -889,6 +899,17 @@ print("Python version:", sys.version)
 
     def run(self, initial_state: AgentState, max_steps: int = 50):
         config = {"recursion_limit": max_steps}
+        # Diagnostic observability for self-modify mode (2026-04-15):
+        # verify target_mode/target_files are in initial_state AT the
+        # graph.invoke boundary. If they're here but missing downstream,
+        # LangGraph channel propagation is the culprit.
+        if initial_state.get("target_mode"):
+            import sys as _sys
+            _sys.stdout.write(
+                f"🔓 [PARuntime.run] invoking graph with "
+                f"target_mode={initial_state.get('target_mode')!r} "
+                f"target_files={initial_state.get('target_files')!r}\n")
+            _sys.stdout.flush()
         result = self.graph.invoke(initial_state, config)
         target_filename = result.get("target_filename") or self._get_target_filename(initial_state.get("focus_manifest"), initial_state.get("user_query", ""))
         task_slug = result.get("task_slug") or initial_state.get("task_slug", "")

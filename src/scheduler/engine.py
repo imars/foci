@@ -56,7 +56,7 @@ class RuntimeLike(Protocol):
 
     async def run_task(
         self,
-        prompt: str,
+        user_query: str,
         session_id: Optional[str] = None,
         creator: Optional[str] = None,
         generation: int = 1,
@@ -177,12 +177,23 @@ class SchedulerEngine:
             child_generation = min(job.generation + 1, self.max_generation + 1)
             if job.action_type == "loki_prompt":
                 prompt = job.action_payload.get("prompt") or job.description or job.name
-                await self.runtime.run_task(
-                    prompt=prompt,
+                # Positional user_query — EventEmittingRuntime.run_task
+                # names its first param user_query, not prompt.
+                task_id = await self.runtime.run_task(
+                    prompt,
                     session_id=job.owner if job.owner != "system" else None,
                     creator=f"scheduler:{job.id}",
                     generation=child_generation,
                 )
+                # Re-emit fired with the spawned task_id so the UI can
+                # pivot from a schedule_fired event to the new task's
+                # SSE stream.
+                if task_id:
+                    try:
+                        get_scheduler_bus().emit(make_fired(job, task_id=task_id))
+                    except Exception:
+                        log.debug("scheduler bus re-emit (fired w/ task_id) failed",
+                                  exc_info=True)
             elif job.action_type == "skill":
                 skill_name = job.action_payload.get("skill")
                 method = job.action_payload.get("method", "run")

@@ -26,9 +26,12 @@ class FakeRuntime:
         self.dispatch_calls = []
         self.skills = {}
 
-    async def run_task(self, prompt, session_id=None, creator=None, generation=1):
+    async def run_task(self, user_query, session_id=None, creator=None, generation=1):
+        # Keep the "prompt" key in the recorded call for test
+        # readability — the real runtime names its first param
+        # user_query, not prompt.
         self.run_task_calls.append({
-            "prompt": prompt,
+            "prompt": user_query,
             "session_id": session_id,
             "creator": creator,
             "generation": generation,
