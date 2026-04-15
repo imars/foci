@@ -305,6 +305,17 @@ class EventEmittingRuntime(PARuntime):
 
         if agent_name == "researcher":
             report = self.researcher.research(task, task_id="loki", task_slug="loki")
+            if report.get("_fallback"):
+                # Researcher silently degraded — surface as a real failure so
+                # the task_complete event reports success=False and the UI
+                # doesn't mislead the user. The saved YAML under
+                # out/loki/research_reports/ still contains the fallback
+                # report for debugging.
+                raise RuntimeError(
+                    "Researcher produced no research (fallback mode). "
+                    "Underlying error: "
+                    f"{(report.get('_fallback_error') or 'unknown')[:400]}"
+                )
             return report.get("summary", str(report))
         elif agent_name == "architect":
             result = self.architect.process(task, command="upscale")
@@ -345,6 +356,15 @@ class EventEmittingRuntime(PARuntime):
             mode = action.get("mode", None) if isinstance(action, dict) else None
             # Research the domain first
             report = self.researcher.research(task, task_id="learner", task_slug="learner")
+            if report.get("_fallback"):
+                # Don't feed an empty fallback report into the learner — it
+                # would just produce an empty domain spec and the failure
+                # would silently reach the UI as "success".
+                raise RuntimeError(
+                    "Researcher produced no research for learner "
+                    "(fallback mode). Underlying error: "
+                    f"{(report.get('_fallback_error') or 'unknown')[:400]}"
+                )
             result = learner.learn(query=task, research_report=report, gap_context=gap_context)
             if result is None:
                 return "Could not generate valid domain knowledge from research."
@@ -777,6 +797,12 @@ class EventEmittingRuntime(PARuntime):
 
             # Execute actions (if any)
             last_action_result = None
+            # Track whether any non-pipeline agent failed so task_complete can
+            # honestly report success=False. Before this was added, the
+            # event was hard-coded to success=True and a swallowed exception
+            # in _execute_action (e.g. researcher falling back to an empty
+            # report) would be silently marked complete in the UI.
+            action_failures: List[Dict[str, str]] = []
 
             # Pipeline decision
             # Analyst/triage/researcher are standalone agents — if Loki only
@@ -884,7 +910,9 @@ class EventEmittingRuntime(PARuntime):
                     self._emit_to_ctx(ctx, "agent_message", agent=agent_name, content=result)
                     last_action_result = result
                 except Exception as e:
-                    self._emit_to_ctx(ctx, "error", agent=agent_name, content=str(e))
+                    err_msg = str(e)
+                    action_failures.append({"agent": agent_name, "error": err_msg})
+                    self._emit_to_ctx(ctx, "error", agent=agent_name, content=err_msg)
 
             # Check if learner requested a pipeline dispatch (neural training)
             if (last_action_result
@@ -902,10 +930,23 @@ class EventEmittingRuntime(PARuntime):
             self._save_context(action_plan, stripped, action_plan.reply, last_action_result,
                               session_id=session_id)
 
+            # Honest success accounting: if any non-pipeline agent failed
+            # (including a researcher fallback surfaced as RuntimeError),
+            # report task_complete with success=False and attach the first
+            # error so the UI can render it.
+            task_succeeded = not action_failures
+            complete_content = action_plan.reply
+            if not task_succeeded:
+                first = action_failures[0]
+                complete_content = (
+                    f"{action_plan.reply}\n\n"
+                    f"⚠️ {first['agent']} failed: {first['error']}"
+                )
             self._emit_to_ctx(ctx, "task_complete", agent="system",
-                              content=action_plan.reply,
-                              success=True, task_id=task_id)
-            self._record_task(task_id, stripped, "complete",
+                              content=complete_content,
+                              success=task_succeeded, task_id=task_id)
+            self._record_task(task_id, stripped,
+                              "complete" if task_succeeded else "failed",
                               " → ".join(agents_used), task_start)
         except Exception as e:
             self._emit_to_ctx(ctx, "error", agent="system", content=str(e))
