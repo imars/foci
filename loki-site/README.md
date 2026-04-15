@@ -68,6 +68,20 @@ Or via the repo's Claude Preview launch config: **`loki-site`** (port 8002).
 4. Deploy. Cloudflare honours `_headers` automatically.
 5. Custom domain: **Pages project → Custom domains** (e.g. `loki.foqi.org`).
 
+## Updating the front-page backdrop video
+
+1. Drop the new video at `media/loki_backdrop.mp4` (at the repo root).
+2. Run from anywhere in the repo:
+   ```sh
+   ./loki-site/scripts/update-backdrop.sh
+   ```
+
+The script copies the file into `loki-site/assets/video/`, bumps the
+`?v=N` cache-bust query in `index.html`, commits, pushes to `main`, waits
+for Cloudflare Pages to rebuild, and probes the edge to confirm the new
+bytes are live. If the file is unchanged the script no-ops safely. Pass
+a custom path as the first argument if the source lives elsewhere.
+
 ## Editorial workflow
 
 For the bootstrap, content lives in hand-written HTML. Once Loki is
