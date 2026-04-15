@@ -1232,6 +1232,12 @@ class EventEmittingRuntime(PARuntime):
             prior_output = mem.get(self._ctx_key("loki_last_output_path", ctx.session_id), "")
 
             is_iterative = prior_source and len(prior_source) > 20
+            # Self-modify mode always runs fresh — never treat a
+            # previous sandbox run as a prior build for iterative
+            # refinement, because the target_filename and task_slug
+            # semantics are different (in_place uses repo paths).
+            if target_mode == "in_place":
+                is_iterative = False
             # Pass self-modify flags into add_task so they're in init_state
             # at graph.invoke time — Increment 1 proved that post-hoc
             # init_state[key] = val doesn't survive LangGraph's channel
