@@ -953,13 +953,21 @@ class EventEmittingRuntime(PARuntime):
             print(
                 f"🔓 [Loki] self_modify mode engaged "
                 f"(allowlist={self_modify_files or '(empty)'})")
+            # Self-modify always bypasses Loki's orchestration and runs
+            # the full pipeline directly — same as !focus — so target_mode
+            # reaches _run_pipeline_background cleanly. Returning here
+            # prevents the fall-through into Loki orchestration that
+            # would drop the flag on the floor.
+            return await self._run_pipeline(
+                stripped,
+                target_mode="in_place",
+                target_files=self_modify_files,
+            )
 
         # ── !focus escape hatch: bypass Loki, run full pipeline ──
         if stripped.startswith("!focus "):
             return await self._run_pipeline(
                 stripped[len("!focus "):].strip(),
-                target_mode=("in_place" if self_modify_mode else None),
-                target_files=self_modify_files,
             )
 
         # ── Loki orchestration ──
@@ -1172,6 +1180,12 @@ class EventEmittingRuntime(PARuntime):
         target_mode / target_files carry the self-modify flag from
         run_task into the AgentState the pipeline sees. For sandbox
         runs both are None and coder behavior is unchanged."""
+        import sys as _sys
+        _sys.stdout.write(
+            f"🔓 [Pipeline] _run_pipeline_background ENTER "
+            f"task={task_id} target_mode={target_mode} "
+            f"target_files={target_files}\n")
+        _sys.stdout.flush()
         status = "unknown"
         try:
             from langchain_core.messages import HumanMessage
