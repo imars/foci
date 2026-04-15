@@ -51,3 +51,4 @@ class AgentState(TypedDict):
     # sandbox-only behaviour this extends.
     target_mode: Optional[str]                          # "sandbox" (default) | "in_place"
     target_files: Optional[List[str]]                   # Allowlist of paths for in_place edits
+    self_modify_worktree: Optional[str]                 # Absolute path to the session worktree (Increment 3)

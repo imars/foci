@@ -1,39 +1,35 @@
-"""SelfModifySession — branch/commit/revert helpers for !self_modify runs.
+"""SelfModifySession — worktree-isolated branch/commit for !self_modify runs.
 
 The self-modify pipeline mode lets the PA_Runtime coder edit real
-project files in place instead of sandboxing into out/{slug}/v{N}/.
-That's a powerful capability and warrants a tight safety boundary:
+project files in place. Increment 2 proved the plumbing works but
+surfaced a critical safety bug: commits landed on main because the
+session created a branch without checking it out, so git_commit()
+targeted the main working tree.
 
-  1. Every run starts on its own branch so main is never touched
-     directly. Branch name: claude/self-modify-{slug}-{timestamp}.
-  2. The initial HEAD SHA is recorded so we can revert individual
-     files to their pre-run state if the tester rejects the change.
-  3. Commit only happens after an explicit commit() call from the
-     pipeline orchestrator — typically after the tester node passes.
-  4. Revert is granular per-file via `git checkout -- <path>` so
-     one bad file doesn't nuke a whole multi-file edit.
+Increment 3 fixes this by creating a dedicated **git worktree** for
+each session. Every self-modify run gets:
 
-Non-goals (intentionally omitted for v1):
-  - No push. The branch stays local; user pushes manually if they
-    want. Self-modify runs should be reviewable locally first.
-  - No PR creation. Same reason.
-  - No branch cleanup on exit. Abandoned branches are fine to leave
-    around — they're cheap, grep-able, and easy to `git branch -D`
-    by hand if they accumulate.
+  1. A fresh branch pointing at the initial HEAD
+  2. A fresh worktree at `.claude/worktrees/self-modify-{slug}-{ts}/`
+     checked out to that branch
+  3. All edits flow through the worktree path, never the main repo
+  4. Commits land on the session's branch in the worktree — main
+     is never touched
+  5. Post-run, the worktree is left intact for user review by
+     default. Set `cleanup=True` to remove it automatically.
 
-Usage from _run_pipeline_background:
+This lets multiple self-modify runs happen concurrently without
+interfering with each other or with main, and guarantees that a
+botched run can never corrupt main's working tree.
 
-    with SelfModifySession(task_slug="foo", allowlist=["src/a.py"]) as sm:
-        # pipeline runs here, coder edits allowlisted files
-        result = self.run(init_state)
-        if result.get("success"):
-            sm.commit(message="feat(self_modify): ...")
-        else:
-            sm.revert()
+Usage:
 
-Errors are raised — the caller decides how to handle them. No
-silent failure modes for git operations because a self-modify run
-that silently fails to commit is worse than one that loudly does.
+    session = SelfModifySession(task_slug="foo", allowlist=["src/a.py"])
+    with session:
+        # Coder must write to session.worktree_path / file, NOT repo root
+        (session.worktree_path / "src/a.py").write_text(new_content)
+        session.commit(message="feat: ...")
+    # After exit, branch + worktree exist. User reviews and merges.
 """
 
 from __future__ import annotations
@@ -46,6 +42,7 @@ from typing import List, Optional
 
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
+_WORKTREE_PARENT = _PROJECT_ROOT / ".claude" / "worktrees"
 
 
 def _run_git(args: List[str], cwd: Optional[Path] = None) -> str:
@@ -55,11 +52,12 @@ def _run_git(args: List[str], cwd: Optional[Path] = None) -> str:
         cwd=str(cwd or _PROJECT_ROOT),
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=60,
     )
     if result.returncode != 0:
         raise RuntimeError(
-            f"git {' '.join(args)} failed (exit {result.returncode}):\n"
+            f"git {' '.join(args)} (cwd={cwd or _PROJECT_ROOT}) "
+            f"failed (exit {result.returncode}):\n"
             f"  stderr: {result.stderr.strip()}\n"
             f"  stdout: {result.stdout.strip()}"
         )
@@ -68,19 +66,22 @@ def _run_git(args: List[str], cwd: Optional[Path] = None) -> str:
 
 @dataclass
 class SelfModifySession:
-    """Lightweight git workflow helper for !self_modify pipeline runs.
+    """Worktree-isolated git session for !self_modify pipeline runs.
 
-    task_slug: used in the branch name so runs are identifiable.
-    allowlist: paths (relative to repo root) that the coder is
-        permitted to touch. The pipeline is responsible for
-        enforcing this at the write boundary; the session only
-        uses it to decide which files to stage/revert.
+    task_slug: used in the branch and worktree directory names.
+    allowlist: repo-relative paths the coder is permitted to edit.
+        Enforcement is the caller's responsibility (the session only
+        uses this for the commit stage list).
+    cleanup: if True, __exit__ removes the worktree and branch on
+        clean exit. Default False leaves them for user review.
     """
     task_slug: str
     allowlist: List[str] = field(default_factory=list)
+    cleanup: bool = False
     branch_name: str = ""
     initial_sha: str = ""
     started_branch: str = ""
+    worktree_path: Optional[Path] = None
     committed: bool = False
     _entered: bool = False
 
@@ -96,131 +97,154 @@ class SelfModifySession:
             c if c.isalnum() or c in "-_" else "-" for c in self.task_slug
         )[:40].strip("-") or "run"
         self.branch_name = f"claude/self-modify-{safe_slug}-{ts}"
-        # Create the branch pointing at current HEAD — don't check it
-        # out, so the working tree stays on whatever the user had. The
-        # commit step will target this branch explicitly.
-        _run_git(["branch", self.branch_name])
+
+        # Worktree parent must exist
+        _WORKTREE_PARENT.mkdir(parents=True, exist_ok=True)
+        self.worktree_path = _WORKTREE_PARENT / f"self-modify-{safe_slug}-{ts}"
+
+        # `git worktree add -b <branch> <path> <ref>` creates both
+        # the branch and the worktree in one operation, starting
+        # from the given ref (main's current HEAD).
+        _run_git([
+            "worktree", "add", "-b", self.branch_name,
+            str(self.worktree_path), self.initial_sha,
+        ])
+
         print(
-            f"🔓 [SelfModify] session opened: branch={self.branch_name} "
+            f"🔓 [SelfModify] worktree session opened: "
+            f"branch={self.branch_name} "
             f"initial_sha={self.initial_sha[:9]} "
-            f"from={self.started_branch}"
+            f"from={self.started_branch} "
+            f"worktree={self.worktree_path}"
         )
         self._entered = True
         return self
 
     def __exit__(self, exc_type, exc_value, tb) -> bool:
-        # On exception, try to revert allowlisted files so a crash
-        # in the pipeline doesn't leave the working tree dirty. Never
-        # swallow the exception.
+        if not self._entered:
+            return False
+
+        # On exception with no commit, the worktree just stays with
+        # any partial edits — user can inspect. We don't try to
+        # "revert" because the worktree is isolated from main already.
         if exc_type is not None and not self.committed:
             print(
                 f"⚠️ [SelfModify] pipeline error ({exc_type.__name__}) — "
-                f"reverting allowlist files"
+                f"worktree left at {self.worktree_path} for inspection"
             )
+
+        # Optional cleanup: remove the worktree (and its branch if
+        # not committed). User can always `git worktree remove
+        # <path>` and `git branch -D <name>` manually later.
+        if self.cleanup:
             try:
-                self.revert()
-            except Exception as revert_err:
+                _run_git(
+                    ["worktree", "remove", "--force", str(self.worktree_path)])
                 print(
-                    f"⚠️ [SelfModify] revert also failed: {revert_err}"
-                )
-        return False  # don't suppress exceptions
+                    f"🧹 [SelfModify] removed worktree {self.worktree_path}")
+                # Only delete the branch if nothing was committed;
+                # otherwise preserve it for review.
+                if not self.committed:
+                    try:
+                        _run_git(["branch", "-D", self.branch_name])
+                    except Exception:
+                        pass
+            except Exception as e:
+                print(f"⚠️ [SelfModify] cleanup failed: {e}")
+
+        return False  # never suppress exceptions
 
     # ------------------------------------------------------------------ #
-    # Git operations
+    # Git operations (all scoped to the worktree)
     # ------------------------------------------------------------------ #
 
     def commit(self,
                 files: Optional[List[str]] = None,
                 message: str = "") -> str:
-        """Stage and commit changes to the self-modify branch.
+        """Stage and commit changes in the worktree.
 
-        If `files` is omitted, stage everything in the allowlist that
-        currently differs from HEAD. Message must be conventional-commits
-        format (the underlying git_commit helper enforces this).
+        If `files` is omitted, stages everything in the allowlist.
+        The commit lands on the session's branch because the
+        worktree's HEAD IS the session's branch — no branch
+        switching, no race with main.
         """
         if not self._entered:
             raise RuntimeError(
                 "SelfModifySession.commit called outside context manager")
+        if self.worktree_path is None:
+            raise RuntimeError(
+                "SelfModifySession.commit: worktree_path not set")
+
         to_stage = files if files is not None else list(self.allowlist)
         if not to_stage:
             raise ValueError(
                 "SelfModifySession.commit: no files to stage "
                 "(allowlist empty and no explicit files argument)")
 
-        # Stage each path individually so we don't accidentally pick up
-        # unrelated working-tree changes. git add <path> is safe on
-        # already-clean files — they become no-ops.
+        # Stage each allowlisted path from the worktree's perspective
         for path in to_stage:
-            _run_git(["add", "--", path])
+            _run_git(["add", "--", path], cwd=self.worktree_path)
 
-        # Commit on the current branch (where the working tree is) —
-        # we'll cherry-pick or switch after if needed. For v1, we just
-        # commit here and leave the session's named branch as the
-        # record. The actual rev-parse check below will tell us.
         if not message:
             message = (
                 f"feat(self_modify): pipeline edit on {self.task_slug}")
-        # Use the existing git_commit helper so conventional-commit
-        # enforcement and hook behavior is consistent.
-        from src.skills.git_skill import git_commit
-        result = git_commit(message)
-        if "Committed" not in result:
-            raise RuntimeError(
-                f"SelfModifySession.commit failed: {result}")
-        new_sha = _run_git(["rev-parse", "HEAD"])
-        # Move the named self-modify branch forward to point at the
-        # new commit so it's easy to find later.
-        _run_git(["branch", "-f", self.branch_name, new_sha])
+
+        # Commit in the worktree. This lands on the session's branch
+        # because the worktree has that branch checked out.
+        _run_git(
+            ["commit", "-m", message],
+            cwd=self.worktree_path,
+        )
+        new_sha = _run_git(
+            ["rev-parse", "HEAD"], cwd=self.worktree_path)
         self.committed = True
         print(
-            f"✅ [SelfModify] committed {new_sha[:9]} → {self.branch_name}"
+            f"✅ [SelfModify] committed {new_sha[:9]} → {self.branch_name} "
+            f"(worktree {self.worktree_path})"
         )
         return new_sha
 
     def revert(self, files: Optional[List[str]] = None) -> None:
-        """Restore allowlisted files to their initial SHA state.
+        """Reset allowlisted files in the worktree to the initial SHA.
 
-        Uses `git checkout <initial_sha> -- <path>` which is safe
-        (per-file, no branch switching) and doesn't touch untracked
-        files the coder may have created alongside.
+        Used when the tester rejects the edit. Since everything is
+        isolated in the worktree, "revert" just means restoring the
+        files there — main is never affected.
         """
-        if not self._entered:
-            return  # no-op outside context
+        if not self._entered or self.worktree_path is None:
+            return
         to_revert = files if files is not None else list(self.allowlist)
         if not to_revert:
             return
         print(
-            f"🔓 [SelfModify] reverting {len(to_revert)} file(s) "
-            f"to {self.initial_sha[:9]}"
+            f"🔓 [SelfModify] reverting {len(to_revert)} file(s) in "
+            f"worktree to {self.initial_sha[:9]}"
         )
         for path in to_revert:
             try:
-                _run_git(["checkout", self.initial_sha, "--", path])
+                _run_git(
+                    ["checkout", self.initial_sha, "--", path],
+                    cwd=self.worktree_path,
+                )
                 print(f"  ↩️  {path}")
             except RuntimeError as e:
-                # File may never have existed pre-run — that's okay,
-                # delete it instead.
                 print(f"  ⚠️  {path}: {e}")
 
     # ------------------------------------------------------------------ #
-    # Allowlist enforcement (callable from coder write path)
+    # Allowlist enforcement helpers
     # ------------------------------------------------------------------ #
 
-    def path_allowed(self, path: str) -> bool:
-        """Return True if the given path is in the allowlist.
-
-        Accepts either a relative path (matches directly) or an
-        absolute path (checked against allowlist as suffix of the
-        absolute path). Anchors at path-component boundaries so
-        'src/a.py' doesn't match 'src/a.py.backup'.
+    def resolve_path(self, rel_path: str) -> Path:
+        """Resolve a repo-relative path to an absolute path inside the
+        worktree. The coder's write path should always route through
+        this instead of constructing paths from the project root.
         """
+        if self.worktree_path is None:
+            raise RuntimeError("resolve_path called before session entry")
+        return (self.worktree_path / rel_path).resolve()
+
+    def path_allowed(self, path: str) -> bool:
+        """Return True if the given repo-relative path is in the allowlist."""
         if not self.allowlist:
             return False
-        abs_path = str(Path(path).resolve())
-        for allowed in self.allowlist:
-            allowed_abs = str((_PROJECT_ROOT / allowed).resolve())
-            if abs_path == allowed_abs:
-                return True
-            if path == allowed:
-                return True
-        return False
+        return path in self.allowlist

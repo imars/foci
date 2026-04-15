@@ -1238,6 +1238,35 @@ class EventEmittingRuntime(PARuntime):
             # semantics are different (in_place uses repo paths).
             if target_mode == "in_place":
                 is_iterative = False
+
+            # Increment 3: for in_place runs, open the worktree-isolated
+            # SelfModifySession BEFORE add_task so we can pass the
+            # worktree path through add_task into init_state. The
+            # worktree is the root the coder reads/writes against —
+            # main is never touched.
+            sm_session = None
+            sm_worktree_path: Optional[str] = None
+            if target_mode == "in_place" and target_files:
+                from src.runtime.self_modify_session import (
+                    SelfModifySession,
+                )
+                # Use the user query as the slug hint; full slug will
+                # be set by add_task via its LLM call.
+                slug_hint = query[:40]
+                sm_session = SelfModifySession(
+                    task_slug=slug_hint,
+                    allowlist=list(target_files),
+                )
+                sm_session.__enter__()
+                sm_worktree_path = str(sm_session.worktree_path)
+                self._emit_to_ctx(
+                    ctx, "agent_message", agent="system",
+                    content=(
+                        f"Self-modify worktree: {sm_session.worktree_path} "
+                        f"(branch {sm_session.branch_name}, "
+                        f"initial SHA {sm_session.initial_sha[:9]})"),
+                )
+
             # Pass self-modify flags into add_task so they're in init_state
             # at graph.invoke time — Increment 1 proved that post-hoc
             # init_state[key] = val doesn't survive LangGraph's channel
@@ -1246,6 +1275,7 @@ class EventEmittingRuntime(PARuntime):
                 query,
                 target_mode=target_mode,
                 target_files=target_files,
+                self_modify_worktree=sm_worktree_path,
             )
 
             # Only enter iterative mode if the new task is related to the prior one.
@@ -1318,26 +1348,9 @@ class EventEmittingRuntime(PARuntime):
             self._emit_to_ctx(ctx, "agent_start", agent="system",
                               content=f"Pipeline started: {query[:100]}")
 
-            # Self-modify session: open a branch, track initial SHA,
-            # commit or revert based on result. Only active in
-            # in_place mode; sandbox mode uses the existing coder
-            # git_commit call at write time.
-            sm_session = None
-            if target_mode == "in_place" and target_files:
-                from src.runtime.self_modify_session import (
-                    SelfModifySession,
-                )
-                sm_session = SelfModifySession(
-                    task_slug=init_state.get("task_slug", task_id[:8]),
-                    allowlist=target_files,
-                )
-                sm_session.__enter__()
-                self._emit_to_ctx(
-                    ctx, "agent_message", agent="system",
-                    content=(
-                        f"Self-modify branch: {sm_session.branch_name} "
-                        f"(initial SHA: {sm_session.initial_sha[:9]})"),
-                )
+            # The self-modify session was already opened above
+            # (before add_task), so the worktree path is already in
+            # init_state. No second open here — just reuse sm_session.
 
             # Set thread-local task_id so node overrides know which bus to use
             def _run_with_context():

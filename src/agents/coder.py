@@ -311,17 +311,26 @@ class CoderAgent:
 
         In sandbox mode: reads from out/{task_slug}/v{N}/{filename}.
         In in_place mode (target_mode == "in_place"): reads the file
-        at its absolute path from the project root. The filename is
-        expected to be a repo-relative path like "src/transformers/dsl.py"
-        when the pipeline is operating in in_place mode.
+        at its absolute path inside the self-modify worktree. The
+        worktree root is supplied via state["self_modify_worktree"]
+        (Increment 3 change — previously read from the main project
+        root, which is wrong for worktree-isolated runs).
         """
         st = state or {}
         target_mode = st.get("target_mode")
         if target_mode == "in_place":
-            # Filename should be a repo-relative path. Read from the
-            # foci project root (two levels up from this file).
             from pathlib import Path as _P
-            root = _P(__file__).resolve().parent.parent.parent
+            worktree = st.get("self_modify_worktree")
+            if worktree:
+                root = _P(worktree)
+            else:
+                # Fallback: project root. This path should never fire
+                # in normal use since _run_pipeline_background sets
+                # self_modify_worktree before graph.invoke.
+                root = _P(__file__).resolve().parent.parent.parent
+                print(
+                    f"⚠️ [CoderAgent] in_place read has no worktree — "
+                    f"falling back to project root (unsafe)")
             abs_path = root / filename
             try:
                 content = abs_path.read_text(encoding="utf-8")
@@ -1050,7 +1059,16 @@ class CoderAgent:
                 "source_code": None,
             }
 
-        root = _P(__file__).resolve().parent.parent.parent
+        worktree = state.get("self_modify_worktree")
+        if worktree:
+            root = _P(worktree)
+        else:
+            # Fallback path is unsafe (modifies main working tree).
+            # Emit a clear warning so the caller notices.
+            root = _P(__file__).resolve().parent.parent.parent
+            print(
+                f"⚠️ [CoderAgent] in_place write has no worktree — "
+                f"falling back to project root (UNSAFE, main repo)")
         abs_path = root / target_filename
         if not abs_path.parent.exists():
             # Don't auto-create directories — the allowlist should
@@ -1101,6 +1119,7 @@ class CoderAgent:
             # doesn't drop them on the coder-to-tester hop.
             "target_mode": "in_place",
             "target_files": allowlist,
+            "self_modify_worktree": state.get("self_modify_worktree"),
         }
         if current_model:
             result["current_model"] = current_model
