@@ -88,3 +88,7 @@ class PromoteDeferBody(BaseModel):
     trigger: str
     name: Optional[str] = None
     action_type: str = "loki_prompt"
+
+
+class SchedulePreviewBody(BaseModel):
+    trigger: str
