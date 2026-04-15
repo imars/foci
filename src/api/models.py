@@ -80,3 +80,11 @@ class ScheduleJobUpdate(BaseModel):
     max_runs: Optional[int] = None
     metadata: Optional[dict] = None
     enabled: Optional[bool] = None
+
+
+class PromoteDeferBody(BaseModel):
+    session_id: str
+    defer_index: int
+    trigger: str
+    name: Optional[str] = None
+    action_type: str = "loki_prompt"
