@@ -1180,12 +1180,16 @@ class EventEmittingRuntime(PARuntime):
         target_mode / target_files carry the self-modify flag from
         run_task into the AgentState the pipeline sees. For sandbox
         runs both are None and coder behavior is unchanged."""
-        import sys as _sys
-        _sys.stdout.write(
-            f"🔓 [Pipeline] _run_pipeline_background ENTER "
-            f"task={task_id} target_mode={target_mode} "
-            f"target_files={target_files}\n")
-        _sys.stdout.flush()
+        if target_mode:
+            # Explicit stdout.write+flush because uvicorn's asyncio
+            # event loop can swallow print() from background tasks
+            # (observed during Increment 1 shakedown on 2026-04-15).
+            import sys as _sys
+            _sys.stdout.write(
+                f"🔓 [Pipeline] _run_pipeline_background entered "
+                f"task={task_id} target_mode={target_mode} "
+                f"target_files={target_files}\n")
+            _sys.stdout.flush()
         status = "unknown"
         try:
             from langchain_core.messages import HumanMessage
