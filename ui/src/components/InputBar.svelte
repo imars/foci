@@ -13,32 +13,45 @@
   // === Voice input (Web Speech API) ===
   let isListening = $state(false);
   let speechSupported = $state(false);
+  let micError = $state('');
+  // Keep recognition ref outside of $state so Svelte's reactive
+  // system never touches it (avoids spurious $effect re-runs).
   let recognition = null;
   // Text committed before the current recognition session.
-  // Interim results replace only the *current utterance* portion,
-  // keeping anything the user typed before clicking the mic.
   let preExistingText = '';
 
-  $effect(() => {
-    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
-    speechSupported = !!SpeechRecognition;
-    // Cleanup on unmount
-    return () => {
-      if (recognition) {
-        try { recognition.abort(); } catch (_) {}
-      }
-    };
-  });
+  // Feature-detect once. Do NOT put cleanup here — $effect cleanup
+  // can fire on re-render and abort a live recognition session.
+  // Instead, cleanup is handled in toggleListening + handleSubmit.
+  const _SR = typeof window !== 'undefined'
+    ? (window.SpeechRecognition || window.webkitSpeechRecognition)
+    : null;
+  speechSupported = !!_SR;
 
-  function toggleListening() {
+  async function toggleListening() {
     if (isListening) {
       recognition?.stop();
       return;
     }
-    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
-    if (!SpeechRecognition) return;
+    if (!_SR) return;
+    micError = '';
 
-    recognition = new SpeechRecognition();
+    // Pre-flight: request mic access so we get a clear error before
+    // SpeechRecognition swallows it. Also forces the permission
+    // prompt if the user hasn't granted yet.
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      // Got access — release the stream immediately (SR manages its own)
+      stream.getTracks().forEach(t => t.stop());
+    } catch (err) {
+      console.warn('[Voice] Mic access denied:', err.message);
+      micError = err.name === 'NotAllowedError'
+        ? 'Mic permission denied'
+        : 'Mic unavailable: ' + err.message;
+      return;
+    }
+
+    recognition = new _SR();
     recognition.continuous = true;
     recognition.interimResults = true;
     recognition.lang = 'en-US';
@@ -57,26 +70,42 @@
           interimTranscript += result[0].transcript;
         }
       }
-      // Append new speech after any pre-existing text
       const spacer = preExistingText && !preExistingText.endsWith(' ') ? ' ' : '';
       inputValue = preExistingText + spacer + finalTranscript + interimTranscript;
       autoResize();
     };
 
     recognition.onend = () => {
+      console.log('[Voice] Recognition ended');
       isListening = false;
     };
 
     recognition.onerror = (e) => {
-      // 'no-speech' and 'aborted' are expected non-errors
-      if (e.error !== 'no-speech' && e.error !== 'aborted') {
-        console.warn('[Voice] SpeechRecognition error:', e.error);
+      console.warn('[Voice] SpeechRecognition error:', e.error);
+      // User-visible error for actionable problems
+      if (e.error === 'not-allowed') {
+        micError = 'Mic permission denied — check browser settings';
+      } else if (e.error === 'network') {
+        micError = 'Network error — Chrome sends audio to Google for processing';
+      } else if (e.error === 'service-not-allowed') {
+        micError = 'Speech service blocked — try Chrome (not Brave/Arc)';
+      } else if (e.error === 'audio-capture') {
+        micError = 'No microphone detected';
+      } else if (e.error !== 'no-speech' && e.error !== 'aborted') {
+        micError = 'Voice error: ' + e.error;
       }
       isListening = false;
     };
 
-    recognition.start();
-    isListening = true;
+    try {
+      recognition.start();
+      isListening = true;
+      console.log('[Voice] Recognition started');
+    } catch (err) {
+      console.warn('[Voice] start() threw:', err.message);
+      micError = 'Failed to start: ' + err.message;
+      isListening = false;
+    }
   }
 
   // Session button long-press logic
@@ -246,23 +275,31 @@
 
     <!-- Mic button (Web Speech API) — hidden if browser doesn't support it -->
     {#if speechSupported}
-      <button
-        onclick={toggleListening}
-        class="mic-btn w-9 h-9 shrink-0 flex items-center justify-center rounded-lg transition-colors select-none cursor-pointer relative"
-        class:mic-listening={isListening}
-        title={isListening ? 'Stop listening' : 'Voice input'}
-        style="background: {isListening ? 'var(--error)' : 'var(--bg-tertiary)'}; color: {isListening ? '#fff' : 'var(--text-muted)'};"
-      >
-        {#if isListening}
-          <span class="mic-pulse"></span>
+      <div class="relative shrink-0">
+        <button
+          onclick={toggleListening}
+          class="mic-btn w-9 h-9 flex items-center justify-center rounded-lg transition-colors select-none cursor-pointer relative"
+          class:mic-listening={isListening}
+          class:mic-error={!!micError}
+          title={micError || (isListening ? 'Stop listening' : 'Voice input')}
+          style="background: {isListening ? 'var(--error)' : micError ? 'var(--warning)' : 'var(--bg-tertiary)'}; color: {isListening ? '#fff' : micError ? 'var(--bg-primary)' : 'var(--text-muted)'};"
+        >
+          {#if isListening}
+            <span class="mic-pulse"></span>
+          {/if}
+          <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="relative z-10">
+            <rect x="9" y="1" width="6" height="12" rx="3" />
+            <path d="M5 10a7 7 0 0 0 14 0" />
+            <line x1="12" y1="17" x2="12" y2="21" />
+            <line x1="8" y1="21" x2="16" y2="21" />
+          </svg>
+        </button>
+        {#if micError}
+          <div class="absolute bottom-full mb-2 right-0 bg-[var(--bg-tertiary)] border border-[var(--warning)] text-[var(--warning)] text-xs rounded-lg px-3 py-1.5 whitespace-nowrap shadow-lg z-20">
+            {micError}
+          </div>
         {/if}
-        <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="relative z-10">
-          <rect x="9" y="1" width="6" height="12" rx="3" />
-          <path d="M5 10a7 7 0 0 0 14 0" />
-          <line x1="12" y1="17" x2="12" y2="21" />
-          <line x1="8" y1="21" x2="16" y2="21" />
-        </svg>
-      </button>
+      </div>
     {/if}
 
     {#if $isRunning}
