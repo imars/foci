@@ -321,6 +321,15 @@ class PARuntime:
         task_slug = self._generate_task_slug(user_query)
         ext = self._infer_extension(user_query)
         target_filename = f"{task_slug}{ext}"
+        # In-place mode: the coder edits allowlisted files, so the
+        # target_filename must be one of them (not a fresh task_slug
+        # derived from the prompt). Use the first allowlist entry as
+        # the primary target — multi-file edits are a follow-up.
+        if target_mode == "in_place" and target_files:
+            target_filename = target_files[0]
+            print(
+                f"[PA] in_place mode: target_filename="
+                f"{target_filename} (from target_files[0])")
         # Ensure output subdirectory exists (sandbox mode); in-place
         # mode doesn't use out/{slug}/ but the dir creation is idempotent
         task_out_dir = self.out_dir / task_slug
