@@ -298,7 +298,9 @@ class PARuntime:
     def add_task(self, user_query: str, focus_manifest: Any = None,
                   target_mode: Optional[str] = None,
                   target_files: Optional[list] = None,
-                  self_modify_worktree: Optional[str] = None) -> Tuple[str, AgentState]:
+                  self_modify_worktree: Optional[str] = None,
+                  workspace_id: Optional[str] = None,
+                  workspace_root: Optional[str] = None) -> Tuple[str, AgentState]:
         """Build the initial AgentState for a new pipeline task.
 
         target_mode / target_files are the self-modify pipeline mode
@@ -331,6 +333,14 @@ class PARuntime:
             print(
                 f"[PA] in_place mode: target_filename="
                 f"{target_filename} (from target_files[0])")
+        # Workspace mode with explicit FILES: pin the coder's target
+        # to the first named file so edits land on existing code
+        # instead of creating a slug-named new file in the worktree.
+        elif workspace_root and target_files:
+            target_filename = target_files[0]
+            print(
+                f"[PA] workspace mode: target_filename="
+                f"{target_filename} (from target_files[0])")
         # Ensure output subdirectory exists (sandbox mode); in-place
         # mode doesn't use out/{slug}/ but the dir creation is idempotent
         task_out_dir = self.out_dir / task_slug
@@ -357,6 +367,9 @@ class PARuntime:
             "target_mode": target_mode,
             "target_files": target_files or [],
             "self_modify_worktree": self_modify_worktree,
+            "workspace_id": workspace_id,
+            "workspace_root": workspace_root,
+            "touched_files": [],
         }
         print(f"[PA] Starting task {task_id} → {task_slug}/ on branch {focus_branch}")
         return task_id, init_state
@@ -375,7 +388,9 @@ class PARuntime:
                     "iterative_refinement",
                     "target_mode", "target_files",
                     "target_filename",
-                    "self_modify_worktree"):
+                    "self_modify_worktree",
+                    "workspace_id", "workspace_root",
+                    "touched_files"):
             val = state.get(key)
             if val is not None:
                 result[key] = val

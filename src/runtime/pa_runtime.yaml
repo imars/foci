@@ -88,6 +88,7 @@ lang_extensions:
   .plumbing: [plumbing, verification]
   .log: [debug, trace]
   .sql: [full, keys]
+  .md: [add, short]
 web_keywords: [web, html, website, page, browser, canvas, dom,
   three.js, threejs, webgl, p5.js, d3.js, phaser,
   javascript, "js ", .js, simulation, interactive,
