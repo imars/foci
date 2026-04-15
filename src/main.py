@@ -102,7 +102,11 @@ def main():
         import uvicorn
         uvicorn.run("src.api.server:app", host="0.0.0.0", port=args.port,
                     reload=True, reload_dirs=["src", "config"],
-                    reload_includes=["*.py", "*.yaml"])
+                    reload_includes=["*.py", "*.yaml"],
+                    reload_excludes=[
+                        "src/runtime/pa_runtime.yaml",
+                        "src/agents/pa_runtime.yaml",
+                    ])
         return
 
     # ── NEW: Assistant front-end (CLI + Gradio web UI) ─────────────────────

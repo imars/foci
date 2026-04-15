@@ -35,10 +35,11 @@ from src.api.models import (
     TaskSubmission, TaskResponse, MessageBody,
     SessionCreate, SessionUpdate, SessionResponse, SessionDetail, SessionEventsBody,
     BrowserAction,
-    ScheduleJobCreate, ScheduleJobUpdate, PromoteDeferBody,
+    ScheduleJobCreate, ScheduleJobUpdate, PromoteDeferBody, SchedulePreviewBody,
 )
 from src.api.events import get_bus, remove_bus
 from src.api.runtime_wrapper import EventEmittingRuntime
+from src.api.scheduler_bus import attach_scheduler_bus_loop, get_scheduler_bus
 
 app = FastAPI(title="Foci API", version="0.1.0")
 
@@ -71,6 +72,9 @@ async def startup_init():
     then start the scheduler tick loop once runtime is ready."""
     import asyncio
     loop = asyncio.get_running_loop()
+    # Attach the scheduler event bus to this loop so emits routed from
+    # the async tick loop land in the buffer immediately.
+    attach_scheduler_bus_loop(loop)
     # Runtime init is CPU/IO work — don't block the loop.
     await loop.run_in_executor(None, get_runtime)
     # Scheduler must be started from within the running loop so its
@@ -396,6 +400,83 @@ async def delete_scheduled_job(job_id: str):
     if not runtime.scheduler.cancel(job_id):
         raise HTTPException(status_code=404, detail=f"Job not found: {job_id}")
     return {"status": "deleted"}
+
+
+@app.get("/api/scheduler/events")
+async def stream_scheduler_events(cursor: int = 0):
+    """SSE stream of global scheduler events.
+
+    Emits schedule_created / schedule_updated / schedule_cancelled /
+    schedule_fired / schedule_completed for all jobs across all
+    sessions. The client filters by owner. Supports reconnection via
+    ?cursor=N — the bus uses absolute cursors that survive buffer
+    trimming.
+    """
+    bus = get_scheduler_bus()
+
+    async def event_generator():
+        idx = cursor
+        async for event in bus.iterate(from_cursor=idx):
+            idx += 1
+            yield event.to_sse()
+        yield "data: {\"event_type\": \"stream_end\"}\n\n"
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@app.post("/api/scheduler/preview")
+async def preview_schedule_trigger(body: SchedulePreviewBody):
+    """Parse a trigger spec without creating a job. Returns the trigger
+    type, canonical form, and the next 3 fire times (unix ts), or a
+    400 with the parse error.
+    """
+    from src.scheduler.triggers import (
+        CronTrigger,
+        IntervalTrigger,
+        OnceTrigger,
+        TriggerParseError,
+        parse_trigger,
+    )
+    import time as _time
+    now = int(_time.time())
+    try:
+        trig = parse_trigger(body.trigger, now_unix=now)
+    except TriggerParseError as e:
+        raise HTTPException(status_code=400, detail=f"bad trigger: {e}")
+    # Compute next 3 fire times by repeatedly asking the trigger for
+    # "next after". For one-shots the second call returns None.
+    fires: list[int] = []
+    cur = now
+    for _ in range(3):
+        nxt = trig.next_after(cur)
+        if nxt is None:
+            break
+        fires.append(nxt)
+        cur = nxt
+    return {
+        "trigger_type": trig.kind,
+        "canonical": trig.canonical(),
+        "next_fires": fires,
+    }
+
+
+@app.get("/api/sessions/{session_id}/deferred")
+async def get_session_deferred(session_id: str):
+    """Return the session's loki_deferred backlog. Each entry has
+    the shape {agent, task} written by Loki's planner."""
+    runtime = get_runtime()
+    mem = runtime._get_memory()
+    key = runtime._ctx_key("loki_deferred", session_id)
+    entries = mem.get(key, []) or []
+    return {"deferred": entries}
 
 
 @app.post("/api/scheduler/promote-defer")
