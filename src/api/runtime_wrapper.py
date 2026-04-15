@@ -1202,7 +1202,15 @@ class EventEmittingRuntime(PARuntime):
             prior_output = mem.get(self._ctx_key("loki_last_output_path", ctx.session_id), "")
 
             is_iterative = prior_source and len(prior_source) > 20
-            _, init_state = self.add_task(query)
+            # Pass self-modify flags into add_task so they're in init_state
+            # at graph.invoke time — Increment 1 proved that post-hoc
+            # init_state[key] = val doesn't survive LangGraph's channel
+            # propagation.
+            _, init_state = self.add_task(
+                query,
+                target_mode=target_mode,
+                target_files=target_files,
+            )
 
             # Only enter iterative mode if the new task is related to the prior one.
             # Compare the new LLM-generated slug with the prior slug — if they share
@@ -1260,14 +1268,10 @@ class EventEmittingRuntime(PARuntime):
                 self.memory.set("task_coding_mode", coding_mode)
                 print(f"🎯 [Pipeline] Coding mode: {coding_mode}")
 
-            # Self-modify mode plumbing (Increment 1 — observable but
-            # behavior-inert until the coder reads these fields).
-            if target_mode:
-                init_state["target_mode"] = target_mode
-                init_state["target_files"] = target_files or []
-                print(
-                    f"🔓 [Pipeline] target_mode={target_mode} "
-                    f"target_files={target_files or '(empty)'}")
+            # Self-modify mode: emit observability event. The flag
+            # itself was already set in init_state by add_task() — no
+            # post-hoc mutation needed (Increment 2 learning).
+            if target_mode == "in_place":
                 self._emit_to_ctx(
                     ctx, "agent_message", agent="system",
                     content=(
@@ -1278,12 +1282,79 @@ class EventEmittingRuntime(PARuntime):
             self._emit_to_ctx(ctx, "agent_start", agent="system",
                               content=f"Pipeline started: {query[:100]}")
 
+            # Self-modify session: open a branch, track initial SHA,
+            # commit or revert based on result. Only active in
+            # in_place mode; sandbox mode uses the existing coder
+            # git_commit call at write time.
+            sm_session = None
+            if target_mode == "in_place" and target_files:
+                from src.runtime.self_modify_session import (
+                    SelfModifySession,
+                )
+                sm_session = SelfModifySession(
+                    task_slug=init_state.get("task_slug", task_id[:8]),
+                    allowlist=target_files,
+                )
+                sm_session.__enter__()
+                self._emit_to_ctx(
+                    ctx, "agent_message", agent="system",
+                    content=(
+                        f"Self-modify branch: {sm_session.branch_name} "
+                        f"(initial SHA: {sm_session.initial_sha[:9]})"),
+                )
+
             # Set thread-local task_id so node overrides know which bus to use
             def _run_with_context():
                 self._thread_task_id.value = task_id
                 return self.run(init_state)
 
-            result = await asyncio.to_thread(_run_with_context)
+            try:
+                result = await asyncio.to_thread(_run_with_context)
+            except BaseException:
+                # Ensure session cleanup fires on pipeline crash
+                if sm_session is not None:
+                    try:
+                        sm_session.revert()
+                        sm_session.__exit__(None, None, None)
+                    except Exception as _re:
+                        print(f"⚠️ [SelfModify] cleanup error: {_re}")
+                raise
+
+            # Self-modify session disposition: commit on tester-pass,
+            # revert on tester-fail. The pipeline's result dict has
+            # "success" which reflects whether the final artifact
+            # exists and the tester approved it.
+            if sm_session is not None:
+                try:
+                    if result.get("success"):
+                        commit_msg = (
+                            f"feat(self_modify): pipeline edit on "
+                            f"{init_state.get('task_slug', task_id[:8])}")
+                        new_sha = sm_session.commit(message=commit_msg)
+                        self._emit_to_ctx(
+                            ctx, "agent_message", agent="system",
+                            content=(
+                                f"✅ Self-modify committed {new_sha[:9]} "
+                                f"to {sm_session.branch_name}"),
+                        )
+                    else:
+                        sm_session.revert()
+                        self._emit_to_ctx(
+                            ctx, "agent_message", agent="system",
+                            content=(
+                                f"⚠️ Self-modify tester rejected — "
+                                f"reverted {len(target_files)} file(s) "
+                                f"to {sm_session.initial_sha[:9]}"),
+                        )
+                except Exception as sm_err:
+                    print(
+                        f"⚠️ [SelfModify] disposition failed: {sm_err}")
+                    self._emit_to_ctx(
+                        ctx, "error", agent="system",
+                        content=f"Self-modify disposition failed: {sm_err}",
+                    )
+                finally:
+                    sm_session.__exit__(None, None, None)
 
             status = "complete"
             self._emit_to_ctx(ctx, "task_complete", agent="system",
@@ -1331,7 +1402,11 @@ class EventEmittingRuntime(PARuntime):
         target_mode / target_files are passed through to the background
         pipeline so !self_modify can reuse the !focus bypass path.
         """
-        task_id, init_state = self.add_task(query)
+        task_id, init_state = self.add_task(
+            query,
+            target_mode=target_mode,
+            target_files=target_files,
+        )
         ctx = self._setup_bus(task_id)
         task_start = time.time()
 
