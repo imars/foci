@@ -689,6 +689,20 @@ class EventEmittingRuntime(PARuntime):
         """Namespace a memory key by session_id to isolate concurrent sessions."""
         return f"{base}:{session_id}" if session_id else base
 
+    def _resolve_session_workspace(
+        self, session_id: Optional[str]) -> Optional[str]:
+        """Return the workspace_id bound to this session, if any."""
+        if not session_id:
+            return None
+        try:
+            from src.memory.session_store import get_session_store
+            sess = get_session_store().get(session_id)
+            if sess:
+                return sess.get("workspace_id")
+        except Exception as e:
+            print(f"⚠️ [runtime_wrapper] workspace resolve failed: {e}")
+        return None
+
     def _load_context(self, session_id: Optional[str] = None):
         mem = self._get_memory()
         return (
@@ -970,6 +984,28 @@ class EventEmittingRuntime(PARuntime):
                 stripped[len("!focus "):].strip(),
             )
 
+        # ── Workspace FILES suffix ──
+        # When a session is bound to a registered workspace, a trailing
+        # "FILES: a.py,b.py" block pins the coder's target to those
+        # existing files (inside the worktree). Without FILES, workspace
+        # sessions default to creating a slug-named new file in the
+        # worktree, same as sandbox mode does for a fresh repo.
+        workspace_target_files: list[str] = []
+        ws_id_for_task = self._resolve_session_workspace(session_id)
+        if ws_id_for_task:
+            import re as _re
+            m = _re.search(r"(?im)^FILES\s*:\s*(.+)$", stripped)
+            if m:
+                raw_list = m.group(1).strip()
+                workspace_target_files = [
+                    p.strip() for p in raw_list.split(",") if p.strip()
+                ]
+                stripped = _re.sub(
+                    r"(?im)^FILES\s*:\s*.+$", "", stripped).strip()
+                print(
+                    f"🪓 [Loki] workspace FILES pinned: "
+                    f"{workspace_target_files}")
+
         # ── Loki orchestration ──
         task_id = self._make_task_id(user_query)
         ctx = self._setup_bus(task_id, session_id=session_id)
@@ -1138,6 +1174,10 @@ class EventEmittingRuntime(PARuntime):
                     pipeline_query, task_id, ctx, task_start,
                     model_preference=model_pref,
                     coding_mode=coding_mode,
+                    workspace_id=ws_id_for_task,
+                    target_files=(
+                        workspace_target_files
+                        if workspace_target_files else None),
                 ))
                 return task_id  # Return immediately — user can keep chatting
 
@@ -1176,7 +1216,12 @@ class EventEmittingRuntime(PARuntime):
                 self._save_context(action_plan, stripped, action_plan.reply,
                                   session_id=session_id)
                 asyncio.create_task(self._run_pipeline_background(
-                    pipeline_query, task_id, ctx, task_start))
+                    pipeline_query, task_id, ctx, task_start,
+                    workspace_id=ws_id_for_task,
+                    target_files=(
+                        workspace_target_files
+                        if workspace_target_files else None),
+                ))
                 return task_id
 
             # Save context
@@ -1204,12 +1249,18 @@ class EventEmittingRuntime(PARuntime):
                                        model_preference: str = None,
                                        coding_mode: str = None,
                                        target_mode: Optional[str] = None,
-                                       target_files: Optional[List[str]] = None) -> None:
+                                       target_files: Optional[List[str]] = None,
+                                       workspace_id: Optional[str] = None) -> None:
         """Run the full pipeline in background. User chat stays responsive.
 
         target_mode / target_files carry the self-modify flag from
         run_task into the AgentState the pipeline sees. For sandbox
-        runs both are None and coder behavior is unchanged."""
+        runs both are None and coder behavior is unchanged.
+
+        workspace_id binds the pipeline to a registered Workspace.
+        When set, the coder writes inside an isolated git worktree on
+        that workspace's checkout instead of the default sandbox
+        out/{slug}/v{N}/ path."""
         if target_mode:
             # Explicit stdout.write+flush because uvicorn's asyncio
             # event loop can swallow print() from background tasks
@@ -1239,19 +1290,19 @@ class EventEmittingRuntime(PARuntime):
             if target_mode == "in_place":
                 is_iterative = False
 
-            # Increment 3: for in_place runs, open the worktree-isolated
-            # SelfModifySession BEFORE add_task so we can pass the
-            # worktree path through add_task into init_state. The
-            # worktree is the root the coder reads/writes against —
-            # main is never touched.
+            # Increment 3 / Workspaces: for in_place runs AND for
+            # workspace-bound runs, open the worktree-isolated session
+            # BEFORE add_task so we can pass the worktree path through
+            # add_task into init_state. The worktree is the root the
+            # coder reads/writes against — the main checkout of the
+            # target repo is never touched.
             sm_session = None
             sm_worktree_path: Optional[str] = None
+            workspace_root: Optional[str] = None
             if target_mode == "in_place" and target_files:
                 from src.runtime.self_modify_session import (
                     SelfModifySession,
                 )
-                # Use the user query as the slug hint; full slug will
-                # be set by add_task via its LLM call.
                 slug_hint = query[:40]
                 sm_session = SelfModifySession(
                     task_slug=slug_hint,
@@ -1266,6 +1317,38 @@ class EventEmittingRuntime(PARuntime):
                         f"(branch {sm_session.branch_name}, "
                         f"initial SHA {sm_session.initial_sha[:9]})"),
                 )
+            elif workspace_id:
+                from pathlib import Path
+                from src.workspace.workspace_store import (
+                    get_workspace_store,
+                )
+                from src.workspace.workspace_session import (
+                    WorkspaceSession,
+                )
+                ws = get_workspace_store().get(workspace_id)
+                if ws is None:
+                    raise RuntimeError(
+                        f"session is bound to workspace {workspace_id} "
+                        f"but no such workspace is registered")
+                slug_hint = query[:40]
+                sm_session = WorkspaceSession(
+                    repo_root=Path(ws.root),
+                    task_slug=slug_hint,
+                    allowlist=[],  # workspace mode: any file allowed
+                )
+                sm_session.__enter__()
+                sm_worktree_path = str(sm_session.worktree_path)
+                workspace_root = sm_worktree_path
+                get_workspace_store().touch(workspace_id)
+                self._emit_to_ctx(
+                    ctx, "agent_message", agent="system",
+                    content=(
+                        f"Workspace '{ws.name}' → worktree "
+                        f"{sm_session.worktree_path} "
+                        f"(branch {sm_session.branch_name}, "
+                        f"from {ws.root} @ "
+                        f"{sm_session.initial_sha[:9]})"),
+                )
 
             # Pass self-modify flags into add_task so they're in init_state
             # at graph.invoke time — Increment 1 proved that post-hoc
@@ -1276,6 +1359,8 @@ class EventEmittingRuntime(PARuntime):
                 target_mode=target_mode,
                 target_files=target_files,
                 self_modify_worktree=sm_worktree_path,
+                workspace_id=workspace_id,
+                workspace_root=workspace_root,
             )
 
             # Only enter iterative mode if the new task is related to the prior one.
@@ -1369,38 +1454,57 @@ class EventEmittingRuntime(PARuntime):
                         print(f"⚠️ [SelfModify] cleanup error: {_re}")
                 raise
 
-            # Self-modify session disposition: commit on tester-pass,
-            # revert on tester-fail. The pipeline's result dict has
-            # "success" which reflects whether the final artifact
-            # exists and the tester approved it.
+            # Worktree session disposition: commit on tester-pass,
+            # revert on tester-fail. Unified for both !self_modify (which
+            # edits Loki itself under an allowlist) and workspace-bound
+            # runs (which edit arbitrary codebases, tracking files via
+            # state["touched_files"]).
             if sm_session is not None:
                 try:
+                    # Forward touched files from AgentState into the
+                    # session so commit() can stage them. The coder
+                    # appends each write to state["touched_files"] via
+                    # _carry_preferences; result is the final state.
+                    if isinstance(result, dict):
+                        for _tf in (result.get("touched_files") or []):
+                            sm_session.record_touched(_tf)
                     if result.get("success"):
-                        commit_msg = (
-                            f"feat(self_modify): pipeline edit on "
-                            f"{init_state.get('task_slug', task_id[:8])}")
+                        if workspace_id:
+                            commit_msg = (
+                                f"feat(loki): pipeline edit on "
+                                f"{init_state.get('task_slug', task_id[:8])}")
+                        else:
+                            commit_msg = (
+                                f"feat(self_modify): pipeline edit on "
+                                f"{init_state.get('task_slug', task_id[:8])}")
                         new_sha = sm_session.commit(message=commit_msg)
+                        label = "Workspace" if workspace_id else "Self-modify"
                         self._emit_to_ctx(
                             ctx, "agent_message", agent="system",
                             content=(
-                                f"✅ Self-modify committed {new_sha[:9]} "
+                                f"✅ {label} committed {new_sha[:9]} "
                                 f"to {sm_session.branch_name}"),
                         )
                     else:
                         sm_session.revert()
+                        reverted = (
+                            len(sm_session.touched)
+                            if sm_session.touched
+                            else len(target_files or []))
+                        label = "Workspace" if workspace_id else "Self-modify"
                         self._emit_to_ctx(
                             ctx, "agent_message", agent="system",
                             content=(
-                                f"⚠️ Self-modify tester rejected — "
-                                f"reverted {len(target_files)} file(s) "
+                                f"⚠️ {label} tester rejected — "
+                                f"reverted {reverted} file(s) "
                                 f"to {sm_session.initial_sha[:9]}"),
                         )
                 except Exception as sm_err:
                     print(
-                        f"⚠️ [SelfModify] disposition failed: {sm_err}")
+                        f"⚠️ [Worktree] disposition failed: {sm_err}")
                     self._emit_to_ctx(
                         ctx, "error", agent="system",
-                        content=f"Self-modify disposition failed: {sm_err}",
+                        content=f"Worktree disposition failed: {sm_err}",
                     )
                 finally:
                     sm_session.__exit__(None, None, None)

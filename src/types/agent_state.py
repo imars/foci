@@ -52,3 +52,11 @@ class AgentState(TypedDict):
     target_mode: Optional[str]                          # "sandbox" (default) | "in_place"
     target_files: Optional[List[str]]                   # Allowlist of paths for in_place edits
     self_modify_worktree: Optional[str]                 # Absolute path to the session worktree (Increment 3)
+    # Workspace mode — when a session is bound to a registered Workspace,
+    # the pipeline edits that workspace's checkout inside an isolated
+    # worktree instead of Loki's own source tree. workspace_root is the
+    # absolute path to the task's dedicated worktree (distinct from
+    # self_modify_worktree, which stays pinned to Loki's own repo).
+    workspace_id: Optional[str]
+    workspace_root: Optional[str]
+    touched_files: Optional[List[str]]                  # Dynamic list of workspace-relative paths written this task

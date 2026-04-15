@@ -39,8 +39,8 @@ class SessionStore:
         # type: (dict) -> None
         self.file_skill.write_json(self._filename, data, self._data_dir)
 
-    def create(self, title=""):
-        # type: (str) -> dict
+    def create(self, title="", workspace_id=None):
+        # type: (str, Optional[str]) -> dict
         data = self._load()
         session_id = str(uuid.uuid4())[:8]
         now = time.time()
@@ -53,6 +53,7 @@ class SessionStore:
             "updated_at": now,
             "events": [],
             "task_ids": [],
+            "workspace_id": workspace_id,
         }
         data["sessions"][session_id] = session
         data["next_index"] = index + 1
@@ -75,14 +76,19 @@ class SessionStore:
             for s in sessions
         ]
 
-    def update(self, session_id, title=None):
-        # type: (str, Optional[str]) -> Optional[dict]
+    def update(self, session_id, title=None, workspace_id=None,
+                unset_workspace=False):
+        # type: (str, Optional[str], Optional[str], bool) -> Optional[dict]
         data = self._load()
         session = data["sessions"].get(session_id)
         if not session:
             return None
         if title is not None:
             session["title"] = title
+        if unset_workspace:
+            session["workspace_id"] = None
+        elif workspace_id is not None:
+            session["workspace_id"] = workspace_id
         session["updated_at"] = time.time()
         self._save(data)
         return session
