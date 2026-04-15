@@ -1767,6 +1767,17 @@ class LearnerAgent:
         if not test_values.issubset(train_values):
             return None
 
+        # Structural-signal guard: tiling rules built purely from
+        # "constant" per-value patterns are indistinguishable from
+        # memorization. Real tiling puzzles almost always have at
+        # least one "zero" or "copy_input" rule — those are the
+        # structural patterns that make tiling tiling (empty vs.
+        # self-similar sub-tiles). A purely-constant rule set matches
+        # training trivially and rarely generalizes, so refuse it.
+        rule_types = {rt for rt, _ in resolved.values()}
+        if rule_types == {"constant"}:
+            return None
+
         # Steps 4+5: hand off to the DSL interpreter — it runs the
         # tile_map program on the test input and re-validates against
         # training pairs.
@@ -2166,6 +2177,9 @@ class LearnerAgent:
         # cell values (so inner detectors see the same value set, which
         # matters for tiling's generalization guard). Gravity is also
         # value-preserving but irreversible, so it's F-first only.
+        # Parameter-free crops are shape-changers: applying them first
+        # reduces the grid, then the inner detector works on the
+        # cropped subgrid (catching "crop then X" compositions).
         first_op_lib: List[Dict[str, Any]] = [
             {"op": "flip_h"},
             {"op": "flip_v"},
@@ -2178,6 +2192,8 @@ class LearnerAgent:
             {"op": "gravity", "params": {"direction": "up"}},
             {"op": "gravity", "params": {"direction": "left"}},
             {"op": "gravity", "params": {"direction": "right"}},
+            {"op": "crop_bbox_nonzero"},
+            {"op": "crop_bbox_rarest"},
         ]
 
         # Last-op library for F-last search. Each entry pairs an op
