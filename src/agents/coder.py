@@ -477,6 +477,14 @@ class CoderAgent:
 
         ctx = self._parse_task_context(messages)
         target_filename = ctx["target_filename"]
+        # In in_place mode, the authoritative target_filename comes
+        # from state (populated by add_task from target_files[0]).
+        # Parsing from messages can pick up stale filenames across
+        # tester-feedback cycles.
+        if state.get("target_mode") == "in_place":
+            state_filename = state.get("target_filename")
+            if state_filename:
+                target_filename = state_filename
         user_request = ctx["user_request"]
         tester_feedback = ctx["tester_feedback"]
 
