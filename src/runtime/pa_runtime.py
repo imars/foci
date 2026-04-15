@@ -371,7 +371,8 @@ class PARuntime:
         """
         for key in ("model_preference", "coding_mode",
                     "iterative_refinement",
-                    "target_mode", "target_files"):
+                    "target_mode", "target_files",
+                    "target_filename"):
             val = state.get(key)
             if val is not None:
                 result[key] = val
@@ -589,13 +590,14 @@ class PARuntime:
     def coder_node(self, state: AgentState) -> Dict[str, Any]:
         print("[PA] 🎯 CODER invoked")
         # Diagnostic observability for self-modify mode (2026-04-15):
-        # verify target_mode/target_files are still in state at the
+        # verify target_mode/target_files/target_filename at the
         # coder entry point.
         if state.get("target_mode"):
             import sys as _sys
             _sys.stdout.write(
                 f"🔓 [coder_node] state has target_mode="
                 f"{state.get('target_mode')!r} "
+                f"target_filename={state.get('target_filename')!r} "
                 f"target_files={state.get('target_files')!r}\n")
             _sys.stdout.flush()
         # Guard: don't produce another version if the pipeline already succeeded
