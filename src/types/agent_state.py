@@ -42,3 +42,12 @@ class AgentState(TypedDict):
     researcher_iterations: int                          # How many times researcher has run this task
     last_research_findings_sig: Optional[str]           # Stagnation detection (like last_tester_error)
     prior_research_context: Optional[str]               # Accumulated findings for next research iteration
+    # Self-modify pipeline mode (root-gated). When target_mode == "in_place",
+    # the coder reads and writes existing project files at absolute paths
+    # instead of sandboxing into out/{task_slug}/v{N}/. target_files is the
+    # allowlist of paths the coder is permitted to touch; edits outside it
+    # are rejected. See project_learner_extender.md in memory for the
+    # design rationale and project_pa_runtime_scope.md for the earlier
+    # sandbox-only behaviour this extends.
+    target_mode: Optional[str]                          # "sandbox" (default) | "in_place"
+    target_files: Optional[List[str]]                   # Allowlist of paths for in_place edits

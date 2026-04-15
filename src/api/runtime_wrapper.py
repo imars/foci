@@ -913,9 +913,53 @@ class EventEmittingRuntime(PARuntime):
         """
         stripped = user_query.strip()
 
+        # ── !self_modify escape hatch: full pipeline with in-place coder ──
+        # Root-gated (proactivity 3 only). Accepts an optional trailing
+        # "FILES: path1,path2,..." block that becomes the allowlist for
+        # in-place edits. The prompt body is everything between the prefix
+        # and the FILES line. Parsing here (before Loki) because the gate
+        # is a safety boundary, not an orchestration choice.
+        self_modify_mode = False
+        self_modify_files: list[str] = []
+        if stripped.startswith("!self_modify "):
+            if self._proactivity < 3:
+                task_id = self._make_task_id(user_query)
+                ctx = self._setup_bus(task_id, session_id=session_id)
+                self._emit_to_ctx(
+                    ctx, "agent_message", agent="loki",
+                    content=(
+                        "⛔ !self_modify requires proactivity level 3 "
+                        f"(root). Current level: {self._proactivity}. "
+                        "Raise proactivity first, or use !focus for the "
+                        "standard sandbox pipeline."),
+                )
+                ctx["bus"].close()
+                return task_id
+            self_modify_mode = True
+            body = stripped[len("!self_modify "):].strip()
+            # Parse optional "FILES: a,b,c" suffix anywhere in the body
+            import re as _re
+            m = _re.search(r"(?im)^FILES\s*:\s*(.+)$", body)
+            if m:
+                raw_list = m.group(1).strip()
+                self_modify_files = [
+                    p.strip() for p in raw_list.split(",") if p.strip()
+                ]
+                # Strip the FILES line from the prompt body
+                body = _re.sub(
+                    r"(?im)^FILES\s*:\s*.+$", "", body).strip()
+            stripped = body
+            print(
+                f"🔓 [Loki] self_modify mode engaged "
+                f"(allowlist={self_modify_files or '(empty)'})")
+
         # ── !focus escape hatch: bypass Loki, run full pipeline ──
         if stripped.startswith("!focus "):
-            return await self._run_pipeline(stripped[len("!focus "):].strip())
+            return await self._run_pipeline(
+                stripped[len("!focus "):].strip(),
+                target_mode=("in_place" if self_modify_mode else None),
+                target_files=self_modify_files,
+            )
 
         # ── Loki orchestration ──
         task_id = self._make_task_id(user_query)
@@ -1119,8 +1163,14 @@ class EventEmittingRuntime(PARuntime):
     async def _run_pipeline_background(self, query: str, task_id: str,
                                        ctx: TaskContext, task_start: float,
                                        model_preference: str = None,
-                                       coding_mode: str = None) -> None:
-        """Run the full pipeline in background. User chat stays responsive."""
+                                       coding_mode: str = None,
+                                       target_mode: Optional[str] = None,
+                                       target_files: Optional[List[str]] = None) -> None:
+        """Run the full pipeline in background. User chat stays responsive.
+
+        target_mode / target_files carry the self-modify flag from
+        run_task into the AgentState the pipeline sees. For sandbox
+        runs both are None and coder behavior is unchanged."""
         status = "unknown"
         try:
             from langchain_core.messages import HumanMessage
@@ -1191,6 +1241,21 @@ class EventEmittingRuntime(PARuntime):
                 self.memory.set("task_coding_mode", coding_mode)
                 print(f"🎯 [Pipeline] Coding mode: {coding_mode}")
 
+            # Self-modify mode plumbing (Increment 1 — observable but
+            # behavior-inert until the coder reads these fields).
+            if target_mode:
+                init_state["target_mode"] = target_mode
+                init_state["target_files"] = target_files or []
+                print(
+                    f"🔓 [Pipeline] target_mode={target_mode} "
+                    f"target_files={target_files or '(empty)'}")
+                self._emit_to_ctx(
+                    ctx, "agent_message", agent="system",
+                    content=(
+                        f"Self-modify mode active — target_files: "
+                        f"{', '.join(target_files or [])}"),
+                )
+
             self._emit_to_ctx(ctx, "agent_start", agent="system",
                               content=f"Pipeline started: {query[:100]}")
 
@@ -1239,8 +1304,14 @@ class EventEmittingRuntime(PARuntime):
                               "loki → pipeline", task_start)
             self._teardown_bus(task_id, ctx)
 
-    async def _run_pipeline(self, query: str) -> str:
-        """Run the full LangGraph pipeline with its own bus (for !focus)."""
+    async def _run_pipeline(self, query: str,
+                             target_mode: Optional[str] = None,
+                             target_files: Optional[List[str]] = None) -> str:
+        """Run the full LangGraph pipeline with its own bus (for !focus).
+
+        target_mode / target_files are passed through to the background
+        pipeline so !self_modify can reuse the !focus bypass path.
+        """
         task_id, init_state = self.add_task(query)
         ctx = self._setup_bus(task_id)
         task_start = time.time()
@@ -1250,7 +1321,10 @@ class EventEmittingRuntime(PARuntime):
 
         # Launch in background for !focus too
         asyncio.create_task(self._run_pipeline_background(
-            query, task_id, ctx, task_start))
+            query, task_id, ctx, task_start,
+            target_mode=target_mode,
+            target_files=target_files,
+        ))
 
         return task_id
 
