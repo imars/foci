@@ -129,6 +129,42 @@ class EventEmittingRuntime(PARuntime):
         await self._scheduler_engine.stop()
         self._job_store.close()
 
+    # === Schedule intent application ===
+
+    def _apply_schedule_intent(
+        self,
+        schedule: Dict[str, Any],
+        session_id: Optional[str],
+        user_prompt: str,
+    ):
+        """Turn a Loki schedule intent dict into a scheduled job.
+
+        The plan.schedule field is free-form (parsed from LLM JSON) so we
+        pull fields defensively and fall back to the raw user prompt for
+        the payload if the LLM didn't provide one.
+        """
+        name = str(schedule.get("name") or "scheduled task").strip()[:100]
+        trigger = str(schedule.get("trigger") or "").strip()
+        if not trigger:
+            raise ValueError("schedule.trigger is required")
+        action_type = str(schedule.get("action_type") or "loki_prompt")
+        payload = schedule.get("action_payload") or {}
+        if not isinstance(payload, dict):
+            payload = {}
+        if action_type == "loki_prompt" and not payload.get("prompt"):
+            payload["prompt"] = user_prompt
+        description = str(schedule.get("description") or "")[:500]
+        owner = session_id or "system"
+        return self._scheduler_skill.schedule(
+            name=name,
+            trigger=trigger,
+            owner=owner,
+            description=description,
+            action_type=action_type,
+            action_payload=payload,
+            creator="loki",
+        )
+
     # === Agent dispatch (scheduler-side stub) ===
 
     async def dispatch_agent(
@@ -686,11 +722,28 @@ class EventEmittingRuntime(PARuntime):
     async def _loki_think(self, user_prompt: str, session_id: Optional[str] = None) -> LokiActionPlan:
         """Run Loki's LLM planning — fast, non-blocking."""
         history, notes, deferred, last_result = self._load_context(session_id)
+        # Surface this session's already-active scheduled jobs so Loki
+        # can reference them and avoid creating duplicates.
+        scheduled_jobs: List[Dict[str, Any]] = []
+        try:
+            active = self._scheduler_skill.list(owner=session_id, enabled=True) \
+                if session_id else []
+            for j in active[:5]:
+                scheduled_jobs.append({
+                    "id": j.id,
+                    "name": j.name,
+                    "trigger_spec": j.trigger_spec,
+                    "description": j.description,
+                    "action_payload": j.action_payload,
+                })
+        except Exception as e:
+            print(f"⚠️ [Loki] failed to list scheduled jobs: {e}")
+
         from src.runtime.llm_provider import LLMProvider
         llm = LLMProvider().get_task_llm(user_prompt)
         return await asyncio.to_thread(
             loki_plan, user_prompt, history, notes, deferred,
-            self._proactivity, llm, last_result,
+            self._proactivity, llm, last_result, scheduled_jobs,
         )
 
     # === Message interjection (user sends while pipeline runs) ===
@@ -849,6 +902,29 @@ class EventEmittingRuntime(PARuntime):
 
             # Emit Loki's reply IMMEDIATELY — user sees this right away
             self._emit_to_ctx(ctx, "agent_message", agent="loki", content=action_plan.reply)
+
+            # Scheduler intent: Loki flagged a temporal request → create the
+            # job via SchedulerSkill. Confirmation is emitted separately so
+            # the user sees what was scheduled even if the reply didn't say.
+            if action_plan.schedule:
+                try:
+                    job = self._apply_schedule_intent(
+                        action_plan.schedule,
+                        session_id=session_id,
+                        user_prompt=stripped,
+                    )
+                    self._emit_to_ctx(
+                        ctx, "agent_message", agent="loki",
+                        content=(
+                            f"📅 Scheduled: {job.name} — "
+                            f"{job.trigger_spec} (job {job.id[:8]})"
+                        ),
+                    )
+                except Exception as e:
+                    self._emit_to_ctx(
+                        ctx, "agent_message", agent="loki",
+                        content=f"⚠️ Could not schedule that: {e}",
+                    )
 
             # Execute actions (if any)
             last_action_result = None

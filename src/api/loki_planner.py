@@ -15,6 +15,11 @@ class LokiActionPlan:
     set_proactivity: Optional[int] = None
     model_preference: Optional[str] = None  # "local", "cloud", or specific model name
     coding_mode: Optional[str] = None  # "diff" (snippet-based) or "full" (full-file regeneration)
+    # Scheduler intent. When present, the runtime creates a scheduled job
+    # via SchedulerSkill and confirms in the reply. None means no temporal
+    # intent was detected for this turn. See SCHEDULE_GUIDANCE in the
+    # system prompt below for the expected shape.
+    schedule: Optional[Dict[str, Any]] = None
 
 
 SYSTEM_PROMPT = """You are Loki, an intelligent AI agent orchestrator. You GET THINGS DONE. Given a user message, decide what to do.
@@ -41,7 +46,7 @@ Context:
 {context}
 
 Respond with ONLY valid JSON (no markdown, no backticks):
-{{"reply": "your conversational response", "actions": [{{"agent": "name", "task": "description"}}], "notes": ["things to remember"], "defer": [{{"agent": "name", "task": "description"}}], "run_pipeline": false, "set_proactivity": null, "model_preference": null, "coding_mode": null}}
+{{"reply": "your conversational response", "actions": [{{"agent": "name", "task": "description"}}], "notes": ["things to remember"], "defer": [{{"agent": "name", "task": "description"}}], "run_pipeline": false, "set_proactivity": null, "model_preference": null, "coding_mode": null, "schedule": null}}
 
 Rules:
 - reply: ALWAYS present. Your natural conversational response to the user. Keep it concise.
@@ -52,6 +57,21 @@ Rules:
 - set_proactivity: Set to 0, 1, or 2 ONLY if the user asks to change it. Otherwise null.
 - model_preference: Extract if the user specifies a model preference. Set to "local" if they say "use local llms", "local models", "offline", "run locally". Set to "cloud" if they say "use cloud", "remote model". Set to a specific model name if they name one (e.g. "use qwen3:4b", "use deepseek"). Otherwise null.
 - coding_mode: Extract if the user specifies a coding approach. Set to "diff" if they say "diff coding", "diff-based", "diff mode", "snippet mode", "incremental coding". Set to "full" if they say "full file", "full-file mode", "regenerate full". Otherwise null. NOTE: "diff coding" is our own snippet-based code generation mode — do NOT dispatch a researcher to investigate it.
+- schedule: Present ONLY when the user wants something to happen at a SPECIFIC time or on a RECURRING schedule. Shape:
+  {{"name": "short label", "trigger": "<spec>", "action_type": "loki_prompt", "action_payload": {{"prompt": "exact prompt to run when the job fires"}}, "description": "optional longer text"}}
+  Trigger spec accepts raw 5-field cron ("0 9 * * *", "*/15 * * * 1-5"), named schedules (@daily, @hourly, @weekly, @monthly), interval mini-DSL ("every 15m", "every 2h"), clock ("at 9am", "at 14:30"), relative ("in 5 minutes", "in 2 hours"), "tomorrow 9am", or ISO 8601.
+  action_type is "loki_prompt" by default — the fire re-runs your normal pipeline against the payload prompt. Use "skill" only when you want a specific skill method (payload: {{"skill": "name", "method": "run", "args": [...], "kwargs": {{...}}}}).
+  Leave schedule=null when the user just wants something on a backlog with no specific time — that is defer, not schedule.
+
+Temporal intent detection — when to emit schedule:
+- Explicit recurring: "every morning at 8 summarize my inbox" → trigger "0 8 * * *", payload prompt "summarize my inbox"
+- Explicit one-time activation: "tomorrow at 9 start working on X" → trigger "tomorrow 9am", payload prompt "start working on X"
+- Monitoring / polling: "check my email every 15 minutes" → trigger "every 15m", payload prompt "check my email for anything urgent"
+- Intervention: "let me know when the build goes green", "if CI fails 3 times in a row, page me" → trigger "every 5m" (or similar interval), payload prompt that describes the check and escalation
+- Deadline: "remind me at 3pm to call Alex" → trigger "at 3pm", payload prompt "remind Ian to call Alex"
+- Soft/vague backlog ("later", "when you get a chance", "someday", "eventually") → use defer, NOT schedule. Defer is for backlog; schedule is for things with a real trigger.
+- When user already has related scheduled jobs (see "Scheduled jobs" context), do NOT re-create duplicates — reference the existing one and ask whether to replace it.
+- Always set schedule AND also put a short confirmation in reply ("Okay — I'll check your inbox every 15 minutes.").
 
 IMPORTANT — when to set run_pipeline=true:
 - User explicitly asks to build/create/produce/output/generate something
@@ -95,7 +115,8 @@ def _get_environment_summary() -> str:
 
 def _build_context(conversation_history: List[Dict], notes: List[str],
                    deferred: List[Dict], last_result: Optional[str] = None,
-                   reflections_text: str = "") -> str:
+                   reflections_text: str = "",
+                   scheduled_jobs: Optional[List[Dict]] = None) -> str:
     parts = []
     env_summary = _get_environment_summary()
     if env_summary:
@@ -113,6 +134,16 @@ def _build_context(conversation_history: List[Dict], notes: List[str],
     if deferred:
         items = [f"  - {d.get('agent', '?')}: {d.get('task', '?')}" for d in deferred[-5:]]
         parts.append("Deferred actions:\n" + "\n".join(items))
+    if scheduled_jobs:
+        # Surface existing jobs so Loki can reference them and avoid
+        # creating duplicates. Cap at 5 most-imminent by next_run_at.
+        items = []
+        for j in scheduled_jobs[:5]:
+            items.append(
+                f"  - {j.get('name', '?')} ({j.get('trigger_spec', '?')}): "
+                f"{j.get('description') or (j.get('action_payload') or {}).get('prompt', '')}"[:200]
+            )
+        parts.append("Scheduled jobs (already active for this session):\n" + "\n".join(items))
     if last_result:
         parts.append(f"Last agent result (already produced — reference this, don't re-create):\n  {last_result[:800]}")
     if reflections_text:
@@ -129,6 +160,9 @@ def _parse_plan(text: str) -> LokiActionPlan:
         cleaned = re.sub(r"\s*```$", "", cleaned)
 
     def _from_dict(data: dict) -> LokiActionPlan:
+        sched = data.get("schedule")
+        if not isinstance(sched, dict):
+            sched = None
         return LokiActionPlan(
             reply=str(data.get("reply", "")),
             actions=[a for a in data.get("actions", []) if isinstance(a, dict)],
@@ -138,6 +172,7 @@ def _parse_plan(text: str) -> LokiActionPlan:
             set_proactivity=data.get("set_proactivity"),
             model_preference=data.get("model_preference"),
             coding_mode=data.get("coding_mode"),
+            schedule=sched,
         )
 
     # Try 1: strict JSON parse
@@ -181,7 +216,8 @@ def _parse_plan(text: str) -> LokiActionPlan:
 
 def plan(user_prompt: str, conversation_history: List[Dict],
          notes: List[str], deferred: List[Dict],
-         proactivity: int, llm, last_result: Optional[str] = None) -> LokiActionPlan:
+         proactivity: int, llm, last_result: Optional[str] = None,
+         scheduled_jobs: Optional[List[Dict]] = None) -> LokiActionPlan:
     """Generate a Loki action plan for the given user prompt."""
     # Run reflection analysis (heuristic, no LLM, fast)
     reflections_text = ""
@@ -193,7 +229,8 @@ def plan(user_prompt: str, conversation_history: List[Dict],
         print(f"⚠️ [Loki] Reflection analysis failed: {e}")
 
     context = _build_context(conversation_history, notes, deferred, last_result,
-                             reflections_text=reflections_text)
+                             reflections_text=reflections_text,
+                             scheduled_jobs=scheduled_jobs)
     system = SYSTEM_PROMPT.format(proactivity=proactivity, context=context)
     prompt = f"{system}\n\nUser: {user_prompt}"
 
