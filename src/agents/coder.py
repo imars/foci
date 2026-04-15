@@ -518,6 +518,16 @@ class CoderAgent:
             print(f"🎯 [CoderAgent] Domain model hint: {domain_model_hint}")
         print(f"🎯 [CoderAgent] Preferences: model={model_preference}, coding={coding_mode}")
 
+        # Self-modify mode observable (Increment 1 — behavior unchanged,
+        # just proves the flag reaches the coder node).
+        target_mode = state.get("target_mode")
+        target_files = state.get("target_files") or []
+        if target_mode == "in_place":
+            print(
+                f"🔓 [CoderAgent] target_mode=in_place "
+                f"target_files={target_files or '(empty)'} "
+                f"(Increment 1: flag observed, behavior unchanged)")
+
         # === MODEL ESCALATION: switch to a larger model if stuck ===
         last_error = state.get("last_tester_error", "")
         current_model = state.get("current_model", "")
