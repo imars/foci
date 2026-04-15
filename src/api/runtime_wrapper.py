@@ -18,6 +18,9 @@ import re as _re
 from src.runtime.pa_runtime import PARuntime
 from src.api.events import PipelineEvent, TaskEventBus, create_bus, remove_bus, _buses
 from src.api.loki_planner import plan as loki_plan, LokiActionPlan
+from src.scheduler.engine import SchedulerEngine
+from src.scheduler.store import JobStore
+from src.skills.scheduler_skill import SchedulerSkill
 
 
 def _extract_uid(task: str) -> str | None:
@@ -60,6 +63,16 @@ class EventEmittingRuntime(PARuntime):
         # Lock for task context access
         self._ctx_lock: threading.Lock = threading.Lock()
 
+        # Scheduler: durable cron/interval/one-shot job store + tick engine.
+        # Instantiated here but NOT started — server.py starts/stops around
+        # the event loop lifespan so the engine has a running loop.
+        self._job_store = JobStore()
+        self._scheduler_skill = SchedulerSkill(self._job_store)
+        self._scheduler_engine = SchedulerEngine(self._job_store, self)
+        # Opt-in skill registry. Agents that want the scheduler ask for it
+        # by name via get_skill("scheduler"). Not handed out by default.
+        self._skills: Dict[str, Any] = {"scheduler": self._scheduler_skill}
+
     @property
     def proactivity(self) -> int:
         return self._proactivity
@@ -90,6 +103,56 @@ class EventEmittingRuntime(PARuntime):
                 # Cancel all
                 for ctx in self._task_contexts.values():
                     ctx.cancelled = True
+
+    # === Skill registry (opt-in, used by the scheduler engine) ===
+
+    def get_skill(self, name: str) -> Any:
+        """Look up a registered skill by name. Returns None if not found."""
+        return self._skills.get(name)
+
+    def register_skill(self, name: str, skill: Any) -> None:
+        self._skills[name] = skill
+
+    @property
+    def scheduler(self) -> SchedulerSkill:
+        """Convenience accessor for the SchedulerSkill singleton."""
+        return self._scheduler_skill
+
+    # === Scheduler lifecycle ===
+
+    def start_scheduler(self) -> None:
+        """Start the tick loop. Must be called from within a running event loop."""
+        self._scheduler_engine.start()
+
+    async def stop_scheduler(self) -> None:
+        """Stop the tick loop and close the job store."""
+        await self._scheduler_engine.stop()
+        self._job_store.close()
+
+    # === Agent dispatch (scheduler-side stub) ===
+
+    async def dispatch_agent(
+        self,
+        agent_name: str,
+        prompt: str,
+        session_id: Optional[str] = None,
+        creator: Optional[str] = None,
+        generation: int = 1,
+    ) -> Optional[str]:
+        """Dispatch a specific agent with a prompt.
+
+        Used by scheduled jobs with action_type='agent'. For now this
+        re-enters run_task with the prompt — Loki will route to the named
+        agent via its normal planning. A future revision can bypass Loki
+        and dispatch directly into PARuntime at the requested node.
+        """
+        framed = f"[scheduled via {creator or 'scheduler'}] {agent_name}: {prompt}"
+        return await self.run_task(
+            framed,
+            session_id=session_id,
+            creator=creator,
+            generation=generation,
+        )
 
     def _get_current_ctx(self) -> Optional[TaskContext]:
         """Get the TaskContext for the current thread's pipeline."""
@@ -732,10 +795,22 @@ class EventEmittingRuntime(PARuntime):
         except Exception as e:
             print(f"❌ [TaskHistory] Failed to record {task_id[:8]}: {e}")
 
-    async def run_task(self, user_query: str, session_id: Optional[str] = None) -> str:
+    async def run_task(
+        self,
+        user_query: str,
+        session_id: Optional[str] = None,
+        creator: Optional[str] = None,
+        generation: int = 1,
+    ) -> str:
         """Loki-orchestrated task execution. Returns task_id.
 
-        Non-blocking: Loki replies immediately, pipeline runs in background."""
+        Non-blocking: Loki replies immediately, pipeline runs in background.
+
+        `creator` and `generation` are used by the scheduler: jobs fired by
+        the scheduler pass creator="scheduler:{job_id}" and generation>=2
+        so temporal provenance flows through pipeline events and later
+        scheduler calls can enforce the max-generation guardrail.
+        """
         stripped = user_query.strip()
 
         # ── !focus escape hatch: bypass Loki, run full pipeline ──

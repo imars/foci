@@ -56,3 +56,27 @@ class SessionEventsBody(BaseModel):
 class BrowserAction(BaseModel):
     action: str
     params: dict = {}
+
+
+# --- Scheduler models ---
+
+class ScheduleJobCreate(BaseModel):
+    name: str
+    trigger: str
+    owner: str
+    description: str = ""
+    action_type: str = "loki_prompt"
+    action_payload: dict = {}
+    creator: str = "user"
+    max_runs: Optional[int] = None
+    metadata: dict = {}
+
+
+class ScheduleJobUpdate(BaseModel):
+    name: Optional[str] = None
+    description: Optional[str] = None
+    trigger: Optional[str] = None
+    action_payload: Optional[dict] = None
+    max_runs: Optional[int] = None
+    metadata: Optional[dict] = None
+    enabled: Optional[bool] = None
