@@ -159,6 +159,15 @@ class WorkspaceStore:
             return None
         return Workspace.from_dict(raw)
 
+    def find_by_root(self, root: str) -> Optional[Workspace]:
+        """Find workspace by resolved root path."""
+        resolved = str(Path(root).resolve())
+        data = self._load()
+        for raw in data["workspaces"].values():
+            if str(Path(raw.get("root", "")).resolve()) == resolved:
+                return Workspace.from_dict(raw)
+        return None
+
     def delete(self, workspace_id: str) -> bool:
         """Deregister a workspace. Files on disk are NOT removed."""
         data = self._load()

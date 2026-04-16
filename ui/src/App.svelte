@@ -6,28 +6,52 @@
   import SessionSidebar from './components/SessionSidebar.svelte';
   import WorkspacePicker from './components/WorkspacePicker.svelte';
   import { submitTask, streamEvents, cancelTask, sendMessage, fetchWorkspaces } from './lib/api.js';
-  import { events, currentTaskId, isRunning, latestOutput, sidebarOpen, proactivityLevel, activeSessionId, sessionStates, activeWorkspace, workspaces, workspacePickerOpen } from './lib/stores.js';
+  import { events, currentTaskId, isRunning, latestOutput, sidebarOpen, proactivityLevel, activeSessionId, sessions, sessionStates, activeWorkspace, workspaces, workspacePickerOpen } from './lib/stores.js';
   import { initSessions, autoTitle, setSseCloseCallback, setSseReconnectCallback, updateSessionState } from './lib/sessionManager.js';
 
   const proactivityLabels = ['reactive', 'suggestive', 'active', 'root'];
   const proactivityColors = ['var(--text-muted)', 'var(--warning)', 'var(--agent-loki)', '#ff2222'];
 
-  async function setProactivity(level) {
+  async function setProactivity(level, { exitingRoot = false } = {}) {
+    // Capture session id before await — Svelte 5 $ subscriptions
+    // can be stale after an async boundary.
+    const sessionId = $activeSessionId;
     proactivityLevel.set(level);
     try {
-      await fetch('/api/settings/proactivity', {
+      const payload = { level, session_id: sessionId };
+      if (exitingRoot) payload.exiting_root = true;
+      const res = await fetch('/api/settings/proactivity', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ level }),
+        body: JSON.stringify(payload),
       });
+      const data = await res.json();
+      // Root mode auto-binds foci workspace
+      if (data.workspace_id) {
+        // Add workspace to list FIRST so activeWorkspace can derive it
+        if (data.workspace) {
+          workspaces.update(list =>
+            list.find(w => w.id === data.workspace_id)
+              ? list : [...list, data.workspace]);
+        }
+        sessions.update(list =>
+          list.map(s => s.id === sessionId
+            ? { ...s, workspace_id: data.workspace_id } : s));
+      }
+      // Exiting root unbinds workspace
+      if (data.workspace_unbound) {
+        sessions.update(list =>
+          list.map(s => s.id === sessionId
+            ? { ...s, workspace_id: null } : s));
+      }
     } catch (e) { /* silent */ }
   }
 
   // Click cycles 0→1→2→0 (root excluded from normal cycling)
   function cycleProactivity() {
     if ($proactivityLevel === 3) {
-      // Exit root mode back to active
-      setProactivity(2);
+      // Exit root mode back to active, unbind foci workspace
+      setProactivity(2, { exitingRoot: true });
     } else {
       setProactivity(($proactivityLevel + 1) % 3);
     }
@@ -44,7 +68,7 @@
       if ($proactivityLevel === 2) {
         setProactivity(3);
       } else if ($proactivityLevel === 3) {
-        setProactivity(2);
+        setProactivity(2, { exitingRoot: true });
       }
     }, 800);
   }
