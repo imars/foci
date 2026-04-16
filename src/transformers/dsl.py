@@ -172,6 +172,85 @@ def _op_crop_bbox_rarest(grid: np.ndarray,
 # Primitives — tiling rule executor
 # ---------------------------------------------------------------------------
 
+def _op_periodic_fill(grid: np.ndarray, params: Dict[str, Any]) -> np.ndarray:
+    """Fill zeros in a periodically-patterned grid.
+
+    params (all optional — period auto-detected from the grid's
+    non-zero cells if not supplied):
+      period_h: integer vertical period
+      period_w: integer horizontal period
+
+    Auto-detection: finds the smallest (ph, pw) such that
+    grid[r, c] == grid[r+ph, c+pw] wherever both indices are in
+    bounds and both cells are non-zero. For each zero cell (r, c),
+    scans the periodic lattice for a non-zero neighbor and uses the
+    first value found.
+
+    Captures the family "grid is a tiled pattern with some cells
+    missing; fill the missing cells from the pattern" even when
+    each puzzle has a different period — the per-grid detection
+    handles it.
+    """
+    h, w = grid.shape
+    ph = int(params.get("period_h", 0)) or 0
+    pw = int(params.get("period_w", 0)) or 0
+
+    # Separable period detection: smallest row_period such that
+    # grid[r, c] == grid[r + row_period, c] wherever both are
+    # non-zero, and analogously for col_period. This captures the
+    # true tile-repetition structure that diagonal (ph, pw) can miss.
+    if ph <= 0:
+        for try_ph in range(2, h + 1):
+            ok = True
+            for r in range(h - try_ph):
+                if not ok:
+                    break
+                for c in range(w):
+                    a, b = grid[r, c], grid[r + try_ph, c]
+                    if a != 0 and b != 0 and a != b:
+                        ok = False
+                        break
+            if ok:
+                ph = try_ph
+                break
+    if pw <= 0:
+        for try_pw in range(2, w + 1):
+            ok = True
+            for r in range(h):
+                if not ok:
+                    break
+                for c in range(w - try_pw):
+                    a, b = grid[r, c], grid[r, c + try_pw]
+                    if a != 0 and b != 0 and a != b:
+                        ok = False
+                        break
+            if ok:
+                pw = try_pw
+                break
+
+    if ph <= 0 or pw <= 0:
+        return grid.copy()
+
+    out = grid.copy()
+    for r in range(h):
+        for c in range(w):
+            if out[r, c] != 0:
+                continue
+            found = False
+            # Scan the (row_period × col_period) rectangular lattice
+            for kr in range(-(r // ph) - 1, (h - r) // ph + 2):
+                for kc in range(-(c // pw) - 1, (w - c) // pw + 2):
+                    rr = r + kr * ph
+                    cc = c + kc * pw
+                    if 0 <= rr < h and 0 <= cc < w and grid[rr, cc] != 0:
+                        out[r, c] = grid[rr, cc]
+                        found = True
+                        break
+                if found:
+                    break
+    return out
+
+
 def _op_split_merge(grid: np.ndarray, params: Dict[str, Any]) -> np.ndarray:
     """Split the grid along an axis, combine the halves pixel-wise, recolor.
 
@@ -275,6 +354,8 @@ OPS: Dict[str, Callable[[np.ndarray, Dict[str, Any]], np.ndarray]] = {
     "tile_map": _op_tile_map,
     # split + combine halves
     "split_merge": _op_split_merge,
+    # fill zeros from a periodic pattern
+    "periodic_fill": _op_periodic_fill,
 }
 
 
@@ -346,6 +427,12 @@ def _op_tokens(op: DslOp) -> List[str]:
             f"op={params.get('operator')}",
             f"color={params.get('output_color')}",
         ]
+    if name == "periodic_fill":
+        return [
+            "periodic_fill",
+            f"ph={params.get('period_h')}",
+            f"pw={params.get('period_w')}",
+        ]
     # geometric ops are self-describing
     return [name]
 
@@ -395,6 +482,10 @@ def program_rule_text(program: DslProgram) -> str:
                 f"split {axis_name} and combine halves via "
                 f"{params.get('operator')}, "
                 f"recolor to {params.get('output_color')}")
+        elif name == "periodic_fill":
+            parts.append(
+                f"fill zeros from periodic pattern "
+                f"({params.get('period_h')}x{params.get('period_w')})")
         elif name == "flip_h":
             parts.append("flip horizontally (left-right mirror)")
         elif name == "flip_v":

@@ -1056,6 +1056,38 @@ class LearnerAgent:
                     result["elapsed_s"] = round(time.time() - start, 1)
                     return result
 
+            # Periodic-fill rule executor: output is a periodic tile
+            # pattern; input is the same pattern with some cells
+            # zeroed; task is to fill the zeros from the periodic
+            # structure. Catches "complete the repeating pattern".
+            periodic_fill_candidate = self._solve_periodic_fill_puzzle(
+                test_input, train_examples)
+            if periodic_fill_candidate is not None:
+                shape = (f"{len(periodic_fill_candidate['predicted_output'])}x"
+                          f"{len(periodic_fill_candidate['predicted_output'][0])}")
+                match = periodic_fill_candidate.get("_training_match", False)
+                ph = periodic_fill_candidate.get("_period_h", "?")
+                pw = periodic_fill_candidate.get("_period_w", "?")
+                print(f"  🧪 [RuleExecutor] periodic_fill candidate ready "
+                      f"period=({ph},{pw}) "
+                      f"({shape}, training_match={match})")
+                if match:
+                    print(f"  🎯 [RuleExecutor] periodic_fill training_match="
+                          f"True — short-circuiting (period {ph}x{pw})")
+                    pred = periodic_fill_candidate["predicted_output"]
+                    result["predicted"] = pred
+                    result["rule_description"] = periodic_fill_candidate["rule"]
+                    result["best_score"] = 1.0
+                    result["best_iteration"] = -1
+                    result["iterations"] = []
+                    result["model_used"] = "periodic_fill_rule_executor"
+                    if expected and self._grids_equal(pred, expected):
+                        result["status"] = "correct"
+                    else:
+                        result["status"] = "wrong"
+                    result["elapsed_s"] = round(time.time() - start, 1)
+                    return result
+
             # Split-merge rule executor: axis halving with pixel-wise
             # combination (OR/AND/XOR) of the non-zero masks, recolored.
             split_merge_candidate = self._solve_split_merge_puzzle(
@@ -1303,6 +1335,12 @@ class LearnerAgent:
                     print(f"  🧪 [RuleExecutor] injecting split_merge "
                           f"candidate axis={axis} op={op}")
                     candidates = list(candidates) + [split_merge_candidate]
+                if iteration == 0 and periodic_fill_candidate is not None:
+                    ph = periodic_fill_candidate.get("_period_h", "?")
+                    pw = periodic_fill_candidate.get("_period_w", "?")
+                    print(f"  🧪 [RuleExecutor] injecting periodic_fill "
+                          f"candidate period=({ph},{pw})")
+                    candidates = list(candidates) + [periodic_fill_candidate]
                 if iteration == 0 and composition_candidate is not None:
                     variant = composition_candidate.get("_variant", "?")
                     print(f"  🧪 [RuleExecutor] injecting composition "
@@ -2184,6 +2222,55 @@ class LearnerAgent:
 
         return None
 
+    def _solve_periodic_fill_puzzle(self,
+                                      test_input: List[List[int]],
+                                      train_examples: List[dict]
+                                      ) -> Optional[Dict[str, Any]]:
+        """Rule executor for periodic-pattern fill puzzles.
+
+        Contract:
+          - Output has the same shape as input.
+          - Cells where input is non-zero are preserved exactly in output.
+          - Cells where input is zero become non-zero in the output via
+            the periodic pattern defined by the non-zero cells.
+
+        The period is NOT required to be consistent across training
+        pairs — each grid has its own period, auto-detected at runtime
+        by the periodic_fill DSL op. The rule is "whatever the period
+        of this grid is, fill the zeros from it."
+
+        Follows the 5-step rule-executor pattern.
+        """
+        import numpy as np
+
+        if not train_examples or not test_input or not test_input[0]:
+            return None
+
+        for ex in train_examples:
+            if not ex.get("input") or not ex.get("output"):
+                return None
+            try:
+                inp = np.array(ex["input"], dtype=np.int64)
+                out = np.array(ex["output"], dtype=np.int64)
+            except Exception:
+                return None
+            if inp.ndim != 2 or out.ndim != 2 or inp.shape != out.shape:
+                return None
+            # Contract: output equals input wherever input is non-zero.
+            # (This is the "pure fill" signature — rules that also
+            # change existing values aren't this family.)
+            nonzero = inp != 0
+            if not np.array_equal(inp[nonzero], out[nonzero]):
+                return None
+
+        # Parameterless program — the op auto-detects the period per grid
+        program = [{"op": "periodic_fill", "params": {}}]
+        return self._candidate_from_program(
+            program, test_input, train_examples,
+            source="periodic_fill_rule_executor",
+            extras={"_auto_period": True},
+        )
+
     def _solve_split_merge_puzzle(self,
                                     test_input: List[List[int]],
                                     train_examples: List[dict]
@@ -2341,6 +2428,7 @@ class LearnerAgent:
             self._solve_gravity_puzzle,
             self._solve_marker_crop_puzzle,
             self._solve_split_merge_puzzle,
+            self._solve_periodic_fill_puzzle,
             self._solve_tiling_puzzle,
         ]
 
