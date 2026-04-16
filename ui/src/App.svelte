@@ -6,7 +6,7 @@
   import SessionSidebar from './components/SessionSidebar.svelte';
   import WorkspacePicker from './components/WorkspacePicker.svelte';
   import { submitTask, streamEvents, cancelTask, sendMessage, fetchWorkspaces, fetchProactivity } from './lib/api.js';
-  import { events, currentTaskId, isRunning, latestOutput, sidebarOpen, proactivityLevel, activeSessionId, sessions, sessionStates, activeWorkspace, workspaces, workspacePickerOpen } from './lib/stores.js';
+  import { events, currentTaskId, isRunning, latestOutput, sidebarOpen, proactivityLevel, activeSessionId, sessions, sessionStates, activeWorkspace, workspaces, workspacePickerOpen, workspaceIndexStatus } from './lib/stores.js';
   import { initSessions, autoTitle, setSseCloseCallback, setSseReconnectCallback, updateSessionState } from './lib/sessionManager.js';
 
   const proactivityLabels = ['reactive', 'suggestive', 'active', 'root'];
@@ -141,14 +141,22 @@
     });
   });
 
+  /** Fetch with retry — handles server-restart race where first request fails. */
+  async function fetchWithRetry(fn, retries = 3, delayMs = 500) {
+    for (let i = 0; i < retries; i++) {
+      try { return await fn(); } catch {
+        if (i < retries - 1) await new Promise(r => setTimeout(r, delayMs));
+      }
+    }
+    return null;
+  }
+
   // Initialize sessions on mount
   onMount(async () => {
     // Restore proactivity FIRST so the UI never shows an inconsistent
     // state (e.g. workspace bound but proactivity not yet at root).
-    try {
-      const data = await fetchProactivity();
-      proactivityLevel.set(data.proactivity);
-    } catch { /* default stays */ }
+    const proData = await fetchWithRetry(fetchProactivity);
+    if (proData) proactivityLevel.set(proData.proactivity);
     // Now load sessions and workspaces in parallel
     initSessions();
     fetchWorkspaces().then(list => workspaces.set(list)).catch(() => {});
@@ -281,7 +289,15 @@
         >Loki</button>
         {#if $activeWorkspace}
           <span class="text-[9px] text-[var(--text-muted)]">— your foci agent on</span>
-          <span class="text-[9px] text-[var(--text-secondary)] font-medium truncate max-w-[200px]">{$activeWorkspace.name}</span>
+          <span
+            class="text-[9px] font-medium truncate max-w-[200px] transition-colors
+                   {$workspaceIndexStatus?.status === 'indexing' || $workspaceIndexStatus?.status === 'pending'
+                     ? 'workspace-pulse'
+                     : ''}"
+            style="color: {$workspaceIndexStatus?.status === 'ready'
+              ? 'var(--accent)'
+              : 'var(--text-secondary)'}"
+          >{$activeWorkspace.name}</span>
         {:else}
           <span class="text-[9px] text-[var(--text-muted)]">— your foci agent</span>
         {/if}
