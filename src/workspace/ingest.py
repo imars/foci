@@ -240,11 +240,15 @@ def _get_ws_chroma(ws_id: str):
 
 
 def index_workspace_sync(ws_id: str, root: Path,
-                          monitoring_callback=None) -> Dict[str, Any]:
+                          progress_callback=None) -> Dict[str, Any]:
     """Synchronous workspace indexer — called from a thread.
 
     Each workspace gets its own ChromaDB directory to avoid corrupting
     the server's main vector_memory database.
+
+    progress_callback(indexed_files, total_files, chunks_stored) is
+    called after each batch flush so the caller can update monitoring
+    with intermediate progress.
     """
     try:
         out = subprocess.run(
@@ -319,6 +323,12 @@ def index_workspace_sync(ws_id: str, root: Path,
         if len(batch_docs) >= 20:
             _flush_batch(collection, batch_docs, batch_metas, batch_ids)
             batch_docs, batch_metas, batch_ids = [], [], []
+            if progress_callback:
+                try:
+                    progress_callback(
+                        indexed, len(source_files), collection.count())
+                except Exception:
+                    pass
 
     if batch_docs:
         _flush_batch(collection, batch_docs, batch_metas, batch_ids)

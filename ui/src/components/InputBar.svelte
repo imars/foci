@@ -374,8 +374,16 @@
           <button onclick={handleReindex} class="text-[10px] text-[var(--text-muted)] hover:text-[var(--text-secondary)]" title="Re-index">↻</button>
           <button onclick={handleDeleteIndex} class="text-[10px] text-[var(--text-muted)] hover:text-red-400" title="Delete index">✕</button>
         {:else if $workspaceIndexStatus?.status === 'indexing'}
-          <span class="text-[10px] text-[var(--warning)]" title="Embedding source files in background">
-            ⟳ indexing{$workspaceIndexStatus.indexed_files ? ` (${$workspaceIndexStatus.indexed_files} files)` : ''}...
+          {@const done = $workspaceIndexStatus.indexed_files || 0}
+          {@const total = $workspaceIndexStatus.total_files || 0}
+          {@const pct = total > 0 ? Math.round((done / total) * 100) : 0}
+          <span class="text-[10px] text-[var(--warning)] flex items-center gap-1" title="Embedding source files in background">
+            ⟳ {total > 0 ? `${done}/${total}` : 'indexing'}
+            {#if total > 0}
+              <span class="inline-block w-16 h-1.5 bg-[var(--bg-primary)] rounded-full overflow-hidden">
+                <span class="block h-full bg-[var(--warning)] rounded-full transition-[width] duration-500" style="width: {pct}%"></span>
+              </span>
+            {/if}
           </span>
         {:else if $workspaceIndexStatus?.status === 'pending'}
           <span class="text-[10px] text-[var(--text-muted)]">⏳ pending</span>

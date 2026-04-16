@@ -403,6 +403,7 @@ async def workspace_index_status(workspace_id: str):
     return {
         "status": mon.get("index_status", "none"),
         "indexed_files": mon.get("indexed_files", 0),
+        "total_files": mon.get("total_files", 0),
         "total_chunks": mon.get("total_chunks", 0),
         "indexed_at": mon.get("indexed_at"),
     }

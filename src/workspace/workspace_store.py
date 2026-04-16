@@ -321,7 +321,20 @@ class WorkspaceStore:
                 mon_bg["index_status"] = "indexing"
                 self.set_monitoring(workspace_id, mon_bg)
 
-                result = index_workspace_sync(workspace_id, root)
+                def _on_progress(files_done, files_total, chunks):
+                    ws_p = self.get(workspace_id)
+                    mon_p = dict(ws_p.monitoring) if ws_p else {}
+                    mon_p.update({
+                        "index_status": "indexing",
+                        "indexed_files": files_done,
+                        "total_files": files_total,
+                        "total_chunks": chunks,
+                    })
+                    self.set_monitoring(workspace_id, mon_p)
+
+                result = index_workspace_sync(
+                    workspace_id, root,
+                    progress_callback=_on_progress)
                 # Store the SHA we indexed at so future calls can
                 # detect whether the repo has changed.
                 result["indexed_sha"] = current_sha
