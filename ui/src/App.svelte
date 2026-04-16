@@ -4,8 +4,9 @@
   import InputBar from './components/InputBar.svelte';
   import OutputPreview from './components/OutputPreview.svelte';
   import SessionSidebar from './components/SessionSidebar.svelte';
-  import { submitTask, streamEvents, cancelTask, sendMessage } from './lib/api.js';
-  import { events, currentTaskId, isRunning, latestOutput, sidebarOpen, proactivityLevel, activeSessionId, sessionStates } from './lib/stores.js';
+  import WorkspacePicker from './components/WorkspacePicker.svelte';
+  import { submitTask, streamEvents, cancelTask, sendMessage, fetchWorkspaces } from './lib/api.js';
+  import { events, currentTaskId, isRunning, latestOutput, sidebarOpen, proactivityLevel, activeSessionId, sessionStates, activeWorkspace, workspaces, workspacePickerOpen } from './lib/stores.js';
   import { initSessions, autoTitle, setSseCloseCallback, setSseReconnectCallback, updateSessionState } from './lib/sessionManager.js';
 
   const proactivityLabels = ['reactive', 'suggestive', 'active', 'root'];
@@ -119,6 +120,9 @@
   // Initialize sessions on mount
   onMount(() => {
     initSessions();
+    // Preload workspaces so the header chip can render the bound name
+    // as soon as the active session is known.
+    fetchWorkspaces().then(list => workspaces.set(list)).catch(() => {});
   });
 
   async function handleSubmit(prompt) {
@@ -246,7 +250,12 @@
           style="color: {proactivityColors[$proactivityLevel]}"
           title="{proactivityLabels[$proactivityLevel]}{$proactivityLevel === 2 ? ' — hold for root' : $proactivityLevel === 3 ? ' — hold to exit root' : ' — click to cycle'}"
         >Loki</button>
-        <span class="text-[9px] text-[var(--text-muted)]">— your foci agent</span>
+        {#if $activeWorkspace}
+          <span class="text-[9px] text-[var(--text-muted)]">— your foci agent on</span>
+          <span class="text-[9px] text-[var(--text-secondary)] font-medium truncate max-w-[200px]">{$activeWorkspace.name}</span>
+        {:else}
+          <span class="text-[9px] text-[var(--text-muted)]">— your foci agent</span>
+        {/if}
       </div>
       <div class="flex items-center gap-3">
       </div>
@@ -262,4 +271,7 @@
 
   <!-- Preview sidebar -->
   <OutputPreview />
+
+  <!-- Workspace picker modal (mounted at root so it overlays the whole app) -->
+  <WorkspacePicker />
 </div>

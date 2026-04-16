@@ -28,10 +28,13 @@ class PipelineEventData(BaseModel):
 
 class SessionCreate(BaseModel):
     title: str = ""
+    workspace_id: Optional[str] = None
 
 
 class SessionUpdate(BaseModel):
     title: Optional[str] = None
+    workspace_id: Optional[str] = None
+    unset_workspace: bool = False
 
 
 class SessionResponse(BaseModel):
@@ -40,11 +43,45 @@ class SessionResponse(BaseModel):
     title: str
     created_at: float
     updated_at: float
+    workspace_id: Optional[str] = None
 
 
 class SessionDetail(SessionResponse):
     events: list[dict] = []
     task_ids: list[str] = []
+
+
+# --- Workspace models ---
+
+class WorkspaceCreate(BaseModel):
+    kind: str   # "local" | "git"
+    path: Optional[str] = None  # for kind="local"
+    url: Optional[str] = None   # for kind="git"
+    name: Optional[str] = None
+
+
+class WorkspaceResponse(BaseModel):
+    id: str
+    name: str
+    kind: str
+    root: str
+    origin: Optional[str] = None
+    default_branch: str
+    added_at: float
+    last_used_at: float
+    monitoring: dict = {}
+
+
+class PushBranchBody(BaseModel):
+    branch: str
+    remote: str = "origin"
+
+
+class CreatePRBody(BaseModel):
+    branch: str
+    title: str
+    body: str = ""
+    base: Optional[str] = None
 
 
 class SessionEventsBody(BaseModel):

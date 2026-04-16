@@ -3,7 +3,7 @@
   "configurations": [
     {
       "name": "foci-api",
-      "runtimeExecutable": "/Users/ian/.pyenv/versions/3.11.0/bin/python3",
+      "runtimeExecutable": "/Users/ian/dev/projects/agents/foci/.venv/bin/python",
       "runtimeArgs": ["src/main.py", "--mode", "api"],
       "port": 7860
     },
@@ -31,7 +31,7 @@
     {
       "name": "loki-site",
       "runtimeExecutable": "/Users/ian/.pyenv/shims/python3",
-      "runtimeArgs": ["-m", "http.server", "8002", "--directory", "loki-site"],
+      "runtimeArgs": ["-m", "http.server", "8002", "--directory", "/Users/ian/dev/projects/agents/foci/loki-site"],
       "port": 8002
     },
     {
