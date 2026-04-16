@@ -172,6 +172,53 @@ def _op_crop_bbox_rarest(grid: np.ndarray,
 # Primitives — tiling rule executor
 # ---------------------------------------------------------------------------
 
+def _op_split_merge(grid: np.ndarray, params: Dict[str, Any]) -> np.ndarray:
+    """Split the grid along an axis, combine the halves pixel-wise, recolor.
+
+    params:
+      axis:      "h" (split by width, halves are left|right)
+                 "v" (split by height, halves are top|bottom)
+      operator:  "or" | "and" | "xor" — combines the non-zero masks of
+                 the two halves pixel by pixel
+      output_color: the color to paint "true" cells in the result; "false"
+                 cells become 0
+
+    The output shape is the shape of one half. Raises ValueError if
+    the grid can't be cleanly halved along the requested axis.
+    """
+    axis = params.get("axis")
+    op = params.get("operator")
+    color = int(params.get("output_color", 1))
+    h, w = grid.shape
+    if axis == "h":
+        if w % 2 != 0:
+            raise ValueError(f"split_merge h: odd width {w}")
+        half = w // 2
+        left = grid[:, :half]
+        right = grid[:, half:]
+    elif axis == "v":
+        if h % 2 != 0:
+            raise ValueError(f"split_merge v: odd height {h}")
+        half = h // 2
+        left = grid[:half, :]
+        right = grid[half:, :]
+    else:
+        raise ValueError(f"split_merge: unknown axis {axis!r}")
+    m_left = left != 0
+    m_right = right != 0
+    if op == "or":
+        mask = m_left | m_right
+    elif op == "and":
+        mask = m_left & m_right
+    elif op == "xor":
+        mask = m_left ^ m_right
+    else:
+        raise ValueError(f"split_merge: unknown operator {op!r}")
+    out = np.zeros_like(left)
+    out[mask] = color
+    return out
+
+
 def _op_tile_map(grid: np.ndarray, params: Dict[str, Any]) -> np.ndarray:
     fh = int(params["fh"])
     fw = int(params["fw"])
@@ -226,6 +273,8 @@ OPS: Dict[str, Callable[[np.ndarray, Dict[str, Any]], np.ndarray]] = {
     "crop_bbox_rarest": _op_crop_bbox_rarest,
     # tiling
     "tile_map": _op_tile_map,
+    # split + combine halves
+    "split_merge": _op_split_merge,
 }
 
 
@@ -290,6 +339,13 @@ def _op_tokens(op: DslOp) -> List[str]:
             rt = rules[v][0] if rules[v] else "?"
             tokens.append(f"{v}:{rt}")
         return tokens
+    if name == "split_merge":
+        return [
+            "split_merge",
+            f"axis={params.get('axis')}",
+            f"op={params.get('operator')}",
+            f"color={params.get('output_color')}",
+        ]
     # geometric ops are self-describing
     return [name]
 
@@ -332,6 +388,13 @@ def program_rule_text(program: DslProgram) -> str:
             parts.append(
                 f"tile by ({params.get('fh')},{params.get('fw')}) with "
                 f"per-value training-derived mapping")
+        elif name == "split_merge":
+            axis_name = {"h": "horizontally", "v": "vertically"}.get(
+                params.get("axis"), params.get("axis"))
+            parts.append(
+                f"split {axis_name} and combine halves via "
+                f"{params.get('operator')}, "
+                f"recolor to {params.get('output_color')}")
         elif name == "flip_h":
             parts.append("flip horizontally (left-right mirror)")
         elif name == "flip_v":

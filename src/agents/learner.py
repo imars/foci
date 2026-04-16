@@ -1056,6 +1056,36 @@ class LearnerAgent:
                     result["elapsed_s"] = round(time.time() - start, 1)
                     return result
 
+            # Split-merge rule executor: axis halving with pixel-wise
+            # combination (OR/AND/XOR) of the non-zero masks, recolored.
+            split_merge_candidate = self._solve_split_merge_puzzle(
+                test_input, train_examples)
+            if split_merge_candidate is not None:
+                shape = (f"{len(split_merge_candidate['predicted_output'])}x"
+                          f"{len(split_merge_candidate['predicted_output'][0])}")
+                match = split_merge_candidate.get("_training_match", False)
+                axis = split_merge_candidate.get("_axis", "?")
+                operator = split_merge_candidate.get("_operator", "?")
+                print(f"  🧪 [RuleExecutor] split_merge candidate ready "
+                      f"axis={axis} op={operator} "
+                      f"({shape}, training_match={match})")
+                if match:
+                    print(f"  🎯 [RuleExecutor] split_merge training_match="
+                          f"True — short-circuiting ({axis}/{operator})")
+                    pred = split_merge_candidate["predicted_output"]
+                    result["predicted"] = pred
+                    result["rule_description"] = split_merge_candidate["rule"]
+                    result["best_score"] = 1.0
+                    result["best_iteration"] = -1
+                    result["iterations"] = []
+                    result["model_used"] = "split_merge_rule_executor"
+                    if expected and self._grids_equal(pred, expected):
+                        result["status"] = "correct"
+                    else:
+                        result["status"] = "wrong"
+                    result["elapsed_s"] = round(time.time() - start, 1)
+                    return result
+
             # Composition search: 2-op DSL programs built by reusing
             # the single-op detectors on transformed training pairs.
             # Runs only if no single-op match has short-circuited above,
@@ -1267,6 +1297,12 @@ class LearnerAgent:
                     print(f"  🧪 [RuleExecutor] injecting marker_crop "
                           f"candidate strategy={strat}")
                     candidates = list(candidates) + [marker_crop_candidate]
+                if iteration == 0 and split_merge_candidate is not None:
+                    axis = split_merge_candidate.get("_axis", "?")
+                    op = split_merge_candidate.get("_operator", "?")
+                    print(f"  🧪 [RuleExecutor] injecting split_merge "
+                          f"candidate axis={axis} op={op}")
+                    candidates = list(candidates) + [split_merge_candidate]
                 if iteration == 0 and composition_candidate is not None:
                     variant = composition_candidate.get("_variant", "?")
                     print(f"  🧪 [RuleExecutor] injecting composition "
@@ -2148,6 +2184,92 @@ class LearnerAgent:
 
         return None
 
+    def _solve_split_merge_puzzle(self,
+                                    test_input: List[List[int]],
+                                    train_examples: List[dict]
+                                    ) -> Optional[Dict[str, Any]]:
+        """Rule executor for split-and-combine puzzles.
+
+        Shape contract: output is exactly half the input along one
+        axis (output_h == input_h and 2*output_w == input_w → horizontal
+        split; or output_w == input_w and 2*output_h == input_h →
+        vertical split). Output uses a single non-zero color.
+
+        For each (axis, operator) pair, check whether combining the
+        non-zero masks of the two halves via the operator reproduces
+        the output's non-zero mask for every training pair, with a
+        consistent output color inferred from the outputs.
+
+        Follows the 5-step rule-executor pattern.
+        """
+        import numpy as np
+
+        if not train_examples or not test_input or not test_input[0]:
+            return None
+
+        # Normalize pairs + detect split axis
+        axis: Optional[str] = None
+        pairs = []
+        for ex in train_examples:
+            if not ex.get("input") or not ex.get("output"):
+                return None
+            try:
+                inp = np.array(ex["input"], dtype=np.int64)
+                out = np.array(ex["output"], dtype=np.int64)
+            except Exception:
+                return None
+            if inp.ndim != 2 or out.ndim != 2:
+                return None
+            ih, iw = inp.shape
+            oh, ow = out.shape
+            if oh == ih and ow * 2 == iw:
+                pair_axis = "h"
+            elif ow == iw and oh * 2 == ih:
+                pair_axis = "v"
+            else:
+                return None  # shape doesn't match split contract
+            if axis is None:
+                axis = pair_axis
+            elif axis != pair_axis:
+                return None  # inconsistent axis across pairs
+            pairs.append((inp, out))
+
+        # Infer output color: single non-zero value consistent across
+        # all training outputs. If outputs use multiple non-zero colors
+        # or different colors across pairs, this family doesn't apply.
+        output_color: Optional[int] = None
+        for _, out in pairs:
+            nonzero = [int(v) for v in np.unique(out) if int(v) != 0]
+            if len(nonzero) != 1:
+                return None
+            if output_color is None:
+                output_color = nonzero[0]
+            elif output_color != nonzero[0]:
+                return None
+        if output_color is None:
+            return None
+
+        # Try each operator
+        for operator in ("or", "xor", "and"):
+            program = [{
+                "op": "split_merge",
+                "params": {
+                    "axis": axis,
+                    "operator": operator,
+                    "output_color": int(output_color),
+                },
+            }]
+            cand = self._candidate_from_program(
+                program, test_input, train_examples,
+                source="split_merge_rule_executor",
+                extras={"_axis": axis, "_operator": operator,
+                         "_output_color": int(output_color)},
+            )
+            if cand and cand.get("_training_match"):
+                return cand
+
+        return None
+
     def _solve_composition_puzzle(self,
                                    test_input: List[List[int]],
                                    train_examples: List[dict]
@@ -2218,6 +2340,7 @@ class LearnerAgent:
             self._solve_crop_puzzle,
             self._solve_gravity_puzzle,
             self._solve_marker_crop_puzzle,
+            self._solve_split_merge_puzzle,
             self._solve_tiling_puzzle,
         ]
 
