@@ -270,15 +270,17 @@ def index_workspace_sync(ws_id: str, root: Path,
         return {"index_status": "failed",
                 "error": f"ChromaDB init failed: {e}"}
 
-    # Clear existing data for re-index
+    # Build a set of existing chunk IDs so we can skip already-indexed
+    # chunks (incremental fix-up instead of full wipe+rebuild).
+    existing_ids: set = set()
     try:
         existing = collection.get()
-        if existing["ids"]:
-            collection.delete(ids=existing["ids"])
+        existing_ids = set(existing["ids"]) if existing["ids"] else set()
     except Exception:
         pass
 
     indexed = 0
+    skipped = 0
     batch_docs: List[str] = []
     batch_metas: List[Dict] = []
     batch_ids: List[str] = []
@@ -294,8 +296,13 @@ def index_workspace_sync(ws_id: str, root: Path,
             continue
 
         chunks = _chunk_file(content)
+        file_had_new = False
         for i, chunk in enumerate(chunks):
             chunk_id = f"{ws_id}:{rel_path}:{i}"
+            if chunk_id in existing_ids:
+                skipped += 1
+                continue
+            file_had_new = True
             doc = f"# {rel_path}\n{chunk}"
             meta = {
                 "workspace_id": ws_id,
@@ -315,6 +322,31 @@ def index_workspace_sync(ws_id: str, root: Path,
 
     if batch_docs:
         _flush_batch(collection, batch_docs, batch_metas, batch_ids)
+
+    if skipped:
+        print(
+            f"📚 [Ingest] Skipped {skipped} cached chunks")
+
+    # Prune stale chunks — files deleted/renamed since last index.
+    # Build the set of valid IDs from this run and remove any existing
+    # IDs that aren't in it.
+    # chunk ID format: {ws_id}:{rel_path}:{chunk_idx}
+    # ws_id contains a hyphen (ws-abc12345), so split on ":" from the
+    # right to isolate the chunk_idx, then everything before the last
+    # ":" is the file prefix.
+    valid_prefixes = {f"{ws_id}:{rel}" for rel in source_files}
+    stale_ids = [
+        eid for eid in existing_ids
+        if eid.rsplit(":", 1)[0] not in valid_prefixes
+    ]
+    if stale_ids:
+        try:
+            # Delete in batches to avoid oversized requests
+            for i in range(0, len(stale_ids), 100):
+                collection.delete(ids=stale_ids[i:i + 100])
+            print(f"🗑️ [Ingest] Pruned {len(stale_ids)} stale chunks")
+        except Exception as e:
+            print(f"⚠️ [Ingest] Prune failed: {e}")
 
     total_chunks = collection.count()
     result = {
