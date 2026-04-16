@@ -85,9 +85,7 @@ lang_extensions:
 
   .py: [python script, ".py file", ".py ", pytorch, torch, basedetector, basetrainer, transformer detector, train a transformer, train model]
   .tex: [latex, " tex ", "tex,", "tex.", typeset, "tex document", "latex document", "math document", "academic paper", "research paper", " use tex"]
-  .plumbing: [plumbing, verification]
-  .log: [debug, trace]
-  .sql: [full, keys]
+  .sql: [" sql ", "sql query", "sql database", "select from", "create table"]
   .md: [add, short]
 web_keywords: [web, html, website, page, browser, canvas, dom,
   three.js, threejs, webgl, p5.js, d3.js, phaser,
