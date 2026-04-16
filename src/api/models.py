@@ -72,6 +72,8 @@ class WorkspaceResponse(BaseModel):
     added_at: float
     last_used_at: float
     monitoring: dict = {}
+    tree_map: str = ""
+    key_files_summary: str = ""
 
 
 class PushBranchBody(BaseModel):
