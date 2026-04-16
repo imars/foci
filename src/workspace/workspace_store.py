@@ -240,33 +240,31 @@ class WorkspaceStore:
             f"keys={len(key_files)} chars)")
 
         # Layer 3: background thread
+        # IMPORTANT: use set_monitoring() for all persistence here —
+        # doing _load() → _save() would race with the sync layer above
+        # and overwrite tree_map/key_files_summary with stale data.
         import threading
         def _bg_index():
             try:
-                data2 = self._load()
-                raw2 = data2["workspaces"].get(workspace_id)
-                if raw2:
-                    raw2.setdefault("monitoring", {})["index_status"] = "indexing"
-                    self._save(data2)
-
+                self.set_monitoring(workspace_id,
+                                     {"index_status": "indexing"})
                 result = index_workspace_sync(workspace_id, root)
-
-                data3 = self._load()
-                raw3 = data3["workspaces"].get(workspace_id)
-                if raw3:
-                    raw3.setdefault("monitoring", {}).update(result)
-                    self._save(data3)
+                # Merge result into existing monitoring (preserves
+                # any fields set by other paths).
+                ws_now = self.get(workspace_id)
+                mon = dict(ws_now.monitoring) if ws_now else {}
+                mon.update(result)
+                self.set_monitoring(workspace_id, mon)
             except Exception as e:
                 print(f"⚠️ [WorkspaceStore] background index failed: {e}")
                 try:
-                    data4 = self._load()
-                    raw4 = data4["workspaces"].get(workspace_id)
-                    if raw4:
-                        raw4.setdefault("monitoring", {}).update({
-                            "index_status": "failed",
-                            "error": str(e),
-                        })
-                        self._save(data4)
+                    ws_now = self.get(workspace_id)
+                    mon = dict(ws_now.monitoring) if ws_now else {}
+                    mon.update({
+                        "index_status": "failed",
+                        "error": str(e),
+                    })
+                    self.set_monitoring(workspace_id, mon)
                 except Exception:
                     pass
 

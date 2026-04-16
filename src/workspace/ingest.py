@@ -231,7 +231,7 @@ def index_workspace_sync(ws_id: str, root: Path,
         return {"status": "ready", "indexed_files": 0,
                 "indexed_at": time.time()}
 
-    collection_name = f"workspace:{ws_id}"
+    collection_name = f"ws_{ws_id}"
     try:
         vm = VectorMemory(collection_name=collection_name)
     except Exception as e:
@@ -326,7 +326,7 @@ def query_workspace_index(
     """
     from src.memory.vector_memory import VectorMemory
 
-    collection_name = f"workspace:{ws_id}"
+    collection_name = f"ws_{ws_id}"
     try:
         vm = VectorMemory(collection_name=collection_name)
     except Exception:
