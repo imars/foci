@@ -127,8 +127,13 @@ class ExecutorAgent:
             if ws_id:
                 try:
                     search_query = f"{user_query} {target_filename}"
+                    # Use the same embedding provider that built the
+                    # index to avoid dimension mismatches.
+                    _ep = (_ws.monitoring or {}).get(
+                        "embed_provider") if _ws else None
                     related = query_workspace_index(
-                        ws_id, search_query, n_results=5)
+                        ws_id, search_query, n_results=5,
+                        embed_provider=_ep)
                     if related:
                         task_msg += f"\n\n{format_related_code(related)}"
                 except Exception as e:
