@@ -1287,7 +1287,10 @@ class EventEmittingRuntime(PARuntime):
             # previous sandbox run as a prior build for iterative
             # refinement, because the target_filename and task_slug
             # semantics are different (in_place uses repo paths).
-            if target_mode == "in_place":
+            # Workspace-bound runs are also exempt: each task runs in
+            # its own fresh worktree, and the prior run's sandbox
+            # artifacts are irrelevant to the new workspace edit.
+            if target_mode == "in_place" or workspace_id:
                 is_iterative = False
 
             # Increment 3 / Workspaces: for in_place runs AND for
@@ -1468,7 +1471,15 @@ class EventEmittingRuntime(PARuntime):
                     if isinstance(result, dict):
                         for _tf in (result.get("touched_files") or []):
                             sm_session.record_touched(_tf)
-                    if result.get("success"):
+                    # Workspace runs with no touched files mean the
+                    # coder never wrote inside the worktree (e.g. it
+                    # fell through to sandbox for some reason).
+                    # Treat that as a silent no-op rather than a
+                    # commit failure — we skip the commit step
+                    # entirely and leave the empty branch for review.
+                    _can_commit = bool(
+                        sm_session.touched or sm_session.allowlist)
+                    if result.get("success") and _can_commit:
                         if workspace_id:
                             commit_msg = (
                                 f"feat(loki): pipeline edit on "
@@ -1484,6 +1495,17 @@ class EventEmittingRuntime(PARuntime):
                             content=(
                                 f"✅ {label} committed {new_sha[:9]} "
                                 f"to {sm_session.branch_name}"),
+                        )
+                    elif result.get("success") and not _can_commit:
+                        # Nothing to commit — leave the empty branch.
+                        label = "Workspace" if workspace_id else "Self-modify"
+                        self._emit_to_ctx(
+                            ctx, "agent_message", agent="system",
+                            content=(
+                                f"ℹ️ {label}: pipeline reported "
+                                f"success but no files were written "
+                                f"inside the worktree — nothing to "
+                                f"commit."),
                         )
                     else:
                         sm_session.revert()

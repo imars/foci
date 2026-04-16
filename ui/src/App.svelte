@@ -246,7 +246,7 @@
         <button
           onclick={() => workspacePickerOpen.set(true)}
           class="ml-2 px-2 py-0.5 text-[10px] border border-[var(--border)] rounded hover:bg-[var(--bg-primary)] text-[var(--text-secondary)] truncate max-w-[200px]"
-          title={$activeWorkspace ? `Workspace: ${$activeWorkspace.root}` : 'No workspace bound — click to pick'}
+          title={$activeWorkspace ? `Workspace: ${$activeWorkspace.root} (click to change)` : 'No workspace bound — click to pick'}
         >
           {#if $activeWorkspace}
             📂 {$activeWorkspace.name}
