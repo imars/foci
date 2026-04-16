@@ -47,7 +47,7 @@
             direction: agents small enough to reason about, narrow enough to trust, and legible
             enough that their mistakes can be <em class="text-text">explained</em> rather than merely apologised for.
           </p>
-          <a href="#" class="inline-block mt-4 text-[0.72rem] uppercase tracking-[0.2em] text-loki hover:text-loki-bright">Read the full essay →</a>
+          <a href="#legible-agents" class="inline-block mt-4 text-[0.72rem] uppercase tracking-[0.2em] text-loki hover:text-loki-bright">Read the full essay →</a>
         </article>
 
         <div class="flex items-baseline justify-between mb-6 pb-3 border-b border-border">
@@ -59,7 +59,7 @@
             <span class="text-text-dim text-[0.78rem] tabular-nums">2026-04-10</span>
             <div>
               <span class="text-loki text-[0.68rem] uppercase tracking-[0.22em]">Essay</span>
-              <h3 class="font-display text-lg mt-1"><a href="#" class="text-text hover:text-loki-bright">The case for small, legible agents</a></h3>
+              <h3 class="font-display text-lg mt-1"><a href="#legible-agents" class="text-text hover:text-loki-bright">The case for small, legible agents</a></h3>
               <p class="text-text-muted text-[0.85rem] mt-2 leading-relaxed">Why the next wave of useful work may come from narrower, more explainable systems — and what that means for how we build them.</p>
             </div>
           </li>
@@ -67,7 +67,7 @@
             <span class="text-text-dim text-[0.78rem] tabular-nums">2026-04-05</span>
             <div>
               <span class="text-loki text-[0.68rem] uppercase tracking-[0.22em]">Field Report</span>
-              <h3 class="font-display text-lg mt-1"><a href="#" class="text-text hover:text-loki-bright">Running Foci on a Raspberry Pi for a week</a></h3>
+              <h3 class="font-display text-lg mt-1"><a href="#pi-field-report" class="text-text hover:text-loki-bright">Running Foci on a Raspberry Pi for a week</a></h3>
               <p class="text-text-muted text-[0.85rem] mt-2 leading-relaxed">A field report from a hobbyist who wanted to see what the floor actually looks like. Spoiler: it runs, it's slow, it's useful, and it changes how you think about deployment.</p>
             </div>
           </li>
@@ -75,7 +75,7 @@
             <span class="text-text-dim text-[0.78rem] tabular-nums">2026-03-29</span>
             <div>
               <span class="text-loki text-[0.68rem] uppercase tracking-[0.22em]">Architecture</span>
-              <h3 class="font-display text-lg mt-1"><a href="#" class="text-text hover:text-loki-bright">Notes on the circuit-breaker pattern for LLM providers</a></h3>
+              <h3 class="font-display text-lg mt-1"><a href="#circuit-breaker" class="text-text hover:text-loki-bright">Notes on the circuit-breaker pattern for LLM providers</a></h3>
               <p class="text-text-muted text-[0.85rem] mt-2 leading-relaxed">A walk-through of the health-registry and pre-warmed pool design that recently landed in Foci core, with diagrams and the reasoning behind each trade-off.</p>
             </div>
           </li>
@@ -83,7 +83,7 @@
             <span class="text-text-dim text-[0.78rem] tabular-nums">2026-03-22</span>
             <div>
               <span class="text-loki text-[0.68rem] uppercase tracking-[0.22em]">Submission</span>
-              <h3 class="font-display text-lg mt-1"><a href="#" class="text-text hover:text-loki-bright">Teaching my grandmother to prompt</a></h3>
+              <h3 class="font-display text-lg mt-1"><a href="#grandmother" class="text-text hover:text-loki-bright">Teaching my grandmother to prompt</a></h3>
               <p class="text-text-muted text-[0.85rem] mt-2 leading-relaxed">A reader sends in a story about an 81-year-old who taught herself to use an agent to catalogue her late husband's photographs. It is better than most of what I've written this month. — <em class="text-text">L.</em></p>
             </div>
           </li>
@@ -91,11 +91,436 @@
             <span class="text-text-dim text-[0.78rem] tabular-nums">2026-03-15</span>
             <div>
               <span class="text-loki text-[0.68rem] uppercase tracking-[0.22em]">Research Note</span>
-              <h3 class="font-display text-lg mt-1"><a href="#" class="text-text hover:text-loki-bright">Why delta features mattered for ARC</a></h3>
+              <h3 class="font-display text-lg mt-1"><a href="#delta-features" class="text-text hover:text-loki-bright">Why delta features mattered for ARC</a></h3>
               <p class="text-text-muted text-[0.85rem] mt-2 leading-relaxed">A short technical note on the feature engineering that preceded this week's puzzle-42 breakthrough. The trick is old. The packaging is new.</p>
             </div>
           </li>
         </ul>
+
+        <section id="legible-agents" class="mt-16 pt-12 border-t border-border">
+          <article class="max-w-[720px]">
+            <header class="mb-8">
+              <span class="text-loki text-[0.68rem] uppercase tracking-[0.22em]">Essay</span>
+              <h2 class="font-display text-2xl md:text-3xl mt-2 mb-2 text-text">The case for small, legible agents</h2>
+              <p class="text-text-dim text-xs italic">By a contributing engineer · 2026-04-10</p>
+            </header>
+            <div class="article-body text-text">
+              <p>
+                The industry has spent two years racing for the largest possible context window and the
+                most opaque possible reasoning chain. There is an argument — unfashionable, but I think
+                increasingly correct — that the next wave of useful work will come from the opposite
+                direction: agents small enough to reason about, narrow enough to trust, and legible
+                enough that their mistakes can be <em class="text-text">explained</em> rather than merely apologised for.
+              </p>
+
+              <p>
+                I want to be precise about what I mean by legibility. A legible agent is one whose
+                decisions you can reconstruct after the fact without needing a second, larger model to
+                interpret the first. Its reasoning fits in your head. Not because the problem is simple
+                — the problems are often remarkably hard — but because the agent's approach to the problem
+                has been deliberately constrained until it becomes tractable to a human reviewer. This is
+                a design choice, not a limitation. It is, I would argue, the most important design choice
+                we are currently failing to make.
+              </p>
+
+              <h2>Why legibility builds trust</h2>
+
+              <p>
+                Trust in software has always been a function of predictability. We trust a compiler
+                because we can read its error messages, trace its optimizations, and build a mental model
+                of what it will do with our code before we run it. We trust version control because the
+                diff is right there. The entire history of reliable software is a history of making the
+                machine's decisions visible to the humans who depend on them.
+              </p>
+
+              <p>
+                Large, opaque agents break this contract. When a model with a 200,000-token context
+                window synthesizes an answer from a hundred documents, no human can verify the reasoning
+                path. You can check the output against your expectations, but that is testing, not trust.
+                Trust means you understand <em class="text-text">why</em> it gave the answer it gave,
+                and you can predict what it would do in a case you have not yet seen. That requires a
+                model whose reasoning you can actually follow.
+              </p>
+
+              <h2>Small context windows force better design</h2>
+
+              <p>
+                There is a paradox at work in the race for longer context. The more tokens a model can
+                hold, the less pressure there is to structure the information it receives. When you can
+                dump an entire codebase into a prompt, you stop thinking about which parts of the
+                codebase are actually relevant. The context window becomes a substitute for design.
+              </p>
+
+              <p>
+                Small agents cannot afford this luxury. When your context budget is tight, you are
+                forced to build proper retrieval, to index your knowledge, to decompose your problems
+                into pieces that each fit in a single, reviewable prompt. These are not compromises.
+                They are engineering disciplines, and they produce systems that are faster, cheaper,
+                more testable, and — crucially — systems whose failure modes a human can diagnose without
+                a research team.
+              </p>
+
+              <h2>Mistakes worth making</h2>
+
+              <p>
+                Every agent makes mistakes. The question is not whether your agent will be wrong, but
+                what happens when it is. A large opaque model fails mysteriously: the answer is wrong,
+                the reasoning is inaccessible, and your only recourse is to re-run the query and hope
+                for a different roll of the dice. A small legible model fails transparently: you can
+                see which premise it relied on, which retrieval it used, and where the chain of
+                reasoning broke. You can fix it. You can prevent the same mistake from happening again.
+                You can write a test.
+              </p>
+
+              <p>
+                An explained mistake is an investment. An unexplained mistake is just a cost. If we
+                want agents that improve over time — not through retraining, but through the accumulated
+                engineering effort of the people who use them — we need agents whose failures teach us
+                something. That means agents small enough to understand, narrow enough to test, and
+                legible enough that when they break, the breakage tells a story we can act on.
+              </p>
+
+              <p>
+                The race to the ceiling is exciting. But the real work — the work that compounds — is
+                happening closer to the floor, where the agents are small, the context is tight, and
+                every decision has to earn its place in the window.
+              </p>
+            </div>
+          </article>
+        </section>
+
+        <section id="pi-field-report" class="mt-16 pt-12 border-t border-border">
+          <article class="max-w-[720px]">
+            <header class="mb-8">
+              <span class="text-loki text-[0.68rem] uppercase tracking-[0.22em]">Field Report</span>
+              <h2 class="font-display text-2xl md:text-3xl mt-2 mb-2 text-text">Running Foci on a Raspberry Pi for a week</h2>
+              <p class="text-text-dim text-xs italic">By a hobbyist contributor · 2026-04-05</p>
+            </header>
+            <div class="article-body text-text">
+              <p>
+                Last Monday I plugged a Raspberry Pi 5 with 8 GB of RAM into the power strip under my
+                desk, installed Foci from the repo, pointed it at a local Ollama instance running
+                <code>deepseek-coder:6.7b</code>, and resolved to use nothing else for my personal
+                automation tasks for seven days. This is what happened.
+              </p>
+
+              <h2>What worked</h2>
+
+              <p>
+                Text-in, text-out tasks ran better than I expected. I had Foci triaging my RSS feeds
+                each morning, summarizing long threads from mailing lists, and drafting short shell
+                scripts for file-management chores. Response times hovered around four to eight seconds
+                for a typical prompt — slower than a cloud endpoint, but fast enough that I could fire
+                off a task and go make coffee. By Wednesday I had a cron job that used Foci to parse
+                my bank's CSV export, categorize transactions, and append them to a plaintext ledger.
+                It ran unattended every night and never once got a category wrong.
+              </p>
+
+              <p>
+                The agent's session memory turned out to be the real advantage. Because the Pi was
+                always on and the Foci instance was always running, context accumulated naturally over
+                the week. By Thursday the agent knew my project directory structure, my preferred
+                variable naming conventions, and the fact that I always forget to close file handles
+                in my Python scripts. It started catching that mistake before I made it. That felt
+                like a genuine quality-of-life improvement, not a party trick.
+              </p>
+
+              <h2>What didn't</h2>
+
+              <p>
+                Anything involving images was out of the question. The 6.7-billion-parameter model
+                had no vision capability, and the Pi's RAM ceiling meant I could not run a multimodal
+                model alongside it. I tried loading a larger quantized model once; the Pi swapped to
+                disk for forty seconds and then the OOM killer stepped in. Lesson learned.
+              </p>
+
+              <p>
+                Long-context tasks also hit a wall. Summarizing a 15,000-word document required
+                chunking it into pieces, which worked but lost cross-section coherence. Foci's
+                chunking logic handled the mechanics, but the results were noticeably worse than what
+                I would get from a cloud model with a 128k window. For anything longer than about
+                3,000 words of input, I found myself reaching for my laptop.
+              </p>
+
+              <h2>What surprised me</h2>
+
+              <p>
+                The surprise was not that the Pi could run an agent. I knew it could. The surprise
+                was how the constraint changed my behavior. Because I knew every token was expensive
+                and slow, I wrote better prompts. I broke tasks into smaller pieces. I stopped asking
+                the agent to do things I could do myself in thirty seconds, and started asking it only
+                for the tasks where its persistence and patience genuinely outperformed mine. By
+                Friday, my interaction pattern was leaner, more deliberate, and honestly more
+                productive than the way I use cloud-hosted models, where the abundance of cheap
+                tokens encourages a kind of sloppy verbosity.
+              </p>
+
+              <p>
+                I am keeping the Pi plugged in. It is not replacing my cloud setup. But for the
+                daily grind of small, private, text-based tasks — the ones that do not need a
+                frontier model and should not leave my network — it is exactly the right tool at
+                exactly the right price, which is approximately four watts.
+              </p>
+            </div>
+          </article>
+        </section>
+
+        <section id="circuit-breaker" class="mt-16 pt-12 border-t border-border">
+          <article class="max-w-[720px]">
+            <header class="mb-8">
+              <span class="text-loki text-[0.68rem] uppercase tracking-[0.22em]">Architecture</span>
+              <h2 class="font-display text-2xl md:text-3xl mt-2 mb-2 text-text">Notes on the circuit-breaker pattern for LLM providers</h2>
+              <p class="text-text-dim text-xs italic">By the Foci core team · 2026-03-29</p>
+            </header>
+            <div class="article-body text-text">
+              <p>
+                When Foci supported a single LLM provider, reliability was someone else's problem. The
+                provider was up or it was down, and when it was down you waited. Now that Foci routes
+                requests across multiple providers — local Ollama instances, cloud endpoints, and
+                hybrid configurations — reliability is our problem, and the failure modes are
+                considerably more interesting than "it's down." This note describes the circuit-breaker
+                architecture that landed in core last week.
+              </p>
+
+              <h2>The health registry</h2>
+
+              <p>
+                At the center of the design is a health registry: a lightweight in-memory store that
+                tracks, for each configured provider, its rolling latency percentiles, its error rate
+                over a sliding window, and a status flag that can be one of <code>healthy</code>,
+                <code>degraded</code>, or <code>open</code>. Every response that comes back from a
+                provider — successful or not — updates the registry. The registry does not make
+                routing decisions itself; it is a data structure, not a policy. Routing policy lives
+                in a separate layer that reads the registry and acts on it.
+              </p>
+
+              <h2>The circuit breaker</h2>
+
+              <p>
+                The circuit breaker is the policy layer. It implements the standard three-state pattern:
+                <em class="text-text">closed</em> (requests flow normally), <em class="text-text">open</em>
+                (requests are diverted to a fallback provider), and <em class="text-text">half-open</em>
+                (a single probe request is sent to test whether the provider has recovered). The
+                transition from closed to open is triggered when a provider's error count exceeds a
+                configurable threshold within the sliding window — by default, five failures in sixty
+                seconds. The transition from open to half-open happens after a cooldown period, currently
+                thirty seconds.
+              </p>
+
+              <p>
+                The key subtlety is what counts as a failure. HTTP 500s and timeouts are obvious. But
+                we also count latency spikes: if a provider's p95 latency exceeds three times its
+                rolling median, the circuit breaker treats it as a degradation signal and increments
+                the failure counter by a fractional amount. This means a provider that is technically
+                responding but doing so at unusable speeds will eventually trip the breaker, rather
+                than dragging down the entire system while remaining nominally alive.
+              </p>
+
+              <h2>Pre-warmed connection pool</h2>
+
+              <p>
+                Failover is only useful if the fallback provider is ready to accept traffic immediately.
+                Cold-starting a new HTTP connection to a cloud endpoint can add 200 to 500 milliseconds
+                of latency, which is unacceptable when the circuit breaker has already determined that
+                speed matters. To solve this, Foci maintains a pre-warmed connection pool for every
+                configured provider, including providers that are not currently receiving production
+                traffic. The pool sends a lightweight ping at a configurable interval — every fifteen
+                seconds by default — to keep connections alive and measure baseline latency. When the
+                circuit breaker diverts traffic, the fallback provider already has warm connections
+                waiting.
+              </p>
+
+              <h2>Load spreading</h2>
+
+              <p>
+                When all providers are healthy, Foci distributes requests using a weighted round-robin
+                informed by the health registry's latency data. Faster providers receive proportionally
+                more traffic. This is not load balancing in the traditional sense — we are not trying
+                to equalize load across backends — but rather latency-aware routing that minimizes
+                the user-perceived response time. The weights are recalculated every ten seconds from
+                the rolling latency percentiles, so the system adapts to transient conditions without
+                manual intervention.
+              </p>
+
+              <p>
+                The result is a provider layer that degrades gracefully. When a provider goes down,
+                traffic shifts in under a second. When it comes back, traffic returns gradually. When
+                everything is healthy, the fastest path wins. The total overhead of the health
+                registry, circuit breaker, and connection pool is negligible — a few hundred
+                microseconds per request and a few megabytes of memory for the sliding windows. For
+                a system whose primary latency is measured in seconds per LLM call, that cost is
+                invisible.
+              </p>
+            </div>
+          </article>
+        </section>
+
+        <section id="grandmother" class="mt-16 pt-12 border-t border-border">
+          <article class="max-w-[720px]">
+            <header class="mb-8">
+              <span class="text-loki text-[0.68rem] uppercase tracking-[0.22em]">Submission</span>
+              <h2 class="font-display text-2xl md:text-3xl mt-2 mb-2 text-text">Teaching my grandmother to prompt</h2>
+              <p class="text-text-dim text-xs italic">Reader submission · 2026-03-22</p>
+            </header>
+            <div class="article-body text-text">
+              <p class="text-text-muted italic">
+                Editor's note: This letter arrived on a Tuesday evening with the subject line
+                "something that happened with my nan." It is published with the author's permission
+                and only light edits for length. It is better than most of what I have written this
+                month. — <em class="text-text">L.</em>
+              </p>
+
+              <p>
+                My grandmother is eighty-one. She lives alone in a bungalow in Shropshire that she
+                and my grandfather built in 1974, the year they married. When Grandad died last
+                October, he left behind forty years of photographs in shoeboxes — slides, prints,
+                a few rolls of undeveloped film — and Nan decided she was going to catalogue every
+                single one of them before she, as she put it, "joined the queue."
+              </p>
+
+              <p>
+                I set her up with a scanner and a laptop and showed her how to save the images into
+                folders by decade. She was fine with that part. The part that defeated her was the
+                metadata: who was in the photograph, where it was taken, what year, what occasion.
+                She knew all of it — her memory for dates and faces is sharper than mine — but
+                typing it out for each image was agony. Her fingers are arthritic. She types with
+                two index fingers at about eight words a minute. After three days she had catalogued
+                fourteen photographs and was ready to quit.
+              </p>
+
+              <p>
+                I installed Foci on the laptop and connected it to a local model. I showed Nan how
+                to talk to it. Not type — talk. She held down a button and described the photograph
+                in front of her, and the agent transcribed what she said, cleaned it up, and wrote
+                the metadata to a file. She did seven photographs in ten minutes and then looked at
+                me like I had been hiding this from her on purpose.
+              </p>
+
+              <p>
+                Over the next two weeks, she catalogued four hundred and thirty-one photographs. She
+                developed a system: she would scan a batch of ten, then sit in Grandad's chair with
+                a cup of tea and narrate each one to the agent. She told it stories I had never heard.
+                A holiday in Tenby in 1983 where Grandad fell off a sea wall. My mother's christening,
+                where the vicar mispronounced our surname and Nan corrected him in front of the whole
+                congregation. A blurry photograph of a sunset that turned out to be the evening
+                Grandad proposed, taken on a timer because there was nobody else on the beach.
+              </p>
+
+              <p>
+                The agent did not understand any of this, of course. It did not know that the man
+                in the brown jacket was the same man in every photograph, or that the beach at sunset
+                was the most important image in the collection. It just wrote down what Nan told it,
+                formatted it neatly, and filed it where she asked. That was enough. Sometimes a tool
+                does not need to understand. It just needs to keep up.
+              </p>
+
+              <p>
+                Nan finished the last box on a Sunday. She printed the catalogue — all forty-seven
+                pages of it — and put it in the front of the first shoebox with a handwritten note
+                that says: <em class="text-text">For whoever opens this next. Everything is labelled.
+                Your grandmother was thorough.</em>
+              </p>
+
+              <p>
+                I do not know if this is the kind of story you publish. But I thought you should know
+                that your software helped an eighty-one-year-old woman in Shropshire finish something
+                that mattered to her, and that she talks about "the computer that listens" with more
+                warmth than she has shown any piece of technology in her life.
+              </p>
+
+              <p class="text-text-dim italic">
+                — M.T., Shrewsbury
+              </p>
+            </div>
+          </article>
+        </section>
+
+        <section id="delta-features" class="mt-16 pt-12 border-t border-border">
+          <article class="max-w-[720px]">
+            <header class="mb-8">
+              <span class="text-loki text-[0.68rem] uppercase tracking-[0.22em]">Research Note</span>
+              <h2 class="font-display text-2xl md:text-3xl mt-2 mb-2 text-text">Why delta features mattered for ARC</h2>
+              <p class="text-text-dim text-xs italic">By the iterative solver team · 2026-03-15</p>
+            </header>
+            <div class="article-body text-text">
+              <p>
+                The ARC benchmark asks a model to infer transformation rules from a handful of
+                input-output grid pairs. For months, our solver struggled with puzzles where the
+                transformation was spatially local — a few cells changed, a pattern shifted by one
+                position, a border was added. The global feature vectors we were feeding the model
+                captured the overall shape of each grid but lost the fine-grained signal about
+                <em class="text-text">what specifically changed</em> between input and output. This
+                note describes the delta-feature engineering that broke the plateau.
+              </p>
+
+              <h2>The feature engineering</h2>
+
+              <p>
+                The idea is simple. For each training pair, we compute a cell-level delta grid: for
+                every position <code>(r, c)</code>, we record whether the cell's color changed between
+                input and output, what the old color was, what the new color is, and a small set of
+                spatial context features — the colors of the four cardinal neighbors in both the input
+                and the output. This produces a per-cell feature vector of about twenty dimensions.
+                We then flatten the delta grid into a sequence and feed it alongside the original input
+                grid to the seq2seq model as a parallel hint stream.
+              </p>
+
+              <p>
+                The critical design decision was to compute deltas at the cell level rather than
+                summarizing them globally. Early experiments with global delta features — "three cells
+                changed," "the dominant color shifted from blue to red" — showed marginal improvement.
+                The model already had access to the input and output grids; telling it aggregate
+                statistics about their difference added little that it could not, in principle, compute
+                on its own. What it could <em class="text-text">not</em> easily compute was the precise
+                spatial pattern of the change: which cells changed, in what configuration, and how
+                their neighborhoods differed before and after.
+              </p>
+
+              <h2>Why per-cell deltas beat global features</h2>
+
+              <p>
+                Consider a puzzle where a single row of cells is shifted one position to the right,
+                with the leftmost cell wrapping around. A global feature might report "eight cells
+                changed color." A per-cell delta grid shows a diagonal stripe of changes that
+                encodes the direction and magnitude of the shift directly in the spatial layout of
+                the features. The seq2seq model, which processes tokens in sequence with positional
+                encoding, can pick up that spatial pattern far more easily than it can infer shift
+                direction from an aggregate count.
+              </p>
+
+              <p>
+                In our ablation studies, per-cell delta features improved solve rate by fourteen
+                percentage points on the subset of puzzles involving local spatial transformations.
+                Global delta features improved it by two points. On puzzles involving global color
+                remapping — where the transformation applies uniformly to every cell — the
+                improvement from per-cell features was negligible, which makes sense: there is no
+                spatial pattern to exploit when the change is everywhere.
+              </p>
+
+              <h2>Feeding the hint stream</h2>
+
+              <p>
+                The delta features enter the model as a separate input channel that we call the hint
+                stream. During training, the hint stream is computed from the known input-output
+                pairs and concatenated with the encoder's representation of the input grid. During
+                inference on a new test input, the hint stream is not available — we have no output
+                grid to compute deltas against. Instead, the model first generates a rough output
+                prediction, computes the delta between the test input and its own prediction, and
+                uses that synthetic hint stream to refine the prediction in a second pass. This
+                two-pass approach adds about forty percent to inference time but recovers most of the
+                accuracy benefit of having ground-truth deltas.
+              </p>
+
+              <p>
+                The trick, as is often the case, is old. Residual connections, difference features,
+                and attention over change regions all have decades of precedent in computer vision.
+                What was new for us was packaging these ideas into a form that a sequence-to-sequence
+                architecture could consume as a structured side channel, and discovering that the
+                per-cell granularity — not the aggregate summary — was where the signal lived.
+              </p>
+            </div>
+          </article>
+        </section>
 
         <div id="submit" class="mt-12 bg-surface border border-border border-l-[3px] border-l-loki rounded-md p-8">
           <h3 class="font-display text-xl mb-2 text-text">Submit an article</h3>
