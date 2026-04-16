@@ -38,6 +38,11 @@ class TaskContext:
     session_id: Optional[str] = None
     cancelled: bool = False
     message_queue: asyncio.Queue = field(default_factory=asyncio.Queue)
+    # Synchronous event log — _emit_to_ctx appends here directly (no
+    # async deferral) so the finally-block persistence always sees all
+    # events, even ones scheduled via call_soon_threadsafe that haven't
+    # landed in the bus buffer yet.
+    event_log: list = field(default_factory=list)
 
 
 class EventEmittingRuntime(PARuntime):
@@ -108,15 +113,28 @@ class EventEmittingRuntime(PARuntime):
 
     def _emit_to_ctx(self, ctx: TaskContext, event_type: str, agent: str = "",
                      content: str = "", **metadata) -> None:
-        """Emit event to a specific task's bus."""
-        if ctx and ctx.bus:
-            ctx.bus.emit(PipelineEvent(
-                event_type=event_type,
-                agent=agent,
-                content=content,
-                timestamp=time.time(),
-                metadata=metadata,
-            ))
+        """Emit event to a specific task's bus + sync log."""
+        if not ctx:
+            return
+        ts = time.time()
+        evt = PipelineEvent(
+            event_type=event_type,
+            agent=agent,
+            content=content,
+            timestamp=ts,
+            metadata=metadata,
+        )
+        if ctx.bus:
+            ctx.bus.emit(evt)
+        # Sync append — always visible to finally-block persistence,
+        # unlike the bus buffer which defers via call_soon_threadsafe.
+        ctx.event_log.append({
+            "event_type": event_type,
+            "agent": agent,
+            "content": content,
+            "timestamp": ts,
+            "metadata": metadata,
+        })
 
     def _emit(self, event_type: str, agent: str = "", content: str = "", **metadata) -> None:
         """Emit to current thread's task bus (backward compat for node overrides)."""
@@ -956,23 +974,11 @@ class EventEmittingRuntime(PARuntime):
             # Only teardown if pipeline wasn't launched in background
             if not needs_pipeline:
                 # Persist non-pipeline events to session store too
-                if ctx.session_id and ctx.bus:
+                if ctx.session_id and ctx.event_log:
                     try:
                         from src.memory.session_store import get_session_store
                         store = get_session_store()
-                        events = [
-                            {
-                                "event_type": e.event_type,
-                                "agent": e.agent,
-                                "content": e.content,
-                                "timestamp": e.timestamp,
-                                "metadata": e.metadata,
-                            }
-                            for e in ctx.bus._buffer
-                            if e.event_type != "_sentinel"
-                        ]
-                        if events:
-                            store.append_events(ctx.session_id, events)
+                        store.append_events(ctx.session_id, ctx.event_log)
                     except Exception:
                         pass
                 self._teardown_bus(task_id, ctx)
@@ -1104,24 +1110,12 @@ class EventEmittingRuntime(PARuntime):
             # page reloads. The UI also persists via POST /sessions/{id}/events,
             # but that only works if the browser was watching the SSE stream.
             # This server-side persistence ensures no events are lost.
-            if ctx.session_id and ctx.bus:
+            if ctx.session_id and ctx.event_log:
                 try:
                     from src.memory.session_store import get_session_store
                     store = get_session_store()
-                    events = [
-                        {
-                            "event_type": e.event_type,
-                            "agent": e.agent,
-                            "content": e.content,
-                            "timestamp": e.timestamp,
-                            "metadata": e.metadata,
-                        }
-                        for e in ctx.bus._buffer
-                        if e.event_type != "_sentinel"
-                    ]
-                    if events:
-                        store.append_events(ctx.session_id, events)
-                        print(f"💾 [Pipeline] Persisted {len(events)} events to session {ctx.session_id}")
+                    store.append_events(ctx.session_id, ctx.event_log)
+                    print(f"💾 [Pipeline] Persisted {len(ctx.event_log)} events to session {ctx.session_id}")
                 except Exception as pe:
                     print(f"⚠️ [Pipeline] Failed to persist events: {pe}")
             self._teardown_bus(task_id, ctx)
