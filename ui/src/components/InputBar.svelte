@@ -273,16 +273,16 @@
   <!-- Expandable tray — slides up above input row -->
   <div
     class="overflow-hidden transition-[max-height] duration-200 ease-in-out"
-    style="max-height: {expanded ? (wsSection !== 'none' ? '220px' : ($activeWorkspace ? '80px' : '41px')) : '0px'}"
+    style="max-height: {expanded ? (wsSection !== 'none' ? '220px' : '80px') : '0px'}"
   >
     <!-- Row 1: Detail slider -->
     <div class="flex items-center gap-3 pb-2">
       <DetailSlider />
     </div>
 
-    <!-- Row 2: Workspace quick-actions (only when bound) -->
+    <!-- Row 2: Workspace quick-actions -->
+    <div class="flex items-center gap-2 pb-2 text-[10px] text-[var(--text-secondary)]">
     {#if $activeWorkspace}
-      <div class="flex items-center gap-2 pb-2 text-[10px] text-[var(--text-secondary)]">
         <button
           onclick={() => workspacePickerOpen.set(true)}
           class="px-1.5 py-0.5 border border-[var(--border)] rounded hover:bg-[var(--bg-primary)] truncate max-w-[120px]"
@@ -302,7 +302,6 @@
           class="px-1.5 py-0.5 border rounded hover:bg-[var(--bg-primary)] {wsSection === 'prs' ? 'border-[var(--accent)] text-[var(--accent)]' : 'border-[var(--border)]'}"
         >PRs</button>
         <span class="text-[var(--text-muted)]">{$activeWorkspace.default_branch}</span>
-      </div>
 
       <!-- Expanded workspace section -->
       {#if wsSection !== 'none'}
@@ -338,7 +337,13 @@
           {/if}
         </div>
       {/if}
+    {:else}
+        <button
+          onclick={() => workspacePickerOpen.set(true)}
+          class="px-1.5 py-0.5 border border-[var(--border)] rounded hover:bg-[var(--bg-primary)] text-[var(--text-muted)]"
+        >📂 bind a workspace</button>
     {/if}
+    </div>
   </div>
 
   <!-- Input row (unchanged position) -->
