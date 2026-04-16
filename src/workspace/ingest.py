@@ -245,10 +245,17 @@ def _get_ws_chroma(ws_id: str):
             f"⚠️ [Ingest] ChromaDB corrupt for {ws_id} "
             f"({type(e).__name__}: {e}) — recreating")
 
-    # Recovery: wipe and recreate
+    # Recovery: wipe and create at a fresh path, then rename.
+    # ChromaDB caches PersistentClient per path, so reusing the
+    # same path after rmtree fails because the old client is
+    # still cached with the corrupt state.
+    recovery_dir = db_dir.parent / f"{ws_id}_recovery"
+    shutil.rmtree(recovery_dir, ignore_errors=True)
+    recovery_dir.mkdir(parents=True, exist_ok=True)
+    collection, client = _try_open(recovery_dir)
+    # Swap: remove corrupt, move recovery into place
     shutil.rmtree(db_dir, ignore_errors=True)
-    db_dir.mkdir(parents=True, exist_ok=True)
-    collection, client = _try_open(db_dir)
+    recovery_dir.rename(db_dir)
     print(f"✅ [Ingest] Recovered ChromaDB for {ws_id}")
     return collection, client
 
