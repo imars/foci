@@ -102,3 +102,114 @@ export const activeWorkspace = derived(
  * @type {import('svelte/store').Writable<object|null>}
  */
 export const workspaceIndexStatus = writable(null);
+
+/**
+ * Live status line projection for the active session.
+ *
+ * Derived purely from existing SSE-populated state: no new endpoint, no
+ * backend mutation. On page reload, `events` is rehydrated by fetchSession,
+ * so this store paints correct status without extra fetches.
+ *
+ * Shape: {
+ *   agent: string|null,       // last agent to fire an event
+ *   phase: string|null,       // pipeline phase inferred from agent role
+ *   provider: string|null,    // LLM provider from event metadata, if present
+ *   model: string|null,       // model name from event metadata, if present
+ *   retries: number,          // count of retry-flavored events in current run
+ *   lastEventAt: number|null, // unix seconds of last event
+ *   lastContent: string|null, // 1-line excerpt for hover/detail
+ *   isRunning: boolean,       // mirror of isRunning store
+ *   proactivity: number,      // mirror of proactivityLevel store
+ * }
+ */
+const AGENT_TO_PHASE = {
+  loki: 'orchestrate',
+  planner: 'plan',
+  researcher: 'research',
+  architect: 'architect',
+  coder: 'build',
+  tester: 'verify',
+  executor: 'execute',
+  analyst: 'analyse',
+  learner: 'learn',
+  system: 'system',
+  user: 'input',
+};
+
+function projectStatus(eventsList, running, proactivity) {
+  let agent = null;
+  let phase = null;
+  let provider = null;
+  let model = null;
+  let retries = 0;
+  let lastEventAt = null;
+  let lastContent = null;
+
+  for (let i = 0; i < eventsList.length; i++) {
+    const e = eventsList[i];
+    if (e.event_type === 'agent_start' || e.event_type === 'agent_message') {
+      if (e.agent) {
+        agent = e.agent;
+        phase = AGENT_TO_PHASE[e.agent.toLowerCase()] || e.agent;
+      }
+    }
+    if (e.metadata) {
+      if (e.metadata.provider) provider = e.metadata.provider;
+      if (e.metadata.model) model = e.metadata.model;
+      if (e.metadata.retry || e.metadata.retry_count) retries += 1;
+    }
+    if (typeof e.timestamp === 'number') lastEventAt = e.timestamp;
+    if (typeof e.content === 'string' && e.content.trim()) {
+      lastContent = e.content.split('\n')[0].slice(0, 160);
+    }
+  }
+
+  return {
+    agent,
+    phase,
+    provider,
+    model,
+    retries,
+    lastEventAt,
+    lastContent,
+    isRunning: running,
+    proactivity,
+  };
+}
+
+export const statusLine = derived(
+  [events, isRunning, proactivityLevel],
+  ([$events, $isRunning, $proactivity]) =>
+    projectStatus($events, $isRunning, $proactivity)
+);
+
+/**
+ * Chapter markers (focus_011 increment 3).
+ *
+ * The backend emits explicit 'chapter' events on pipeline phase shifts
+ * (plan/build/verify/refine). Old sessions without chapter events simply
+ * produce an empty list and the ToC renders nothing.
+ *
+ * Shape: Array<{
+ *   index: number,        // position in the events[] array (for scroll-anchor)
+ *   phase: string,        // plan | build | verify | refine
+ *   title: string,        // human-readable chapter title
+ *   agent: string,        // agent that entered this phase
+ *   timestamp: number,    // unix seconds
+ * }>
+ */
+export const chapters = derived(events, ($events) => {
+  const out = [];
+  for (let i = 0; i < $events.length; i++) {
+    const e = $events[i];
+    if (e.event_type !== 'chapter') continue;
+    out.push({
+      index: i,
+      phase: e.metadata?.phase || 'unknown',
+      title: e.content || e.metadata?.phase || 'Chapter',
+      agent: e.agent || '',
+      timestamp: e.timestamp || 0,
+    });
+  }
+  return out;
+});

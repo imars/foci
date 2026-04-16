@@ -46,6 +46,11 @@ class TaskContext:
     # events, even ones scheduled via call_soon_threadsafe that haven't
     # landed in the bus buffer yet.
     event_log: list = field(default_factory=list)
+    # Chapter tracking (focus_011 increment 3): last phase emitted, and
+    # whether a tester verify has happened (so a subsequent coder becomes
+    # a 'refine' chapter instead of 'build').
+    last_phase: Optional[str] = None
+    seen_verify: bool = False
 
 
 class EventEmittingRuntime(PARuntime):
@@ -299,6 +304,51 @@ class EventEmittingRuntime(PARuntime):
         if ctx:
             self._emit_to_ctx(ctx, event_type, agent, content, **metadata)
 
+    # --- Chapter markers (focus_011 increment 3) ---
+    # Emit a 'chapter' event on explicit node transitions between phases.
+    # Heuristic-free: driven solely by which agent node is entering, never
+    # by inspecting content. Old sessions (pre-increment) simply have no
+    # chapter events and render unchanged.
+
+    _AGENT_TO_PHASE = {
+        "planner": "plan",
+        "researcher": "plan",
+        "architect": "plan",
+        "coder": "build",
+        "tester": "verify",
+    }
+
+    _PHASE_TITLES = {
+        "plan": "Plan",
+        "build": "Build",
+        "verify": "Verify",
+        "refine": "Refine",
+    }
+
+    def _emit_chapter(self, agent: str) -> None:
+        """Emit a chapter event if this agent's phase differs from the last."""
+        ctx = self._get_current_ctx()
+        if not ctx:
+            return
+        phase = self._AGENT_TO_PHASE.get(agent)
+        if phase is None:
+            return
+        # Coder after a verify becomes a 'refine' chapter.
+        if phase == "build" and ctx.seen_verify:
+            phase = "refine"
+        if phase == ctx.last_phase:
+            return
+        ctx.last_phase = phase
+        if phase == "verify":
+            ctx.seen_verify = True
+        self._emit_to_ctx(
+            ctx,
+            "chapter",
+            agent=agent,
+            content=self._PHASE_TITLES.get(phase, phase),
+            phase=phase,
+        )
+
     def _process_interjections(self, ctx: TaskContext) -> None:
         """Check for user messages queued during pipeline execution."""
         while not ctx.message_queue.empty():
@@ -324,6 +374,7 @@ class EventEmittingRuntime(PARuntime):
             self._process_interjections(ctx)
         if self._check_cancelled(state):
             return {"messages": state.get("messages", []), "next_role": "END"}
+        self._emit_chapter("planner")
         self._emit("agent_start", agent="planner")
         result = super().planner_node(state)
         msg = result.get("messages", [{}])[-1]
@@ -338,6 +389,7 @@ class EventEmittingRuntime(PARuntime):
             self._process_interjections(ctx)
         if self._check_cancelled(state):
             return {"messages": state.get("messages", []), "next_role": "END"}
+        self._emit_chapter("researcher")
         self._emit("agent_start", agent="researcher")
         result = super().researcher_node(state)
         msg = result.get("messages", [{}])[-1]
@@ -360,6 +412,7 @@ class EventEmittingRuntime(PARuntime):
             self._process_interjections(ctx)
         if self._check_cancelled(state):
             return {"messages": state.get("messages", []), "next_role": "END"}
+        self._emit_chapter("architect")
         self._emit("agent_start", agent="architect")
         result = super().architect_node(state)
         msg = result.get("messages", [{}])[-1]
@@ -384,6 +437,7 @@ class EventEmittingRuntime(PARuntime):
             self._process_interjections(ctx)
         if self._check_cancelled(state):
             return {"messages": state.get("messages", []), "next_role": "END", "output_version": state.get("output_version", 0)}
+        self._emit_chapter("coder")
         self._emit("agent_start", agent="coder",
                    step_index=state.get("current_step_index"),
                    step_total=len(state.get("build_steps") or []))
@@ -437,6 +491,7 @@ class EventEmittingRuntime(PARuntime):
             self._process_interjections(ctx)
         if self._check_cancelled(state):
             return {"messages": state.get("messages", []), "next_role": "END"}
+        self._emit_chapter("tester")
         self._emit("agent_start", agent="tester",
                    attempt=state.get("tester_attempts", 0) + 1)
         result = super().tester_node(state)

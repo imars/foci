@@ -5,6 +5,8 @@
   import OutputPreview from './components/OutputPreview.svelte';
   import SessionSidebar from './components/SessionSidebar.svelte';
   import WorkspacePicker from './components/WorkspacePicker.svelte';
+  import StatusLine from './components/StatusLine.svelte';
+  import ChapterToC from './components/ChapterToC.svelte';
   import { submitTask, streamEvents, cancelTask, sendMessage, fetchWorkspaces, fetchProactivity } from './lib/api.js';
   import { events, currentTaskId, isRunning, latestOutput, sidebarOpen, proactivityLevel, activeSessionId, sessions, sessionStates, activeWorkspace, workspaces, workspacePickerOpen, workspaceIndexStatus } from './lib/stores.js';
   import { initSessions, autoTitle, setSseCloseCallback, setSseReconnectCallback, updateSessionState } from './lib/sessionManager.js';
@@ -302,10 +304,14 @@
           <span class="text-[9px] text-[var(--text-muted)]">— your foci agent</span>
         {/if}
       </div>
-      <div class="flex items-center gap-3">
+      <div class="flex items-center gap-3 justify-center">
+        <StatusLine />
       </div>
       <div></div>
     </header>
+
+    <!-- Chapter ToC (focus_011 increment 3; empty when no chapter events) -->
+    <ChapterToC />
 
     <!-- Pipeline log -->
     <PipelineLog />
