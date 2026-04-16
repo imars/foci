@@ -243,14 +243,47 @@ class WorkspaceStore:
             f"(tree={len(tree_map)} chars, "
             f"keys={len(key_files)} chars)")
 
-        # Layer 3: skip if already indexed (unless forced)
-        existing_status = (ws.monitoring or {}).get("index_status")
-        if not force and existing_status == "ready":
-            print(
-                f"📚 [WorkspaceStore] L3 skipped for {workspace_id} "
-                f"— already indexed "
-                f"({ws.monitoring.get('indexed_files', '?')} files)")
-            return
+        # Layer 3: skip if already indexed on disk (unless forced).
+        # Check the ChromaDB directory directly — it's the ground truth.
+        # The monitoring field can be stale ("indexing" from a crashed
+        # server, or "ready" from a previous run that's been deleted).
+        if not force:
+            from src.config.slate import slate_data_dir
+            idx_dir = slate_data_dir() / "workspace_indexes" / workspace_id
+            has_index_on_disk = (
+                idx_dir.exists()
+                and any(idx_dir.iterdir())
+            )
+            if has_index_on_disk:
+                # Reconcile monitoring: if disk has data but monitoring
+                # doesn't say "ready", probe the collection and fix it.
+                existing_status = (ws.monitoring or {}).get("index_status")
+                if existing_status != "ready":
+                    try:
+                        from src.workspace.ingest import _get_ws_chroma
+                        coll, _ef = _get_ws_chroma(workspace_id)
+                        count = coll.count()
+                        if count > 0:
+                            ws_now = self.get(workspace_id)
+                            mon = dict(ws_now.monitoring) if ws_now else {}
+                            mon.update({
+                                "index_status": "ready",
+                                "total_chunks": count,
+                                "indexed_files": mon.get("indexed_files", "?"),
+                            })
+                            self.set_monitoring(workspace_id, mon)
+                            print(
+                                f"📚 [WorkspaceStore] L3 recovered from "
+                                f"disk for {workspace_id} "
+                                f"({count} chunks)")
+                    except Exception:
+                        pass
+                else:
+                    print(
+                        f"📚 [WorkspaceStore] L3 skipped for "
+                        f"{workspace_id} — cached on disk "
+                        f"({ws.monitoring.get('indexed_files', '?')} files)")
+                return
 
         # Set pending status before launching thread
         ws_now = self.get(workspace_id)
