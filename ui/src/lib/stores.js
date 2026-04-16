@@ -96,3 +96,9 @@ export const activeWorkspace = derived(
     return $workspaces.find(w => w.id === sess.workspace_id) || null;
   }
 );
+
+/** Current workspace index status — set by InputBar's polling loop.
+ * Shape: { status: 'ready'|'indexing'|'pending'|'failed'|null, indexed_files, total_chunks }
+ * @type {import('svelte/store').Writable<object|null>}
+ */
+export const workspaceIndexStatus = writable(null);

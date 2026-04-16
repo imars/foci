@@ -417,7 +417,7 @@ async def reindex_workspace(workspace_id: str):
     if not ws:
         raise HTTPException(
             status_code=404, detail=f"Workspace not found: {workspace_id}")
-    store.ingest(workspace_id)
+    store.ingest(workspace_id, force=True)
     return {"status": "ingestion_started"}
 
 

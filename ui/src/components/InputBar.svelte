@@ -1,5 +1,5 @@
 <script>
-  import { isRunning, sessions, activeSessionId, sessionSidebarState, panelMode, sidebarOpen, activeWorkspace, workspacePickerOpen } from '../lib/stores.js';
+  import { isRunning, sessions, activeSessionId, sessionSidebarState, panelMode, sidebarOpen, activeWorkspace, workspacePickerOpen, workspaceIndexStatus } from '../lib/stores.js';
   import { createSession, getGreekLetter } from '../lib/sessionManager.js';
   import { fetchWorkspaceUpstream, fetchWorkspaceIssues, fetchWorkspacePRs, fetchWorkspaceIndexStatus, transcribeAudio } from '../lib/api.js';
   import DetailSlider from './DetailSlider.svelte';
@@ -9,19 +9,21 @@
   let wsIssues = $state(null);
   let wsPrs = $state(null);
   let wsSection = $state('none'); // 'none' | 'upstream' | 'issues' | 'prs'
-  let wsIndexStatus = $state(null); // { status, indexed_files, total_chunks }
+  // wsIndexStatus lives in the shared store (workspaceIndexStatus)
+  // so App.svelte can read it for the header workspace name styling.
 
   // Fetch index status whenever workspace changes, auto-poll while indexing
   let wsIndexPollTimer = null;
   async function refreshIndexStatus() {
-    if (!$activeWorkspace) { wsIndexStatus = null; return; }
+    if (!$activeWorkspace) { workspaceIndexStatus.set(null); return; }
     try {
-      wsIndexStatus = await fetchWorkspaceIndexStatus($activeWorkspace.id);
-    } catch { wsIndexStatus = null; }
+      workspaceIndexStatus.set(await fetchWorkspaceIndexStatus($activeWorkspace.id));
+    } catch { workspaceIndexStatus.set(null); }
     // Auto-poll every 3s while indexing/pending
     clearTimeout(wsIndexPollTimer);
-    if (wsIndexStatus &&
-        (wsIndexStatus.status === 'indexing' || wsIndexStatus.status === 'pending')) {
+    const _is = $workspaceIndexStatus;
+    if (_is &&
+        (_is.status === 'indexing' || _is.status === 'pending')) {
       wsIndexPollTimer = setTimeout(refreshIndexStatus, 3000);
     }
   }
@@ -29,7 +31,7 @@
   $effect(() => {
     const ws = $activeWorkspace;
     clearTimeout(wsIndexPollTimer);
-    wsIndexStatus = null;
+    workspaceIndexStatus.set(null);
     if (ws) refreshIndexStatus();
   });
 
@@ -305,7 +307,7 @@
 
   function handleDblClick() {
     expanded = !expanded;
-    if (expanded && $activeWorkspace && !wsIndexStatus) refreshIndexStatus();
+    if (expanded && $activeWorkspace && !$workspaceIndexStatus) refreshIndexStatus();
   }
 </script>
 
@@ -346,16 +348,16 @@
         >PRs</button>
         <span class="text-[var(--text-muted)]">{$activeWorkspace.default_branch}</span>
         <span class="text-[var(--text-muted)]">·</span>
-        {#if wsIndexStatus?.status === 'ready'}
-          <span class="text-[10px] text-emerald-500" title="{wsIndexStatus.indexed_files} files, {wsIndexStatus.total_chunks} chunks indexed">✓ {wsIndexStatus.indexed_files} files</span>
-        {:else if wsIndexStatus?.status === 'indexing'}
+        {#if $workspaceIndexStatus?.status === 'ready'}
+          <span class="text-[10px] text-emerald-500" title="{$workspaceIndexStatus.indexed_files} files, {$workspaceIndexStatus.total_chunks} chunks indexed">✓ {$workspaceIndexStatus.indexed_files} files</span>
+        {:else if $workspaceIndexStatus?.status === 'indexing'}
           <span class="text-[10px] text-[var(--warning)]" title="Embedding source files in background">
-            ⟳ indexing{wsIndexStatus.indexed_files ? ` (${wsIndexStatus.indexed_files} files)` : ''}...
+            ⟳ indexing{$workspaceIndexStatus.indexed_files ? ` (${$workspaceIndexStatus.indexed_files} files)` : ''}...
           </span>
-        {:else if wsIndexStatus?.status === 'pending'}
+        {:else if $workspaceIndexStatus?.status === 'pending'}
           <span class="text-[10px] text-[var(--text-muted)]">⏳ pending</span>
-        {:else if wsIndexStatus?.status === 'failed'}
-          <span class="text-[10px] text-red-400" title={wsIndexStatus.error || 'Index failed'}>✕ failed</span>
+        {:else if $workspaceIndexStatus?.status === 'failed'}
+          <span class="text-[10px] text-red-400" title={$workspaceIndexStatus.error || 'Index failed'}>✕ failed</span>
         {:else}
           <button onclick={refreshIndexStatus} class="text-[10px] text-[var(--text-muted)] hover:text-[var(--text-secondary)]">check index</button>
         {/if}

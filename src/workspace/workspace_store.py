@@ -204,12 +204,17 @@ class WorkspaceStore:
     # Ingestion
     # ------------------------------------------------------------------ #
 
-    def ingest(self, workspace_id: str) -> None:
+    def ingest(self, workspace_id: str, force: bool = False) -> None:
         """Run the three-layer codebase ingestion for a workspace.
 
-        Layers 1+2 (tree map, key files) run synchronously and are
-        persisted immediately. Layer 3 (vector index) runs in a
-        background thread and updates monitoring when done.
+        Layers 1+2 (tree map, key files) are always refreshed — they're
+        cheap (<100ms). Layer 3 (vector index) is expensive, so it only
+        runs if:
+          - force=True (explicit reindex request)
+          - No previous index exists (first bind)
+          - Previous index failed
+
+        Switching a session to an already-indexed workspace skips L3.
         """
         ws = self.get(workspace_id)
         if not ws:
@@ -222,7 +227,7 @@ class WorkspaceStore:
             index_workspace_sync,
         )
 
-        # Layer 1+2: synchronous
+        # Layer 1+2: always refresh (cheap)
         tree_map = build_tree_map(root)
         key_files = build_key_files_summary(root)
 
@@ -231,7 +236,6 @@ class WorkspaceStore:
         if raw:
             raw["tree_map"] = tree_map
             raw["key_files_summary"] = key_files
-            raw.setdefault("monitoring", {})["index_status"] = "pending"
             self._save(data)
 
         print(
@@ -239,32 +243,49 @@ class WorkspaceStore:
             f"(tree={len(tree_map)} chars, "
             f"keys={len(key_files)} chars)")
 
-        # Layer 3: background thread
-        # IMPORTANT: use set_monitoring() for all persistence here —
-        # doing _load() → _save() would race with the sync layer above
-        # and overwrite tree_map/key_files_summary with stale data.
+        # Layer 3: skip if already indexed (unless forced)
+        existing_status = (ws.monitoring or {}).get("index_status")
+        if not force and existing_status == "ready":
+            print(
+                f"📚 [WorkspaceStore] L3 skipped for {workspace_id} "
+                f"— already indexed "
+                f"({ws.monitoring.get('indexed_files', '?')} files)")
+            return
+
+        # Set pending status before launching thread
+        ws_now = self.get(workspace_id)
+        mon = dict(ws_now.monitoring) if ws_now else {}
+        mon["index_status"] = "pending"
+        self.set_monitoring(workspace_id, mon)
+
+        # Background thread for the heavy embedding work
+        # IMPORTANT: use set_monitoring() for all persistence —
+        # doing _load() → _save() would race with the sync layer
+        # and overwrite tree_map/key_files_summary.
         import threading
         def _bg_index():
             try:
-                self.set_monitoring(workspace_id,
-                                     {"index_status": "indexing"})
+                ws_bg = self.get(workspace_id)
+                mon_bg = dict(ws_bg.monitoring) if ws_bg else {}
+                mon_bg["index_status"] = "indexing"
+                self.set_monitoring(workspace_id, mon_bg)
+
                 result = index_workspace_sync(workspace_id, root)
-                # Merge result into existing monitoring (preserves
-                # any fields set by other paths).
-                ws_now = self.get(workspace_id)
-                mon = dict(ws_now.monitoring) if ws_now else {}
-                mon.update(result)
-                self.set_monitoring(workspace_id, mon)
+
+                ws_bg2 = self.get(workspace_id)
+                mon_bg2 = dict(ws_bg2.monitoring) if ws_bg2 else {}
+                mon_bg2.update(result)
+                self.set_monitoring(workspace_id, mon_bg2)
             except Exception as e:
                 print(f"⚠️ [WorkspaceStore] background index failed: {e}")
                 try:
-                    ws_now = self.get(workspace_id)
-                    mon = dict(ws_now.monitoring) if ws_now else {}
-                    mon.update({
+                    ws_bg3 = self.get(workspace_id)
+                    mon_bg3 = dict(ws_bg3.monitoring) if ws_bg3 else {}
+                    mon_bg3.update({
                         "index_status": "failed",
                         "error": str(e),
                     })
-                    self.set_monitoring(workspace_id, mon)
+                    self.set_monitoring(workspace_id, mon_bg3)
                 except Exception:
                     pass
 
