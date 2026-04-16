@@ -184,6 +184,13 @@ export async function persistSessionEvents(sessionId, events) {
   if (!res.ok) throw new Error(`Failed to persist events: ${res.status}`);
 }
 
+/** Fetch current server-side proactivity level. */
+export async function fetchProactivity() {
+  const res = await fetch(`${API_BASE}/settings/proactivity`);
+  if (!res.ok) throw new Error(`Failed to fetch proactivity: ${res.status}`);
+  return res.json();
+}
+
 // --- Workspace API ---
 
 /** @returns {Promise<Array<object>>} list of registered workspaces */

@@ -95,7 +95,12 @@ async function restoreFromCache(sessionId) {
   currentTaskId.set(cached.currentTaskId);
   latestOutput.set(cached.latestOutput);
   detailLevel.set(cached.detailLevel ?? 3);
-  proactivityLevel.set(cached.proactivityLevel ?? 1);
+  // Only restore proactivity from cache if it was explicitly snapshotted
+  // (i.e. from a session switch). On cold load, let the server-side fetch
+  // in onMount be the source of truth — don't overwrite with default 1.
+  if (cached.proactivityLevel !== undefined) {
+    proactivityLevel.set(cached.proactivityLevel);
+  }
 
   // Clear attention when user switches to this session
   updateSessionState(sessionId, { needsAttention: false });
