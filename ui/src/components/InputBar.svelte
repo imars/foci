@@ -1,8 +1,35 @@
 <script>
-  import { isRunning, sessions, activeSessionId, sessionSidebarState, panelMode, sidebarOpen } from '../lib/stores.js';
+  import { isRunning, sessions, activeSessionId, sessionSidebarState, panelMode, sidebarOpen, activeWorkspace, workspacePickerOpen } from '../lib/stores.js';
   import { createSession, getGreekLetter } from '../lib/sessionManager.js';
-  import { transcribeAudio } from '../lib/api.js';
+  import { fetchWorkspaceUpstream, fetchWorkspaceIssues, fetchWorkspacePRs, transcribeAudio } from '../lib/api.js';
   import DetailSlider from './DetailSlider.svelte';
+
+  // Workspace tray state
+  let wsUpstream = $state(null);
+  let wsIssues = $state(null);
+  let wsPrs = $state(null);
+  let wsLoading = $state(false);
+  let wsSection = $state('none'); // 'none' | 'upstream' | 'issues' | 'prs'
+
+  async function loadWsSection(section) {
+    if (wsSection === section) { wsSection = 'none'; return; }
+    wsSection = section;
+    if (!$activeWorkspace) return;
+    wsLoading = true;
+    try {
+      if (section === 'upstream') {
+        wsUpstream = await fetchWorkspaceUpstream($activeWorkspace.id);
+      } else if (section === 'issues') {
+        wsIssues = (await fetchWorkspaceIssues($activeWorkspace.id)).issues;
+      } else if (section === 'prs') {
+        wsPrs = (await fetchWorkspacePRs($activeWorkspace.id)).prs;
+      }
+    } catch (e) {
+      console.warn('[workspace tray]', e);
+    } finally {
+      wsLoading = false;
+    }
+  }
 
   /** @type {(prompt: string) => void} */
   let { onsubmit = () => {}, onstop = () => {} } = $props();
@@ -246,11 +273,72 @@
   <!-- Expandable tray — slides up above input row -->
   <div
     class="overflow-hidden transition-[max-height] duration-200 ease-in-out"
-    style="max-height: {expanded ? '41px' : '0px'}"
+    style="max-height: {expanded ? (wsSection !== 'none' ? '220px' : '80px') : '0px'}"
   >
-    <div class="flex items-center gap-3 pb-3">
+    <!-- Row 1: Detail slider -->
+    <div class="flex items-center gap-3 pb-2">
       <DetailSlider />
     </div>
+
+    <!-- Row 2: Workspace selector + actions -->
+    <div class="flex items-center gap-2 pb-2 text-[10px] text-[var(--text-secondary)] flex-wrap">
+      <button
+        onclick={() => workspacePickerOpen.set(true)}
+        class="px-1.5 py-0.5 border border-[var(--border)] rounded hover:bg-[var(--bg-primary)] truncate max-w-[160px] {$activeWorkspace ? '' : 'text-[var(--text-muted)]'}"
+        title={$activeWorkspace ? `${$activeWorkspace.root} (click to change)` : 'Click to pick a workspace'}
+      >{$activeWorkspace ? `📂 ${$activeWorkspace.name}` : '📂 pick workspace'}</button>
+      {#if $activeWorkspace}
+        <span class="text-[var(--text-muted)]">·</span>
+        <button
+          onclick={() => loadWsSection('upstream')}
+          class="px-1.5 py-0.5 border rounded hover:bg-[var(--bg-primary)] {wsSection === 'upstream' ? 'border-[var(--accent)] text-[var(--accent)]' : 'border-[var(--border)]'}"
+        >upstream</button>
+        <button
+          onclick={() => loadWsSection('issues')}
+          class="px-1.5 py-0.5 border rounded hover:bg-[var(--bg-primary)] {wsSection === 'issues' ? 'border-[var(--accent)] text-[var(--accent)]' : 'border-[var(--border)]'}"
+        >issues</button>
+        <button
+          onclick={() => loadWsSection('prs')}
+          class="px-1.5 py-0.5 border rounded hover:bg-[var(--bg-primary)] {wsSection === 'prs' ? 'border-[var(--accent)] text-[var(--accent)]' : 'border-[var(--border)]'}"
+        >PRs</button>
+        <span class="text-[var(--text-muted)]">{$activeWorkspace.default_branch}</span>
+      {/if}
+    </div>
+
+    <!-- Expanded workspace data (below the button row) -->
+    {#if $activeWorkspace && wsSection !== 'none'}
+      <div class="pb-2 text-[10px] text-[var(--text-secondary)] overflow-y-auto max-h-[140px] border-t border-[var(--border)] pt-2">
+        {#if wsLoading}
+          <div class="text-[var(--text-muted)]">Loading...</div>
+        {:else if wsSection === 'upstream' && wsUpstream?.commits}
+          {#each wsUpstream.commits.slice(0, 8) as c}
+            <div class="truncate py-0.5">
+              <span class="text-[var(--text-muted)]">{c.short_sha}</span> {c.subject}
+            </div>
+          {/each}
+        {:else if wsSection === 'issues' && wsIssues}
+          {#if wsIssues.length === 0}
+            <div class="text-[var(--text-muted)]">No open issues</div>
+          {:else}
+            {#each wsIssues.slice(0, 8) as i}
+              <a href={i.url} target="_blank" rel="noreferrer" class="block truncate py-0.5 hover:text-[var(--accent)]">
+                #{i.number} {i.title}
+              </a>
+            {/each}
+          {/if}
+        {:else if wsSection === 'prs' && wsPrs}
+          {#if wsPrs.length === 0}
+            <div class="text-[var(--text-muted)]">No open PRs</div>
+          {:else}
+            {#each wsPrs.slice(0, 8) as p}
+              <a href={p.url} target="_blank" rel="noreferrer" class="block truncate py-0.5 hover:text-[var(--accent)]">
+                #{p.number} {p.title}
+              </a>
+            {/each}
+          {/if}
+        {/if}
+      </div>
+    {/if}
   </div>
 
   <!-- Input row (unchanged position) -->

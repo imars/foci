@@ -76,3 +76,28 @@ pinnedSessions.subscribe(set => {
  * @type {import('svelte/store').Writable<string>}
  */
 export const sessionSidebarState = writable('closed');
+
+// --- Workspace stores ---
+
+/** All registered workspaces.
+ * @type {import('svelte/store').Writable<Array<object>>}
+ */
+export const workspaces = writable([]);
+
+/** Workspace picker modal visibility.
+ * @type {import('svelte/store').Writable<boolean>}
+ */
+export const workspacePickerOpen = writable(false);
+
+/** Workspace bound to the currently active session (or null).
+ * Derived from sessions + activeSessionId + workspaces.
+ */
+export const activeWorkspace = derived(
+  [sessions, activeSessionId, workspaces],
+  ([$sessions, $activeId, $workspaces]) => {
+    if (!$activeId) return null;
+    const sess = $sessions.find(s => s.id === $activeId);
+    if (!sess || !sess.workspace_id) return null;
+    return $workspaces.find(w => w.id === sess.workspace_id) || null;
+  }
+);

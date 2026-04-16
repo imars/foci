@@ -1,0 +1,289 @@
+"""WorkspaceStore — persistent store of target codebases Loki can work on.
+
+Each workspace is either:
+  * kind="local" — an absolute path to an existing git work tree. Stored
+    as-is, never moved.
+  * kind="git"   — a clone URL. Loki clones into
+    <slate_data_dir>/workspaces/{id}/checkout on registration.
+
+Auth for cloning/fetching/pushing piggy-backs on the host user's existing
+`gh auth login` / SSH agent / `.gitconfig`. Loki never stores credentials.
+"""
+from __future__ import annotations
+
+import subprocess
+import time
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from src.skills.file_skill import get_file_skill
+
+
+@dataclass
+class Workspace:
+    id: str
+    name: str
+    kind: str                   # "local" | "git"
+    root: str                   # absolute path to the checkout
+    origin: Optional[str] = None
+    default_branch: str = "main"
+    added_at: float = 0.0
+    last_used_at: float = 0.0
+    monitoring: Dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "id": self.id,
+            "name": self.name,
+            "kind": self.kind,
+            "root": self.root,
+            "origin": self.origin,
+            "default_branch": self.default_branch,
+            "added_at": self.added_at,
+            "last_used_at": self.last_used_at,
+            "monitoring": self.monitoring,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "Workspace":
+        return cls(
+            id=data["id"],
+            name=data.get("name") or data["id"],
+            kind=data.get("kind") or "local",
+            root=data["root"],
+            origin=data.get("origin"),
+            default_branch=data.get("default_branch") or "main",
+            added_at=data.get("added_at") or 0.0,
+            last_used_at=data.get("last_used_at") or 0.0,
+            monitoring=data.get("monitoring") or {},
+        )
+
+
+def _run_git(args: List[str], cwd: Optional[Path] = None,
+              timeout: int = 60) -> str:
+    result = subprocess.run(
+        ["git", *args],
+        cwd=str(cwd) if cwd else None,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"git {' '.join(args)} (cwd={cwd}) failed "
+            f"(exit {result.returncode}):\n"
+            f"  stderr: {result.stderr.strip()}\n"
+            f"  stdout: {result.stdout.strip()}"
+        )
+    return result.stdout.strip()
+
+
+def _detect_default_branch(root: Path) -> str:
+    """Return the remote's default branch, or fall back to 'main'."""
+    try:
+        out = _run_git(
+            ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
+            cwd=root,
+        )
+        # e.g. "origin/main"
+        if "/" in out:
+            return out.split("/", 1)[1]
+        return out
+    except Exception:
+        pass
+    for candidate in ("main", "master", "trunk"):
+        try:
+            _run_git(["rev-parse", "--verify", candidate], cwd=root)
+            return candidate
+        except Exception:
+            continue
+    return "main"
+
+
+class WorkspaceStore:
+    _instance: Optional["WorkspaceStore"] = None
+
+    def __new__(cls) -> "WorkspaceStore":
+        if cls._instance is None:
+            cls._instance = super().__new__(cls)
+            cls._instance._initialized = False
+        return cls._instance
+
+    def __init__(self) -> None:
+        if getattr(self, "_initialized", False):
+            return
+        self._initialized = True
+        from src.config.slate import slate_data_dir
+        self._data_dir = str(slate_data_dir())
+        self._filename = "workspaces.json"
+        self.file_skill = get_file_skill()
+        data = self.file_skill.read_json(self._filename, self._data_dir)
+        if not data:
+            self.file_skill.write_json(
+                self._filename, {"workspaces": {}}, self._data_dir)
+        print(
+            f"[WorkspaceStore] initialized at "
+            f"{self._data_dir}/{self._filename}")
+
+    # ------------------------------------------------------------------ #
+    # Load / save
+    # ------------------------------------------------------------------ #
+
+    def _load(self) -> Dict[str, Any]:
+        data = self.file_skill.read_json(self._filename, self._data_dir)
+        if not data or "workspaces" not in data:
+            return {"workspaces": {}}
+        return data
+
+    def _save(self, data: Dict[str, Any]) -> None:
+        self.file_skill.write_json(self._filename, data, self._data_dir)
+
+    # ------------------------------------------------------------------ #
+    # CRUD
+    # ------------------------------------------------------------------ #
+
+    def list(self) -> List[Dict[str, Any]]:
+        data = self._load()
+        items = [Workspace.from_dict(w).to_dict()
+                  for w in data["workspaces"].values()]
+        items.sort(key=lambda w: w["last_used_at"] or w["added_at"],
+                   reverse=True)
+        return items
+
+    def get(self, workspace_id: str) -> Optional[Workspace]:
+        data = self._load()
+        raw = data["workspaces"].get(workspace_id)
+        if not raw:
+            return None
+        return Workspace.from_dict(raw)
+
+    def delete(self, workspace_id: str) -> bool:
+        """Deregister a workspace. Files on disk are NOT removed."""
+        data = self._load()
+        if workspace_id not in data["workspaces"]:
+            return False
+        data["workspaces"].pop(workspace_id)
+        self._save(data)
+        return True
+
+    def touch(self, workspace_id: str) -> None:
+        data = self._load()
+        raw = data["workspaces"].get(workspace_id)
+        if not raw:
+            return
+        raw["last_used_at"] = time.time()
+        self._save(data)
+
+    def set_monitoring(self, workspace_id: str,
+                        monitoring: Dict[str, Any]) -> None:
+        data = self._load()
+        raw = data["workspaces"].get(workspace_id)
+        if not raw:
+            return
+        raw["monitoring"] = monitoring
+        self._save(data)
+
+    # ------------------------------------------------------------------ #
+    # Registration
+    # ------------------------------------------------------------------ #
+
+    def register_local(self, path: str,
+                        name: Optional[str] = None) -> Workspace:
+        """Register an already-existing local git repo as a workspace."""
+        p = Path(path).expanduser().resolve()
+        if not p.is_absolute():
+            raise ValueError(f"workspace path must be absolute, got {path}")
+        if not p.exists():
+            raise ValueError(f"workspace path does not exist: {p}")
+        try:
+            out = _run_git(
+                ["rev-parse", "--is-inside-work-tree"], cwd=p, timeout=10)
+        except Exception as e:
+            raise ValueError(
+                f"{p} is not a git work tree: {e}")
+        if out.strip() != "true":
+            raise ValueError(f"{p} is not a git work tree")
+
+        default_branch = _detect_default_branch(p)
+        origin: Optional[str] = None
+        try:
+            origin = _run_git(
+                ["config", "--get", "remote.origin.url"], cwd=p, timeout=10)
+        except Exception:
+            origin = None
+
+        ws_id = "ws-" + uuid.uuid4().hex[:8]
+        ws = Workspace(
+            id=ws_id,
+            name=name or p.name,
+            kind="local",
+            root=str(p),
+            origin=origin,
+            default_branch=default_branch,
+            added_at=time.time(),
+            last_used_at=time.time(),
+        )
+        data = self._load()
+        data["workspaces"][ws_id] = ws.to_dict()
+        self._save(data)
+        print(
+            f"[WorkspaceStore] registered local workspace "
+            f"{ws_id} → {p} (branch={default_branch})")
+        return ws
+
+    def register_git(self, url: str,
+                      name: Optional[str] = None) -> Workspace:
+        """Clone a git URL into the slate workspaces dir and register it."""
+        if not url or not url.strip():
+            raise ValueError("git url is required")
+        from src.config.slate import slate_data_dir
+        ws_id = "ws-" + uuid.uuid4().hex[:8]
+        # Derive a human name from the URL if none supplied
+        derived_name = name
+        if not derived_name:
+            tail = url.rstrip("/").rsplit("/", 1)[-1]
+            if tail.endswith(".git"):
+                tail = tail[:-4]
+            derived_name = tail or ws_id
+
+        workspaces_root = (slate_data_dir() / "workspaces" / ws_id).resolve()
+        workspaces_root.mkdir(parents=True, exist_ok=True)
+        checkout = workspaces_root / "checkout"
+
+        print(f"[WorkspaceStore] cloning {url} → {checkout}")
+        _run_git(
+            ["clone", url, str(checkout)],
+            cwd=None,
+            timeout=600,
+        )
+        default_branch = _detect_default_branch(checkout)
+
+        ws = Workspace(
+            id=ws_id,
+            name=derived_name,
+            kind="git",
+            root=str(checkout),
+            origin=url,
+            default_branch=default_branch,
+            added_at=time.time(),
+            last_used_at=time.time(),
+        )
+        data = self._load()
+        data["workspaces"][ws_id] = ws.to_dict()
+        self._save(data)
+        print(
+            f"[WorkspaceStore] registered cloned workspace "
+            f"{ws_id} → {checkout} (branch={default_branch})")
+        return ws
+
+
+_store_instance: Optional[WorkspaceStore] = None
+
+
+def get_workspace_store() -> WorkspaceStore:
+    global _store_instance
+    if _store_instance is None:
+        _store_instance = WorkspaceStore()
+    return _store_instance
