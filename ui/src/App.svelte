@@ -12,22 +12,41 @@
   const proactivityLabels = ['reactive', 'suggestive', 'active', 'root'];
   const proactivityColors = ['var(--text-muted)', 'var(--warning)', 'var(--agent-loki)', '#ff2222'];
 
-  async function setProactivity(level) {
+  async function setProactivity(level, { exitingRoot = false } = {}) {
+    const prevLevel = $proactivityLevel;
     proactivityLevel.set(level);
     try {
-      await fetch('/api/settings/proactivity', {
+      const payload = { level, session_id: $activeSessionId };
+      if (exitingRoot) payload.exiting_root = true;
+      const res = await fetch('/api/settings/proactivity', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ level }),
+        body: JSON.stringify(payload),
       });
+      const data = await res.json();
+      // Root mode auto-binds foci workspace
+      if (data.workspace_id) {
+        sessions.update(list =>
+          list.map(s => s.id === $activeSessionId
+            ? { ...s, workspace_id: data.workspace_id } : s));
+        if (data.workspace && !$workspaces.find(w => w.id === data.workspace_id)) {
+          workspaces.update(list => [...list, data.workspace]);
+        }
+      }
+      // Exiting root unbinds workspace
+      if (data.workspace_unbound) {
+        sessions.update(list =>
+          list.map(s => s.id === $activeSessionId
+            ? { ...s, workspace_id: null } : s));
+      }
     } catch (e) { /* silent */ }
   }
 
   // Click cycles 0→1→2→0 (root excluded from normal cycling)
   function cycleProactivity() {
     if ($proactivityLevel === 3) {
-      // Exit root mode back to active
-      setProactivity(2);
+      // Exit root mode back to active, unbind foci workspace
+      setProactivity(2, { exitingRoot: true });
     } else {
       setProactivity(($proactivityLevel + 1) % 3);
     }
@@ -44,7 +63,7 @@
       if ($proactivityLevel === 2) {
         setProactivity(3);
       } else if ($proactivityLevel === 3) {
-        setProactivity(2);
+        setProactivity(2, { exitingRoot: true });
       }
     }, 800);
   }
