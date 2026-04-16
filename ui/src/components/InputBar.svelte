@@ -329,7 +329,12 @@
     <div class="flex items-center gap-2 pb-2 text-[10px] text-[var(--text-secondary)] flex-wrap">
       <button
         onclick={() => workspacePickerOpen.set(true)}
-        class="px-1.5 py-0.5 border border-[var(--border)] rounded hover:bg-[var(--bg-primary)] truncate max-w-[160px] {$activeWorkspace ? '' : 'text-[var(--text-muted)]'}"
+        class="px-1.5 py-0.5 border border-[var(--border)] rounded hover:bg-[var(--bg-primary)] truncate max-w-[160px]
+               {$activeWorkspace
+                 ? ($workspaceIndexStatus?.status === 'indexing' || $workspaceIndexStatus?.status === 'pending')
+                   ? 'workspace-pulse'
+                   : $workspaceIndexStatus?.status === 'ready' ? 'text-[var(--accent)]' : ''
+                 : 'text-[var(--text-muted)]'}"
         title={$activeWorkspace ? `${$activeWorkspace.root} (click to change)` : 'Click to pick a workspace'}
       >{$activeWorkspace ? `📂 ${$activeWorkspace.name}` : '📂 pick workspace'}</button>
       {#if $activeWorkspace}
