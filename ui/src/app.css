@@ -102,13 +102,13 @@ body {
   animation: pinned-glow 3s ease-in-out infinite;
 }
 
-/* Workspace name — pulses teal while ingesting */
+/* Workspace name — pulses while ingesting */
 @keyframes workspace-pulse {
-  0%, 100% { opacity: 0.4; color: var(--accent); }
-  50% { opacity: 1; color: var(--accent); }
+  0%, 100% { color: var(--text-muted); text-shadow: none; }
+  50% { color: var(--accent); text-shadow: 0 0 6px color-mix(in srgb, var(--accent) 50%, transparent); }
 }
 .workspace-pulse {
-  animation: workspace-pulse 2s ease-in-out infinite;
+  animation: workspace-pulse 1.5s ease-in-out infinite;
 }
 
 /* Root mode — dangerous red glow on Loki title */
