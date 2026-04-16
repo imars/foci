@@ -172,6 +172,89 @@ def _op_crop_bbox_rarest(grid: np.ndarray,
 # Primitives — tiling rule executor
 # ---------------------------------------------------------------------------
 
+def _connected_components(grid: np.ndarray,
+                           connectivity: int = 4
+                           ) -> List[Dict[str, Any]]:
+    """Return a list of connected components of non-zero cells.
+
+    Each component is a dict with keys:
+      color:  the color of the component (single color per component;
+              multi-color components are split by color)
+      cells:  list of (r, c) tuples
+      bbox:   (y0, y1, x0, x1) inclusive bounding box
+      size:   number of cells
+
+    connectivity: 4 (rook) or 8 (queen); default 4.
+    """
+    h, w = grid.shape
+    visited = np.zeros_like(grid, dtype=bool)
+    components: List[Dict[str, Any]] = []
+    neighbors_4 = [(-1, 0), (1, 0), (0, -1), (0, 1)]
+    neighbors_8 = neighbors_4 + [(-1, -1), (-1, 1), (1, -1), (1, 1)]
+    nbrs = neighbors_8 if connectivity == 8 else neighbors_4
+
+    for r in range(h):
+        for c in range(w):
+            if visited[r, c] or grid[r, c] == 0:
+                continue
+            color = int(grid[r, c])
+            # BFS for same-color connected region
+            stack = [(r, c)]
+            cells = []
+            while stack:
+                y, x = stack.pop()
+                if visited[y, x]:
+                    continue
+                if grid[y, x] != color:
+                    continue
+                visited[y, x] = True
+                cells.append((y, x))
+                for dy, dx in nbrs:
+                    ny, nx = y + dy, x + dx
+                    if 0 <= ny < h and 0 <= nx < w and not visited[ny, nx]:
+                        if grid[ny, nx] == color:
+                            stack.append((ny, nx))
+            ys = [y for y, _ in cells]
+            xs = [x for _, x in cells]
+            components.append({
+                "color": color,
+                "cells": cells,
+                "bbox": (min(ys), max(ys), min(xs), max(xs)),
+                "size": len(cells),
+            })
+    return components
+
+
+def _op_keep_largest_component(grid: np.ndarray,
+                                 params: Dict[str, Any]) -> np.ndarray:
+    """Keep only the largest connected non-zero component; zero the rest.
+
+    params:
+      connectivity: 4 (default) or 8
+    """
+    conn = int(params.get("connectivity", 4))
+    comps = _connected_components(grid, connectivity=conn)
+    if not comps:
+        return grid.copy()
+    largest = max(comps, key=lambda c: c["size"])
+    out = np.zeros_like(grid)
+    for (r, c) in largest["cells"]:
+        out[r, c] = largest["color"]
+    return out
+
+
+def _op_crop_to_largest_component(grid: np.ndarray,
+                                    params: Dict[str, Any]) -> np.ndarray:
+    """Crop to the bounding box of the largest connected component."""
+    conn = int(params.get("connectivity", 4))
+    comps = _connected_components(grid, connectivity=conn)
+    if not comps:
+        raise ValueError("crop_to_largest_component: no components")
+    largest = max(comps, key=lambda c: c["size"])
+    y0, y1, x0, x1 = largest["bbox"]
+    return grid[y0:y1 + 1, x0:x1 + 1].copy()
+
+
 def _op_periodic_fill(grid: np.ndarray, params: Dict[str, Any]) -> np.ndarray:
     """Fill zeros in a periodically-patterned grid.
 
@@ -356,6 +439,9 @@ OPS: Dict[str, Callable[[np.ndarray, Dict[str, Any]], np.ndarray]] = {
     "split_merge": _op_split_merge,
     # fill zeros from a periodic pattern
     "periodic_fill": _op_periodic_fill,
+    # object-level (connected components)
+    "keep_largest_component": _op_keep_largest_component,
+    "crop_to_largest_component": _op_crop_to_largest_component,
 }
 
 
@@ -433,6 +519,8 @@ def _op_tokens(op: DslOp) -> List[str]:
             f"ph={params.get('period_h')}",
             f"pw={params.get('period_w')}",
         ]
+    if name in ("keep_largest_component", "crop_to_largest_component"):
+        return [name, f"conn={params.get('connectivity', 4)}"]
     # geometric ops are self-describing
     return [name]
 
@@ -486,6 +574,13 @@ def program_rule_text(program: DslProgram) -> str:
             parts.append(
                 f"fill zeros from periodic pattern "
                 f"({params.get('period_h')}x{params.get('period_w')})")
+        elif name == "keep_largest_component":
+            parts.append(
+                "keep only the largest connected non-zero component")
+        elif name == "crop_to_largest_component":
+            parts.append(
+                "crop to the bounding box of the largest "
+                "connected component")
         elif name == "flip_h":
             parts.append("flip horizontally (left-right mirror)")
         elif name == "flip_v":
