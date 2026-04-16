@@ -390,6 +390,7 @@ def index_workspace_sync(ws_id: str, root: Path,
         "indexed_files": indexed,
         "total_chunks": total_chunks,
         "indexed_at": time.time(),
+        "embed_provider": _get_embed_provider(),
     }
     print(
         f"📚 [Ingest] Indexed {indexed} files "
@@ -548,6 +549,7 @@ def _flush_batch(collection, docs, metas, ids):
 def query_workspace_index(
     ws_id: str, query: str, n_results: int = 5,
     threshold: float = 0.3,
+    embed_provider: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """Query the workspace's vector index for relevant code chunks.
 
@@ -555,10 +557,13 @@ def query_workspace_index(
     queries ChromaDB by embedding (not by text) to avoid dimension
     mismatches between Ollama and OpenRouter embeddings.
 
+    embed_provider overrides auto-detection — pass the value stored
+    in monitoring["embed_provider"] to guarantee dimension match.
+
     Returns [] if the index doesn't exist or is empty.
     """
     try:
-        collection, _ef = _get_ws_chroma(ws_id)
+        collection, _client = _get_ws_chroma(ws_id)
     except Exception:
         return []
 
@@ -566,7 +571,8 @@ def query_workspace_index(
         return []
 
     # Embed the query with the same provider used for indexing
-    query_emb = _embed_one(query)
+    provider = embed_provider or _get_embed_provider()
+    query_emb = _embed_one(query, provider=provider)
     if query_emb is None:
         return []
 
