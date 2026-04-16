@@ -391,6 +391,36 @@ async def delete_workspace(workspace_id: str):
     return {"status": "deleted"}
 
 
+@app.get("/api/workspaces/{workspace_id}/index-status")
+async def workspace_index_status(workspace_id: str):
+    """Return the vector index status for a workspace."""
+    from src.workspace.workspace_store import get_workspace_store
+    ws = get_workspace_store().get(workspace_id)
+    if not ws:
+        raise HTTPException(
+            status_code=404, detail=f"Workspace not found: {workspace_id}")
+    mon = ws.monitoring or {}
+    return {
+        "status": mon.get("index_status", "none"),
+        "indexed_files": mon.get("indexed_files", 0),
+        "total_chunks": mon.get("total_chunks", 0),
+        "indexed_at": mon.get("indexed_at"),
+    }
+
+
+@app.post("/api/workspaces/{workspace_id}/reindex")
+async def reindex_workspace(workspace_id: str):
+    """Trigger re-ingestion of the workspace codebase."""
+    from src.workspace.workspace_store import get_workspace_store
+    store = get_workspace_store()
+    ws = store.get(workspace_id)
+    if not ws:
+        raise HTTPException(
+            status_code=404, detail=f"Workspace not found: {workspace_id}")
+    store.ingest(workspace_id)
+    return {"status": "ingestion_started"}
+
+
 @app.get("/api/workspaces/{workspace_id}/upstream")
 async def get_workspace_upstream(workspace_id: str):
     """Return recent upstream commits on the workspace's default branch.

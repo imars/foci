@@ -60,3 +60,7 @@ class AgentState(TypedDict):
     workspace_id: Optional[str]
     workspace_root: Optional[str]
     touched_files: Optional[List[str]]                  # Dynamic list of workspace-relative paths written this task
+    # Ingested workspace context — injected by add_task() when workspace_id
+    # is set, so the planner and coder know what's in the target repo.
+    workspace_tree: Optional[str]                       # Condensed file tree from git ls-files
+    workspace_summary: Optional[str]                    # Key file summaries (README, configs)

@@ -1,0 +1,382 @@
+"""Workspace codebase ingestion — three-layer context for the pipeline.
+
+Layer 1: File tree map (sync, <100ms)
+Layer 2: Key file summaries (sync, reads a handful of files)
+Layer 3: Vector index (async background, embeds all source chunks)
+
+All three fire on workspace bind. Layers 1+2 are stored on the Workspace
+object and injected into every task's AgentState. Layer 3 is queried at
+coder time for relevant code snippets.
+"""
+from __future__ import annotations
+
+import subprocess
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+
+# ------------------------------------------------------------------ #
+# Constants
+# ------------------------------------------------------------------ #
+
+SOURCE_EXTENSIONS = {
+    ".py", ".js", ".ts", ".rs", ".go", ".java", ".rb", ".c", ".cpp",
+    ".h", ".hpp", ".svelte", ".vue", ".jsx", ".tsx", ".md", ".yaml",
+    ".yml", ".toml", ".json", ".sql", ".sh", ".css", ".scss", ".html",
+    ".swift", ".kt", ".scala", ".zig", ".lua", ".ex", ".exs", ".clj",
+}
+
+KEY_FILES = [
+    "README.md", "README.rst", "README.txt", "README",
+    "package.json", "Cargo.toml", "pyproject.toml", "setup.py",
+    "setup.cfg", "go.mod", "requirements.txt", "Gemfile", "pom.xml",
+    "build.gradle", "Makefile", "CMakeLists.txt", "docker-compose.yml",
+    "Dockerfile", ".gitignore",
+]
+
+TREE_MAX_CHARS = 2000
+KEY_FILES_MAX_CHARS = 3000
+CHUNK_SIZE = 400
+CHUNK_OVERLAP = 50
+
+
+# ------------------------------------------------------------------ #
+# Layer 1: File tree map
+# ------------------------------------------------------------------ #
+
+def build_tree_map(root: Path, max_chars: int = TREE_MAX_CHARS) -> str:
+    """Build a condensed directory tree from git ls-files.
+
+    Returns a string like:
+        src/
+          main.py (2.1kb)
+          utils.py (800b)
+          models/
+            user.py (1.5kb)
+        tests/ (12 files)
+        README.md (3.2kb)
+    """
+    try:
+        out = subprocess.run(
+            ["git", "ls-files"],
+            cwd=str(root),
+            capture_output=True, text=True, timeout=10,
+        )
+        if out.returncode != 0:
+            return "(could not list files)"
+        files = [f for f in out.stdout.strip().splitlines() if f]
+    except Exception as e:
+        return f"(tree map failed: {e})"
+
+    if not files:
+        return "(empty repository)"
+
+    # Build a nested dict for the tree
+    tree: Dict[str, Any] = {}
+    file_sizes: Dict[str, int] = {}
+    for rel in files:
+        try:
+            size = (root / rel).stat().st_size
+        except Exception:
+            size = 0
+        file_sizes[rel] = size
+        parts = rel.split("/")
+        node = tree
+        for part in parts[:-1]:
+            node = node.setdefault(part + "/", {})
+        node[parts[-1]] = size
+
+    def _fmt_size(b: int) -> str:
+        if b < 1024:
+            return f"{b}b"
+        if b < 1024 * 1024:
+            return f"{b / 1024:.1f}kb"
+        return f"{b / (1024 * 1024):.1f}mb"
+
+    lines: List[str] = []
+
+    def _render(node: dict, prefix: str, depth: int) -> None:
+        if len("\n".join(lines)) > max_chars - 200:
+            lines.append(f"{prefix}... (truncated)")
+            return
+        items = sorted(node.items(), key=lambda kv: (
+            not isinstance(kv[1], dict), kv[0]))
+        for name, val in items:
+            if isinstance(val, dict):
+                # Directory — count children
+                child_count = sum(
+                    1 for _ in _walk_flat(val))
+                if depth >= 3 and child_count > 5:
+                    lines.append(
+                        f"{prefix}{name} ({child_count} files)")
+                else:
+                    lines.append(f"{prefix}{name}")
+                    _render(val, prefix + "  ", depth + 1)
+            else:
+                lines.append(f"{prefix}{name} ({_fmt_size(val)})")
+
+    def _walk_flat(node: dict):
+        for v in node.values():
+            if isinstance(v, dict):
+                yield from _walk_flat(v)
+            else:
+                yield v
+
+    _render(tree, "", 0)
+    result = "\n".join(lines)
+    if len(result) > max_chars:
+        result = result[:max_chars - 20] + "\n... (truncated)"
+    return result
+
+
+# ------------------------------------------------------------------ #
+# Layer 2: Key file summaries
+# ------------------------------------------------------------------ #
+
+def build_key_files_summary(
+    root: Path, max_chars: int = KEY_FILES_MAX_CHARS
+) -> str:
+    """Read well-known project files and return a structured summary."""
+    sections: List[str] = []
+    budget = max_chars
+
+    for name in KEY_FILES:
+        path = root / name
+        if not path.is_file():
+            continue
+        try:
+            content = path.read_text(encoding="utf-8", errors="replace")
+        except Exception:
+            continue
+        if not content.strip():
+            continue
+
+        # README gets more space; config files get less
+        if name.upper().startswith("README"):
+            limit = 500
+        elif name in (".gitignore",):
+            limit = 200
+        else:
+            limit = 400
+
+        snippet = content[:limit]
+        if len(content) > limit:
+            snippet += "\n... (truncated)"
+        block = f"=== {name} ===\n{snippet}"
+
+        if len(block) > budget - 50:
+            break
+        sections.append(block)
+        budget -= len(block)
+
+    if not sections:
+        return "(no key project files found)"
+    return "\n\n".join(sections)
+
+
+# ------------------------------------------------------------------ #
+# Layer 3: Vector index
+# ------------------------------------------------------------------ #
+
+def _chunk_file(content: str, chunk_size: int = CHUNK_SIZE,
+                overlap: int = CHUNK_OVERLAP) -> List[str]:
+    """Split file content into overlapping chunks."""
+    if len(content) <= chunk_size:
+        return [content] if content.strip() else []
+    chunks = []
+    start = 0
+    while start < len(content):
+        end = start + chunk_size
+        chunk = content[start:end]
+        if chunk.strip():
+            chunks.append(chunk)
+        start = end - overlap
+    return chunks
+
+
+def _is_source_file(rel_path: str) -> bool:
+    """Return True if the file extension is in SOURCE_EXTENSIONS."""
+    return Path(rel_path).suffix.lower() in SOURCE_EXTENSIONS
+
+
+def index_workspace_sync(ws_id: str, root: Path,
+                          monitoring_callback=None) -> Dict[str, Any]:
+    """Synchronous workspace indexer — called from a thread.
+
+    Walks git ls-files, chunks source files, embeds and stores in a
+    per-workspace ChromaDB collection.
+
+    Returns {"status": "ready", "indexed_files": N, "indexed_at": ts}
+    or {"status": "failed", "error": str}.
+    """
+    from src.memory.vector_memory import VectorMemory
+
+    try:
+        out = subprocess.run(
+            ["git", "ls-files"],
+            cwd=str(root),
+            capture_output=True, text=True, timeout=10,
+        )
+        if out.returncode != 0:
+            return {"status": "failed",
+                    "error": f"git ls-files failed: {out.stderr}"}
+        all_files = [f for f in out.stdout.strip().splitlines() if f]
+    except Exception as e:
+        return {"status": "failed", "error": str(e)}
+
+    source_files = [f for f in all_files if _is_source_file(f)]
+    if not source_files:
+        return {"status": "ready", "indexed_files": 0,
+                "indexed_at": time.time()}
+
+    collection_name = f"workspace:{ws_id}"
+    try:
+        vm = VectorMemory(collection_name=collection_name)
+    except Exception as e:
+        return {"status": "failed",
+                "error": f"VectorMemory init failed: {e}"}
+
+    # Clear existing data for re-index
+    try:
+        existing = vm.collection.get()
+        if existing["ids"]:
+            vm.collection.delete(ids=existing["ids"])
+    except Exception:
+        pass
+
+    indexed = 0
+    batch_docs: List[str] = []
+    batch_metas: List[Dict] = []
+    batch_ids: List[str] = []
+
+    for rel_path in source_files:
+        abs_path = root / rel_path
+        try:
+            content = abs_path.read_text(
+                encoding="utf-8", errors="replace")
+        except Exception:
+            continue
+        if not content.strip() or len(content) < 20:
+            continue
+
+        chunks = _chunk_file(content)
+        for i, chunk in enumerate(chunks):
+            chunk_id = f"{ws_id}:{rel_path}:{i}"
+            # Prefix with file path so embeddings carry location context
+            doc = f"# {rel_path}\n{chunk}"
+            meta = {
+                "workspace_id": ws_id,
+                "file_path": rel_path,
+                "chunk_index": i,
+                "total_chunks": len(chunks),
+            }
+            batch_docs.append(doc)
+            batch_metas.append(meta)
+            batch_ids.append(chunk_id)
+
+        indexed += 1
+
+        # Flush in batches of 50 files worth of chunks
+        if len(batch_docs) >= 200:
+            _flush_batch(vm, batch_docs, batch_metas, batch_ids)
+            batch_docs, batch_metas, batch_ids = [], [], []
+
+    # Final flush
+    if batch_docs:
+        _flush_batch(vm, batch_docs, batch_metas, batch_ids)
+
+    result = {
+        "status": "ready",
+        "indexed_files": indexed,
+        "total_chunks": vm.collection.count(),
+        "indexed_at": time.time(),
+    }
+    print(
+        f"📚 [Ingest] Indexed {indexed} files "
+        f"({result['total_chunks']} chunks) for workspace {ws_id}")
+    return result
+
+
+def _flush_batch(vm, docs, metas, ids):
+    """Write a batch to ChromaDB, bypassing VectorMemory.add's slow ID gen."""
+    try:
+        for meta, doc in zip(metas, docs):
+            from datetime import datetime
+            meta["text"] = doc
+            meta["timestamp"] = datetime.now().isoformat()
+        vm.collection.add(
+            documents=docs,
+            metadatas=metas,
+            ids=ids,
+        )
+    except Exception as e:
+        print(f"⚠️ [Ingest] batch write failed: {e}")
+
+
+def query_workspace_index(
+    ws_id: str, query: str, n_results: int = 5,
+    threshold: float = 0.5,
+) -> List[Dict[str, Any]]:
+    """Query the workspace's vector index for relevant code chunks.
+
+    Returns a list of dicts with keys: file_path, chunk_index, text, score.
+    Returns [] if the index doesn't exist or is empty.
+    """
+    from src.memory.vector_memory import VectorMemory
+
+    collection_name = f"workspace:{ws_id}"
+    try:
+        vm = VectorMemory(collection_name=collection_name)
+    except Exception:
+        return []
+
+    if vm.collection.count() == 0:
+        return []
+
+    results = vm.query(query, n_results=n_results, threshold=threshold)
+    out = []
+    for r in results:
+        meta = r.get("metadata", {})
+        out.append({
+            "file_path": meta.get("file_path", "?"),
+            "chunk_index": meta.get("chunk_index", 0),
+            "text": meta.get("text", ""),
+            "score": r.get("score", 0),
+        })
+    return out
+
+
+def format_workspace_context(
+    tree_map: Optional[str],
+    key_files_summary: Optional[str],
+    ws_name: str = "",
+) -> str:
+    """Format the WORKSPACE CONTEXT block for injection into task_msg."""
+    parts = []
+    header = f"WORKSPACE CONTEXT (target repo: {ws_name}):" if ws_name else "WORKSPACE CONTEXT:"
+    parts.append(header)
+
+    if tree_map:
+        parts.append(f"\nFILE TREE:\n{tree_map}")
+    if key_files_summary:
+        parts.append(f"\nKEY FILES:\n{key_files_summary}")
+
+    return "\n".join(parts)
+
+
+def format_related_code(results: List[Dict[str, Any]]) -> str:
+    """Format vector search results as a RELATED CODE block."""
+    if not results:
+        return ""
+    parts = ["RELATED CODE (from workspace index):"]
+    for r in results:
+        path = r.get("file_path", "?")
+        score = r.get("score", 0)
+        text = r.get("text", "")
+        # Strip the "# filepath\n" prefix we added during indexing
+        if text.startswith("# ") and "\n" in text:
+            text = text.split("\n", 1)[1]
+        parts.append(f"\n--- {path} (score {score:.2f}) ---\n{text}")
+    return "\n".join(parts)

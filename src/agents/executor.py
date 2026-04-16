@@ -102,6 +102,40 @@ class ExecutorAgent:
                 research_block += "\nSources:\n" + "\n".join(f"  - {s}" for s in sources[:10])
             task_msg += research_block
 
+        # Inject workspace context (tree map + key files + vector search)
+        ws_id = state.get("workspace_id")
+        ws_tree = state.get("workspace_tree")
+        ws_summary = state.get("workspace_summary")
+        if ws_tree or ws_summary:
+            from src.workspace.ingest import (
+                format_workspace_context,
+                format_related_code,
+                query_workspace_index,
+            )
+            ws_name = ""
+            try:
+                from src.workspace.workspace_store import get_workspace_store
+                _ws = get_workspace_store().get(ws_id)
+                if _ws:
+                    ws_name = _ws.name
+            except Exception:
+                pass
+            ctx_block = format_workspace_context(
+                ws_tree, ws_summary, ws_name)
+            task_msg += f"\n\n{ctx_block}"
+            # Vector search for related code (if index is ready)
+            if ws_id:
+                try:
+                    search_query = f"{user_query} {target_filename}"
+                    related = query_workspace_index(
+                        ws_id, search_query, n_results=5)
+                    if related:
+                        task_msg += f"\n\n{format_related_code(related)}"
+                except Exception as e:
+                    print(
+                        f"⚠️ [Executor] workspace vector query "
+                        f"failed: {e}")
+
         if tester_feedback:
             # Extract just the feedback text, stripping any "TESTER FEEDBACK:" prefix and "ASSIGNED_ROLE:" suffix
             clean_feedback = tester_feedback
@@ -141,6 +175,8 @@ class ExecutorAgent:
             "workspace_id": state.get("workspace_id"),
             "workspace_root": state.get("workspace_root"),
             "touched_files": state.get("touched_files") or [],
+            "workspace_tree": state.get("workspace_tree"),
+            "workspace_summary": state.get("workspace_summary"),
         }
 
         try:

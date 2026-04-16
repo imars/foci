@@ -1,7 +1,7 @@
 <script>
   import { isRunning, sessions, activeSessionId, sessionSidebarState, panelMode, sidebarOpen, activeWorkspace, workspacePickerOpen } from '../lib/stores.js';
   import { createSession, getGreekLetter } from '../lib/sessionManager.js';
-  import { fetchWorkspaceUpstream, fetchWorkspaceIssues, fetchWorkspacePRs, transcribeAudio } from '../lib/api.js';
+  import { fetchWorkspaceUpstream, fetchWorkspaceIssues, fetchWorkspacePRs, fetchWorkspaceIndexStatus, transcribeAudio } from '../lib/api.js';
   import DetailSlider from './DetailSlider.svelte';
 
   // Workspace tray state
@@ -9,6 +9,15 @@
   let wsIssues = $state(null);
   let wsPrs = $state(null);
   let wsSection = $state('none'); // 'none' | 'upstream' | 'issues' | 'prs'
+  let wsIndexStatus = $state(null); // { status, indexed_files, total_chunks }
+
+  // Fetch index status whenever workspace changes
+  async function refreshIndexStatus() {
+    if (!$activeWorkspace) { wsIndexStatus = null; return; }
+    try {
+      wsIndexStatus = await fetchWorkspaceIndexStatus($activeWorkspace.id);
+    } catch { wsIndexStatus = null; }
+  }
 
   // Track which section is being fetched so the tab highlights immediately
   let wsPendingSection = $state(null);
@@ -282,6 +291,7 @@
 
   function handleDblClick() {
     expanded = !expanded;
+    if (expanded && $activeWorkspace && !wsIndexStatus) refreshIndexStatus();
   }
 </script>
 
@@ -321,6 +331,16 @@
           class="px-1.5 py-0.5 border rounded hover:bg-[var(--bg-primary)] {wsSection === 'prs' || wsPendingSection === 'prs' ? 'border-[var(--accent)] text-[var(--accent)]' : 'border-[var(--border)]'}"
         >PRs</button>
         <span class="text-[var(--text-muted)]">{$activeWorkspace.default_branch}</span>
+        <span class="text-[var(--text-muted)]">·</span>
+        {#if wsIndexStatus?.status === 'ready'}
+          <span class="text-[10px] text-emerald-500" title="{wsIndexStatus.indexed_files} files, {wsIndexStatus.total_chunks} chunks">indexed ({wsIndexStatus.indexed_files})</span>
+        {:else if wsIndexStatus?.status === 'indexing'}
+          <span class="text-[10px] text-[var(--warning)]">indexing...</span>
+        {:else if wsIndexStatus?.status === 'pending'}
+          <span class="text-[10px] text-[var(--text-muted)]">pending...</span>
+        {:else}
+          <button onclick={refreshIndexStatus} class="text-[10px] text-[var(--text-muted)] hover:text-[var(--text-secondary)]">index</button>
+        {/if}
       {/if}
     </div>
 
