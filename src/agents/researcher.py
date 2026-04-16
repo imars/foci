@@ -54,6 +54,73 @@ class ResearcherAgent:
         """Swap the LLM for task-appropriate load balancing."""
         self._llm_override = llm
 
+    # Fields on ResearchReport that are typed List[str]. LLMs frequently
+    # return structured dicts here (e.g. {"finding": "...", "confidence": 0.8}
+    # or {"<fact text>": {...}}), which blows up Pydantic with a
+    # `string_type` validation error. _coerce_report_lists flattens any
+    # dict/non-str items to a string before model_validate is called.
+    _STR_LIST_FIELDS = (
+        "key_findings",
+        "internal_sources",
+        "evidence_chain",
+        "database_changes",
+        "persisted_items",
+        "recommendations",
+    )
+
+    @staticmethod
+    def _coerce_item_to_str(item):
+        # type: (Any) -> str
+        """Flatten a single list item to a string.
+
+        Preserves as much useful text as possible. Priority order:
+        1. Already a string → return as-is
+        2. Dict with a known text field (finding/description/text/...) → use that
+        3. Single-key dict → use the key (LLM pattern: {"<fact>": {meta}})
+        4. Multi-key dict → join as "k: v; k: v"
+        5. Anything else → str(item)
+        """
+        if isinstance(item, str):
+            return item
+        if isinstance(item, dict):
+            for k in ("finding", "description", "text", "content",
+                      "title", "summary", "statement", "value", "fact"):
+                v = item.get(k)
+                if isinstance(v, str) and v.strip():
+                    return v.strip()
+            if len(item) == 1:
+                only_key = next(iter(item.keys()))
+                only_val = item[only_key]
+                if isinstance(only_val, (dict, list)):
+                    return str(only_key)
+                return f"{only_key}: {only_val}"
+            return "; ".join(f"{k}: {v}" for k, v in item.items())
+        if isinstance(item, list):
+            # Nested list: join its coerced children
+            return "; ".join(ResearcherAgent._coerce_item_to_str(x) for x in item)
+        return str(item)
+
+    @classmethod
+    def _coerce_report_lists(cls, raw):
+        # type: (Any) -> Any
+        """Walk a raw report dict and coerce str-list fields before Pydantic."""
+        if not isinstance(raw, dict):
+            return raw
+        for field in cls._STR_LIST_FIELDS:
+            items = raw.get(field)
+            if items is None:
+                continue
+            if isinstance(items, list):
+                raw[field] = [cls._coerce_item_to_str(x) for x in items]
+            else:
+                # Single item where a list was expected — wrap it
+                raw[field] = [cls._coerce_item_to_str(items)]
+        # summary must also be a string
+        summary = raw.get("summary")
+        if summary is not None and not isinstance(summary, str):
+            raw["summary"] = cls._coerce_item_to_str(summary)
+        return raw
+
     @staticmethod
     def _extract_search_topic(query: str) -> str:
         """Extract the actual research topic from a user prompt, stripping format instructions.
@@ -239,6 +306,11 @@ class ResearcherAgent:
                 json_str = raw_response_content
 
             json_dict = json.loads(json_str)
+            # Coerce dict/non-str entries in List[str] fields before Pydantic.
+            # LLMs (esp. on long queries) return key_findings as a list of
+            # structured dicts — without coercion Pydantic rejects the whole
+            # report and we silently fall back to an empty report.
+            json_dict = self._coerce_report_lists(json_dict)
             report_obj = ResearchReport.model_validate(json_dict)
             report_dict = report_obj.model_dump()
             print("✅ [ResearcherAgent] Groq-native JSON structured output succeeded (response_format=json_object + escaped instructions)")
@@ -265,6 +337,8 @@ class ResearcherAgent:
                 # Strip YAML document separators (---) that cause multi-document parse errors
                 content = re.sub(r'^---\s*$', '', content, flags=re.MULTILINE).strip()
                 report_dict = yaml.safe_load(content)
+                # Same coercion as the Groq path — see _coerce_report_lists.
+                report_dict = self._coerce_report_lists(report_dict)
                 # Validate against ResearchReport schema (NOT the focus manifest validator,
                 # which checks for name/version/purpose/inputs/outputs/workflow — wrong schema)
                 report_obj = ResearchReport.model_validate(report_dict)
@@ -313,7 +387,15 @@ class ResearcherAgent:
         return report
 
     def _fallback_report(self, query: str, error: str = "unknown") -> Dict[str, Any]:
+        # NOTE: `_fallback` and `_fallback_error` are sentinels consumed by
+        # callers (see runtime_wrapper._execute_action) to detect that the
+        # researcher silently degraded. ResearchReport is declared with the
+        # default Pydantic `extra="ignore"` behavior, but this dict does NOT
+        # go through model_validate — it's returned raw — so the leading
+        # underscore names are preserved end-to-end.
         return {
+            "_fallback": True,
+            "_fallback_error": (error or "unknown")[:600],
             "summary": f"Research on: {query}",
             "key_findings": ["Smart fallback mode — LLM call failed"],
             "sources": [],
