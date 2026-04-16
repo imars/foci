@@ -35,9 +35,11 @@ from src.api.models import (
     TaskSubmission, TaskResponse, MessageBody,
     SessionCreate, SessionUpdate, SessionResponse, SessionDetail, SessionEventsBody,
     BrowserAction,
+    ScheduleJobCreate, ScheduleJobUpdate, PromoteDeferBody, SchedulePreviewBody,
 )
 from src.api.events import get_bus, remove_bus
 from src.api.runtime_wrapper import EventEmittingRuntime
+from src.api.scheduler_bus import attach_scheduler_bus_loop, get_scheduler_bus
 
 app = FastAPI(title="Foci API", version="0.1.0")
 
@@ -66,9 +68,32 @@ def get_runtime() -> EventEmittingRuntime:
 
 @app.on_event("startup")
 async def startup_init():
-    """Eagerly initialize the runtime so the first request doesn't block."""
+    """Eagerly initialize the runtime so the first request doesn't block,
+    then start the scheduler tick loop once runtime is ready."""
     import asyncio
-    asyncio.get_running_loop().run_in_executor(None, get_runtime)
+    loop = asyncio.get_running_loop()
+    # Attach the scheduler event bus to this loop so emits routed from
+    # the async tick loop land in the buffer immediately.
+    attach_scheduler_bus_loop(loop)
+    # Runtime init is CPU/IO work — don't block the loop.
+    await loop.run_in_executor(None, get_runtime)
+    # Scheduler must be started from within the running loop so its
+    # asyncio.create_task() call attaches to this loop.
+    try:
+        get_runtime().start_scheduler()
+    except Exception as e:
+        print(f"⚠️ [server] scheduler start failed: {e}")
+
+
+@app.on_event("shutdown")
+async def shutdown_cleanup():
+    """Stop the scheduler tick loop cleanly so in-flight fires finish."""
+    global _runtime
+    if _runtime is not None:
+        try:
+            await _runtime.stop_scheduler()
+        except Exception as e:
+            print(f"⚠️ [server] scheduler stop failed: {e}")
 
 
 # --- API Routes ---
@@ -264,6 +289,223 @@ async def persist_session_events(session_id: str, body: SessionEventsBody):
     if not store.append_events(session_id, body.events):
         raise HTTPException(status_code=404, detail=f"Session not found: {session_id}")
     return {"status": "ok", "count": len(body.events)}
+
+
+# --- Scheduler API ---
+
+def _job_to_dict(job) -> dict:
+    return {
+        "id": job.id,
+        "owner": job.owner,
+        "creator": job.creator,
+        "name": job.name,
+        "description": job.description,
+        "trigger_type": job.trigger_type,
+        "trigger_spec": job.trigger_spec,
+        "next_run_at": job.next_run_at,
+        "last_run_at": job.last_run_at,
+        "run_count": job.run_count,
+        "max_runs": job.max_runs,
+        "enabled": bool(job.enabled),
+        "action_type": job.action_type,
+        "action_payload": job.action_payload,
+        "generation": job.generation,
+        "created_at": job.created_at,
+        "metadata": job.metadata,
+    }
+
+
+@app.get("/api/scheduler/jobs")
+async def list_scheduled_jobs(
+    owner: str | None = None,
+    enabled: bool | None = None,
+    creator: str | None = None,
+):
+    """List scheduled jobs, optionally filtered."""
+    runtime = get_runtime()
+    jobs = runtime.scheduler.list(owner=owner, enabled=enabled, creator=creator)
+    return {"jobs": [_job_to_dict(j) for j in jobs]}
+
+
+@app.get("/api/scheduler/jobs/{job_id}")
+async def get_scheduled_job(job_id: str):
+    runtime = get_runtime()
+    job = runtime.scheduler.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail=f"Job not found: {job_id}")
+    return _job_to_dict(job)
+
+
+@app.post("/api/scheduler/jobs")
+async def create_scheduled_job(body: ScheduleJobCreate):
+    from src.scheduler.triggers import TriggerParseError
+    from src.skills.scheduler_skill import SchedulerGuardrailError
+    runtime = get_runtime()
+    try:
+        job = runtime.scheduler.schedule(
+            name=body.name,
+            trigger=body.trigger,
+            owner=body.owner,
+            description=body.description,
+            action_type=body.action_type,
+            action_payload=body.action_payload,
+            creator=body.creator,
+            max_runs=body.max_runs,
+            metadata=body.metadata,
+        )
+    except TriggerParseError as e:
+        raise HTTPException(status_code=400, detail=f"bad trigger: {e}")
+    except SchedulerGuardrailError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return _job_to_dict(job)
+
+
+@app.patch("/api/scheduler/jobs/{job_id}")
+async def update_scheduled_job(job_id: str, body: ScheduleJobUpdate):
+    from src.scheduler.triggers import TriggerParseError
+    from src.skills.scheduler_skill import SchedulerGuardrailError
+    runtime = get_runtime()
+    if runtime.scheduler.get(job_id) is None:
+        raise HTTPException(status_code=404, detail=f"Job not found: {job_id}")
+    # Handle enabled flag via pause/resume so next_run_at is recomputed.
+    if body.enabled is not None:
+        if body.enabled:
+            runtime.scheduler.resume(job_id)
+        else:
+            runtime.scheduler.pause(job_id)
+    try:
+        job = runtime.scheduler.update(
+            job_id,
+            name=body.name,
+            description=body.description,
+            trigger=body.trigger,
+            action_payload=body.action_payload,
+            max_runs=body.max_runs,
+            metadata=body.metadata,
+        )
+    except TriggerParseError as e:
+        raise HTTPException(status_code=400, detail=f"bad trigger: {e}")
+    except SchedulerGuardrailError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    if job is None:
+        raise HTTPException(status_code=404, detail=f"Job not found: {job_id}")
+    return _job_to_dict(job)
+
+
+@app.delete("/api/scheduler/jobs/{job_id}")
+async def delete_scheduled_job(job_id: str):
+    runtime = get_runtime()
+    if not runtime.scheduler.cancel(job_id):
+        raise HTTPException(status_code=404, detail=f"Job not found: {job_id}")
+    return {"status": "deleted"}
+
+
+@app.get("/api/scheduler/events")
+async def stream_scheduler_events(cursor: int = 0):
+    """SSE stream of global scheduler events.
+
+    Emits schedule_created / schedule_updated / schedule_cancelled /
+    schedule_fired / schedule_completed for all jobs across all
+    sessions. The client filters by owner. Supports reconnection via
+    ?cursor=N — the bus uses absolute cursors that survive buffer
+    trimming.
+    """
+    bus = get_scheduler_bus()
+
+    async def event_generator():
+        idx = cursor
+        async for event in bus.iterate(from_cursor=idx):
+            idx += 1
+            yield event.to_sse()
+        yield "data: {\"event_type\": \"stream_end\"}\n\n"
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@app.post("/api/scheduler/preview")
+async def preview_schedule_trigger(body: SchedulePreviewBody):
+    """Parse a trigger spec without creating a job. Returns the trigger
+    type, canonical form, and the next 3 fire times (unix ts), or a
+    400 with the parse error.
+    """
+    from src.scheduler.triggers import (
+        CronTrigger,
+        IntervalTrigger,
+        OnceTrigger,
+        TriggerParseError,
+        parse_trigger,
+    )
+    import time as _time
+    now = int(_time.time())
+    try:
+        trig = parse_trigger(body.trigger, now_unix=now)
+    except TriggerParseError as e:
+        raise HTTPException(status_code=400, detail=f"bad trigger: {e}")
+    # Compute next 3 fire times by repeatedly asking the trigger for
+    # "next after". For one-shots the second call returns None.
+    fires: list[int] = []
+    cur = now
+    for _ in range(3):
+        nxt = trig.next_after(cur)
+        if nxt is None:
+            break
+        fires.append(nxt)
+        cur = nxt
+    return {
+        "trigger_type": trig.kind,
+        "canonical": trig.canonical(),
+        "next_fires": fires,
+    }
+
+
+@app.get("/api/sessions/{session_id}/deferred")
+async def get_session_deferred(session_id: str):
+    """Return the session's loki_deferred backlog. Each entry has
+    the shape {agent, task} written by Loki's planner."""
+    runtime = get_runtime()
+    mem = runtime._get_memory()
+    key = runtime._ctx_key("loki_deferred", session_id)
+    entries = mem.get(key, []) or []
+    return {"deferred": entries}
+
+
+@app.post("/api/scheduler/promote-defer")
+async def promote_defer_endpoint(body: PromoteDeferBody):
+    """Promote a session's defer backlog entry into a scheduled job.
+
+    Defer entries don't have a trigger; this endpoint gives one and
+    moves the entry from the backlog into the scheduler.
+    """
+    from src.scheduler.triggers import TriggerParseError
+    from src.skills.scheduler_skill import SchedulerGuardrailError
+    runtime = get_runtime()
+    try:
+        job = runtime.promote_defer_to_schedule(
+            session_id=body.session_id,
+            defer_index=body.defer_index,
+            trigger=body.trigger,
+            name=body.name,
+            action_type=body.action_type,
+        )
+    except IndexError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except TriggerParseError as e:
+        raise HTTPException(status_code=400, detail=f"bad trigger: {e}")
+    except SchedulerGuardrailError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return _job_to_dict(job)
 
 
 # --- Root Mode API endpoints ---

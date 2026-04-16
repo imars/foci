@@ -18,6 +18,9 @@ import re as _re
 from src.runtime.pa_runtime import PARuntime
 from src.api.events import PipelineEvent, TaskEventBus, create_bus, remove_bus, _buses
 from src.api.loki_planner import plan as loki_plan, LokiActionPlan
+from src.scheduler.engine import SchedulerEngine
+from src.scheduler.store import JobStore
+from src.skills.scheduler_skill import SchedulerSkill
 
 
 def _extract_uid(task: str) -> str | None:
@@ -65,6 +68,16 @@ class EventEmittingRuntime(PARuntime):
         # Lock for task context access
         self._ctx_lock: threading.Lock = threading.Lock()
 
+        # Scheduler: durable cron/interval/one-shot job store + tick engine.
+        # Instantiated here but NOT started — server.py starts/stops around
+        # the event loop lifespan so the engine has a running loop.
+        self._job_store = JobStore()
+        self._scheduler_skill = SchedulerSkill(self._job_store)
+        self._scheduler_engine = SchedulerEngine(self._job_store, self)
+        # Opt-in skill registry. Agents that want the scheduler ask for it
+        # by name via get_skill("scheduler"). Not handed out by default.
+        self._skills: Dict[str, Any] = {"scheduler": self._scheduler_skill}
+
     @property
     def proactivity(self) -> int:
         return self._proactivity
@@ -95,6 +108,139 @@ class EventEmittingRuntime(PARuntime):
                 # Cancel all
                 for ctx in self._task_contexts.values():
                     ctx.cancelled = True
+
+    # === Skill registry (opt-in, used by the scheduler engine) ===
+
+    def get_skill(self, name: str) -> Any:
+        """Look up a registered skill by name. Returns None if not found."""
+        return self._skills.get(name)
+
+    def register_skill(self, name: str, skill: Any) -> None:
+        self._skills[name] = skill
+
+    @property
+    def scheduler(self) -> SchedulerSkill:
+        """Convenience accessor for the SchedulerSkill singleton."""
+        return self._scheduler_skill
+
+    # === Scheduler lifecycle ===
+
+    def start_scheduler(self) -> None:
+        """Start the tick loop. Must be called from within a running event loop."""
+        self._scheduler_engine.start()
+
+    async def stop_scheduler(self) -> None:
+        """Stop the tick loop and close the job store."""
+        await self._scheduler_engine.stop()
+        self._job_store.close()
+
+    # === Schedule intent application ===
+
+    def _apply_schedule_intent(
+        self,
+        schedule: Dict[str, Any],
+        session_id: Optional[str],
+        user_prompt: str,
+    ):
+        """Turn a Loki schedule intent dict into a scheduled job.
+
+        The plan.schedule field is free-form (parsed from LLM JSON) so we
+        pull fields defensively and fall back to the raw user prompt for
+        the payload if the LLM didn't provide one.
+        """
+        name = str(schedule.get("name") or "scheduled task").strip()[:100]
+        trigger = str(schedule.get("trigger") or "").strip()
+        if not trigger:
+            raise ValueError("schedule.trigger is required")
+        action_type = str(schedule.get("action_type") or "loki_prompt")
+        payload = schedule.get("action_payload") or {}
+        if not isinstance(payload, dict):
+            payload = {}
+        if action_type == "loki_prompt" and not payload.get("prompt"):
+            payload["prompt"] = user_prompt
+        description = str(schedule.get("description") or "")[:500]
+        owner = session_id or "system"
+        return self._scheduler_skill.schedule(
+            name=name,
+            trigger=trigger,
+            owner=owner,
+            description=description,
+            action_type=action_type,
+            action_payload=payload,
+            creator="loki",
+        )
+
+    def promote_defer_to_schedule(
+        self,
+        session_id: str,
+        defer_index: int,
+        trigger: str,
+        *,
+        name: Optional[str] = None,
+        action_type: str = "loki_prompt",
+    ):
+        """Promote a backlog defer entry into a scheduled job.
+
+        Pulls entry `defer_index` out of loki_deferred (memory, per
+        session), turns it into a scheduled job whose payload prompt is
+        the defer entry's "task" (prefixed with the agent name for
+        routing), then removes the entry from the backlog so it isn't
+        shown twice. Raises IndexError if the slot is empty.
+        """
+        mem = self._get_memory()
+        key = self._ctx_key("loki_deferred", session_id)
+        deferred: List[Dict[str, Any]] = mem.get(key, []) or []
+        if defer_index < 0 or defer_index >= len(deferred):
+            raise IndexError(
+                f"defer_index {defer_index} out of range "
+                f"(session has {len(deferred)} entries)"
+            )
+        entry = deferred[defer_index]
+        agent = str(entry.get("agent") or "").strip()
+        task = str(entry.get("task") or "").strip()
+        if not task:
+            raise ValueError("defer entry has no 'task' field to promote")
+        # Build a prompt that re-routes through Loki; the agent hint lets
+        # Loki dispatch appropriately when the scheduled fire happens.
+        payload_prompt = f"{agent}: {task}" if agent else task
+        job = self._scheduler_skill.schedule(
+            name=name or (task[:60] if task else "promoted defer"),
+            trigger=trigger,
+            owner=session_id,
+            description=f"promoted from defer #{defer_index}",
+            action_type=action_type,
+            action_payload={"prompt": payload_prompt},
+            creator="loki",
+        )
+        # Drop the promoted entry from the backlog.
+        deferred.pop(defer_index)
+        mem.set(key, deferred)
+        return job
+
+    # === Agent dispatch (scheduler-side stub) ===
+
+    async def dispatch_agent(
+        self,
+        agent_name: str,
+        prompt: str,
+        session_id: Optional[str] = None,
+        creator: Optional[str] = None,
+        generation: int = 1,
+    ) -> Optional[str]:
+        """Dispatch a specific agent with a prompt.
+
+        Used by scheduled jobs with action_type='agent'. For now this
+        re-enters run_task with the prompt — Loki will route to the named
+        agent via its normal planning. A future revision can bypass Loki
+        and dispatch directly into PARuntime at the requested node.
+        """
+        framed = f"[scheduled via {creator or 'scheduler'}] {agent_name}: {prompt}"
+        return await self.run_task(
+            framed,
+            session_id=session_id,
+            creator=creator,
+            generation=generation,
+        )
 
     def _get_current_ctx(self) -> Optional[TaskContext]:
         """Get the TaskContext for the current thread's pipeline."""
@@ -661,11 +807,28 @@ class EventEmittingRuntime(PARuntime):
     async def _loki_think(self, user_prompt: str, session_id: Optional[str] = None) -> LokiActionPlan:
         """Run Loki's LLM planning — fast, non-blocking."""
         history, notes, deferred, last_result = self._load_context(session_id)
+        # Surface this session's already-active scheduled jobs so Loki
+        # can reference them and avoid creating duplicates.
+        scheduled_jobs: List[Dict[str, Any]] = []
+        try:
+            active = self._scheduler_skill.list(owner=session_id, enabled=True) \
+                if session_id else []
+            for j in active[:5]:
+                scheduled_jobs.append({
+                    "id": j.id,
+                    "name": j.name,
+                    "trigger_spec": j.trigger_spec,
+                    "description": j.description,
+                    "action_payload": j.action_payload,
+                })
+        except Exception as e:
+            print(f"⚠️ [Loki] failed to list scheduled jobs: {e}")
+
         from src.runtime.llm_provider import LLMProvider
         llm = LLMProvider().get_task_llm(user_prompt)
         return await asyncio.to_thread(
             loki_plan, user_prompt, history, notes, deferred,
-            self._proactivity, llm, last_result,
+            self._proactivity, llm, last_result, scheduled_jobs,
         )
 
     # === Message interjection (user sends while pipeline runs) ===
@@ -770,15 +933,80 @@ class EventEmittingRuntime(PARuntime):
         except Exception as e:
             print(f"❌ [TaskHistory] Failed to record {task_id[:8]}: {e}")
 
-    async def run_task(self, user_query: str, session_id: Optional[str] = None) -> str:
+    async def run_task(
+        self,
+        user_query: str,
+        session_id: Optional[str] = None,
+        creator: Optional[str] = None,
+        generation: int = 1,
+    ) -> str:
         """Loki-orchestrated task execution. Returns task_id.
 
-        Non-blocking: Loki replies immediately, pipeline runs in background."""
+        Non-blocking: Loki replies immediately, pipeline runs in background.
+
+        `creator` and `generation` are used by the scheduler: jobs fired by
+        the scheduler pass creator="scheduler:{job_id}" and generation>=2
+        so temporal provenance flows through pipeline events and later
+        scheduler calls can enforce the max-generation guardrail.
+        """
         stripped = user_query.strip()
+
+        # ── !self_modify escape hatch: full pipeline with in-place coder ──
+        # Root-gated (proactivity 3 only). Accepts an optional trailing
+        # "FILES: path1,path2,..." block that becomes the allowlist for
+        # in-place edits. The prompt body is everything between the prefix
+        # and the FILES line. Parsing here (before Loki) because the gate
+        # is a safety boundary, not an orchestration choice.
+        self_modify_mode = False
+        self_modify_files: list[str] = []
+        if stripped.startswith("!self_modify "):
+            if self._proactivity < 3:
+                task_id = self._make_task_id(user_query)
+                ctx = self._setup_bus(task_id, session_id=session_id)
+                self._emit_to_ctx(
+                    ctx, "agent_message", agent="loki",
+                    content=(
+                        "⛔ !self_modify requires proactivity level 3 "
+                        f"(root). Current level: {self._proactivity}. "
+                        "Raise proactivity first, or use !focus for the "
+                        "standard sandbox pipeline."),
+                )
+                if ctx and ctx.bus:
+                    ctx.bus.close()
+                return task_id
+            self_modify_mode = True
+            body = stripped[len("!self_modify "):].strip()
+            # Parse optional "FILES: a,b,c" suffix anywhere in the body
+            import re as _re
+            m = _re.search(r"(?im)^FILES\s*:\s*(.+)$", body)
+            if m:
+                raw_list = m.group(1).strip()
+                self_modify_files = [
+                    p.strip() for p in raw_list.split(",") if p.strip()
+                ]
+                # Strip the FILES line from the prompt body
+                body = _re.sub(
+                    r"(?im)^FILES\s*:\s*.+$", "", body).strip()
+            stripped = body
+            print(
+                f"🔓 [Loki] self_modify mode engaged "
+                f"(allowlist={self_modify_files or '(empty)'})")
+            # Self-modify always bypasses Loki's orchestration and runs
+            # the full pipeline directly — same as !focus — so target_mode
+            # reaches _run_pipeline_background cleanly. Returning here
+            # prevents the fall-through into Loki orchestration that
+            # would drop the flag on the floor.
+            return await self._run_pipeline(
+                stripped,
+                target_mode="in_place",
+                target_files=self_modify_files,
+            )
 
         # ── !focus escape hatch: bypass Loki, run full pipeline ──
         if stripped.startswith("!focus "):
-            return await self._run_pipeline(stripped[len("!focus "):].strip())
+            return await self._run_pipeline(
+                stripped[len("!focus "):].strip(),
+            )
 
         # ── Loki orchestration ──
         task_id = self._make_task_id(user_query)
@@ -797,6 +1025,24 @@ class EventEmittingRuntime(PARuntime):
         agents_used = ["loki"]
 
         try:
+            # If this task was initiated by the scheduler (creator looks
+            # like "scheduler:<job_id>"), emit a structured event FIRST so
+            # the frontend can render a "⏰ fired by scheduler" badge on
+            # the task before Loki's normal planning events start.
+            if creator and creator.startswith("scheduler:"):
+                fired_job_id = creator.split(":", 1)[1]
+                fired_job = self._scheduler_skill.get(fired_job_id)
+                self._emit_to_ctx(
+                    ctx, "scheduler_fired", agent="scheduler",
+                    content=(
+                        f"⏰ Fired by scheduled job "
+                        f"{fired_job.name if fired_job else fired_job_id[:8]}"
+                    ),
+                    job_id=fired_job_id,
+                    job_name=(fired_job.name if fired_job else ""),
+                    generation=generation,
+                )
+
             self._emit_to_ctx(ctx, "agent_start", agent="loki", content="Loki is thinking...")
 
             # Loki thinks (fast LLM call)
@@ -812,6 +1058,41 @@ class EventEmittingRuntime(PARuntime):
 
             # Emit Loki's reply IMMEDIATELY — user sees this right away
             self._emit_to_ctx(ctx, "agent_message", agent="loki", content=action_plan.reply)
+
+            # Scheduler intent: Loki flagged a temporal request → create the
+            # job via SchedulerSkill. We emit a structured schedule_created
+            # event so the frontend can render a card inline, AND a plain
+            # agent_message so existing chat renderers that ignore unknown
+            # event types still show a human-readable confirmation.
+            if action_plan.schedule:
+                try:
+                    job = self._apply_schedule_intent(
+                        action_plan.schedule,
+                        session_id=session_id,
+                        user_prompt=stripped,
+                    )
+                    self._emit_to_ctx(
+                        ctx, "schedule_created", agent="loki",
+                        content=f"📅 Scheduled: {job.name}",
+                        job_id=job.id,
+                        job_name=job.name,
+                        trigger_type=job.trigger_type,
+                        trigger_spec=job.trigger_spec,
+                        next_run_at=job.next_run_at,
+                        action_type=job.action_type,
+                    )
+                    self._emit_to_ctx(
+                        ctx, "agent_message", agent="loki",
+                        content=(
+                            f"📅 Scheduled: {job.name} — "
+                            f"{job.trigger_spec} (job {job.id[:8]})"
+                        ),
+                    )
+                except Exception as e:
+                    self._emit_to_ctx(
+                        ctx, "agent_message", agent="loki",
+                        content=f"⚠️ Could not schedule that: {e}",
+                    )
 
             # Execute actions (if any)
             last_action_result = None
@@ -988,8 +1269,24 @@ class EventEmittingRuntime(PARuntime):
     async def _run_pipeline_background(self, query: str, task_id: str,
                                        ctx: TaskContext, task_start: float,
                                        model_preference: str = None,
-                                       coding_mode: str = None) -> None:
-        """Run the full pipeline in background. User chat stays responsive."""
+                                       coding_mode: str = None,
+                                       target_mode: Optional[str] = None,
+                                       target_files: Optional[List[str]] = None) -> None:
+        """Run the full pipeline in background. User chat stays responsive.
+
+        target_mode / target_files carry the self-modify flag from
+        run_task into the AgentState the pipeline sees. For sandbox
+        runs both are None and coder behavior is unchanged."""
+        if target_mode:
+            # Explicit stdout.write+flush because uvicorn's asyncio
+            # event loop can swallow print() from background tasks
+            # (observed during Increment 1 shakedown on 2026-04-15).
+            import sys as _sys
+            _sys.stdout.write(
+                f"🔓 [Pipeline] _run_pipeline_background entered "
+                f"task={task_id} target_mode={target_mode} "
+                f"target_files={target_files}\n")
+            _sys.stdout.flush()
         status = "unknown"
         try:
             from langchain_core.messages import HumanMessage
@@ -1002,7 +1299,51 @@ class EventEmittingRuntime(PARuntime):
             prior_output = mem.get(self._ctx_key("loki_last_output_path", ctx.session_id), "")
 
             is_iterative = prior_source and len(prior_source) > 20
-            _, init_state = self.add_task(query)
+            # Self-modify mode always runs fresh — never treat a
+            # previous sandbox run as a prior build for iterative
+            # refinement, because the target_filename and task_slug
+            # semantics are different (in_place uses repo paths).
+            if target_mode == "in_place":
+                is_iterative = False
+
+            # Increment 3: for in_place runs, open the worktree-isolated
+            # SelfModifySession BEFORE add_task so we can pass the
+            # worktree path through add_task into init_state. The
+            # worktree is the root the coder reads/writes against —
+            # main is never touched.
+            sm_session = None
+            sm_worktree_path: Optional[str] = None
+            if target_mode == "in_place" and target_files:
+                from src.runtime.self_modify_session import (
+                    SelfModifySession,
+                )
+                # Use the user query as the slug hint; full slug will
+                # be set by add_task via its LLM call.
+                slug_hint = query[:40]
+                sm_session = SelfModifySession(
+                    task_slug=slug_hint,
+                    allowlist=list(target_files),
+                )
+                sm_session.__enter__()
+                sm_worktree_path = str(sm_session.worktree_path)
+                self._emit_to_ctx(
+                    ctx, "agent_message", agent="system",
+                    content=(
+                        f"Self-modify worktree: {sm_session.worktree_path} "
+                        f"(branch {sm_session.branch_name}, "
+                        f"initial SHA {sm_session.initial_sha[:9]})"),
+                )
+
+            # Pass self-modify flags into add_task so they're in init_state
+            # at graph.invoke time — Increment 1 proved that post-hoc
+            # init_state[key] = val doesn't survive LangGraph's channel
+            # propagation.
+            _, init_state = self.add_task(
+                query,
+                target_mode=target_mode,
+                target_files=target_files,
+                self_modify_worktree=sm_worktree_path,
+            )
 
             # Only enter iterative mode if the new task is related to the prior one.
             # Compare the new LLM-generated slug with the prior slug — if they share
@@ -1060,15 +1401,76 @@ class EventEmittingRuntime(PARuntime):
                 self.memory.set("task_coding_mode", coding_mode)
                 print(f"🎯 [Pipeline] Coding mode: {coding_mode}")
 
+            # Self-modify mode: emit observability event. The flag
+            # itself was already set in init_state by add_task() — no
+            # post-hoc mutation needed (Increment 2 learning).
+            if target_mode == "in_place":
+                self._emit_to_ctx(
+                    ctx, "agent_message", agent="system",
+                    content=(
+                        f"Self-modify mode active — target_files: "
+                        f"{', '.join(target_files or [])}"),
+                )
+
             self._emit_to_ctx(ctx, "agent_start", agent="system",
                               content=f"Pipeline started: {query[:100]}")
+
+            # The self-modify session was already opened above
+            # (before add_task), so the worktree path is already in
+            # init_state. No second open here — just reuse sm_session.
 
             # Set thread-local task_id so node overrides know which bus to use
             def _run_with_context():
                 self._thread_task_id.value = task_id
                 return self.run(init_state)
 
-            result = await asyncio.to_thread(_run_with_context)
+            try:
+                result = await asyncio.to_thread(_run_with_context)
+            except BaseException:
+                # Ensure session cleanup fires on pipeline crash
+                if sm_session is not None:
+                    try:
+                        sm_session.revert()
+                        sm_session.__exit__(None, None, None)
+                    except Exception as _re:
+                        print(f"⚠️ [SelfModify] cleanup error: {_re}")
+                raise
+
+            # Self-modify session disposition: commit on tester-pass,
+            # revert on tester-fail. The pipeline's result dict has
+            # "success" which reflects whether the final artifact
+            # exists and the tester approved it.
+            if sm_session is not None:
+                try:
+                    if result.get("success"):
+                        commit_msg = (
+                            f"feat(self_modify): pipeline edit on "
+                            f"{init_state.get('task_slug', task_id[:8])}")
+                        new_sha = sm_session.commit(message=commit_msg)
+                        self._emit_to_ctx(
+                            ctx, "agent_message", agent="system",
+                            content=(
+                                f"✅ Self-modify committed {new_sha[:9]} "
+                                f"to {sm_session.branch_name}"),
+                        )
+                    else:
+                        sm_session.revert()
+                        self._emit_to_ctx(
+                            ctx, "agent_message", agent="system",
+                            content=(
+                                f"⚠️ Self-modify tester rejected — "
+                                f"reverted {len(target_files)} file(s) "
+                                f"to {sm_session.initial_sha[:9]}"),
+                        )
+                except Exception as sm_err:
+                    print(
+                        f"⚠️ [SelfModify] disposition failed: {sm_err}")
+                    self._emit_to_ctx(
+                        ctx, "error", agent="system",
+                        content=f"Self-modify disposition failed: {sm_err}",
+                    )
+                finally:
+                    sm_session.__exit__(None, None, None)
 
             status = "complete"
             self._emit_to_ctx(ctx, "task_complete", agent="system",
@@ -1120,9 +1522,19 @@ class EventEmittingRuntime(PARuntime):
                     print(f"⚠️ [Pipeline] Failed to persist events: {pe}")
             self._teardown_bus(task_id, ctx)
 
-    async def _run_pipeline(self, query: str) -> str:
-        """Run the full LangGraph pipeline with its own bus (for !focus)."""
-        task_id, init_state = self.add_task(query)
+    async def _run_pipeline(self, query: str,
+                             target_mode: Optional[str] = None,
+                             target_files: Optional[List[str]] = None) -> str:
+        """Run the full LangGraph pipeline with its own bus (for !focus).
+
+        target_mode / target_files are passed through to the background
+        pipeline so !self_modify can reuse the !focus bypass path.
+        """
+        task_id, init_state = self.add_task(
+            query,
+            target_mode=target_mode,
+            target_files=target_files,
+        )
         ctx = self._setup_bus(task_id)
         task_start = time.time()
 
@@ -1131,7 +1543,10 @@ class EventEmittingRuntime(PARuntime):
 
         # Launch in background for !focus too
         asyncio.create_task(self._run_pipeline_background(
-            query, task_id, ctx, task_start))
+            query, task_id, ctx, task_start,
+            target_mode=target_mode,
+            target_files=target_files,
+        ))
 
         return task_id
 

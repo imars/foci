@@ -299,7 +299,19 @@ class PARuntime:
         print(f"📁 [PA] Task slug (fallback): {slug}")
         return slug[:30]
 
-    def add_task(self, user_query: str, focus_manifest: Any = None) -> Tuple[str, AgentState]:
+    def add_task(self, user_query: str, focus_manifest: Any = None,
+                  target_mode: Optional[str] = None,
+                  target_files: Optional[list] = None,
+                  self_modify_worktree: Optional[str] = None) -> Tuple[str, AgentState]:
+        """Build the initial AgentState for a new pipeline task.
+
+        target_mode / target_files are the self-modify pipeline mode
+        flags. They're accepted here (not set afterward by callers)
+        so LangGraph's StateGraph sees them in init_state at
+        graph.invoke time — that's the fix for the Increment 1
+        finding that post-hoc init_state[key] = val assignments
+        were being dropped by LangGraph channel propagation.
+        """
         task_id = uuid.uuid4().hex[:12]
         focus_branch = f"agent/focus-{task_id}"
         title_for_branch = str(focus_manifest or user_query)[:100]
@@ -314,7 +326,17 @@ class PARuntime:
         task_slug = self._generate_task_slug(user_query)
         ext = self._infer_extension(user_query)
         target_filename = f"{task_slug}{ext}"
-        # Ensure output subdirectory exists
+        # In-place mode: the coder edits allowlisted files, so the
+        # target_filename must be one of them (not a fresh task_slug
+        # derived from the prompt). Use the first allowlist entry as
+        # the primary target — multi-file edits are a follow-up.
+        if target_mode == "in_place" and target_files:
+            target_filename = target_files[0]
+            print(
+                f"[PA] in_place mode: target_filename="
+                f"{target_filename} (from target_files[0])")
+        # Ensure output subdirectory exists (sandbox mode); in-place
+        # mode doesn't use out/{slug}/ but the dir creation is idempotent
         task_out_dir = self.out_dir / task_slug
         task_out_dir.mkdir(parents=True, exist_ok=True)
         init_state: AgentState = {
@@ -336,15 +358,30 @@ class PARuntime:
             "output_version": 0,
             "model_preference": None,
             "coding_mode": None,
+            "target_mode": target_mode,
+            "target_files": target_files or [],
+            "self_modify_worktree": self_modify_worktree,
         }
         print(f"[PA] Starting task {task_id} → {task_slug}/ on branch {focus_branch}")
         return task_id, init_state
 
     def _carry_preferences(self, state: AgentState, result: dict) -> dict:
-        """Forward user preferences (model_preference, coding_mode, iterative_refinement) through node results."""
-        for key in ("model_preference", "coding_mode", "iterative_refinement"):
+        """Forward user preferences through node results.
+
+        Belt-and-suspenders for LangGraph channel propagation: any
+        field that needs to survive across node hops without a
+        dedicated reducer goes here. target_mode/target_files were
+        added 2026-04-15 as part of the self-modify pipeline — they
+        were surfaced by add_task but each node still needs to carry
+        them through its return dict or LangGraph drops them.
+        """
+        for key in ("model_preference", "coding_mode",
+                    "iterative_refinement",
+                    "target_mode", "target_files",
+                    "target_filename",
+                    "self_modify_worktree"):
             val = state.get(key)
-            if val:
+            if val is not None:
                 result[key] = val
         return result
 
@@ -559,6 +596,17 @@ class PARuntime:
 
     def coder_node(self, state: AgentState) -> Dict[str, Any]:
         print("[PA] 🎯 CODER invoked")
+        # Diagnostic observability for self-modify mode (2026-04-15):
+        # verify target_mode/target_files/target_filename at the
+        # coder entry point.
+        if state.get("target_mode"):
+            import sys as _sys
+            _sys.stdout.write(
+                f"🔓 [coder_node] state has target_mode="
+                f"{state.get('target_mode')!r} "
+                f"target_filename={state.get('target_filename')!r} "
+                f"target_files={state.get('target_files')!r}\n")
+            _sys.stdout.flush()
         # Guard: don't produce another version if the pipeline already succeeded
         if state.get("success"):
             print("[PA] ⏹️ CODER skipped — pipeline already succeeded")
@@ -869,6 +917,17 @@ print("Python version:", sys.version)
 
     def run(self, initial_state: AgentState, max_steps: int = 50):
         config = {"recursion_limit": max_steps}
+        # Diagnostic observability for self-modify mode (2026-04-15):
+        # verify target_mode/target_files are in initial_state AT the
+        # graph.invoke boundary. If they're here but missing downstream,
+        # LangGraph channel propagation is the culprit.
+        if initial_state.get("target_mode"):
+            import sys as _sys
+            _sys.stdout.write(
+                f"🔓 [PARuntime.run] invoking graph with "
+                f"target_mode={initial_state.get('target_mode')!r} "
+                f"target_files={initial_state.get('target_files')!r}\n")
+            _sys.stdout.flush()
         result = self.graph.invoke(initial_state, config)
         target_filename = result.get("target_filename") or self._get_target_filename(initial_state.get("focus_manifest"), initial_state.get("user_query", ""))
         task_slug = result.get("task_slug") or initial_state.get("task_slug", "")

@@ -307,9 +307,43 @@ class CoderAgent:
         return ctx
 
     def _read_existing_file(self, filename: str, state: dict = None) -> str | None:
-        """Read the latest version of the output file if it exists."""
-        task_slug = (state or {}).get("task_slug", "")
-        version = (state or {}).get("output_version", 0)
+        """Read the latest version of the output file if it exists.
+
+        In sandbox mode: reads from out/{task_slug}/v{N}/{filename}.
+        In in_place mode (target_mode == "in_place"): reads the file
+        at its absolute path inside the self-modify worktree. The
+        worktree root is supplied via state["self_modify_worktree"]
+        (Increment 3 change — previously read from the main project
+        root, which is wrong for worktree-isolated runs).
+        """
+        st = state or {}
+        target_mode = st.get("target_mode")
+        if target_mode == "in_place":
+            from pathlib import Path as _P
+            worktree = st.get("self_modify_worktree")
+            if worktree:
+                root = _P(worktree)
+            else:
+                # Fallback: project root. This path should never fire
+                # in normal use since _run_pipeline_background sets
+                # self_modify_worktree before graph.invoke.
+                root = _P(__file__).resolve().parent.parent.parent
+                print(
+                    f"⚠️ [CoderAgent] in_place read has no worktree — "
+                    f"falling back to project root (unsafe)")
+            abs_path = root / filename
+            try:
+                content = abs_path.read_text(encoding="utf-8")
+            except FileNotFoundError:
+                return None
+            except Exception as e:
+                print(f"⚠️ [CoderAgent] in_place read failed {filename}: {e}")
+                return None
+            if content and len(content.strip()) > 20:
+                return content
+            return None
+        task_slug = st.get("task_slug", "")
+        version = st.get("output_version", 0)
         if task_slug and version > 0:
             directory = f"out/{task_slug}/v{version}"
         elif task_slug:
@@ -452,6 +486,14 @@ class CoderAgent:
 
         ctx = self._parse_task_context(messages)
         target_filename = ctx["target_filename"]
+        # In in_place mode, the authoritative target_filename comes
+        # from state (populated by add_task from target_files[0]).
+        # Parsing from messages can pick up stale filenames across
+        # tester-feedback cycles.
+        if state.get("target_mode") == "in_place":
+            state_filename = state.get("target_filename")
+            if state_filename:
+                target_filename = state_filename
         user_request = ctx["user_request"]
         tester_feedback = ctx["tester_feedback"]
 
@@ -517,6 +559,18 @@ class CoderAgent:
             model_preference = domain_model_hint
             print(f"🎯 [CoderAgent] Domain model hint: {domain_model_hint}")
         print(f"🎯 [CoderAgent] Preferences: model={model_preference}, coding={coding_mode}")
+
+        # Self-modify mode observable (Increment 1 — behavior unchanged,
+        # just proves the flag reaches the coder node).
+        target_mode = state.get("target_mode")
+        target_files = state.get("target_files") or []
+        if target_mode == "in_place":
+            import sys as _sys
+            _sys.stdout.write(
+                f"🔓 [CoderAgent] target_mode=in_place "
+                f"target_files={target_files or '(empty)'} "
+                f"(Increment 1: flag observed)\n")
+            _sys.stdout.flush()
 
         # === MODEL ESCALATION: switch to a larger model if stuck ===
         last_error = state.get("last_tester_error", "")
@@ -855,7 +909,18 @@ class CoderAgent:
         return {"artifacts": artifacts, "error": compile_error}
 
     def _write_and_return(self, state: AgentState, target_filename: str, content: str, current_model: str = "") -> dict:
-        """Write content to versioned subfolder, commit, and return success."""
+        """Write content to versioned subfolder, commit, and return success.
+
+        If state["target_mode"] == "in_place", the write is redirected
+        to an absolute repo-relative path instead of out/{slug}/v{N}/,
+        and the sandbox-specific steps (symlink refresh, dependency
+        auto-install, script auto-execution) are skipped. The commit
+        in that case is deferred to the pipeline orchestrator, which
+        uses SelfModifySession to gate on tester success.
+        """
+        if state.get("target_mode") == "in_place":
+            return self._write_in_place_and_return(
+                state, target_filename, content, current_model)
         task_slug = state.get("task_slug", "")
         version = (state.get("output_version") or 0) + 1
         try:
@@ -941,6 +1006,120 @@ class CoderAgent:
             "output_version": version,
             "produced_artifacts": artifact_names,
             "source_code": content if not target_filename.endswith((".html", ".htm")) else None,
+        }
+        if current_model:
+            result["current_model"] = current_model
+        return result
+
+    def _write_in_place_and_return(self, state: AgentState,
+                                     target_filename: str, content: str,
+                                     current_model: str = "") -> dict:
+        """In-place write path for self-modify pipeline mode.
+
+        Writes directly to `<repo_root>/<target_filename>`, enforcing
+        the target_files allowlist. Skips all sandbox-specific
+        post-write steps (symlink updates, dependency install,
+        auto-execution, LaTeX compile). The git commit is deferred —
+        the pipeline orchestrator handles it via SelfModifySession
+        after the tester node reports success.
+        """
+        from pathlib import Path as _P
+        allowlist = state.get("target_files") or []
+
+        # Normalize the target to a repo-relative path. The
+        # target_filename for in_place runs SHOULD be a repo-relative
+        # path like "src/transformers/dsl.py". Reject anything that
+        # tries to escape the allowlist.
+        if not allowlist:
+            msg = (
+                "in_place write rejected: target_files allowlist is "
+                "empty (self-modify runs must declare their allowlist "
+                "via the FILES: prompt suffix)")
+            print(f"🔓 [CoderAgent] {msg}")
+            return {
+                "messages": state.get("messages", []) + [
+                    AIMessage(content=f"Handoff to tester: FAILED — {msg}")],
+                "next": "tester",
+                "output_version": state.get("output_version") or 0,
+                "produced_artifacts": [],
+                "source_code": None,
+            }
+
+        if target_filename not in allowlist:
+            msg = (
+                f"in_place write rejected: {target_filename!r} is not "
+                f"in the target_files allowlist {allowlist}")
+            print(f"🔓 [CoderAgent] {msg}")
+            return {
+                "messages": state.get("messages", []) + [
+                    AIMessage(content=f"Handoff to tester: FAILED — {msg}")],
+                "next": "tester",
+                "output_version": state.get("output_version") or 0,
+                "produced_artifacts": [],
+                "source_code": None,
+            }
+
+        worktree = state.get("self_modify_worktree")
+        if worktree:
+            root = _P(worktree)
+        else:
+            # Fallback path is unsafe (modifies main working tree).
+            # Emit a clear warning so the caller notices.
+            root = _P(__file__).resolve().parent.parent.parent
+            print(
+                f"⚠️ [CoderAgent] in_place write has no worktree — "
+                f"falling back to project root (UNSAFE, main repo)")
+        abs_path = root / target_filename
+        if not abs_path.parent.exists():
+            # Don't auto-create directories — the allowlist should
+            # point at existing files in the project.
+            msg = (
+                f"in_place write rejected: parent dir does not exist "
+                f"for {target_filename}")
+            print(f"🔓 [CoderAgent] {msg}")
+            return {
+                "messages": state.get("messages", []) + [
+                    AIMessage(content=f"Handoff to tester: FAILED — {msg}")],
+                "next": "tester",
+                "output_version": state.get("output_version") or 0,
+                "produced_artifacts": [],
+                "source_code": None,
+            }
+
+        try:
+            abs_path.write_text(content, encoding="utf-8")
+        except Exception as e:
+            msg = f"in_place write failed for {target_filename}: {e}"
+            print(f"🔓 [CoderAgent] {msg}")
+            return {
+                "messages": state.get("messages", []) + [
+                    AIMessage(content=f"Handoff to tester: FAILED — {msg}")],
+                "next": "tester",
+                "output_version": state.get("output_version") or 0,
+                "produced_artifacts": [],
+                "source_code": None,
+            }
+
+        print(
+            f"🔓 [CoderAgent] in_place wrote {target_filename} "
+            f"({len(content)} chars) → {abs_path}")
+
+        summary = (
+            f"Handoff to tester: in_place write to {target_filename} "
+            f"({len(content)} chars). Allowlist: {allowlist}")
+        self.memory.add_message(AIMessage(content=summary))
+        result = {
+            "messages": state.get("messages", []) + [
+                AIMessage(content=summary)],
+            "next": "tester",
+            "output_version": state.get("output_version") or 0,
+            "produced_artifacts": [],
+            "source_code": content,
+            # Forward the self-modify fields explicitly so LangGraph
+            # doesn't drop them on the coder-to-tester hop.
+            "target_mode": "in_place",
+            "target_files": allowlist,
+            "self_modify_worktree": state.get("self_modify_worktree"),
         }
         if current_model:
             result["current_model"] = current_model

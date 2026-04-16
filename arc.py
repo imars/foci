@@ -611,30 +611,75 @@ def cmd_solve_iter_batch(args):
 
     learner = LearnerAgent(llm=llm, signal_bus=signal_bus)
 
+    # Heartbeat so the process probe (./arc.py probe, Analyst, etc.)
+    # can report progress, ETA, and current puzzle without shell-greps.
+    from src.runtime.process_probe import (
+        new_heartbeat, write_heartbeat, clear_heartbeat,
+    )
+    heartbeat = new_heartbeat(
+        command="solve-iter-batch",
+        items_total=len(puzzle_ids),
+        tag=tag,
+    )
+    heartbeat.extras = {
+        "seed": args.seed,
+        "max_iterations": args.max_iterations,
+        "use_seq2seq_hint": use_seq2seq,
+    }
+    heartbeat.phase = "running"
+    write_heartbeat(heartbeat)
+
     results = []
-    for i, pid in enumerate(puzzle_ids):
-        print(f"\n──── [{i+1}/{len(puzzle_ids)}] {pid} ────")
-        try:
-            r = learner.solve_arc_iterative(
-                pid,
-                max_iterations=args.max_iterations,
-                parallel_candidates=args.parallel_candidates,
-                score_threshold=args.score_threshold,
-                diversity_window=args.diversity_window,
-                use_seq2seq_hint=use_seq2seq,
-            )
-            icon = {"correct": "✅", "wrong": "❌",
-                    "parse_error": "⚠️", "error": "💥"
-                    }.get(r["status"], "?")
-            print(f"  {icon} {r['status']} "
-                  f"(best={r['best_score']:.3f}, "
-                  f"iters={len(r['iterations'])}, "
-                  f"{r['elapsed_s']}s)")
-            results.append(r)
-        except Exception as e:
-            print(f"  💥 exception: {e}")
-            results.append({"puzzle_id": pid, "status": "error",
-                            "error": str(e)})
+    try:
+        for i, pid in enumerate(puzzle_ids):
+            print(f"\n──── [{i+1}/{len(puzzle_ids)}] {pid} ────")
+            heartbeat.current_item = pid
+            heartbeat.updated_at = __import__("time").time()
+            write_heartbeat(heartbeat)
+            try:
+                r = learner.solve_arc_iterative(
+                    pid,
+                    max_iterations=args.max_iterations,
+                    parallel_candidates=args.parallel_candidates,
+                    score_threshold=args.score_threshold,
+                    diversity_window=args.diversity_window,
+                    use_seq2seq_hint=use_seq2seq,
+                )
+                icon = {"correct": "✅", "wrong": "❌",
+                        "parse_error": "⚠️", "error": "💥"
+                        }.get(r["status"], "?")
+                print(f"  {icon} {r['status']} "
+                      f"(best={r['best_score']:.3f}, "
+                      f"iters={len(r['iterations'])}, "
+                      f"{r['elapsed_s']}s)")
+                results.append(r)
+                heartbeat.recent_events.append({
+                    "puzzle_id": pid,
+                    "status": r["status"],
+                    "best_score": round(r.get("best_score", 0), 3),
+                    "model_used": r.get("model_used", "?"),
+                    "elapsed_s": r.get("elapsed_s", 0),
+                })
+            except Exception as e:
+                print(f"  💥 exception: {e}")
+                results.append({"puzzle_id": pid, "status": "error",
+                                "error": str(e)})
+                heartbeat.recent_events.append({
+                    "puzzle_id": pid, "status": "error", "error": str(e),
+                })
+            # Keep only the last N events to cap heartbeat file size
+            if len(heartbeat.recent_events) > 10:
+                heartbeat.recent_events = heartbeat.recent_events[-10:]
+            heartbeat.items_done = len(results)
+            heartbeat.updated_at = __import__("time").time()
+            write_heartbeat(heartbeat)
+        heartbeat.phase = "finishing"
+        write_heartbeat(heartbeat)
+    finally:
+        # Always drop the heartbeat on exit (clean or exception) —
+        # stale files on disk are still detectable via list_stale_heartbeats
+        # but we prefer the cleanup path to fire.
+        clear_heartbeat(heartbeat.pid)
 
     # Summary
     total = len(results)
@@ -738,6 +783,21 @@ def cmd_solve_iter(args):
                    max_iterations=args.max_iterations,
                    parallel_candidates=args.parallel_candidates)
     return 0 if result["status"] == "correct" else 1
+
+
+def cmd_probe(args):
+    """Report the state of running ARC pipeline processes."""
+    from src.runtime.process_probe import (
+        probe_report, clean_stale_heartbeats,
+    )
+    if getattr(args, "clean_stale", False):
+        removed = clean_stale_heartbeats()
+        print(f"Removed {removed} stale heartbeat file(s).")
+    print(probe_report(
+        match_cmd=args.match,
+        stale_threshold_s=args.stale_threshold,
+    ))
+    return 0
 
 
 def cmd_data(args):
@@ -1110,6 +1170,23 @@ def build_parser():
     p_sib.add_argument("--tag", dest="tag", type=str, default=None,
                         help="Tag appended to the results JSON filename")
     p_sib.set_defaults(func=cmd_solve_iter_batch)
+
+    # probe
+    p_probe = sub.add_parser(
+        "probe",
+        help="Report the state of running ARC pipeline processes")
+    p_probe.add_argument(
+        "--match", default="arc.py",
+        help="Substring to match in process command lines")
+    p_probe.add_argument(
+        "--stale-threshold", dest="stale_threshold", type=float,
+        default=300.0,
+        help="Heartbeat age (seconds) past which a process is "
+             "flagged as possibly wedged")
+    p_probe.add_argument(
+        "--clean-stale", dest="clean_stale", action="store_true",
+        help="Remove heartbeat files for dead or stuck processes")
+    p_probe.set_defaults(func=cmd_probe)
 
     # data
     p_data = sub.add_parser("data",
