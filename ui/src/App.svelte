@@ -13,10 +13,12 @@
   const proactivityColors = ['var(--text-muted)', 'var(--warning)', 'var(--agent-loki)', '#ff2222'];
 
   async function setProactivity(level, { exitingRoot = false } = {}) {
-    const prevLevel = $proactivityLevel;
+    // Capture session id before await — Svelte 5 $ subscriptions
+    // can be stale after an async boundary.
+    const sessionId = $activeSessionId;
     proactivityLevel.set(level);
     try {
-      const payload = { level, session_id: $activeSessionId };
+      const payload = { level, session_id: sessionId };
       if (exitingRoot) payload.exiting_root = true;
       const res = await fetch('/api/settings/proactivity', {
         method: 'POST',
@@ -26,17 +28,20 @@
       const data = await res.json();
       // Root mode auto-binds foci workspace
       if (data.workspace_id) {
-        sessions.update(list =>
-          list.map(s => s.id === $activeSessionId
-            ? { ...s, workspace_id: data.workspace_id } : s));
-        if (data.workspace && !$workspaces.find(w => w.id === data.workspace_id)) {
-          workspaces.update(list => [...list, data.workspace]);
+        // Add workspace to list FIRST so activeWorkspace can derive it
+        if (data.workspace) {
+          workspaces.update(list =>
+            list.find(w => w.id === data.workspace_id)
+              ? list : [...list, data.workspace]);
         }
+        sessions.update(list =>
+          list.map(s => s.id === sessionId
+            ? { ...s, workspace_id: data.workspace_id } : s));
       }
       // Exiting root unbinds workspace
       if (data.workspace_unbound) {
         sessions.update(list =>
-          list.map(s => s.id === $activeSessionId
+          list.map(s => s.id === sessionId
             ? { ...s, workspace_id: null } : s));
       }
     } catch (e) { /* silent */ }
