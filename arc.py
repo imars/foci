@@ -528,6 +528,100 @@ def cmd_bootstrap_symbolic(args):
     return 0
 
 
+def cmd_train_remote(args):
+    """Route a training job through the provider router (cache-aware)."""
+    from src.training import TrainingJob, get_router
+    from pathlib import Path
+
+    if args.model != "seq2seq":
+        print(f"unknown model: {args.model!r}. "
+              "Supported: seq2seq (concept_seq2seq)")
+        return 1
+
+    # Build the TrainingJob for ConceptSeq2Seq
+    from src.transformers.concept_seq2seq import (
+        Seq2SeqConfig, TRAINING_DATA_PATH,
+    )
+    config = Seq2SeqConfig(
+        d_model=args.d_model,
+        nhead=args.nhead,
+        enc_layers=args.enc_layers,
+        dec_layers=args.dec_layers,
+        dim_ff=args.dim_ff or args.d_model * 2,
+        dropout=args.dropout,
+        max_seq_len=args.max_seq_len,
+        epochs=args.epochs,
+        batch_size=args.batch_size,
+        learning_rate=args.lr,
+    ).to_dict()
+
+    root = Path(__file__).resolve().parent
+    job = TrainingJob(
+        name="concept_seq2seq",
+        code_paths=[root / "src/transformers/concept_seq2seq.py"],
+        data_path=Path(TRAINING_DATA_PATH),
+        config=config,
+        output_path=root / "models" / "concept_seq2seq_latest.pth",
+        needs_gpu=False,  # tiny model, CPU is fine
+        estimated_hours=0.05,
+    )
+
+    router = get_router()
+    print(f"→ [train-remote] {job.summary()}")
+    try:
+        artifact = router.run(
+            job,
+            force_rerun=args.force_rerun,
+            prefer=args.provider if args.provider != "auto" else None,
+        )
+        print(f"→ [train-remote] artifact: {artifact}")
+        return 0
+    except Exception as e:
+        print(f"✗ [train-remote] {e}")
+        return 1
+
+
+def cmd_train_consumption(args):
+    """Report per-provider training hours used this month."""
+    from src.training import ConsumptionTracker
+    tracker = ConsumptionTracker()
+    summary = tracker.summary()
+    if not summary:
+        print("(no training consumption recorded yet)")
+        return 0
+    print("training consumption (current month, hours):")
+    for provider, hours in sorted(summary.items(),
+                                    key=lambda kv: -kv[1]):
+        print(f"  {provider:16s} {hours:.3f}h")
+    print()
+    print("recent jobs:")
+    for row in tracker.recent(limit=10):
+        print(f"  {row.provider:10s} {row.job_name:20s} "
+              f"{row.elapsed_s:7.1f}s  cache={row.cache_key or '-'}")
+    return 0
+
+
+def cmd_train_cache(args):
+    """Inspect or prune the training cache."""
+    from src.training import TrainingCache
+    cache = TrainingCache()
+    entries = cache.list_entries()
+    if args.prune is not None:
+        removed = cache.prune(keep_last_n=args.prune)
+        print(f"pruned {removed} cache entries (keeping last {args.prune})")
+        return 0
+    if not entries:
+        print("(training cache is empty)")
+        return 0
+    print(f"training cache ({len(entries)} entries):")
+    for e in entries:
+        print(f"  {e.cache_key}  {e.job_name:20s} "
+              f"provider={e.provider:10s}  "
+              f"{e.elapsed_s:7.1f}s  "
+              f"artifact={e.artifact_path.name}")
+    return 0
+
+
 def cmd_train_seq2seq(args):
     """Train one ConceptSeq2Seq experiment with the given config."""
     from src.transformers.concept_seq2seq import (
@@ -1215,6 +1309,48 @@ def build_parser():
         help="Generate ConceptSeq2Seq training examples from symbolic-"
              "solver hits (deterministic ground truth, no LLM)")
     p_bss.set_defaults(func=cmd_bootstrap_symbolic)
+
+    # train-remote (router-based, cache-aware)
+    p_tr = sub.add_parser(
+        "train-remote",
+        help="Route a training job through the provider router "
+             "(local + Lightning + Kaggle + GitHub Actions), "
+             "cache results keyed on code+data+config")
+    p_tr.add_argument("model", choices=["seq2seq"],
+                       help="Which model to train")
+    p_tr.add_argument("--provider", default="auto",
+                       choices=["auto", "local", "lightning", "kaggle", "github"],
+                       help="Preferred provider (falls back on budget exhaustion)")
+    p_tr.add_argument("--force-rerun", dest="force_rerun",
+                       action="store_true",
+                       help="Skip cache lookup and retrain from scratch")
+    # seq2seq hyperparameters (mirror train-seq2seq)
+    p_tr.add_argument("--d-model", dest="d_model", type=int, default=32)
+    p_tr.add_argument("--nhead", type=int, default=2)
+    p_tr.add_argument("--enc-layers", dest="enc_layers", type=int, default=1)
+    p_tr.add_argument("--dec-layers", dest="dec_layers", type=int, default=1)
+    p_tr.add_argument("--dim-ff", dest="dim_ff", type=int, default=0)
+    p_tr.add_argument("--dropout", type=float, default=0.1)
+    p_tr.add_argument("--max-seq-len", dest="max_seq_len",
+                       type=int, default=16)
+    p_tr.add_argument("--epochs", type=int, default=50)
+    p_tr.add_argument("--batch-size", dest="batch_size",
+                       type=int, default=16)
+    p_tr.add_argument("--lr", type=float, default=1e-3)
+    p_tr.set_defaults(func=cmd_train_remote)
+
+    # train-consumption
+    p_tc = sub.add_parser(
+        "train-consumption",
+        help="Show per-provider training hours used this month")
+    p_tc.set_defaults(func=cmd_train_consumption)
+
+    # train-cache
+    p_tcache = sub.add_parser(
+        "train-cache", help="Inspect or prune the training artifact cache")
+    p_tcache.add_argument("--prune", type=int, default=None,
+                           help="Keep only the N most recent entries")
+    p_tcache.set_defaults(func=cmd_train_cache)
 
     # train-seq2seq
     p_s2s = sub.add_parser("train-seq2seq",
