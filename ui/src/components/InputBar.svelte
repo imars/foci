@@ -8,14 +8,25 @@
   let wsUpstream = $state(null);
   let wsIssues = $state(null);
   let wsPrs = $state(null);
-  let wsLoading = $state(false);
   let wsSection = $state('none'); // 'none' | 'upstream' | 'issues' | 'prs'
 
+  // Track which section is being fetched so the tab highlights immediately
+  let wsPendingSection = $state(null);
+
   async function loadWsSection(section) {
-    if (wsSection === section) { wsSection = 'none'; return; }
-    wsSection = section;
-    if (!$activeWorkspace) return;
-    wsLoading = true;
+    if (wsSection === section) { wsSection = 'none'; wsPendingSection = null; return; }
+    if (!$activeWorkspace) { wsSection = section; return; }
+    // If we already have cached data, switch immediately
+    const hasData = (section === 'upstream' && wsUpstream?.commits)
+      || (section === 'issues' && wsIssues)
+      || (section === 'prs' && wsPrs);
+    if (hasData) {
+      wsSection = section;
+      wsPendingSection = null;
+    } else {
+      // Highlight the tab but keep showing old content until data arrives
+      wsPendingSection = section;
+    }
     try {
       if (section === 'upstream') {
         wsUpstream = await fetchWorkspaceUpstream($activeWorkspace.id);
@@ -24,10 +35,12 @@
       } else if (section === 'prs') {
         wsPrs = (await fetchWorkspacePRs($activeWorkspace.id)).prs;
       }
+      // Data arrived — now switch the visible section
+      wsSection = section;
+      wsPendingSection = null;
     } catch (e) {
       console.warn('[workspace tray]', e);
-    } finally {
-      wsLoading = false;
+      wsPendingSection = null;
     }
   }
 
@@ -273,7 +286,7 @@
   <!-- Expandable tray — slides up above input row -->
   <div
     class="overflow-hidden transition-[max-height] duration-200 ease-in-out"
-    style="max-height: {expanded ? (wsSection !== 'none' ? '220px' : '80px') : '0px'}"
+    style="max-height: {expanded ? ((wsSection !== 'none' || wsPendingSection) ? '220px' : '80px') : '0px'}"
   >
     <!-- Row 1: Detail slider -->
     <div class="flex items-center gap-3 pb-2">
@@ -291,15 +304,15 @@
         <span class="text-[var(--text-muted)]">·</span>
         <button
           onclick={() => loadWsSection('upstream')}
-          class="px-1.5 py-0.5 border rounded hover:bg-[var(--bg-primary)] {wsSection === 'upstream' ? 'border-[var(--accent)] text-[var(--accent)]' : 'border-[var(--border)]'}"
+          class="px-1.5 py-0.5 border rounded hover:bg-[var(--bg-primary)] {wsSection === 'upstream' || wsPendingSection === 'upstream' ? 'border-[var(--accent)] text-[var(--accent)]' : 'border-[var(--border)]'}"
         >upstream</button>
         <button
           onclick={() => loadWsSection('issues')}
-          class="px-1.5 py-0.5 border rounded hover:bg-[var(--bg-primary)] {wsSection === 'issues' ? 'border-[var(--accent)] text-[var(--accent)]' : 'border-[var(--border)]'}"
+          class="px-1.5 py-0.5 border rounded hover:bg-[var(--bg-primary)] {wsSection === 'issues' || wsPendingSection === 'issues' ? 'border-[var(--accent)] text-[var(--accent)]' : 'border-[var(--border)]'}"
         >issues</button>
         <button
           onclick={() => loadWsSection('prs')}
-          class="px-1.5 py-0.5 border rounded hover:bg-[var(--bg-primary)] {wsSection === 'prs' ? 'border-[var(--accent)] text-[var(--accent)]' : 'border-[var(--border)]'}"
+          class="px-1.5 py-0.5 border rounded hover:bg-[var(--bg-primary)] {wsSection === 'prs' || wsPendingSection === 'prs' ? 'border-[var(--accent)] text-[var(--accent)]' : 'border-[var(--border)]'}"
         >PRs</button>
         <span class="text-[var(--text-muted)]">{$activeWorkspace.default_branch}</span>
       {/if}
@@ -308,9 +321,7 @@
     <!-- Expanded workspace data (below the button row) -->
     {#if $activeWorkspace && wsSection !== 'none'}
       <div class="pb-2 text-[10px] text-[var(--text-secondary)] overflow-y-auto max-h-[140px] border-t border-[var(--border)] pt-2">
-        {#if wsLoading}
-          <div class="text-[var(--text-muted)]">Loading...</div>
-        {:else if wsSection === 'upstream' && wsUpstream?.commits}
+        {#if wsSection === 'upstream' && wsUpstream?.commits}
           {#each wsUpstream.commits.slice(0, 8) as c}
             <div class="truncate py-0.5">
               <span class="text-[var(--text-muted)]">{c.short_sha}</span> {c.subject}
