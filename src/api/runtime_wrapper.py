@@ -1236,6 +1236,26 @@ class EventEmittingRuntime(PARuntime):
         finally:
             # Only teardown if pipeline wasn't launched in background
             if not needs_pipeline:
+                # Persist non-pipeline events to session store too
+                if ctx.session_id and ctx.bus:
+                    try:
+                        from src.memory.session_store import get_session_store
+                        store = get_session_store()
+                        events = [
+                            {
+                                "event_type": e.event_type,
+                                "agent": e.agent,
+                                "content": e.content,
+                                "timestamp": e.timestamp,
+                                "metadata": e.metadata,
+                            }
+                            for e in ctx.bus._buffer
+                            if e.event_type != "_sentinel"
+                        ]
+                        if events:
+                            store.append_events(ctx.session_id, events)
+                    except Exception:
+                        pass
                 self._teardown_bus(task_id, ctx)
 
         return task_id
@@ -1482,6 +1502,30 @@ class EventEmittingRuntime(PARuntime):
         finally:
             self._record_task(task_id, query, status,
                               "loki → pipeline", task_start)
+            # Persist pipeline events to session store so they survive
+            # page reloads. The UI also persists via POST /sessions/{id}/events,
+            # but that only works if the browser was watching the SSE stream.
+            # This server-side persistence ensures no events are lost.
+            if ctx.session_id and ctx.bus:
+                try:
+                    from src.memory.session_store import get_session_store
+                    store = get_session_store()
+                    events = [
+                        {
+                            "event_type": e.event_type,
+                            "agent": e.agent,
+                            "content": e.content,
+                            "timestamp": e.timestamp,
+                            "metadata": e.metadata,
+                        }
+                        for e in ctx.bus._buffer
+                        if e.event_type != "_sentinel"
+                    ]
+                    if events:
+                        store.append_events(ctx.session_id, events)
+                        print(f"💾 [Pipeline] Persisted {len(events)} events to session {ctx.session_id}")
+                except Exception as pe:
+                    print(f"⚠️ [Pipeline] Failed to persist events: {pe}")
             self._teardown_bus(task_id, ctx)
 
     async def _run_pipeline(self, query: str,
