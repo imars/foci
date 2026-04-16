@@ -28,7 +28,7 @@ import re
 import time
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -98,6 +98,71 @@ def decode_ids(ids: List[int], stop_at_eos: bool = True) -> List[str]:
                 continue
             out.append(tok)
     return out
+
+
+def dsl_program_to_concept_tokens(program: List[Dict[str, Any]]) -> List[str]:
+    """Map a DSL program (see src/transformers/dsl.py) to concept tokens.
+
+    Used to generate high-quality training examples for ConceptSeq2Seq
+    from puzzles the symbolic rule executors have solved. Unlike the
+    LLM-based bootstrap (which produces noisy labels and is slow),
+    this mapping is deterministic and yields ground truth for every
+    puzzle the executor layer catches.
+
+    Only tokens already in the VOCAB are emitted — unknown mappings
+    are silently dropped. Duplicates are removed while preserving
+    first-occurrence order, so a program like [rot90, rot90] doesn't
+    train the model to emit duplicate tokens.
+    """
+    tokens: List[str] = []
+
+    def add(t: str) -> None:
+        if t in TOKEN_TO_ID and t not in tokens:
+            tokens.append(t)
+
+    for op in program:
+        name = op.get("op", "")
+        params = op.get("params", {}) or {}
+        if name == "flip_h":
+            add("reflect"); add("horizontal")
+        elif name == "flip_v":
+            add("reflect"); add("vertical")
+        elif name == "rot90":
+            add("rotate"); add("90")
+        elif name == "rot180":
+            add("rotate"); add("180")
+        elif name == "rot270":
+            add("rotate"); add("270")
+        elif name == "transpose" or name == "anti_transpose":
+            add("reflect"); add("diagonal")
+        elif name == "gravity":
+            add("translate"); add(str(params.get("direction", "")))
+        elif name == "color_map":
+            add("swap")
+        elif name == "crop_fixed":
+            add("crop")
+        elif name == "crop_bbox_nonzero":
+            add("crop"); add("region")
+        elif name == "crop_bbox_rarest":
+            add("crop"); add("unique")
+        elif name == "crop_bbox_color":
+            add("crop")
+        elif name == "tile_map":
+            add("tiled")
+        elif name == "split_merge":
+            add("split"); add("merge")
+            axis = params.get("axis")
+            if axis == "h":
+                add("horizontal")
+            elif axis == "v":
+                add("vertical")
+        elif name == "periodic_fill":
+            add("periodic"); add("fill")
+        elif name == "keep_largest_component":
+            add("extract"); add("dominant"); add("region")
+        elif name == "crop_to_largest_component":
+            add("crop"); add("dominant"); add("region")
+    return tokens
 
 
 def parse_dsl_text(text: str) -> List[str]:
