@@ -11,18 +11,26 @@
   let textareaEl = $state(null);
   let expanded = $state(false);
 
-  // === Voice input (MediaRecorder → server-side Whisper) ===
-  // No dependency on Chrome's SpeechRecognition (which routes audio
-  // through Google's servers and fails behind firewalls). Instead:
-  //   1. getUserMedia → MediaRecorder captures audio locally
-  //   2. On stop, POST the blob to /api/transcribe
-  //   3. Server calls OpenAI Whisper, returns text
+  // === Voice input (streaming MediaRecorder → Whisper) ===
+  // Records audio locally, sends growing blob to Whisper every ~3s
+  // so text appears progressively while the user speaks.
+  //   1. getUserMedia → MediaRecorder with timeslice (chunked)
+  //   2. Every chunk: build full blob so far → POST /api/transcribe
+  //   3. Replace input text with full transcription (avoids boundary dupes)
+  //   4. On stop: one final transcription for the complete audio
   let isListening = $state(false);
   let isTranscribing = $state(false);
   let micSupported = $state(false);
   let micError = $state('');
   let mediaRecorder = null;
   let audioChunks = [];
+  let micStream = null;
+  // Text that was in the input BEFORE we started recording
+  let preRecordText = '';
+  // Guard against overlapping transcription requests
+  let transcribeGeneration = 0;
+
+  const CHUNK_INTERVAL_MS = 3000;
 
   // Feature-detect MediaRecorder + getUserMedia
   micSupported = typeof window !== 'undefined'
@@ -30,18 +38,42 @@
     && !!navigator.mediaDevices.getUserMedia
     && typeof MediaRecorder !== 'undefined';
 
+  async function sendTranscription(isFinal) {
+    if (audioChunks.length === 0) return;
+    const mime = mediaRecorder?.mimeType || 'audio/webm';
+    const blob = new Blob(audioChunks, { type: mime });
+
+    const gen = ++transcribeGeneration;
+    isTranscribing = true;
+    try {
+      const text = await transcribeAudio(blob);
+      // Only apply if this is still the latest request (discard stale)
+      if (gen !== transcribeGeneration) return;
+      if (text) {
+        const spacer = preRecordText && !preRecordText.endsWith(' ') ? ' ' : '';
+        inputValue = preRecordText + spacer + text;
+        autoResize();
+      }
+    } catch (err) {
+      if (gen !== transcribeGeneration) return;
+      console.warn('[Voice] Transcription failed:', err.message);
+      if (isFinal) micError = 'Transcription failed — is the server running?';
+    } finally {
+      if (gen === transcribeGeneration) isTranscribing = false;
+    }
+  }
+
   async function toggleListening() {
     if (isListening) {
-      // Stop recording — ondataavailable + onstop will fire
+      // Stop recording — ondataavailable fires one last time, then onstop
       mediaRecorder?.stop();
       return;
     }
     micError = '';
 
     // Get mic access
-    let stream;
     try {
-      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
     } catch (err) {
       console.warn('[Voice] Mic access denied:', err.message);
       micError = err.name === 'NotAllowedError'
@@ -50,62 +82,50 @@
       return;
     }
 
-    // Pick a MIME the browser supports (prefer webm, fall back to ogg/mp4)
+    // Pick a MIME the browser supports
     const mimeOptions = ['audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus', 'audio/mp4'];
     const mimeType = mimeOptions.find(m => MediaRecorder.isTypeSupported(m)) || '';
 
     audioChunks = [];
+    preRecordText = inputValue;
+    transcribeGeneration = 0;
+
     try {
-      mediaRecorder = new MediaRecorder(stream, mimeType ? { mimeType } : {});
+      mediaRecorder = new MediaRecorder(micStream, mimeType ? { mimeType } : {});
     } catch (err) {
       console.warn('[Voice] MediaRecorder init failed:', err.message);
       micError = 'Recording failed: ' + err.message;
-      stream.getTracks().forEach(t => t.stop());
+      micStream.getTracks().forEach(t => t.stop());
       return;
     }
 
     mediaRecorder.ondataavailable = (e) => {
       if (e.data.size > 0) audioChunks.push(e.data);
+      // Intermediate transcription while still recording
+      if (mediaRecorder.state === 'recording') {
+        sendTranscription(false);
+      }
     };
 
     mediaRecorder.onstop = async () => {
-      // Release mic
-      stream.getTracks().forEach(t => t.stop());
+      micStream.getTracks().forEach(t => t.stop());
       isListening = false;
-
-      if (audioChunks.length === 0) return;
-
-      const blob = new Blob(audioChunks, { type: mediaRecorder.mimeType || 'audio/webm' });
-      audioChunks = [];
-
-      // Send to server for Whisper transcription
-      isTranscribing = true;
-      try {
-        const text = await transcribeAudio(blob);
-        if (text) {
-          const spacer = inputValue && !inputValue.endsWith(' ') ? ' ' : '';
-          inputValue += spacer + text;
-          autoResize();
-          console.log('[Voice] Transcribed:', text.substring(0, 80));
-        }
-      } catch (err) {
-        console.warn('[Voice] Transcription failed:', err.message);
-        micError = 'Transcription failed — is the server running?';
-      } finally {
-        isTranscribing = false;
-      }
+      // Final transcription of the complete audio
+      await sendTranscription(true);
+      console.log('[Voice] Recording stopped, final transcription sent');
     };
 
     mediaRecorder.onerror = (e) => {
       console.warn('[Voice] MediaRecorder error:', e.error?.message || e);
       micError = 'Recording error';
       isListening = false;
-      stream.getTracks().forEach(t => t.stop());
+      micStream.getTracks().forEach(t => t.stop());
     };
 
-    mediaRecorder.start();
+    // Start with timeslice — fires ondataavailable every CHUNK_INTERVAL_MS
+    mediaRecorder.start(CHUNK_INTERVAL_MS);
     isListening = true;
-    console.log('[Voice] Recording started');
+    console.log(`[Voice] Recording started (streaming every ${CHUNK_INTERVAL_MS}ms)`);
   }
 
   // Session button long-press logic
@@ -192,7 +212,7 @@
     }
     onsubmit(trimmed);
     inputValue = '';
-    preExistingText = '';
+    preRecordText = '';
     resetHeight();
   }
 
