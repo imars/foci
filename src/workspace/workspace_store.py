@@ -227,26 +227,42 @@ class WorkspaceStore:
             index_workspace_sync,
         )
 
-        # Layer 1+2: always refresh (cheap)
-        tree_map = build_tree_map(root)
-        key_files = build_key_files_summary(root)
+        # Detect whether the repo changed since last ingestion by
+        # comparing HEAD sha. If it hasn't moved, L1+L2 can be
+        # skipped too (they're cheap but no point if nothing changed).
+        current_sha = ""
+        try:
+            current_sha = _run_git(
+                ["rev-parse", "HEAD"], cwd=root, timeout=5)
+        except Exception:
+            pass
+        last_sha = (ws.monitoring or {}).get("indexed_sha", "")
+        repo_changed = (current_sha != last_sha) if current_sha else True
 
-        data = self._load()
-        raw = data["workspaces"].get(workspace_id)
-        if raw:
-            raw["tree_map"] = tree_map
-            raw["key_files_summary"] = key_files
-            self._save(data)
+        # Layer 1+2: refresh only if repo changed or first time
+        if repo_changed or not ws.tree_map:
+            tree_map = build_tree_map(root)
+            key_files = build_key_files_summary(root)
 
-        print(
-            f"📚 [WorkspaceStore] ingested L1+L2 for {workspace_id} "
-            f"(tree={len(tree_map)} chars, "
-            f"keys={len(key_files)} chars)")
+            data = self._load()
+            raw = data["workspaces"].get(workspace_id)
+            if raw:
+                raw["tree_map"] = tree_map
+                raw["key_files_summary"] = key_files
+                self._save(data)
 
-        # Layer 3: skip if already indexed on disk (unless forced).
-        # Check the ChromaDB directory directly — it's the ground truth.
-        # The monitoring field can be stale ("indexing" from a crashed
-        # server, or "ready" from a previous run that's been deleted).
+            print(
+                f"📚 [WorkspaceStore] ingested L1+L2 for {workspace_id} "
+                f"(tree={len(tree_map)} chars, "
+                f"keys={len(key_files)} chars"
+                f"{', repo changed' if last_sha else ', first run'})")
+        else:
+            print(
+                f"📚 [WorkspaceStore] L1+L2 cached for {workspace_id} "
+                f"(HEAD unchanged at {current_sha[:9]})")
+
+        # Layer 3: skip if already indexed on disk AND repo hasn't
+        # changed. Check the ChromaDB directory — it's the ground truth.
         if not force:
             from src.config.slate import slate_data_dir
             idx_dir = slate_data_dir() / "workspace_indexes" / workspace_id
@@ -254,9 +270,8 @@ class WorkspaceStore:
                 idx_dir.exists()
                 and any(idx_dir.iterdir())
             )
-            if has_index_on_disk:
-                # Reconcile monitoring: if disk has data but monitoring
-                # doesn't say "ready", probe the collection and fix it.
+            if has_index_on_disk and not repo_changed:
+                # Reconcile monitoring if needed
                 existing_status = (ws.monitoring or {}).get("index_status")
                 if existing_status != "ready":
                     try:
@@ -269,21 +284,24 @@ class WorkspaceStore:
                             mon.update({
                                 "index_status": "ready",
                                 "total_chunks": count,
-                                "indexed_files": mon.get("indexed_files", "?"),
+                                "indexed_sha": current_sha,
                             })
                             self.set_monitoring(workspace_id, mon)
                             print(
                                 f"📚 [WorkspaceStore] L3 recovered from "
-                                f"disk for {workspace_id} "
-                                f"({count} chunks)")
+                                f"disk ({count} chunks)")
                     except Exception:
                         pass
                 else:
                     print(
-                        f"📚 [WorkspaceStore] L3 skipped for "
-                        f"{workspace_id} — cached on disk "
-                        f"({ws.monitoring.get('indexed_files', '?')} files)")
+                        f"📚 [WorkspaceStore] L3 cached for "
+                        f"{workspace_id} (HEAD unchanged)")
                 return
+            elif has_index_on_disk and repo_changed:
+                print(
+                    f"📚 [WorkspaceStore] L3 stale — repo moved from "
+                    f"{last_sha[:9] or '?'} → {current_sha[:9]}, "
+                    f"re-indexing")
 
         # Set pending status before launching thread
         ws_now = self.get(workspace_id)
@@ -304,6 +322,9 @@ class WorkspaceStore:
                 self.set_monitoring(workspace_id, mon_bg)
 
                 result = index_workspace_sync(workspace_id, root)
+                # Store the SHA we indexed at so future calls can
+                # detect whether the repo has changed.
+                result["indexed_sha"] = current_sha
 
                 ws_bg2 = self.get(workspace_id)
                 mon_bg2 = dict(ws_bg2.monitoring) if ws_bg2 else {}
