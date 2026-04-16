@@ -421,6 +421,28 @@ async def reindex_workspace(workspace_id: str):
     return {"status": "ingestion_started"}
 
 
+@app.delete("/api/workspaces/{workspace_id}/index")
+async def delete_workspace_index(workspace_id: str):
+    """Delete the vector index for a workspace. Tree map and key files are kept."""
+    from src.workspace.workspace_store import get_workspace_store
+    store = get_workspace_store()
+    ws = store.get(workspace_id)
+    if not ws:
+        raise HTTPException(
+            status_code=404, detail=f"Workspace not found: {workspace_id}")
+    from src.workspace.ingest import delete_workspace_index as _delete_idx
+    _delete_idx(workspace_id)
+    # Clear monitoring index fields but keep tree_map/key_files
+    mon = dict(ws.monitoring) if ws.monitoring else {}
+    mon.pop("index_status", None)
+    mon.pop("indexed_files", None)
+    mon.pop("total_chunks", None)
+    mon.pop("indexed_at", None)
+    mon.pop("error", None)
+    store.set_monitoring(workspace_id, mon)
+    return {"status": "deleted"}
+
+
 @app.get("/api/workspaces/{workspace_id}/upstream")
 async def get_workspace_upstream(workspace_id: str):
     """Return recent upstream commits on the workspace's default branch.

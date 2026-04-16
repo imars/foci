@@ -275,6 +275,15 @@ export async function reindexWorkspace(workspaceId) {
   return res.json();
 }
 
+/** @param {string} workspaceId */
+export async function deleteWorkspaceIndex(workspaceId) {
+  const res = await fetch(`${API_BASE}/workspaces/${workspaceId}/index`, {
+    method: 'DELETE',
+  });
+  if (!res.ok) throw new Error(`Failed to delete index: ${res.status}`);
+  return res.json();
+}
+
 /** @param {string} workspaceId @param {string} branch @param {string} [remote] */
 export async function pushWorkspaceBranch(workspaceId, branch, remote = 'origin') {
   const res = await fetch(`${API_BASE}/workspaces/${workspaceId}/push`, {

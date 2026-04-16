@@ -1,7 +1,7 @@
 <script>
   import { isRunning, sessions, activeSessionId, sessionSidebarState, panelMode, sidebarOpen, activeWorkspace, workspacePickerOpen, workspaceIndexStatus } from '../lib/stores.js';
   import { createSession, getGreekLetter } from '../lib/sessionManager.js';
-  import { fetchWorkspaceUpstream, fetchWorkspaceIssues, fetchWorkspacePRs, fetchWorkspaceIndexStatus, transcribeAudio } from '../lib/api.js';
+  import { fetchWorkspaceUpstream, fetchWorkspaceIssues, fetchWorkspacePRs, fetchWorkspaceIndexStatus, reindexWorkspace, deleteWorkspaceIndex, transcribeAudio } from '../lib/api.js';
   import DetailSlider from './DetailSlider.svelte';
 
   // Workspace tray state
@@ -34,6 +34,22 @@
     workspaceIndexStatus.set(null);
     if (ws) refreshIndexStatus();
   });
+
+  async function handleReindex() {
+    if (!$activeWorkspace) return;
+    try {
+      await reindexWorkspace($activeWorkspace.id);
+      refreshIndexStatus();
+    } catch (e) { console.warn('[workspace] reindex failed:', e); }
+  }
+
+  async function handleDeleteIndex() {
+    if (!$activeWorkspace) return;
+    try {
+      await deleteWorkspaceIndex($activeWorkspace.id);
+      workspaceIndexStatus.set(null);
+    } catch (e) { console.warn('[workspace] delete index failed:', e); }
+  }
 
   // Track which section is being fetched so the tab highlights immediately
   let wsPendingSection = $state(null);
@@ -355,6 +371,8 @@
         <span class="text-[var(--text-muted)]">·</span>
         {#if $workspaceIndexStatus?.status === 'ready'}
           <span class="text-[10px] text-emerald-500" title="{$workspaceIndexStatus.indexed_files} files, {$workspaceIndexStatus.total_chunks} chunks indexed">✓ {$workspaceIndexStatus.indexed_files} files</span>
+          <button onclick={handleReindex} class="text-[10px] text-[var(--text-muted)] hover:text-[var(--text-secondary)]" title="Re-index">↻</button>
+          <button onclick={handleDeleteIndex} class="text-[10px] text-[var(--text-muted)] hover:text-red-400" title="Delete index">✕</button>
         {:else if $workspaceIndexStatus?.status === 'indexing'}
           <span class="text-[10px] text-[var(--warning)]" title="Embedding source files in background">
             ⟳ indexing{$workspaceIndexStatus.indexed_files ? ` (${$workspaceIndexStatus.indexed_files} files)` : ''}...
@@ -363,8 +381,9 @@
           <span class="text-[10px] text-[var(--text-muted)]">⏳ pending</span>
         {:else if $workspaceIndexStatus?.status === 'failed'}
           <span class="text-[10px] text-red-400" title={$workspaceIndexStatus.error || 'Index failed'}>✕ failed</span>
+          <button onclick={handleReindex} class="text-[10px] text-[var(--text-muted)] hover:text-[var(--text-secondary)]" title="Retry">↻</button>
         {:else}
-          <button onclick={refreshIndexStatus} class="text-[10px] text-[var(--text-muted)] hover:text-[var(--text-secondary)]">check index</button>
+          <button onclick={handleReindex} class="text-[10px] text-[var(--text-muted)] hover:text-[var(--text-secondary)]" title="Index this workspace">index</button>
         {/if}
       {/if}
     </div>

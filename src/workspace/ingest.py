@@ -201,6 +201,17 @@ def _is_source_file(rel_path: str) -> bool:
     return Path(rel_path).suffix.lower() in SOURCE_EXTENSIONS
 
 
+def delete_workspace_index(ws_id: str) -> None:
+    """Delete the ChromaDB directory for a workspace's vector index."""
+    import shutil
+    from src.config.slate import slate_data_dir
+
+    db_dir = slate_data_dir() / "workspace_indexes" / ws_id
+    if db_dir.exists():
+        shutil.rmtree(db_dir, ignore_errors=True)
+        print(f"🗑️ [Ingest] Deleted index for workspace {ws_id}")
+
+
 def _get_ws_chroma(ws_id: str):
     """Get an ISOLATED ChromaDB client + collection for a workspace.
 
