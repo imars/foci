@@ -430,6 +430,104 @@ def cmd_bootstrap(args):
     return subprocess.run(cmd, cwd=str(ROOT)).returncode
 
 
+def cmd_bootstrap_symbolic(args):
+    """Generate ConceptSeq2Seq training examples from symbolic solves.
+
+    Unlike the LLM-based `bootstrap`, which produces noisy labels at
+    ~$/puzzle, this scans the 400-puzzle ArcDataStore, runs every
+    rule executor against each puzzle, and for every training-match
+    generates a ground-truth (profile_vec, input_grid, concept_tokens)
+    record via dsl_program_to_concept_tokens.
+
+    Use after adding new DSL primitives to grow the training corpus
+    with high-quality labels.
+    """
+    import sqlite3
+    from src.runtime.arc_data_store import get_store
+    from src.agents.learner import LearnerAgent
+    from src.transformers.concept_seq2seq import (
+        dsl_program_to_concept_tokens, append_training_example,
+        training_data_count,
+    )
+    from src.transformers.screeners import (
+        get_screener_fleet, encode_screener_profile,
+    )
+
+    class Stub:
+        _candidate_from_program = LearnerAgent._candidate_from_program
+        _solve_geometric_puzzle = LearnerAgent._solve_geometric_puzzle
+        _solve_color_map_puzzle = LearnerAgent._solve_color_map_puzzle
+        _solve_crop_puzzle = LearnerAgent._solve_crop_puzzle
+        _solve_gravity_puzzle = LearnerAgent._solve_gravity_puzzle
+        _solve_marker_crop_puzzle = LearnerAgent._solve_marker_crop_puzzle
+        _solve_split_merge_puzzle = LearnerAgent._solve_split_merge_puzzle
+        _solve_periodic_fill_puzzle = LearnerAgent._solve_periodic_fill_puzzle
+        _solve_object_level_puzzle = LearnerAgent._solve_object_level_puzzle
+        _solve_tiling_puzzle = LearnerAgent._solve_tiling_puzzle
+    stub = Stub()
+
+    executors = [
+        LearnerAgent._solve_tiling_puzzle,
+        LearnerAgent._solve_geometric_puzzle,
+        LearnerAgent._solve_color_map_puzzle,
+        LearnerAgent._solve_crop_puzzle,
+        LearnerAgent._solve_gravity_puzzle,
+        LearnerAgent._solve_marker_crop_puzzle,
+        LearnerAgent._solve_split_merge_puzzle,
+        LearnerAgent._solve_periodic_fill_puzzle,
+        LearnerAgent._solve_object_level_puzzle,
+    ]
+
+    store = get_store()
+    fleet = get_screener_fleet()
+    if not (fleet.is_loaded or fleet.load_all()):
+        print("⚠️ Screener fleet unavailable — profile_vec will be zero.")
+    conn = sqlite3.connect(store.db_path)
+    rows = conn.execute("SELECT puzzle_id FROM puzzles").fetchall()
+    before = training_data_count()
+    added = 0
+    skipped_no_tokens = 0
+    for (pid,) in rows:
+        puz = store.get_puzzle(pid)
+        if not puz:
+            continue
+        tr = puz.get("train", [])
+        te = puz.get("test", [])
+        if not tr or not te:
+            continue
+        # Try each executor; take first training-match
+        matched = None
+        for fn in executors:
+            c = fn(stub, te[0]["input"], tr)
+            if c and c.get("_training_match"):
+                matched = c
+                break
+        if matched is None:
+            continue
+        program = matched.get("_program", [])
+        tokens = dsl_program_to_concept_tokens(program)
+        if not tokens:
+            skipped_no_tokens += 1
+            continue
+        # Encode profile
+        profile = fleet.screen(puz) if fleet.is_loaded else {}
+        import numpy as np
+        profile_vec = (encode_screener_profile(profile) if profile
+                        else np.zeros(8, dtype=np.float32))
+        append_training_example(
+            profile_vec, te[0]["input"], tokens,
+            source=f"symbolic:{matched.get('_source','?')}:{pid}",
+        )
+        added += 1
+    after = training_data_count()
+    print(f"symbolic bootstrap complete: "
+          f"{added} new examples, {skipped_no_tokens} skipped "
+          f"(no tokens from DSL mapping)")
+    print(f"training data: {before} → {after} records "
+          f"(+{after - before})")
+    return 0
+
+
 def cmd_train_seq2seq(args):
     """Train one ConceptSeq2Seq experiment with the given config."""
     from src.transformers.concept_seq2seq import (
@@ -1110,6 +1208,13 @@ def build_parser():
     p_bs.add_argument("--all", action="store_true")
     p_bs.add_argument("--ids", type=str, default=None)
     p_bs.set_defaults(func=cmd_bootstrap)
+
+    # bootstrap-symbolic
+    p_bss = sub.add_parser(
+        "bootstrap-symbolic",
+        help="Generate ConceptSeq2Seq training examples from symbolic-"
+             "solver hits (deterministic ground truth, no LLM)")
+    p_bss.set_defaults(func=cmd_bootstrap_symbolic)
 
     # train-seq2seq
     p_s2s = sub.add_parser("train-seq2seq",
