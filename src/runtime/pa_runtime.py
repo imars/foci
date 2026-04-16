@@ -128,6 +128,10 @@ class PARuntime:
     def _learn_extension(self, ext: str, query: str) -> None:
         """Persist a newly discovered extension to pa_runtime.yaml so future
         runs don't need the LLM call."""
+        from src.utils.llm_utils import is_source_extension
+        if not is_source_extension(ext):
+            print(f"⚠️ [PA] Refusing to learn non-source extension: {ext}")
+            return
         try:
             # Extract a keyword from the query to use as the match term
             import re as _re
