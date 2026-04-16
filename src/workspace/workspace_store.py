@@ -344,7 +344,11 @@ class WorkspaceStore:
                 mon_bg2.update(result)
                 self.set_monitoring(workspace_id, mon_bg2)
             except Exception as e:
-                print(f"⚠️ [WorkspaceStore] background index failed: {e}")
+                import sys, traceback
+                sys.stdout.write(
+                    f"⚠️ [WorkspaceStore] background index failed: {e}\n")
+                traceback.print_exc()
+                sys.stdout.flush()
                 try:
                     ws_bg3 = self.get(workspace_id)
                     mon_bg3 = dict(ws_bg3.monitoring) if ws_bg3 else {}
