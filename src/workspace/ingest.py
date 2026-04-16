@@ -218,25 +218,39 @@ def _get_ws_chroma(ws_id: str):
     Each workspace gets its own directory under
     data/workspace_indexes/{ws_id}/ to avoid sqlite lock contention
     with the server's main vector_memory database.
+
+    Includes corruption recovery — if the DB is unreadable, wipes
+    and recreates it (same pattern as VectorMemory).
     """
+    import shutil
     import chromadb
-    from chromadb.utils.embedding_functions import OllamaEmbeddingFunction
     from src.config.slate import slate_data_dir
 
     db_dir = slate_data_dir() / "workspace_indexes" / ws_id
     db_dir.mkdir(parents=True, exist_ok=True)
 
-    ef = OllamaEmbeddingFunction(
-        model_name="mxbai-embed-large",
-        url="http://localhost:11434/api/embeddings",
-    )
-    client = chromadb.PersistentClient(path=str(db_dir))
-    collection = client.get_or_create_collection(
-        name="source",
-        embedding_function=ef,
-        metadata={"hnsw:space": "cosine"},
-    )
-    return collection, ef
+    def _try_open(path):
+        client = chromadb.PersistentClient(path=str(path))
+        collection = client.get_or_create_collection(
+            name="source",
+            metadata={"hnsw:space": "cosine"},
+        )
+        return collection, client
+
+    try:
+        collection, client = _try_open(db_dir)
+        return collection, client
+    except Exception as e:
+        print(
+            f"⚠️ [Ingest] ChromaDB corrupt for {ws_id} "
+            f"({type(e).__name__}: {e}) — recreating")
+
+    # Recovery: wipe and recreate
+    shutil.rmtree(db_dir, ignore_errors=True)
+    db_dir.mkdir(parents=True, exist_ok=True)
+    collection, client = _try_open(db_dir)
+    print(f"✅ [Ingest] Recovered ChromaDB for {ws_id}")
+    return collection, client
 
 
 def index_workspace_sync(ws_id: str, root: Path,
@@ -526,26 +540,38 @@ def _flush_batch(collection, docs, metas, ids):
 
 def query_workspace_index(
     ws_id: str, query: str, n_results: int = 5,
-    threshold: float = 0.5,
+    threshold: float = 0.3,
 ) -> List[Dict[str, Any]]:
     """Query the workspace's vector index for relevant code chunks.
 
-    Uses the isolated per-workspace ChromaDB directory.
+    Embeds the query with the same provider used for indexing, then
+    queries ChromaDB by embedding (not by text) to avoid dimension
+    mismatches between Ollama and OpenRouter embeddings.
+
     Returns [] if the index doesn't exist or is empty.
     """
     try:
-        collection, ef = _get_ws_chroma(ws_id)
+        collection, _ef = _get_ws_chroma(ws_id)
     except Exception:
         return []
 
     if collection.count() == 0:
         return []
 
-    results = collection.query(
-        query_texts=[query],
-        n_results=n_results,
-        include=["metadatas", "distances"],
-    )
+    # Embed the query with the same provider used for indexing
+    query_emb = _embed_one(query)
+    if query_emb is None:
+        return []
+
+    try:
+        results = collection.query(
+            query_embeddings=[query_emb],
+            n_results=n_results,
+            include=["metadatas", "distances"],
+        )
+    except Exception as e:
+        print(f"⚠️ [Ingest] query failed: {e}")
+        return []
 
     out = []
     for i in range(len(results["ids"][0])):
