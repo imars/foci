@@ -19,6 +19,12 @@ import logging
 import time
 from typing import Any, Dict, List, Optional
 
+from src.api.scheduler_bus import (
+    get_scheduler_bus,
+    make_cancelled,
+    make_created,
+    make_updated,
+)
 from src.scheduler.store import Job, JobStore
 from src.scheduler.triggers import parse_trigger, TriggerParseError
 
@@ -137,6 +143,10 @@ class SchedulerSkill:
             "scheduled job %s: owner=%s trigger=%s next=%d",
             inserted.id, owner, trigger, next_ts,
         )
+        try:
+            get_scheduler_bus().emit(make_created(inserted))
+        except Exception:
+            log.debug("scheduler bus emit (created) failed", exc_info=True)
         return inserted
 
     # ─── Read ────────────────────────────────────────────────────────────
@@ -159,10 +169,23 @@ class SchedulerSkill:
 
     def cancel(self, job_id: str) -> bool:
         """Hard-delete a job. Use pause() to keep the row."""
-        return self.store.delete(job_id)
+        existing = self.store.get(job_id)
+        ok = self.store.delete(job_id)
+        if ok and existing is not None:
+            try:
+                get_scheduler_bus().emit(make_cancelled(job_id, existing.owner))
+            except Exception:
+                log.debug("scheduler bus emit (cancelled) failed", exc_info=True)
+        return ok
 
     def pause(self, job_id: str) -> Optional[Job]:
-        return self.store.update(job_id, enabled=False)
+        updated = self.store.update(job_id, enabled=False)
+        if updated is not None:
+            try:
+                get_scheduler_bus().emit(make_updated(updated))
+            except Exception:
+                log.debug("scheduler bus emit (paused) failed", exc_info=True)
+        return updated
 
     def resume(self, job_id: str) -> Optional[Job]:
         """Re-enable and recompute next_run_at from now."""
@@ -177,7 +200,13 @@ class SchedulerSkill:
         next_ts = trig.next_after(now)
         if next_ts is None:
             return None
-        return self.store.update(job_id, enabled=True, next_run_at=next_ts)
+        updated = self.store.update(job_id, enabled=True, next_run_at=next_ts)
+        if updated is not None:
+            try:
+                get_scheduler_bus().emit(make_updated(updated))
+            except Exception:
+                log.debug("scheduler bus emit (resumed) failed", exc_info=True)
+        return updated
 
     def update(
         self,
@@ -215,4 +244,10 @@ class SchedulerSkill:
             updates["trigger_type"] = trig.kind
             updates["trigger_spec"] = trig.canonical()
             updates["next_run_at"] = next_ts
-        return self.store.update(job_id, **updates) if updates else self.store.get(job_id)
+        updated = self.store.update(job_id, **updates) if updates else self.store.get(job_id)
+        if updated is not None and updates:
+            try:
+                get_scheduler_bus().emit(make_updated(updated))
+            except Exception:
+                log.debug("scheduler bus emit (updated) failed", exc_info=True)
+        return updated

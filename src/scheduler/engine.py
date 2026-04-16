@@ -27,6 +27,11 @@ import logging
 import time
 from typing import Any, Awaitable, Callable, Dict, Optional, Protocol
 
+from src.api.scheduler_bus import (
+    get_scheduler_bus,
+    make_completed,
+    make_fired,
+)
 from src.scheduler.store import Job, JobStore
 from src.scheduler.triggers import (
     CronTrigger,
@@ -51,7 +56,7 @@ class RuntimeLike(Protocol):
 
     async def run_task(
         self,
-        prompt: str,
+        user_query: str,
         session_id: Optional[str] = None,
         creator: Optional[str] = None,
         generation: int = 1,
@@ -137,7 +142,19 @@ class SchedulerEngine:
         for job in due:
             # Compute next fire time BEFORE dispatch to close the race.
             next_ts = self._compute_next(job, fired_at=now)
-            self.store.mark_fired(job.id, fired_at=now, next_run_at=next_ts)
+            settled = self.store.mark_fired(
+                job.id, fired_at=now, next_run_at=next_ts
+            )
+            # Emit fire/complete events for UI consumers. "fired" marks the
+            # start of dispatch; "completed" carries the post-settle state
+            # so listeners see whether the job disabled itself or rescheduled.
+            try:
+                bus = get_scheduler_bus()
+                bus.emit(make_fired(job))
+                if settled is not None:
+                    bus.emit(make_completed(settled))
+            except Exception:
+                log.debug("scheduler bus emit from tick failed", exc_info=True)
             task = asyncio.create_task(
                 self._dispatch(job), name=f"scheduler-fire-{job.id}"
             )
@@ -160,12 +177,23 @@ class SchedulerEngine:
             child_generation = min(job.generation + 1, self.max_generation + 1)
             if job.action_type == "loki_prompt":
                 prompt = job.action_payload.get("prompt") or job.description or job.name
-                await self.runtime.run_task(
-                    prompt=prompt,
+                # Positional user_query — EventEmittingRuntime.run_task
+                # names its first param user_query, not prompt.
+                task_id = await self.runtime.run_task(
+                    prompt,
                     session_id=job.owner if job.owner != "system" else None,
                     creator=f"scheduler:{job.id}",
                     generation=child_generation,
                 )
+                # Re-emit fired with the spawned task_id so the UI can
+                # pivot from a schedule_fired event to the new task's
+                # SSE stream.
+                if task_id:
+                    try:
+                        get_scheduler_bus().emit(make_fired(job, task_id=task_id))
+                    except Exception:
+                        log.debug("scheduler bus re-emit (fired w/ task_id) failed",
+                                  exc_info=True)
             elif job.action_type == "skill":
                 skill_name = job.action_payload.get("skill")
                 method = job.action_payload.get("method", "run")
