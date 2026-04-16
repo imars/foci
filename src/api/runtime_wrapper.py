@@ -1085,7 +1085,6 @@ class EventEmittingRuntime(PARuntime):
             self._emit_to_ctx(ctx, "agent_message", agent="user",
                               content=user_query)
 
-
             self._emit_to_ctx(ctx, "agent_start", agent="loki", content="Loki is thinking...")
 
             # Loki thinks (fast LLM call)

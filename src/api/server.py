@@ -150,11 +150,40 @@ async def get_proactivity():
 
 @app.post("/api/settings/proactivity")
 async def set_proactivity(body: dict):
-    """Set Loki's proactivity level (0=reactive, 1=suggestive, 2=active, 3=root)."""
+    """Set Loki's proactivity level (0=reactive, 1=suggestive, 2=active, 3=root).
+
+    Root mode (3) auto-binds the active session to the foci workspace.
+    Exiting root unbinds it. Pass session_id in the body for binding.
+    """
     runtime = get_runtime()
-    level = body.get("level", 1)
-    runtime.proactivity = int(level)
-    return {"proactivity": runtime.proactivity}
+    level = int(body.get("level", 1))
+    runtime.proactivity = level
+    result = {"proactivity": runtime.proactivity}
+
+    session_id = body.get("session_id")
+    if session_id:
+        try:
+            from src.memory.session_store import get_session_store
+            store = get_session_store()
+            if level == 3:
+                # Root mode → auto-bind foci workspace to active session
+                from src.workspace.workspace_store import WorkspaceStore
+                ws_store = WorkspaceStore()
+                ws = ws_store.find_by_root(_project_root)
+                if not ws:
+                    ws = ws_store.register_local(_project_root, name="foci")
+                store.update(session_id, workspace_id=ws.id)
+                ws_store.touch(ws.id)
+                result["workspace_id"] = ws.id
+                result["workspace"] = ws.to_dict()
+            elif body.get("exiting_root"):
+                # Leaving root mode → unbind workspace
+                store.update(session_id, unset_workspace=True)
+                result["workspace_unbound"] = True
+        except Exception as e:
+            print(f"⚠️ [set_proactivity] workspace bind/unbind failed: {e}")
+
+    return result
 
 
 @app.get("/api/tasks/{task_id}/events")
