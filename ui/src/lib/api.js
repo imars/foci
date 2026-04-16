@@ -155,6 +155,25 @@ export async function deleteSessionApi(sessionId) {
   if (!res.ok) throw new Error(`Failed to delete session: ${res.status}`);
 }
 
+/**
+ * Transcribe an audio blob via the server's Whisper endpoint.
+ * @param {Blob} audioBlob - webm/ogg audio from MediaRecorder
+ * @returns {Promise<string>} transcribed text
+ */
+export async function transcribeAudio(audioBlob) {
+  const res = await fetch(`${API_BASE}/transcribe`, {
+    method: 'POST',
+    headers: { 'Content-Type': audioBlob.type || 'audio/webm' },
+    body: audioBlob,
+  });
+  if (!res.ok) {
+    const detail = await res.text();
+    throw new Error(`Transcription failed: ${res.status} ${detail}`);
+  }
+  const data = await res.json();
+  return data.text || '';
+}
+
 /** @param {string} sessionId @param {Array<object>} events */
 export async function persistSessionEvents(sessionId, events) {
   const res = await fetch(`${API_BASE}/sessions/${sessionId}/events`, {

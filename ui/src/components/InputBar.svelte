@@ -1,7 +1,7 @@
 <script>
   import { isRunning, sessions, activeSessionId, sessionSidebarState, panelMode, sidebarOpen, activeWorkspace, workspacePickerOpen } from '../lib/stores.js';
   import { createSession, getGreekLetter } from '../lib/sessionManager.js';
-  import { fetchWorkspaceUpstream, fetchWorkspaceIssues, fetchWorkspacePRs } from '../lib/api.js';
+  import { fetchWorkspaceUpstream, fetchWorkspaceIssues, fetchWorkspacePRs, transcribeAudio } from '../lib/api.js';
   import DetailSlider from './DetailSlider.svelte';
 
   // Workspace tray state
@@ -37,6 +37,123 @@
   let inputValue = $state('');
   let textareaEl = $state(null);
   let expanded = $state(false);
+
+  // === Voice input (streaming MediaRecorder → Whisper) ===
+  // Records audio locally, sends growing blob to Whisper every ~3s
+  // so text appears progressively while the user speaks.
+  //   1. getUserMedia → MediaRecorder with timeslice (chunked)
+  //   2. Every chunk: build full blob so far → POST /api/transcribe
+  //   3. Replace input text with full transcription (avoids boundary dupes)
+  //   4. On stop: one final transcription for the complete audio
+  let isListening = $state(false);
+  let isTranscribing = $state(false);
+  let micSupported = $state(false);
+  let micError = $state('');
+  let mediaRecorder = null;
+  let audioChunks = [];
+  let micStream = null;
+  // Text that was in the input BEFORE we started recording
+  let preRecordText = '';
+  // Guard against overlapping transcription requests
+  let transcribeGeneration = 0;
+
+  const CHUNK_INTERVAL_MS = 3000;
+
+  // Feature-detect MediaRecorder + getUserMedia
+  micSupported = typeof window !== 'undefined'
+    && !!navigator.mediaDevices
+    && !!navigator.mediaDevices.getUserMedia
+    && typeof MediaRecorder !== 'undefined';
+
+  async function sendTranscription(isFinal) {
+    if (audioChunks.length === 0) return;
+    const mime = mediaRecorder?.mimeType || 'audio/webm';
+    const blob = new Blob(audioChunks, { type: mime });
+
+    const gen = ++transcribeGeneration;
+    isTranscribing = true;
+    try {
+      const text = await transcribeAudio(blob);
+      // Only apply if this is still the latest request (discard stale)
+      if (gen !== transcribeGeneration) return;
+      if (text) {
+        const spacer = preRecordText && !preRecordText.endsWith(' ') ? ' ' : '';
+        inputValue = preRecordText + spacer + text;
+        autoResize();
+      }
+    } catch (err) {
+      if (gen !== transcribeGeneration) return;
+      console.warn('[Voice] Transcription failed:', err.message);
+      if (isFinal) micError = 'Transcription failed — is the server running?';
+    } finally {
+      if (gen === transcribeGeneration) isTranscribing = false;
+    }
+  }
+
+  async function toggleListening() {
+    if (isListening) {
+      // Stop recording — ondataavailable fires one last time, then onstop
+      mediaRecorder?.stop();
+      return;
+    }
+    micError = '';
+
+    // Get mic access
+    try {
+      micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    } catch (err) {
+      console.warn('[Voice] Mic access denied:', err.message);
+      micError = err.name === 'NotAllowedError'
+        ? 'Mic permission denied'
+        : 'Mic unavailable: ' + err.message;
+      return;
+    }
+
+    // Pick a MIME the browser supports
+    const mimeOptions = ['audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus', 'audio/mp4'];
+    const mimeType = mimeOptions.find(m => MediaRecorder.isTypeSupported(m)) || '';
+
+    audioChunks = [];
+    preRecordText = inputValue;
+    transcribeGeneration = 0;
+
+    try {
+      mediaRecorder = new MediaRecorder(micStream, mimeType ? { mimeType } : {});
+    } catch (err) {
+      console.warn('[Voice] MediaRecorder init failed:', err.message);
+      micError = 'Recording failed: ' + err.message;
+      micStream.getTracks().forEach(t => t.stop());
+      return;
+    }
+
+    mediaRecorder.ondataavailable = (e) => {
+      if (e.data.size > 0) audioChunks.push(e.data);
+      // Intermediate transcription while still recording
+      if (mediaRecorder.state === 'recording') {
+        sendTranscription(false);
+      }
+    };
+
+    mediaRecorder.onstop = async () => {
+      micStream.getTracks().forEach(t => t.stop());
+      isListening = false;
+      // Final transcription of the complete audio
+      await sendTranscription(true);
+      console.log('[Voice] Recording stopped, final transcription sent');
+    };
+
+    mediaRecorder.onerror = (e) => {
+      console.warn('[Voice] MediaRecorder error:', e.error?.message || e);
+      micError = 'Recording error';
+      isListening = false;
+      micStream.getTracks().forEach(t => t.stop());
+    };
+
+    // Start with timeslice — fires ondataavailable every CHUNK_INTERVAL_MS
+    mediaRecorder.start(CHUNK_INTERVAL_MS);
+    isListening = true;
+    console.log(`[Voice] Recording started (streaming every ${CHUNK_INTERVAL_MS}ms)`);
+  }
 
   // Session button long-press logic
   let pressTimer = $state(null);
@@ -116,8 +233,13 @@
   function handleSubmit() {
     const trimmed = inputValue.trim();
     if (!trimmed) return;
+    // Stop any active recording before submitting
+    if (isListening && mediaRecorder) {
+      mediaRecorder.stop();
+    }
     onsubmit(trimmed);
     inputValue = '';
+    preRecordText = '';
     resetHeight();
   }
 
@@ -258,6 +380,41 @@
         </div>
       {/if}
     </div>
+
+    <!-- Mic button (MediaRecorder → Whisper) — hidden if browser doesn't support it -->
+    {#if micSupported}
+      <div class="relative shrink-0">
+        <button
+          onclick={toggleListening}
+          disabled={isTranscribing}
+          class="mic-btn w-9 h-9 flex items-center justify-center rounded-lg transition-colors select-none cursor-pointer relative"
+          class:mic-listening={isListening}
+          class:mic-error={!!micError}
+          title={micError || (isTranscribing ? 'Transcribing...' : isListening ? 'Stop recording' : 'Voice input')}
+          style="background: {isListening ? 'var(--error)' : isTranscribing ? 'var(--accent-dim)' : micError ? 'var(--warning)' : 'var(--bg-tertiary)'}; color: {isListening || isTranscribing ? '#fff' : micError ? 'var(--bg-primary)' : 'var(--text-muted)'};"
+        >
+          {#if isListening}
+            <span class="mic-pulse"></span>
+          {/if}
+          {#if isTranscribing}
+            <div class="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin"></div>
+          {:else}
+            <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="relative z-10">
+              <rect x="9" y="1" width="6" height="12" rx="3" />
+              <path d="M5 10a7 7 0 0 0 14 0" />
+              <line x1="12" y1="17" x2="12" y2="21" />
+              <line x1="8" y1="21" x2="16" y2="21" />
+            </svg>
+          {/if}
+        </button>
+        {#if micError}
+          <div class="absolute bottom-full mb-2 right-0 bg-[var(--bg-tertiary)] border border-[var(--warning)] text-[var(--warning)] text-xs rounded-lg px-3 py-1.5 whitespace-nowrap shadow-lg z-20">
+            {micError}
+          </div>
+        {/if}
+      </div>
+    {/if}
+
     {#if $isRunning}
       <button
         onclick={handleSubmit}
@@ -283,3 +440,26 @@
     {/if}
   </div>
 </div>
+
+<style>
+  /* Pulsing ring behind the mic button when listening */
+  .mic-pulse {
+    position: absolute;
+    inset: -4px;
+    border-radius: 0.5rem;
+    border: 2px solid var(--error);
+    animation: mic-ring 1.5s ease-out infinite;
+    pointer-events: none;
+  }
+
+  @keyframes mic-ring {
+    0% {
+      opacity: 0.7;
+      transform: scale(1);
+    }
+    100% {
+      opacity: 0;
+      transform: scale(1.4);
+    }
+  }
+</style>
