@@ -201,18 +201,40 @@ def _is_source_file(rel_path: str) -> bool:
     return Path(rel_path).suffix.lower() in SOURCE_EXTENSIONS
 
 
+def _get_ws_chroma(ws_id: str):
+    """Get an ISOLATED ChromaDB client + collection for a workspace.
+
+    Each workspace gets its own directory under
+    data/workspace_indexes/{ws_id}/ to avoid sqlite lock contention
+    with the server's main vector_memory database.
+    """
+    import chromadb
+    from chromadb.utils.embedding_functions import OllamaEmbeddingFunction
+    from src.config.slate import slate_data_dir
+
+    db_dir = slate_data_dir() / "workspace_indexes" / ws_id
+    db_dir.mkdir(parents=True, exist_ok=True)
+
+    ef = OllamaEmbeddingFunction(
+        model_name="mxbai-embed-large",
+        url="http://localhost:11434/api/embeddings",
+    )
+    client = chromadb.PersistentClient(path=str(db_dir))
+    collection = client.get_or_create_collection(
+        name="source",
+        embedding_function=ef,
+        metadata={"hnsw:space": "cosine"},
+    )
+    return collection, ef
+
+
 def index_workspace_sync(ws_id: str, root: Path,
                           monitoring_callback=None) -> Dict[str, Any]:
     """Synchronous workspace indexer — called from a thread.
 
-    Walks git ls-files, chunks source files, embeds and stores in a
-    per-workspace ChromaDB collection.
-
-    Returns {"index_status": "ready", "indexed_files": N, "indexed_at": ts}
-    or {"index_status": "failed", "error": str}.
+    Each workspace gets its own ChromaDB directory to avoid corrupting
+    the server's main vector_memory database.
     """
-    from src.memory.vector_memory import VectorMemory
-
     try:
         out = subprocess.run(
             ["git", "ls-files"],
@@ -229,20 +251,19 @@ def index_workspace_sync(ws_id: str, root: Path,
     source_files = [f for f in all_files if _is_source_file(f)]
     if not source_files:
         return {"index_status": "ready", "indexed_files": 0,
-                "indexed_at": time.time()}
+                "total_chunks": 0, "indexed_at": time.time()}
 
-    collection_name = f"ws_{ws_id}"
     try:
-        vm = VectorMemory(collection_name=collection_name)
+        collection, _ef = _get_ws_chroma(ws_id)
     except Exception as e:
         return {"index_status": "failed",
-                "error": f"VectorMemory init failed: {e}"}
+                "error": f"ChromaDB init failed: {e}"}
 
     # Clear existing data for re-index
     try:
-        existing = vm.collection.get()
+        existing = collection.get()
         if existing["ids"]:
-            vm.collection.delete(ids=existing["ids"])
+            collection.delete(ids=existing["ids"])
     except Exception:
         pass
 
@@ -264,7 +285,6 @@ def index_workspace_sync(ws_id: str, root: Path,
         chunks = _chunk_file(content)
         for i, chunk in enumerate(chunks):
             chunk_id = f"{ws_id}:{rel_path}:{i}"
-            # Prefix with file path so embeddings carry location context
             doc = f"# {rel_path}\n{chunk}"
             meta = {
                 "workspace_id": ws_id,
@@ -278,39 +298,35 @@ def index_workspace_sync(ws_id: str, root: Path,
 
         indexed += 1
 
-        # Flush in batches of 50 files worth of chunks
         if len(batch_docs) >= 200:
-            _flush_batch(vm, batch_docs, batch_metas, batch_ids)
+            _flush_batch(collection, batch_docs, batch_metas, batch_ids)
             batch_docs, batch_metas, batch_ids = [], [], []
 
-    # Final flush
     if batch_docs:
-        _flush_batch(vm, batch_docs, batch_metas, batch_ids)
+        _flush_batch(collection, batch_docs, batch_metas, batch_ids)
 
+    total_chunks = collection.count()
     result = {
         "index_status": "ready",
         "indexed_files": indexed,
-        "total_chunks": vm.collection.count(),
+        "total_chunks": total_chunks,
         "indexed_at": time.time(),
     }
     print(
         f"📚 [Ingest] Indexed {indexed} files "
-        f"({result['total_chunks']} chunks) for workspace {ws_id}")
+        f"({total_chunks} chunks) for workspace {ws_id}")
     return result
 
 
-def _flush_batch(vm, docs, metas, ids):
-    """Write a batch to ChromaDB, bypassing VectorMemory.add's slow ID gen."""
+def _flush_batch(collection, docs, metas, ids):
+    """Write a batch to ChromaDB."""
     try:
+        from datetime import datetime
+        ts = datetime.now().isoformat()
         for meta, doc in zip(metas, docs):
-            from datetime import datetime
             meta["text"] = doc
-            meta["timestamp"] = datetime.now().isoformat()
-        vm.collection.add(
-            documents=docs,
-            metadatas=metas,
-            ids=ids,
-        )
+            meta["timestamp"] = ts
+        collection.add(documents=docs, metadatas=metas, ids=ids)
     except Exception as e:
         print(f"⚠️ [Ingest] batch write failed: {e}")
 
@@ -321,29 +337,35 @@ def query_workspace_index(
 ) -> List[Dict[str, Any]]:
     """Query the workspace's vector index for relevant code chunks.
 
-    Returns a list of dicts with keys: file_path, chunk_index, text, score.
+    Uses the isolated per-workspace ChromaDB directory.
     Returns [] if the index doesn't exist or is empty.
     """
-    from src.memory.vector_memory import VectorMemory
-
-    collection_name = f"ws_{ws_id}"
     try:
-        vm = VectorMemory(collection_name=collection_name)
+        collection, ef = _get_ws_chroma(ws_id)
     except Exception:
         return []
 
-    if vm.collection.count() == 0:
+    if collection.count() == 0:
         return []
 
-    results = vm.query(query, n_results=n_results, threshold=threshold)
+    results = collection.query(
+        query_texts=[query],
+        n_results=n_results,
+        include=["metadatas", "distances"],
+    )
+
     out = []
-    for r in results:
-        meta = r.get("metadata", {})
+    for i in range(len(results["ids"][0])):
+        distance = results["distances"][0][i]
+        score = 1 - distance
+        if score < threshold:
+            continue
+        meta = results["metadatas"][0][i]
         out.append({
             "file_path": meta.get("file_path", "?"),
             "chunk_index": meta.get("chunk_index", 0),
             "text": meta.get("text", ""),
-            "score": r.get("score", 0),
+            "score": float(score),
         })
     return out
 
