@@ -301,6 +301,7 @@ async def update_session(session_id: str, body: SessionUpdate):
         title=body.title,
         workspace_id=body.workspace_id,
         unset_workspace=body.unset_workspace,
+        pinned=body.pinned,
     )
     if not session:
         raise HTTPException(status_code=404, detail=f"Session not found: {session_id}")

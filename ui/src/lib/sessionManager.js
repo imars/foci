@@ -6,7 +6,6 @@ import {
   sessions, activeSessionId,
   events, currentTaskId, isRunning, latestOutput,
   sessionStates, detailLevel, proactivityLevel,
-  pinnedSessions,
 } from './stores.js';
 import {
   fetchSessions, createSessionApi, fetchSession,
@@ -147,11 +146,27 @@ export async function initSessions() {
       activeSessionId.set(session.id);
       return;
     }
-    // Sort pinned sessions first on load
-    const pinned = get(pinnedSessions);
+    // One-time migration: move localStorage pins to server-side pin state
+    try {
+      const raw = localStorage.getItem('foci:pinnedSessions');
+      if (raw) {
+        const localPins = new Set(JSON.parse(raw));
+        if (localPins.size > 0) {
+          for (const s of list) {
+            if (localPins.has(s.id) && !s.pinned) {
+              s.pinned = true;
+              updateSessionApi(s.id, { pinned: true }).catch(() => {});
+            }
+          }
+          localStorage.removeItem('foci:pinnedSessions');
+        }
+      }
+    } catch { /* ignore migration errors */ }
+
+    // Sort pinned sessions first on load (pin state is on the session object)
     const sorted = [
-      ...list.filter(s => pinned.has(s.id)),
-      ...list.filter(s => !pinned.has(s.id)),
+      ...list.filter(s => s.pinned),
+      ...list.filter(s => !s.pinned),
     ];
     sessions.set(sorted);
     // Restore the most recently updated session
@@ -274,15 +289,26 @@ export async function renameSession(sessionId, title) {
 }
 
 /**
- * Toggle pin state for a session. Pinned sessions sort first in the sidebar.
+ * Toggle pin state for a session. Persists server-side; the derived
+ * pinnedSessions store updates automatically from the sessions store.
  */
-export function togglePin(sessionId) {
-  pinnedSessions.update(set => {
-    const next = new Set(set);
-    if (next.has(sessionId)) next.delete(sessionId);
-    else next.add(sessionId);
-    return next;
-  });
+export async function togglePin(sessionId) {
+  const list = get(sessions);
+  const session = list.find(s => s.id === sessionId);
+  if (!session) return;
+  const newPinned = !session.pinned;
+  // Optimistic update — flip in local store immediately
+  sessions.update(all =>
+    all.map(s => s.id === sessionId ? { ...s, pinned: newPinned } : s));
+  // Persist to server
+  try {
+    await updateSessionApi(sessionId, { pinned: newPinned });
+  } catch (e) {
+    // Revert on failure
+    sessions.update(all =>
+      all.map(s => s.id === sessionId ? { ...s, pinned: !newPinned } : s));
+    console.warn('[sessionManager] togglePin failed:', e);
+  }
 }
 
 /**
