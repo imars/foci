@@ -208,8 +208,8 @@ def index_workspace_sync(ws_id: str, root: Path,
     Walks git ls-files, chunks source files, embeds and stores in a
     per-workspace ChromaDB collection.
 
-    Returns {"status": "ready", "indexed_files": N, "indexed_at": ts}
-    or {"status": "failed", "error": str}.
+    Returns {"index_status": "ready", "indexed_files": N, "indexed_at": ts}
+    or {"index_status": "failed", "error": str}.
     """
     from src.memory.vector_memory import VectorMemory
 
@@ -220,22 +220,22 @@ def index_workspace_sync(ws_id: str, root: Path,
             capture_output=True, text=True, timeout=10,
         )
         if out.returncode != 0:
-            return {"status": "failed",
+            return {"index_status": "failed",
                     "error": f"git ls-files failed: {out.stderr}"}
         all_files = [f for f in out.stdout.strip().splitlines() if f]
     except Exception as e:
-        return {"status": "failed", "error": str(e)}
+        return {"index_status": "failed", "error": str(e)}
 
     source_files = [f for f in all_files if _is_source_file(f)]
     if not source_files:
-        return {"status": "ready", "indexed_files": 0,
+        return {"index_status": "ready", "indexed_files": 0,
                 "indexed_at": time.time()}
 
     collection_name = f"ws_{ws_id}"
     try:
         vm = VectorMemory(collection_name=collection_name)
     except Exception as e:
-        return {"status": "failed",
+        return {"index_status": "failed",
                 "error": f"VectorMemory init failed: {e}"}
 
     # Clear existing data for re-index
@@ -288,7 +288,7 @@ def index_workspace_sync(ws_id: str, root: Path,
         _flush_batch(vm, batch_docs, batch_metas, batch_ids)
 
     result = {
-        "status": "ready",
+        "index_status": "ready",
         "indexed_files": indexed,
         "total_chunks": vm.collection.count(),
         "indexed_at": time.time(),
