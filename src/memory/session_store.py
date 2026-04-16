@@ -54,6 +54,7 @@ class SessionStore:
             "events": [],
             "task_ids": [],
             "workspace_id": workspace_id,
+            "pinned": False,
         }
         data["sessions"][session_id] = session
         data["next_index"] = index + 1
@@ -71,14 +72,15 @@ class SessionStore:
         sessions = list(data["sessions"].values())
         sessions.sort(key=lambda s: s["updated_at"], reverse=True)
         # Return without events for lightweight listing
+        # Default pinned=False for sessions created before the field existed
         return [
-            {k: v for k, v in s.items() if k != "events"}
+            {**{k: v for k, v in s.items() if k != "events"}, "pinned": s.get("pinned", False)}
             for s in sessions
         ]
 
     def update(self, session_id, title=None, workspace_id=None,
-                unset_workspace=False):
-        # type: (str, Optional[str], Optional[str], bool) -> Optional[dict]
+                unset_workspace=False, pinned=None):
+        # type: (str, Optional[str], Optional[str], bool, Optional[bool]) -> Optional[dict]
         data = self._load()
         session = data["sessions"].get(session_id)
         if not session:
@@ -89,6 +91,8 @@ class SessionStore:
             session["workspace_id"] = None
         elif workspace_id is not None:
             session["workspace_id"] = workspace_id
+        if pinned is not None:
+            session["pinned"] = pinned
         session["updated_at"] = time.time()
         self._save(data)
         return session
