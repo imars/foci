@@ -430,6 +430,47 @@ def cmd_bootstrap(args):
     return subprocess.run(cmd, cwd=str(ROOT)).returncode
 
 
+def cmd_setup_corpus(args):
+    """Fetch ARC puzzle IDs + populate the ArcDataStore (no Ollama).
+
+    Subset of `setup` that skips the screener training + Ollama check
+    — suitable for CI runners (GitHub Actions) or any environment
+    without an LLM to hand.
+    """
+    import urllib.request
+    import json as _json
+    ids_file = ROOT / "data/arc_training_ids.json"
+    if not ids_file.exists():
+        print("Fetching ARC-AGI-1 puzzle IDs from GitHub...")
+        ids_file.parent.mkdir(parents=True, exist_ok=True)
+        url = ("https://api.github.com/repos/fchollet/ARC-AGI/"
+               "contents/data/training")
+        req = urllib.request.Request(url)
+        req.add_header("Accept", "application/vnd.github.v3+json")
+        req.add_header("User-Agent", "foci-arc-solver")
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            contents = _json.loads(resp.read().decode())
+        ids = sorted([item["name"].replace(".json", "")
+                      for item in contents if item["name"].endswith(".json")])
+        with open(ids_file, "w") as f:
+            _json.dump(ids, f, indent=2)
+        print(f"  Cached {len(ids)} puzzle IDs → {ids_file}")
+    with open(ids_file) as f:
+        ids = _json.load(f)
+    print(f"Populating ArcDataStore with {len(ids)} puzzles...")
+    from src.runtime.arc_data_store import get_store
+    store = get_store()
+    fetched = 0
+    for i, pid in enumerate(ids):
+        puz = store.get_puzzle(pid)
+        if puz is not None:
+            fetched += 1
+        if (i + 1) % 50 == 0:
+            print(f"  fetched {i + 1}/{len(ids)}")
+    print(f"  {fetched}/{len(ids)} puzzles in store")
+    return 0
+
+
 def cmd_bootstrap_symbolic(args):
     """Generate ConceptSeq2Seq training examples from symbolic solves.
 
@@ -1309,6 +1350,13 @@ def build_parser():
         help="Generate ConceptSeq2Seq training examples from symbolic-"
              "solver hits (deterministic ground truth, no LLM)")
     p_bss.set_defaults(func=cmd_bootstrap_symbolic)
+
+    # setup-corpus
+    p_sc = sub.add_parser(
+        "setup-corpus",
+        help="Fetch ARC puzzle IDs + populate ArcDataStore "
+             "(CI-friendly: no Ollama, no LLM)")
+    p_sc.set_defaults(func=cmd_setup_corpus)
 
     # train-remote (router-based, cache-aware)
     p_tr = sub.add_parser(
