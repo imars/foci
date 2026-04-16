@@ -33,16 +33,40 @@ def safe_invoke(invocable, input_arg, timeout_seconds: int = 60):
             raise TimeoutError(f"LLM invoke timed out after {timeout_seconds}s")
 
 
-_EXTENSION_PROMPT = """What file extension should be used for this programming task?
-Reply with ONLY the extension including the dot (e.g. .py, .rs, .lisp, .asm).
+_EXTENSION_PROMPT = """What SOURCE CODE file extension should be used for this programming task?
+Reply with ONLY the extension including the dot (e.g. .py, .html, .rs, .lisp, .asm).
+IMPORTANT: Always reply with a SOURCE CODE extension, never a data/media format
+like .wav, .mp3, .png, .jpg, .csv, .json, .pdf, .xml, .zip, .bin, etc.
+If the task is about building something that handles audio/images/data, the
+output is still source code — reply with the language extension (.py, .html, etc.).
 If no specific language is mentioned, reply with .py
 
 Task: {query}"""
 
+# Extensions that are valid source code / markup — anything outside this set
+# returned by the LLM fallback is rejected. Keeps data/media formats
+# (.wav, .mp3, .png, .jpg, .csv, .json, .pdf, .xml, .zip, etc.) from
+# poisoning the output filename.
+_SOURCE_CODE_EXTENSIONS = frozenset({
+    ".py", ".js", ".ts", ".jsx", ".tsx", ".html", ".htm", ".css",
+    ".rb", ".rs", ".go", ".java", ".kt", ".scala", ".c", ".cpp",
+    ".h", ".cs", ".swift", ".m", ".r", ".jl", ".lua", ".pl",
+    ".php", ".sh", ".bash", ".zsh", ".fish", ".ps1", ".bat", ".cmd",
+    ".sql", ".tex", ".md", ".svelte", ".vue", ".asm", ".s",
+    ".zig", ".nim", ".ex", ".exs", ".erl", ".hs", ".ml", ".ocaml",
+    ".lisp", ".clj", ".cljs", ".elm", ".dart", ".v", ".vhdl",
+    ".toml", ".yaml", ".yml",
+})
+
+
+def is_source_extension(ext: str) -> bool:
+    """Return True if ext is a known source-code / markup extension."""
+    return ext.lower() in _SOURCE_CODE_EXTENSIONS
+
 
 def infer_extension(llm, query: str, timeout_seconds: int = 10) -> str | None:
     """Fast LLM-based file extension inference. Returns extension (e.g. '.rs')
-    or None on timeout/error."""
+    or None on timeout/error. Rejects non-source-code extensions."""
     try:
         prompt = _EXTENSION_PROMPT.format(query=query[:200])
         response = safe_invoke(llm, prompt, timeout_seconds=timeout_seconds)
@@ -51,7 +75,12 @@ def infer_extension(llm, query: str, timeout_seconds: int = 10) -> str | None:
         import re
         match = re.search(r'(\.\w{1,10})', raw)
         if match:
-            return match.group(1)
+            ext = match.group(1)
+            if is_source_extension(ext):
+                return ext
+            print(f"⚠️ [infer_extension] LLM returned non-source extension "
+                  f"'{ext}' for query — rejecting, will default to .py")
+            return None
     except Exception:
         pass
     return None
