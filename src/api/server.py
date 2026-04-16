@@ -988,14 +988,13 @@ async def transcribe_audio(request: Request):
         raise HTTPException(status_code=503, detail=str(e))
 
     try:
-        with tempfile.NamedTemporaryFile(suffix=ext, delete=True) as tmp:
-            tmp.write(body)
-            tmp.flush()
-            tmp.seek(0)
-            transcription = client.audio.transcriptions.create(
-                model=model,
-                file=tmp,
-            )
+        # Pass as a tuple (filename, bytes, content_type) — the OpenAI SDK
+        # rejects tempfile._TemporaryFileWrapper but accepts this form.
+        file_tuple = (f"audio{ext}", body, content_type)
+        transcription = client.audio.transcriptions.create(
+            model=model,
+            file=file_tuple,
+        )
         print(f"[Transcribe] {provider}/{model}: \"{transcription.text[:80]}\"")
         return {"text": transcription.text, "provider": provider}
     except Exception as e:
