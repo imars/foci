@@ -1056,6 +1056,37 @@ class LearnerAgent:
                     result["elapsed_s"] = round(time.time() - start, 1)
                     return result
 
+            # Object-level rule executor: keep-largest / crop-to-largest
+            # based on connected components. Catches puzzles where
+            # the rule is "isolate the biggest object".
+            object_level_candidate = self._solve_object_level_puzzle(
+                test_input, train_examples)
+            if object_level_candidate is not None:
+                shape = (f"{len(object_level_candidate['predicted_output'])}x"
+                          f"{len(object_level_candidate['predicted_output'][0])}")
+                match = object_level_candidate.get("_training_match", False)
+                op_name = object_level_candidate.get("_op", "?")
+                conn = object_level_candidate.get("_connectivity", "?")
+                print(f"  🧪 [RuleExecutor] object_level candidate ready "
+                      f"op={op_name} conn={conn} "
+                      f"({shape}, training_match={match})")
+                if match:
+                    print(f"  🎯 [RuleExecutor] object_level training_match="
+                          f"True — short-circuiting ({op_name}/conn{conn})")
+                    pred = object_level_candidate["predicted_output"]
+                    result["predicted"] = pred
+                    result["rule_description"] = object_level_candidate["rule"]
+                    result["best_score"] = 1.0
+                    result["best_iteration"] = -1
+                    result["iterations"] = []
+                    result["model_used"] = "object_level_rule_executor"
+                    if expected and self._grids_equal(pred, expected):
+                        result["status"] = "correct"
+                    else:
+                        result["status"] = "wrong"
+                    result["elapsed_s"] = round(time.time() - start, 1)
+                    return result
+
             # Periodic-fill rule executor: output is a periodic tile
             # pattern; input is the same pattern with some cells
             # zeroed; task is to fill the zeros from the periodic
@@ -1341,6 +1372,11 @@ class LearnerAgent:
                     print(f"  🧪 [RuleExecutor] injecting periodic_fill "
                           f"candidate period=({ph},{pw})")
                     candidates = list(candidates) + [periodic_fill_candidate]
+                if iteration == 0 and object_level_candidate is not None:
+                    op_name = object_level_candidate.get("_op", "?")
+                    print(f"  🧪 [RuleExecutor] injecting object_level "
+                          f"candidate op={op_name}")
+                    candidates = list(candidates) + [object_level_candidate]
                 if iteration == 0 and composition_candidate is not None:
                     variant = composition_candidate.get("_variant", "?")
                     print(f"  🧪 [RuleExecutor] injecting composition "
@@ -2222,6 +2258,40 @@ class LearnerAgent:
 
         return None
 
+    def _solve_object_level_puzzle(self,
+                                     test_input: List[List[int]],
+                                     train_examples: List[dict]
+                                     ) -> Optional[Dict[str, Any]]:
+        """Rule executor for object-level (connected-component) rules.
+
+        Tries two primitives in order and returns the first that
+        training-matches all pairs:
+          keep_largest_component     — same shape, zero everything
+                                        except the largest CC
+          crop_to_largest_component  — output shape is the bbox of
+                                        the largest CC
+
+        Tries both 4- and 8-connectivity.
+        """
+        if not train_examples or not test_input or not test_input[0]:
+            return None
+
+        for op_name in ("keep_largest_component",
+                         "crop_to_largest_component"):
+            for conn in (4, 8):
+                program = [{
+                    "op": op_name,
+                    "params": {"connectivity": conn},
+                }]
+                cand = self._candidate_from_program(
+                    program, test_input, train_examples,
+                    source="object_level_rule_executor",
+                    extras={"_op": op_name, "_connectivity": conn},
+                )
+                if cand and cand.get("_training_match"):
+                    return cand
+        return None
+
     def _solve_periodic_fill_puzzle(self,
                                       test_input: List[List[int]],
                                       train_examples: List[dict]
@@ -2427,6 +2497,7 @@ class LearnerAgent:
             self._solve_crop_puzzle,
             self._solve_gravity_puzzle,
             self._solve_marker_crop_puzzle,
+            self._solve_object_level_puzzle,
             self._solve_split_merge_puzzle,
             self._solve_periodic_fill_puzzle,
             self._solve_tiling_puzzle,
