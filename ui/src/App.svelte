@@ -6,7 +6,7 @@
   import SessionSidebar from './components/SessionSidebar.svelte';
   import WorkspacePicker from './components/WorkspacePicker.svelte';
   import { submitTask, streamEvents, cancelTask, sendMessage, fetchWorkspaces } from './lib/api.js';
-  import { events, currentTaskId, isRunning, latestOutput, sidebarOpen, proactivityLevel, activeSessionId, sessionStates, activeWorkspace, workspaces, workspacePickerOpen } from './lib/stores.js';
+  import { events, currentTaskId, isRunning, latestOutput, sidebarOpen, proactivityLevel, activeSessionId, sessions, sessionStates, activeWorkspace, workspaces, workspacePickerOpen } from './lib/stores.js';
   import { initSessions, autoTitle, setSseCloseCallback, setSseReconnectCallback, updateSessionState } from './lib/sessionManager.js';
 
   const proactivityLabels = ['reactive', 'suggestive', 'active', 'root'];
