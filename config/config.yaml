@@ -21,6 +21,18 @@ github:
     fixing: "auto-fix-in-progress"
     fixed: "auto-fixed"
 
+# SimpleMemory semantic compaction (focus_012 increment 2).
+# Default disabled — FIFO/dedup prune behaviour stays byte-identical to
+# pre-increment. Flip `enabled: true` to opt into LLM-written rolling
+# summaries. On any summariser failure the operation is a safe no-op;
+# messages are never dropped by compaction.
+memory:
+  compaction:
+    enabled: false
+    threshold_n: 50        # compact once messages > this
+    keep_recent_n: 20      # always preserve this many most-recent verbatim
+    min_summarise_n: 10    # skip if fewer than this would be summarised
+
 # Agent spawner (hybrid in-process + subprocess)
 spawner:
   max_in_process: 4
