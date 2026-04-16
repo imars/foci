@@ -917,9 +917,19 @@ class CoderAgent:
         auto-install, script auto-execution) are skipped. The commit
         in that case is deferred to the pipeline orchestrator, which
         uses SelfModifySession to gate on tester success.
+
+        If state["workspace_root"] is set, the session is bound to a
+        Workspace and the coder writes inside that workspace's
+        isolated worktree. Same deferred-commit discipline as in_place
+        but without the allowlist requirement — the coder is free to
+        write any file, and each write is recorded in touched_files
+        so the workspace session stages them at commit time.
         """
         if state.get("target_mode") == "in_place":
             return self._write_in_place_and_return(
+                state, target_filename, content, current_model)
+        if state.get("workspace_root"):
+            return self._write_workspace_and_return(
                 state, target_filename, content, current_model)
         task_slug = state.get("task_slug", "")
         version = (state.get("output_version") or 0) + 1
@@ -1120,6 +1130,110 @@ class CoderAgent:
             "target_mode": "in_place",
             "target_files": allowlist,
             "self_modify_worktree": state.get("self_modify_worktree"),
+        }
+        if current_model:
+            result["current_model"] = current_model
+        return result
+
+
+    def _write_workspace_and_return(self, state: AgentState,
+                                      target_filename: str, content: str,
+                                      current_model: str = "") -> dict:
+        """Workspace-mode write path.
+
+        Writes directly to `<workspace_root>/<target_filename>` where
+        workspace_root is the absolute path to the task's dedicated
+        worktree (created by the runtime wrapper via WorkspaceSession).
+        Unlike in_place mode, there is no allowlist — the coder is
+        trusted to pick paths; every write is recorded in
+        state["touched_files"] so the runtime can stage them at commit.
+
+        Parent directories are created on demand because workspace
+        tasks routinely add new files, unlike self_modify which edits
+        only a pre-declared set.
+        """
+        from pathlib import Path as _P
+        from langchain_core.messages import AIMessage
+
+        worktree = state.get("workspace_root")
+        if not worktree:
+            # Caller error — the dispatcher should have set this.
+            msg = (
+                "workspace write rejected: state['workspace_root'] is "
+                "empty. The runtime dispatch path must open a "
+                "WorkspaceSession before invoking the coder.")
+            print(f"🪓 [CoderAgent] {msg}")
+            return {
+                "messages": state.get("messages", []) + [
+                    AIMessage(content=f"Handoff to tester: FAILED — {msg}")],
+                "next": "tester",
+                "output_version": state.get("output_version") or 0,
+                "produced_artifacts": [],
+                "source_code": None,
+            }
+
+        # Normalize target path. Reject absolute paths and any
+        # traversal attempt that would escape the worktree.
+        rel = target_filename.lstrip("/")
+        abs_path = (_P(worktree) / rel).resolve()
+        try:
+            abs_path.relative_to(_P(worktree).resolve())
+        except ValueError:
+            msg = (
+                f"workspace write rejected: {target_filename!r} "
+                f"resolves outside the worktree root {worktree}")
+            print(f"🪓 [CoderAgent] {msg}")
+            return {
+                "messages": state.get("messages", []) + [
+                    AIMessage(content=f"Handoff to tester: FAILED — {msg}")],
+                "next": "tester",
+                "output_version": state.get("output_version") or 0,
+                "produced_artifacts": [],
+                "source_code": None,
+            }
+
+        # Workspace mode DOES allow creating new files, so auto-create
+        # parent directories.
+        try:
+            abs_path.parent.mkdir(parents=True, exist_ok=True)
+            abs_path.write_text(content, encoding="utf-8")
+        except Exception as e:
+            msg = f"workspace write failed for {target_filename}: {e}"
+            print(f"🪓 [CoderAgent] {msg}")
+            return {
+                "messages": state.get("messages", []) + [
+                    AIMessage(content=f"Handoff to tester: FAILED — {msg}")],
+                "next": "tester",
+                "output_version": state.get("output_version") or 0,
+                "produced_artifacts": [],
+                "source_code": None,
+            }
+
+        print(
+            f"🪓 [CoderAgent] workspace wrote {target_filename} "
+            f"({len(content)} chars) → {abs_path}")
+
+        # Record the touched file so the runtime's commit stage can
+        # stage it. touched_files is propagated back through node
+        # results via _carry_preferences.
+        touched = list(state.get("touched_files") or [])
+        if rel not in touched:
+            touched.append(rel)
+
+        summary = (
+            f"Handoff to tester: workspace write to {target_filename} "
+            f"({len(content)} chars). Worktree: {worktree}")
+        self.memory.add_message(AIMessage(content=summary))
+        result = {
+            "messages": state.get("messages", []) + [
+                AIMessage(content=summary)],
+            "next": "tester",
+            "output_version": (state.get("output_version") or 0) + 1,
+            "produced_artifacts": [],
+            "source_code": content,
+            "workspace_id": state.get("workspace_id"),
+            "workspace_root": worktree,
+            "touched_files": touched,
         }
         if current_model:
             result["current_model"] = current_model

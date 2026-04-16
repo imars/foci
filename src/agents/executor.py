@@ -135,6 +135,12 @@ class ExecutorAgent:
             "target_mode": state.get("target_mode"),
             "target_files": state.get("target_files") or [],
             "self_modify_worktree": state.get("self_modify_worktree"),
+            # Workspace fields: same story — executor must pass these
+            # through so _write_and_return can branch into the
+            # workspace worktree write path.
+            "workspace_id": state.get("workspace_id"),
+            "workspace_root": state.get("workspace_root"),
+            "touched_files": state.get("touched_files") or [],
         }
 
         try:
@@ -169,6 +175,11 @@ class ExecutorAgent:
                 state["source_code"] = result["source_code"]
             if "current_model" in result:
                 state["current_model"] = result["current_model"]
+            # Workspace touched-files accumulator: each coder write
+            # appends to touched_files; runtime's commit stage stages
+            # exactly these paths.
+            if "touched_files" in result:
+                state["touched_files"] = result["touched_files"]
 
             return final_message, next_role
             
