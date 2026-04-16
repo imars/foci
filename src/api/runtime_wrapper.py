@@ -62,7 +62,12 @@ class EventEmittingRuntime(PARuntime):
         super().__init__(mode=mode)
         # Per-task state (replaces old singleton _current_bus/_current_task_id)
         self._task_contexts: Dict[str, TaskContext] = {}
-        self._proactivity: int = 1  # 0=reactive, 1=suggestive, 2=active
+        # Restore persisted proactivity (survives server restarts)
+        try:
+            from src.memory.session_store import get_session_store
+            self._proactivity = int(get_session_store().get_setting("proactivity", 1))
+        except Exception:
+            self._proactivity = 1
         # Thread-local storage for current task_id (used by node overrides)
         self._thread_task_id: threading.local = threading.local()
         # Lock for task context access
@@ -85,6 +90,12 @@ class EventEmittingRuntime(PARuntime):
     @proactivity.setter
     def proactivity(self, value: int) -> None:
         self._proactivity = max(0, min(3, value))
+        # Persist so it survives server restarts
+        try:
+            from src.memory.session_store import get_session_store
+            get_session_store().set_setting("proactivity", self._proactivity)
+        except Exception:
+            pass
 
     # === Backward-compatible properties for server.py ===
     @property
