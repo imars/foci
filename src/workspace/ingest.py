@@ -376,47 +376,137 @@ def index_workspace_sync(ws_id: str, root: Path,
     return result
 
 
-def _embed_one(text: str) -> Optional[List[float]]:
-    """Embed a single text via Ollama, with a generous timeout."""
+def _get_embed_provider() -> str:
+    """Return 'openrouter' if OPENROUTER_API_KEY is set, else 'ollama'."""
+    import os
+    if os.environ.get("OPENROUTER_API_KEY"):
+        return "openrouter"
+    return "ollama"
+
+
+def _embed_one(text: str, provider: Optional[str] = None) -> Optional[List[float]]:
+    """Embed a single text. Supports Ollama (local) and OpenRouter (cloud)."""
+    import os
     import requests
+
+    if provider is None:
+        provider = _get_embed_provider()
+
     try:
-        resp = requests.post(
-            "http://localhost:11434/api/embeddings",
-            json={"model": "mxbai-embed-large", "prompt": text},
-            timeout=120,
-        )
-        if resp.status_code == 200:
-            return resp.json().get("embedding")
-    except Exception:
-        pass
+        if provider == "openrouter":
+            key = os.environ.get("OPENROUTER_API_KEY", "")
+            resp = requests.post(
+                "https://openrouter.ai/api/v1/embeddings",
+                headers={
+                    "Authorization": f"Bearer {key}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "model": "openai/text-embedding-3-small",
+                    "input": text,
+                },
+                timeout=30,
+            )
+            if resp.status_code == 200:
+                data = resp.json()
+                return data["data"][0]["embedding"]
+            else:
+                print(
+                    f"⚠️ [Embed] OpenRouter {resp.status_code}: "
+                    f"{resp.text[:100]}")
+        else:
+            resp = requests.post(
+                "http://localhost:11434/api/embeddings",
+                json={"model": "mxbai-embed-large", "prompt": text},
+                timeout=60,
+            )
+            if resp.status_code == 200:
+                return resp.json().get("embedding")
+    except requests.exceptions.Timeout:
+        print(f"⚠️ [Embed] {provider} timeout")
+    except Exception as e:
+        print(f"⚠️ [Embed] {provider} error: {e}")
     return None
 
 
-def _flush_batch(collection, docs, metas, ids):
-    """Embed docs ourselves then store with pre-computed embeddings.
+def _embed_batch_openrouter(texts: List[str]) -> List[Optional[List[float]]]:
+    """Batch embed via OpenRouter (supports up to 2048 inputs)."""
+    import os
+    import requests
 
-    ChromaDB's built-in OllamaEmbeddingFunction has a short timeout
-    that fails when Ollama is slow (model loading, GPU contention).
-    We call Ollama directly with a 120s timeout per document, then
-    pass the embeddings to ChromaDB's add() to skip its own
-    embedding step.
+    key = os.environ.get("OPENROUTER_API_KEY", "")
+    if not key:
+        return [None] * len(texts)
+    try:
+        resp = requests.post(
+            "https://openrouter.ai/api/v1/embeddings",
+            headers={
+                "Authorization": f"Bearer {key}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "model": "openai/text-embedding-3-small",
+                "input": texts,
+            },
+            timeout=60,
+        )
+        if resp.status_code == 200:
+            data = resp.json()
+            # Sort by index to match input order
+            sorted_embs = sorted(data["data"], key=lambda d: d["index"])
+            return [e["embedding"] for e in sorted_embs]
+        else:
+            print(
+                f"⚠️ [Embed] OpenRouter batch {resp.status_code}: "
+                f"{resp.text[:100]}")
+    except Exception as e:
+        print(f"⚠️ [Embed] OpenRouter batch error: {e}")
+    return [None] * len(texts)
+
+
+def _flush_batch(collection, docs, metas, ids):
+    """Embed docs then store with pre-computed embeddings.
+
+    Uses OpenRouter batch API when available (fast — entire batch in
+    one call). Falls back to Ollama one-at-a-time.
     """
+    import sys
     from datetime import datetime
     ts = datetime.now().isoformat()
 
-    embeddings = []
-    valid_docs, valid_metas, valid_ids = [], [], []
-    for doc, meta, doc_id in zip(docs, metas, ids):
-        emb = _embed_one(doc)
-        if emb is None:
-            print(f"⚠️ [Ingest] embedding failed for {doc_id}, skipping")
-            continue
-        meta["text"] = doc
-        meta["timestamp"] = ts
-        embeddings.append(emb)
-        valid_docs.append(doc)
-        valid_metas.append(meta)
-        valid_ids.append(doc_id)
+    provider = _get_embed_provider()
+
+    # OpenRouter: batch embed in one API call
+    if provider == "openrouter":
+        all_embs = _embed_batch_openrouter(docs)
+        embeddings = []
+        valid_docs, valid_metas, valid_ids = [], [], []
+        for doc, meta, doc_id, emb in zip(docs, metas, ids, all_embs):
+            if emb is None:
+                continue
+            meta["text"] = doc
+            meta["timestamp"] = ts
+            embeddings.append(emb)
+            valid_docs.append(doc)
+            valid_metas.append(meta)
+            valid_ids.append(doc_id)
+    else:
+        # Ollama: one at a time
+        embeddings = []
+        valid_docs, valid_metas, valid_ids = [], [], []
+        for doc, meta, doc_id in zip(docs, metas, ids):
+            emb = _embed_one(doc, provider="ollama")
+            if emb is None:
+                sys.stdout.write(
+                    f"⚠️ [Ingest] embed failed: {doc_id}\n")
+                sys.stdout.flush()
+                continue
+            meta["text"] = doc
+            meta["timestamp"] = ts
+            embeddings.append(emb)
+            valid_docs.append(doc)
+            valid_metas.append(meta)
+            valid_ids.append(doc_id)
 
     if not valid_docs:
         return
@@ -429,7 +519,9 @@ def _flush_batch(collection, docs, metas, ids):
             embeddings=embeddings,
         )
     except Exception as e:
-        print(f"⚠️ [Ingest] batch write failed: {e}")
+        # Use sys.stdout.write for background thread visibility
+        sys.stdout.write(f"⚠️ [Ingest] batch write failed: {e}\n")
+        sys.stdout.flush()
 
 
 def query_workspace_index(
