@@ -12,9 +12,12 @@
 
   // Track which section is being fetched so the tab highlights immediately
   let wsPendingSection = $state(null);
+  let wsLoadingSection = false; // guard against overlapping calls
 
   async function loadWsSection(section) {
-    if (wsSection === section) { wsSection = 'none'; wsPendingSection = null; return; }
+    if (wsLoadingSection) return;
+    if (wsSection === section && !wsPendingSection) { wsSection = 'none'; return; }
+    expanded = true; // ensure tray stays open through Svelte re-renders
     if (!$activeWorkspace) { wsSection = section; return; }
     // If we already have cached data, switch immediately
     const hasData = (section === 'upstream' && wsUpstream?.commits)
@@ -27,6 +30,7 @@
       // Highlight the tab but keep showing old content until data arrives
       wsPendingSection = section;
     }
+    wsLoadingSection = true;
     try {
       if (section === 'upstream') {
         wsUpstream = await fetchWorkspaceUpstream($activeWorkspace.id);
@@ -41,6 +45,8 @@
     } catch (e) {
       console.warn('[workspace tray]', e);
       wsPendingSection = null;
+    } finally {
+      wsLoadingSection = false;
     }
   }
 
