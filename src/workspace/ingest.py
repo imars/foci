@@ -361,15 +361,58 @@ def index_workspace_sync(ws_id: str, root: Path,
     return result
 
 
-def _flush_batch(collection, docs, metas, ids):
-    """Write a batch to ChromaDB."""
+def _embed_one(text: str) -> Optional[List[float]]:
+    """Embed a single text via Ollama, with a generous timeout."""
+    import requests
     try:
-        from datetime import datetime
-        ts = datetime.now().isoformat()
-        for meta, doc in zip(metas, docs):
-            meta["text"] = doc
-            meta["timestamp"] = ts
-        collection.add(documents=docs, metadatas=metas, ids=ids)
+        resp = requests.post(
+            "http://localhost:11434/api/embeddings",
+            json={"model": "mxbai-embed-large", "prompt": text},
+            timeout=120,
+        )
+        if resp.status_code == 200:
+            return resp.json().get("embedding")
+    except Exception:
+        pass
+    return None
+
+
+def _flush_batch(collection, docs, metas, ids):
+    """Embed docs ourselves then store with pre-computed embeddings.
+
+    ChromaDB's built-in OllamaEmbeddingFunction has a short timeout
+    that fails when Ollama is slow (model loading, GPU contention).
+    We call Ollama directly with a 120s timeout per document, then
+    pass the embeddings to ChromaDB's add() to skip its own
+    embedding step.
+    """
+    from datetime import datetime
+    ts = datetime.now().isoformat()
+
+    embeddings = []
+    valid_docs, valid_metas, valid_ids = [], [], []
+    for doc, meta, doc_id in zip(docs, metas, ids):
+        emb = _embed_one(doc)
+        if emb is None:
+            print(f"⚠️ [Ingest] embedding failed for {doc_id}, skipping")
+            continue
+        meta["text"] = doc
+        meta["timestamp"] = ts
+        embeddings.append(emb)
+        valid_docs.append(doc)
+        valid_metas.append(meta)
+        valid_ids.append(doc_id)
+
+    if not valid_docs:
+        return
+
+    try:
+        collection.add(
+            documents=valid_docs,
+            metadatas=valid_metas,
+            ids=valid_ids,
+            embeddings=embeddings,
+        )
     except Exception as e:
         print(f"⚠️ [Ingest] batch write failed: {e}")
 
