@@ -250,18 +250,12 @@
           style="color: {proactivityColors[$proactivityLevel]}"
           title="{proactivityLabels[$proactivityLevel]}{$proactivityLevel === 2 ? ' — hold for root' : $proactivityLevel === 3 ? ' — hold to exit root' : ' — click to cycle'}"
         >Loki</button>
-        <span class="text-[9px] text-[var(--text-muted)]">— your foci agent</span>
-        <button
-          onclick={() => workspacePickerOpen.set(true)}
-          class="ml-2 px-2 py-0.5 text-[10px] border border-[var(--border)] rounded hover:bg-[var(--bg-primary)] text-[var(--text-secondary)] truncate max-w-[200px]"
-          title={$activeWorkspace ? `Workspace: ${$activeWorkspace.root} (click to change)` : 'No workspace bound — click to pick'}
-        >
-          {#if $activeWorkspace}
-            📂 {$activeWorkspace.name}
-          {:else}
-            📂 no workspace
-          {/if}
-        </button>
+        {#if $activeWorkspace}
+          <span class="text-[9px] text-[var(--text-muted)]">— your foci agent on</span>
+          <span class="text-[9px] text-[var(--text-secondary)] font-medium truncate max-w-[200px]">{$activeWorkspace.name}</span>
+        {:else}
+          <span class="text-[9px] text-[var(--text-muted)]">— your foci agent</span>
+        {/if}
       </div>
       <div class="flex items-center gap-3">
       </div>

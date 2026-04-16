@@ -280,14 +280,14 @@
       <DetailSlider />
     </div>
 
-    <!-- Row 2: Workspace quick-actions -->
-    <div class="flex items-center gap-2 pb-2 text-[10px] text-[var(--text-secondary)]">
-    {#if $activeWorkspace}
-        <button
-          onclick={() => workspacePickerOpen.set(true)}
-          class="px-1.5 py-0.5 border border-[var(--border)] rounded hover:bg-[var(--bg-primary)] truncate max-w-[120px]"
-          title={$activeWorkspace.root}
-        >📂 {$activeWorkspace.name}</button>
+    <!-- Row 2: Workspace selector + actions -->
+    <div class="flex items-center gap-2 pb-2 text-[10px] text-[var(--text-secondary)] flex-wrap">
+      <button
+        onclick={() => workspacePickerOpen.set(true)}
+        class="px-1.5 py-0.5 border border-[var(--border)] rounded hover:bg-[var(--bg-primary)] truncate max-w-[160px] {$activeWorkspace ? '' : 'text-[var(--text-muted)]'}"
+        title={$activeWorkspace ? `${$activeWorkspace.root} (click to change)` : 'Click to pick a workspace'}
+      >{$activeWorkspace ? `📂 ${$activeWorkspace.name}` : '📂 pick workspace'}</button>
+      {#if $activeWorkspace}
         <span class="text-[var(--text-muted)]">·</span>
         <button
           onclick={() => loadWsSection('upstream')}
@@ -302,48 +302,43 @@
           class="px-1.5 py-0.5 border rounded hover:bg-[var(--bg-primary)] {wsSection === 'prs' ? 'border-[var(--accent)] text-[var(--accent)]' : 'border-[var(--border)]'}"
         >PRs</button>
         <span class="text-[var(--text-muted)]">{$activeWorkspace.default_branch}</span>
-
-      <!-- Expanded workspace section -->
-      {#if wsSection !== 'none'}
-        <div class="pb-2 text-[10px] text-[var(--text-secondary)] overflow-y-auto max-h-[140px] border-t border-[var(--border)] pt-2">
-          {#if wsLoading}
-            <div class="text-[var(--text-muted)]">Loading...</div>
-          {:else if wsSection === 'upstream' && wsUpstream?.commits}
-            {#each wsUpstream.commits.slice(0, 8) as c}
-              <div class="truncate py-0.5">
-                <span class="text-[var(--text-muted)]">{c.short_sha}</span> {c.subject}
-              </div>
-            {/each}
-          {:else if wsSection === 'issues' && wsIssues}
-            {#if wsIssues.length === 0}
-              <div class="text-[var(--text-muted)]">No open issues</div>
-            {:else}
-              {#each wsIssues.slice(0, 8) as i}
-                <a href={i.url} target="_blank" rel="noreferrer" class="block truncate py-0.5 hover:text-[var(--accent)]">
-                  #{i.number} {i.title}
-                </a>
-              {/each}
-            {/if}
-          {:else if wsSection === 'prs' && wsPrs}
-            {#if wsPrs.length === 0}
-              <div class="text-[var(--text-muted)]">No open PRs</div>
-            {:else}
-              {#each wsPrs.slice(0, 8) as p}
-                <a href={p.url} target="_blank" rel="noreferrer" class="block truncate py-0.5 hover:text-[var(--accent)]">
-                  #{p.number} {p.title}
-                </a>
-              {/each}
-            {/if}
-          {/if}
-        </div>
       {/if}
-    {:else}
-        <button
-          onclick={() => workspacePickerOpen.set(true)}
-          class="px-1.5 py-0.5 border border-[var(--border)] rounded hover:bg-[var(--bg-primary)] text-[var(--text-muted)]"
-        >📂 bind a workspace</button>
-    {/if}
     </div>
+
+    <!-- Expanded workspace data (below the button row) -->
+    {#if $activeWorkspace && wsSection !== 'none'}
+      <div class="pb-2 text-[10px] text-[var(--text-secondary)] overflow-y-auto max-h-[140px] border-t border-[var(--border)] pt-2">
+        {#if wsLoading}
+          <div class="text-[var(--text-muted)]">Loading...</div>
+        {:else if wsSection === 'upstream' && wsUpstream?.commits}
+          {#each wsUpstream.commits.slice(0, 8) as c}
+            <div class="truncate py-0.5">
+              <span class="text-[var(--text-muted)]">{c.short_sha}</span> {c.subject}
+            </div>
+          {/each}
+        {:else if wsSection === 'issues' && wsIssues}
+          {#if wsIssues.length === 0}
+            <div class="text-[var(--text-muted)]">No open issues</div>
+          {:else}
+            {#each wsIssues.slice(0, 8) as i}
+              <a href={i.url} target="_blank" rel="noreferrer" class="block truncate py-0.5 hover:text-[var(--accent)]">
+                #{i.number} {i.title}
+              </a>
+            {/each}
+          {/if}
+        {:else if wsSection === 'prs' && wsPrs}
+          {#if wsPrs.length === 0}
+            <div class="text-[var(--text-muted)]">No open PRs</div>
+          {:else}
+            {#each wsPrs.slice(0, 8) as p}
+              <a href={p.url} target="_blank" rel="noreferrer" class="block truncate py-0.5 hover:text-[var(--accent)]">
+                #{p.number} {p.title}
+              </a>
+            {/each}
+          {/if}
+        {/if}
+      </div>
+    {/if}
   </div>
 
   <!-- Input row (unchanged position) -->
