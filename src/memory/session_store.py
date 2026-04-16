@@ -35,6 +35,19 @@ class SessionStore:
             return {"next_index": 0, "sessions": {}}
         return data
 
+    def get_setting(self, key, default=None):
+        """Read a persistent setting from the sessions data file."""
+        data = self._load()
+        return data.get("settings", {}).get(key, default)
+
+    def set_setting(self, key, value):
+        """Write a persistent setting to the sessions data file."""
+        data = self._load()
+        if "settings" not in data:
+            data["settings"] = {}
+        data["settings"][key] = value
+        self._save(data)
+
     def _save(self, data):
         # type: (dict) -> None
         self.file_skill.write_json(self._filename, data, self._data_dir)
