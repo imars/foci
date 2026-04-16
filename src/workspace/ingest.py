@@ -38,8 +38,8 @@ KEY_FILES = [
 
 TREE_MAX_CHARS = 2000
 KEY_FILES_MAX_CHARS = 3000
-CHUNK_SIZE = 400
-CHUNK_OVERLAP = 50
+CHUNK_SIZE = 1500
+CHUNK_OVERLAP = 100
 
 
 # ------------------------------------------------------------------ #
@@ -285,9 +285,7 @@ def index_workspace_sync(ws_id: str, root: Path,
 
     indexed = 0
     skipped = 0
-    batch_docs: List[str] = []
-    batch_metas: List[Dict] = []
-    batch_ids: List[str] = []
+    total_new = 0
 
     for rel_path in source_files:
         abs_path = root / rel_path
@@ -295,47 +293,54 @@ def index_workspace_sync(ws_id: str, root: Path,
             content = abs_path.read_text(
                 encoding="utf-8", errors="replace")
         except Exception:
+            indexed += 1
             continue
         if not content.strip() or len(content) < 20:
+            indexed += 1
             continue
 
         chunks = _chunk_file(content)
-        file_had_new = False
+
+        # Collect new chunks for this file
+        file_docs: List[str] = []
+        file_metas: List[Dict] = []
+        file_ids: List[str] = []
         for i, chunk in enumerate(chunks):
             chunk_id = f"{ws_id}:{rel_path}:{i}"
             if chunk_id in existing_ids:
                 skipped += 1
                 continue
-            file_had_new = True
-            doc = f"# {rel_path}\n{chunk}"
-            meta = {
+            file_docs.append(f"# {rel_path}\n{chunk}")
+            file_metas.append({
                 "workspace_id": ws_id,
                 "file_path": rel_path,
                 "chunk_index": i,
                 "total_chunks": len(chunks),
-            }
-            batch_docs.append(doc)
-            batch_metas.append(meta)
-            batch_ids.append(chunk_id)
+            })
+            file_ids.append(chunk_id)
+
+        # Flush per-file (isolates failures to one file)
+        if file_docs:
+            try:
+                _flush_batch(collection, file_docs, file_metas, file_ids)
+                total_new += len(file_docs)
+            except Exception as e:
+                print(f"⚠️ [Ingest] failed on {rel_path}: {e}")
 
         indexed += 1
 
-        if len(batch_docs) >= 20:
-            _flush_batch(collection, batch_docs, batch_metas, batch_ids)
-            batch_docs, batch_metas, batch_ids = [], [], []
-            if progress_callback:
-                try:
-                    progress_callback(
-                        indexed, len(source_files), collection.count())
-                except Exception:
-                    pass
-
-    if batch_docs:
-        _flush_batch(collection, batch_docs, batch_metas, batch_ids)
+        # Progress update every 5 files
+        if indexed % 5 == 0 and progress_callback:
+            try:
+                progress_callback(
+                    indexed, len(source_files), collection.count())
+            except Exception:
+                pass
 
     if skipped:
         print(
-            f"📚 [Ingest] Skipped {skipped} cached chunks")
+            f"📚 [Ingest] Skipped {skipped} cached chunks, "
+            f"embedded {total_new} new")
 
     # Prune stale chunks — files deleted/renamed since last index.
     # Build the set of valid IDs from this run and remove any existing
