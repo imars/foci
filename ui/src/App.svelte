@@ -142,15 +142,16 @@
   });
 
   // Initialize sessions on mount
-  onMount(() => {
+  onMount(async () => {
+    // Restore proactivity FIRST so the UI never shows an inconsistent
+    // state (e.g. workspace bound but proactivity not yet at root).
+    try {
+      const data = await fetchProactivity();
+      proactivityLevel.set(data.proactivity);
+    } catch { /* default stays */ }
+    // Now load sessions and workspaces in parallel
     initSessions();
-    // Preload workspaces so the header chip can render the bound name
-    // as soon as the active session is known.
     fetchWorkspaces().then(list => workspaces.set(list)).catch(() => {});
-    // Restore server-side proactivity level (survives page reloads)
-    fetchProactivity()
-      .then(data => proactivityLevel.set(data.proactivity))
-      .catch(() => {});
   });
 
   async function handleSubmit(prompt) {
