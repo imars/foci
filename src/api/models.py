@@ -35,6 +35,7 @@ class SessionUpdate(BaseModel):
     title: Optional[str] = None
     workspace_id: Optional[str] = None
     unset_workspace: bool = False
+    pinned: Optional[bool] = None
 
 
 class SessionResponse(BaseModel):
@@ -44,6 +45,7 @@ class SessionResponse(BaseModel):
     created_at: float
     updated_at: float
     workspace_id: Optional[str] = None
+    pinned: bool = False
 
 
 class SessionDetail(SessionResponse):

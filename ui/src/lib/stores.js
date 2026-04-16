@@ -57,18 +57,13 @@ export const sessions = writable([]);
 export const activeSessionId = writable(null);
 
 /**
- * Pinned session IDs — persisted in localStorage.
- * @type {import('svelte/store').Writable<Set<string>>}
+ * Pinned session IDs — derived from server-side session data.
+ * Backed by the `pinned` field on each session object. The Set is
+ * recomputed whenever the sessions store changes, so pin state
+ * survives browser restarts and localStorage clears.
  */
-function loadPinnedSessions() {
-  try {
-    const raw = localStorage.getItem('foci:pinnedSessions');
-    return raw ? new Set(JSON.parse(raw)) : new Set();
-  } catch { return new Set(); }
-}
-export const pinnedSessions = writable(loadPinnedSessions());
-pinnedSessions.subscribe(set => {
-  try { localStorage.setItem('foci:pinnedSessions', JSON.stringify([...set])); } catch {}
+export const pinnedSessions = derived(sessions, ($sessions) => {
+  return new Set($sessions.filter(s => s.pinned).map(s => s.id));
 });
 
 /**
