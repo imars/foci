@@ -11,13 +11,27 @@
   let wsSection = $state('none'); // 'none' | 'upstream' | 'issues' | 'prs'
   let wsIndexStatus = $state(null); // { status, indexed_files, total_chunks }
 
-  // Fetch index status whenever workspace changes
+  // Fetch index status whenever workspace changes, auto-poll while indexing
+  let wsIndexPollTimer = null;
   async function refreshIndexStatus() {
     if (!$activeWorkspace) { wsIndexStatus = null; return; }
     try {
       wsIndexStatus = await fetchWorkspaceIndexStatus($activeWorkspace.id);
     } catch { wsIndexStatus = null; }
+    // Auto-poll every 3s while indexing/pending
+    clearTimeout(wsIndexPollTimer);
+    if (wsIndexStatus &&
+        (wsIndexStatus.status === 'indexing' || wsIndexStatus.status === 'pending')) {
+      wsIndexPollTimer = setTimeout(refreshIndexStatus, 3000);
+    }
   }
+  // Kick off on workspace change
+  $effect(() => {
+    const ws = $activeWorkspace;
+    clearTimeout(wsIndexPollTimer);
+    wsIndexStatus = null;
+    if (ws) refreshIndexStatus();
+  });
 
   // Track which section is being fetched so the tab highlights immediately
   let wsPendingSection = $state(null);
@@ -333,13 +347,17 @@
         <span class="text-[var(--text-muted)]">{$activeWorkspace.default_branch}</span>
         <span class="text-[var(--text-muted)]">·</span>
         {#if wsIndexStatus?.status === 'ready'}
-          <span class="text-[10px] text-emerald-500" title="{wsIndexStatus.indexed_files} files, {wsIndexStatus.total_chunks} chunks">indexed ({wsIndexStatus.indexed_files})</span>
+          <span class="text-[10px] text-emerald-500" title="{wsIndexStatus.indexed_files} files, {wsIndexStatus.total_chunks} chunks indexed">✓ {wsIndexStatus.indexed_files} files</span>
         {:else if wsIndexStatus?.status === 'indexing'}
-          <span class="text-[10px] text-[var(--warning)]">indexing...</span>
+          <span class="text-[10px] text-[var(--warning)]" title="Embedding source files in background">
+            ⟳ indexing{wsIndexStatus.indexed_files ? ` (${wsIndexStatus.indexed_files} files)` : ''}...
+          </span>
         {:else if wsIndexStatus?.status === 'pending'}
-          <span class="text-[10px] text-[var(--text-muted)]">pending...</span>
+          <span class="text-[10px] text-[var(--text-muted)]">⏳ pending</span>
+        {:else if wsIndexStatus?.status === 'failed'}
+          <span class="text-[10px] text-red-400" title={wsIndexStatus.error || 'Index failed'}>✕ failed</span>
         {:else}
-          <button onclick={refreshIndexStatus} class="text-[10px] text-[var(--text-muted)] hover:text-[var(--text-secondary)]">index</button>
+          <button onclick={refreshIndexStatus} class="text-[10px] text-[var(--text-muted)] hover:text-[var(--text-secondary)]">check index</button>
         {/if}
       {/if}
     </div>
