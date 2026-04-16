@@ -1,0 +1,128 @@
+name: Train Remote (CPU)
+
+# Manually dispatched training workflow. Called by
+# GitHubActionsProvider.run() via `gh workflow run train-remote.yml -f ...`.
+# Self-contained: fetches ARC puzzles, generates the symbolic training
+# corpus, trains the model, uploads the artifact. Free tier CPU-only.
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_name:
+        description: "Training job name (e.g. concept_seq2seq)"
+        required: true
+        default: "concept_seq2seq"
+      cache_key:
+        description: "Stable cache key for this (code, data, config) triple"
+        required: true
+      epochs:
+        description: "Training epochs"
+        required: false
+        default: "50"
+      d_model:
+        description: "Transformer d_model"
+        required: false
+        default: "32"
+      nhead:
+        description: "Attention heads"
+        required: false
+        default: "2"
+      enc_layers:
+        description: "Encoder layers"
+        required: false
+        default: "1"
+      dec_layers:
+        description: "Decoder layers"
+        required: false
+        default: "1"
+      batch_size:
+        description: "Batch size"
+        required: false
+        default: "16"
+      learning_rate:
+        description: "Learning rate"
+        required: false
+        default: "0.001"
+      max_seq_len:
+        description: "Max sequence length"
+        required: false
+        default: "16"
+      dropout:
+        description: "Dropout"
+        required: false
+        default: "0.1"
+
+# Put the cache key in the run name so the provider can find this
+# specific run among recently-triggered ones.
+run-name: "train-${{ inputs.job_name }}-${{ inputs.cache_key }}"
+
+jobs:
+  train:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          # Only the deps needed for CPU-side seq2seq training.
+          # We pin CPU torch to keep the download small; no CUDA needed.
+          pip install --index-url https://download.pytorch.org/whl/cpu torch
+          pip install numpy pyyaml
+
+      - name: Fetch ARC puzzle IDs + populate ArcDataStore
+        run: python arc.py setup-corpus
+        timeout-minutes: 15
+
+      - name: Generate symbolic training corpus
+        run: python arc.py bootstrap-symbolic
+
+      - name: Train ${{ inputs.job_name }}
+        run: |
+          python arc.py train-seq2seq \
+            --d-model ${{ inputs.d_model }} \
+            --nhead ${{ inputs.nhead }} \
+            --enc-layers ${{ inputs.enc_layers }} \
+            --dec-layers ${{ inputs.dec_layers }} \
+            --dropout ${{ inputs.dropout }} \
+            --max-seq-len ${{ inputs.max_seq_len }} \
+            --epochs ${{ inputs.epochs }} \
+            --batch-size ${{ inputs.batch_size }} \
+            --lr ${{ inputs.learning_rate }} \
+            --notes "GitHub Actions run, cache_key=${{ inputs.cache_key }}"
+
+      - name: Locate trained model
+        id: locate
+        run: |
+          # run_experiment saves two files under models/:
+          #   concept_seq2seq_latest.pth  (stable checkpoint name)
+          #   s2s_<ts>_<hash>.pth         (this run's specific file)
+          # We upload the latest symlink — it's what the solver loads.
+          ls -la models/
+          if [ -f models/concept_seq2seq_latest.pth ]; then
+            echo "artifact_path=models/concept_seq2seq_latest.pth" >> "$GITHUB_OUTPUT"
+          else
+            # Fallback: pick the most recent s2s_*.pth
+            latest=$(ls -t models/s2s_*.pth 2>/dev/null | head -1)
+            if [ -z "$latest" ]; then
+              echo "No trained model found under models/"
+              exit 1
+            fi
+            echo "artifact_path=$latest" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload trained artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: model-${{ inputs.cache_key }}
+          path: ${{ steps.locate.outputs.artifact_path }}
+          retention-days: 7
+          if-no-files-found: error

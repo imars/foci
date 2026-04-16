@@ -34,9 +34,9 @@ def _run_concept_seq2seq(job: TrainingJob) -> Path:
         config, examples,
         notes=job.metadata.get("notes", "via LocalProvider"),
     )
-    # The experiment record includes a path to the saved model
-    model_path = record.get("model_path") or record.get("output_path")
-    if model_path is None:
+    # record is an ExperimentRecord dataclass (not a dict)
+    model_path = getattr(record, "model_path", None)
+    if not model_path:
         raise RuntimeError(
             "run_experiment did not return a model_path — "
             "can't cache artifact")
