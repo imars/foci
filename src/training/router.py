@@ -27,6 +27,9 @@ from .providers.base import (
     TrainingProvider, ProviderUnavailable, ProviderBudgetExceeded,
 )
 from .providers.local import LocalProvider
+from .providers.lightning import LightningProvider
+from .providers.kaggle import KaggleProvider
+from .providers.github import GitHubActionsProvider
 
 
 class ProviderRouter:
@@ -34,7 +37,18 @@ class ProviderRouter:
                   providers: Optional[List[TrainingProvider]] = None,
                   cache: Optional[TrainingCache] = None,
                   tracker: Optional[ConsumptionTracker] = None) -> None:
+        # Default priority order:
+        #   Lightning — cleanest automatic API, 22 GPU-hrs/month free
+        #   Kaggle    — most free GPU hours but slower round-trip
+        #   GitHub    — CPU only, always available when workflow exists
+        #   Local     — fallback
+        # Providers whose available() returns False are skipped at
+        # dispatch time, so this default is safe even when creds
+        # aren't set yet (they just fall through to local).
         self.providers = providers if providers is not None else [
+            LightningProvider(),
+            KaggleProvider(),
+            GitHubActionsProvider(),
             LocalProvider(),
         ]
         self.cache = cache or TrainingCache()
