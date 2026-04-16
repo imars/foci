@@ -32,6 +32,8 @@ class Workspace:
     added_at: float = 0.0
     last_used_at: float = 0.0
     monitoring: Dict[str, Any] = field(default_factory=dict)
+    tree_map: str = ""
+    key_files_summary: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -44,6 +46,8 @@ class Workspace:
             "added_at": self.added_at,
             "last_used_at": self.last_used_at,
             "monitoring": self.monitoring,
+            "tree_map": self.tree_map,
+            "key_files_summary": self.key_files_summary,
         }
 
     @classmethod
@@ -58,6 +62,8 @@ class Workspace:
             added_at=data.get("added_at") or 0.0,
             last_used_at=data.get("last_used_at") or 0.0,
             monitoring=data.get("monitoring") or {},
+            tree_map=data.get("tree_map") or "",
+            key_files_summary=data.get("key_files_summary") or "",
         )
 
 
@@ -195,6 +201,79 @@ class WorkspaceStore:
         self._save(data)
 
     # ------------------------------------------------------------------ #
+    # Ingestion
+    # ------------------------------------------------------------------ #
+
+    def ingest(self, workspace_id: str) -> None:
+        """Run the three-layer codebase ingestion for a workspace.
+
+        Layers 1+2 (tree map, key files) run synchronously and are
+        persisted immediately. Layer 3 (vector index) runs in a
+        background thread and updates monitoring when done.
+        """
+        ws = self.get(workspace_id)
+        if not ws:
+            return
+        root = Path(ws.root)
+
+        from src.workspace.ingest import (
+            build_tree_map,
+            build_key_files_summary,
+            index_workspace_sync,
+        )
+
+        # Layer 1+2: synchronous
+        tree_map = build_tree_map(root)
+        key_files = build_key_files_summary(root)
+
+        data = self._load()
+        raw = data["workspaces"].get(workspace_id)
+        if raw:
+            raw["tree_map"] = tree_map
+            raw["key_files_summary"] = key_files
+            raw.setdefault("monitoring", {})["index_status"] = "pending"
+            self._save(data)
+
+        print(
+            f"📚 [WorkspaceStore] ingested L1+L2 for {workspace_id} "
+            f"(tree={len(tree_map)} chars, "
+            f"keys={len(key_files)} chars)")
+
+        # Layer 3: background thread
+        import threading
+        def _bg_index():
+            try:
+                data2 = self._load()
+                raw2 = data2["workspaces"].get(workspace_id)
+                if raw2:
+                    raw2.setdefault("monitoring", {})["index_status"] = "indexing"
+                    self._save(data2)
+
+                result = index_workspace_sync(workspace_id, root)
+
+                data3 = self._load()
+                raw3 = data3["workspaces"].get(workspace_id)
+                if raw3:
+                    raw3.setdefault("monitoring", {}).update(result)
+                    self._save(data3)
+            except Exception as e:
+                print(f"⚠️ [WorkspaceStore] background index failed: {e}")
+                try:
+                    data4 = self._load()
+                    raw4 = data4["workspaces"].get(workspace_id)
+                    if raw4:
+                        raw4.setdefault("monitoring", {}).update({
+                            "index_status": "failed",
+                            "error": str(e),
+                        })
+                        self._save(data4)
+                except Exception:
+                    pass
+
+        t = threading.Thread(target=_bg_index, daemon=True)
+        t.start()
+
+    # ------------------------------------------------------------------ #
     # Registration
     # ------------------------------------------------------------------ #
 
@@ -240,6 +319,7 @@ class WorkspaceStore:
         print(
             f"[WorkspaceStore] registered local workspace "
             f"{ws_id} → {p} (branch={default_branch})")
+        self.ingest(ws_id)
         return ws
 
     def register_git(self, url: str,
@@ -285,6 +365,7 @@ class WorkspaceStore:
         print(
             f"[WorkspaceStore] registered cloned workspace "
             f"{ws_id} → {checkout} (branch={default_branch})")
+        self.ingest(ws_id)
         return ws
 
 

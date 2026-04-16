@@ -378,7 +378,24 @@ class PARuntime:
             "workspace_id": workspace_id,
             "workspace_root": workspace_root,
             "touched_files": [],
+            "workspace_tree": None,
+            "workspace_summary": None,
         }
+        # Inject ingested workspace context if available
+        if workspace_id:
+            try:
+                from src.workspace.workspace_store import get_workspace_store
+                ws = get_workspace_store().get(workspace_id)
+                if ws:
+                    init_state["workspace_tree"] = ws.tree_map or None
+                    init_state["workspace_summary"] = ws.key_files_summary or None
+                    if ws.tree_map:
+                        print(
+                            f"[PA] Injected workspace context: "
+                            f"tree={len(ws.tree_map)} chars, "
+                            f"summary={len(ws.key_files_summary or '')} chars")
+            except Exception as e:
+                print(f"⚠️ [PA] workspace context injection failed: {e}")
         print(f"[PA] Starting task {task_id} → {task_slug}/ on branch {focus_branch}")
         return task_id, init_state
 
@@ -398,7 +415,8 @@ class PARuntime:
                     "target_filename",
                     "self_modify_worktree",
                     "workspace_id", "workspace_root",
-                    "touched_files"):
+                    "touched_files",
+                    "workspace_tree", "workspace_summary"):
             val = state.get(key)
             if val is not None:
                 result[key] = val

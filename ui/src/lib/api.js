@@ -259,6 +259,22 @@ export async function fetchWorkspaceCI(workspaceId, branch) {
   return res.json();
 }
 
+/** @param {string} workspaceId */
+export async function fetchWorkspaceIndexStatus(workspaceId) {
+  const res = await fetch(`${API_BASE}/workspaces/${workspaceId}/index-status`);
+  if (!res.ok) throw new Error(`Failed to fetch index status: ${res.status}`);
+  return res.json();
+}
+
+/** @param {string} workspaceId */
+export async function reindexWorkspace(workspaceId) {
+  const res = await fetch(`${API_BASE}/workspaces/${workspaceId}/reindex`, {
+    method: 'POST',
+  });
+  if (!res.ok) throw new Error(`Failed to trigger reindex: ${res.status}`);
+  return res.json();
+}
+
 /** @param {string} workspaceId @param {string} branch @param {string} [remote] */
 export async function pushWorkspaceBranch(workspaceId, branch, remote = 'origin') {
   const res = await fetch(`${API_BASE}/workspaces/${workspaceId}/push`, {
