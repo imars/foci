@@ -40,6 +40,13 @@ chain_config:
   temperature: 0.3
   prefer_structured: false
 
+# Deferred skill schemas (focus_012 increment 1).
+# Default true — keep historical prompt byte-identical. Flip to false to
+# strip the MCP-LAYER block and inject the compact SkillRegistry index
+# instead; agents fetch full schemas on demand via registry.schema_text().
+skills:
+  eager_load: true
+
 # Text extraction fallback prompt (used when LLM doesn't support tool_calls)
 text_extraction_prompt: |
   You are the Coder agent in Foci. Write the COMPLETE, SINGLE-FILE implementation.
