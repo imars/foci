@@ -309,7 +309,7 @@ def index_workspace_sync(ws_id: str, root: Path,
 
         indexed += 1
 
-        if len(batch_docs) >= 200:
+        if len(batch_docs) >= 20:
             _flush_batch(collection, batch_docs, batch_metas, batch_ids)
             batch_docs, batch_metas, batch_ids = [], [], []
 
