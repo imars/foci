@@ -76,10 +76,17 @@
     });
   });
 
+  // Server emits user messages in the event stream for persistence,
+  // but the frontend already adds them optimistically — skip duplicates.
+  function isServerUserEcho(event) {
+    return event.event_type === 'agent_message' && event.agent === 'user';
+  }
+
   // Register SSE reconnect callback for session switching back to a running task
   $effect(() => {
     setSseReconnectCallback((taskId, cursor) => {
       sseController = streamEvents(taskId, (event) => {
+        if (isServerUserEcho(event)) return;
         events.update((prev) => [...prev, event]);
 
         if (event.event_type === 'output_written' && event.metadata) {
@@ -156,6 +163,7 @@
       const startSessionId = $activeSessionId;
 
       sseController = streamEvents(taskId, (event) => {
+        if (isServerUserEcho(event)) return;
         events.update((prev) => [...prev, event]);
 
         if (event.event_type === 'output_written' && event.metadata) {
