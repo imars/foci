@@ -138,7 +138,7 @@ export async function fetchSession(sessionId) {
   return res.json();
 }
 
-/** @param {string} sessionId @param {{title?: string}} data */
+/** @param {string} sessionId @param {{title?: string, workspace_id?: string, unset_workspace?: boolean}} data */
 export async function updateSessionApi(sessionId, data) {
   const res = await fetch(`${API_BASE}/sessions/${sessionId}`, {
     method: 'PATCH',
@@ -182,4 +182,100 @@ export async function persistSessionEvents(sessionId, events) {
     body: JSON.stringify({ events }),
   });
   if (!res.ok) throw new Error(`Failed to persist events: ${res.status}`);
+}
+
+// --- Workspace API ---
+
+/** @returns {Promise<Array<object>>} list of registered workspaces */
+export async function fetchWorkspaces() {
+  const res = await fetch(`${API_BASE}/workspaces`);
+  if (!res.ok) throw new Error(`Failed to fetch workspaces: ${res.status}`);
+  return res.json();
+}
+
+/** @param {{kind: 'local'|'git', path?: string, url?: string, name?: string}} body */
+export async function createWorkspace(body) {
+  const res = await fetch(`${API_BASE}/workspaces`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) {
+    const detail = await res.text();
+    throw new Error(`Failed to create workspace: ${res.status} ${detail}`);
+  }
+  return res.json();
+}
+
+/** @param {string} workspaceId */
+export async function fetchWorkspace(workspaceId) {
+  const res = await fetch(`${API_BASE}/workspaces/${workspaceId}`);
+  if (!res.ok) throw new Error(`Failed to fetch workspace: ${res.status}`);
+  return res.json();
+}
+
+/** @param {string} workspaceId */
+export async function deleteWorkspace(workspaceId) {
+  const res = await fetch(`${API_BASE}/workspaces/${workspaceId}`, {
+    method: 'DELETE',
+  });
+  if (!res.ok) throw new Error(`Failed to delete workspace: ${res.status}`);
+}
+
+/** @param {string} workspaceId */
+export async function fetchWorkspaceUpstream(workspaceId) {
+  const res = await fetch(`${API_BASE}/workspaces/${workspaceId}/upstream`);
+  if (!res.ok) throw new Error(`Failed to fetch upstream: ${res.status}`);
+  return res.json();
+}
+
+/** @param {string} workspaceId */
+export async function fetchWorkspaceIssues(workspaceId) {
+  const res = await fetch(`${API_BASE}/workspaces/${workspaceId}/issues`);
+  if (!res.ok) throw new Error(`Failed to fetch issues: ${res.status}`);
+  return res.json();
+}
+
+/** @param {string} workspaceId */
+export async function fetchWorkspacePRs(workspaceId) {
+  const res = await fetch(`${API_BASE}/workspaces/${workspaceId}/prs`);
+  if (!res.ok) throw new Error(`Failed to fetch PRs: ${res.status}`);
+  return res.json();
+}
+
+/** @param {string} workspaceId @param {string} branch */
+export async function fetchWorkspaceCI(workspaceId, branch) {
+  const res = await fetch(
+    `${API_BASE}/workspaces/${workspaceId}/ci?branch=${encodeURIComponent(branch)}`
+  );
+  if (!res.ok) throw new Error(`Failed to fetch CI: ${res.status}`);
+  return res.json();
+}
+
+/** @param {string} workspaceId @param {string} branch @param {string} [remote] */
+export async function pushWorkspaceBranch(workspaceId, branch, remote = 'origin') {
+  const res = await fetch(`${API_BASE}/workspaces/${workspaceId}/push`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ branch, remote }),
+  });
+  if (!res.ok) {
+    const detail = await res.text();
+    throw new Error(`Push failed: ${res.status} ${detail}`);
+  }
+  return res.json();
+}
+
+/** @param {string} workspaceId @param {{branch: string, title: string, body?: string, base?: string}} data */
+export async function createWorkspacePR(workspaceId, data) {
+  const res = await fetch(`${API_BASE}/workspaces/${workspaceId}/pr`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(data),
+  });
+  if (!res.ok) {
+    const detail = await res.text();
+    throw new Error(`PR creation failed: ${res.status} ${detail}`);
+  }
+  return res.json();
 }

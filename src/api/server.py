@@ -36,6 +36,7 @@ from src.api.models import (
     SessionCreate, SessionUpdate, SessionResponse, SessionDetail, SessionEventsBody,
     BrowserAction,
     ScheduleJobCreate, ScheduleJobUpdate, PromoteDeferBody, SchedulePreviewBody,
+    WorkspaceCreate, WorkspaceResponse, PushBranchBody, CreatePRBody,
 )
 from src.api.events import get_bus, remove_bus
 from src.api.runtime_wrapper import EventEmittingRuntime
@@ -245,7 +246,8 @@ async def create_session(body: SessionCreate):
     """Create a new session."""
     from src.memory.session_store import get_session_store
     store = get_session_store()
-    session = store.create(title=body.title)
+    session = store.create(
+        title=body.title, workspace_id=body.workspace_id)
     return session
 
 
@@ -262,10 +264,15 @@ async def get_session(session_id: str):
 
 @app.patch("/api/sessions/{session_id}", response_model=SessionResponse)
 async def update_session(session_id: str, body: SessionUpdate):
-    """Update session title."""
+    """Update session title and/or workspace binding."""
     from src.memory.session_store import get_session_store
     store = get_session_store()
-    session = store.update(session_id, title=body.title)
+    session = store.update(
+        session_id,
+        title=body.title,
+        workspace_id=body.workspace_id,
+        unset_workspace=body.unset_workspace,
+    )
     if not session:
         raise HTTPException(status_code=404, detail=f"Session not found: {session_id}")
     return session
@@ -289,6 +296,183 @@ async def persist_session_events(session_id: str, body: SessionEventsBody):
     if not store.append_events(session_id, body.events):
         raise HTTPException(status_code=404, detail=f"Session not found: {session_id}")
     return {"status": "ok", "count": len(body.events)}
+
+
+# --- Workspace API ---
+
+@app.get("/api/workspaces", response_model=list[WorkspaceResponse])
+async def list_workspaces():
+    """List all registered workspaces."""
+    from src.workspace.workspace_store import get_workspace_store
+    return get_workspace_store().list()
+
+
+@app.post("/api/workspaces", response_model=WorkspaceResponse)
+async def create_workspace(body: WorkspaceCreate):
+    """Register a new workspace.
+
+    kind="local" --- path must be an absolute path to an existing git work tree.
+    kind="git"   --- url is cloned into the slate workspaces directory.
+    """
+    from src.workspace.workspace_store import get_workspace_store
+    store = get_workspace_store()
+    try:
+        if body.kind == "local":
+            if not body.path:
+                raise HTTPException(
+                    status_code=400,
+                    detail="kind=local requires 'path'")
+            ws = store.register_local(body.path, name=body.name)
+        elif body.kind == "git":
+            if not body.url:
+                raise HTTPException(
+                    status_code=400,
+                    detail="kind=git requires 'url'")
+            ws = store.register_git(body.url, name=body.name)
+        else:
+            raise HTTPException(
+                status_code=400,
+                detail=f"unknown workspace kind: {body.kind!r}")
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return ws.to_dict()
+
+
+@app.get("/api/workspaces/{workspace_id}", response_model=WorkspaceResponse)
+async def get_workspace(workspace_id: str):
+    """Get details for one workspace."""
+    from src.workspace.workspace_store import get_workspace_store
+    ws = get_workspace_store().get(workspace_id)
+    if not ws:
+        raise HTTPException(
+            status_code=404, detail=f"Workspace not found: {workspace_id}")
+    return ws.to_dict()
+
+
+@app.delete("/api/workspaces/{workspace_id}")
+async def delete_workspace(workspace_id: str):
+    """Deregister a workspace. Files on disk are NOT removed."""
+    from src.workspace.workspace_store import get_workspace_store
+    if not get_workspace_store().delete(workspace_id):
+        raise HTTPException(
+            status_code=404, detail=f"Workspace not found: {workspace_id}")
+    return {"status": "deleted"}
+
+
+@app.get("/api/workspaces/{workspace_id}/upstream")
+async def get_workspace_upstream(workspace_id: str):
+    """Return recent upstream commits on the workspace's default branch.
+
+    Phase 3 monitoring endpoint. Returns the N most recent commits from
+    origin/<default_branch> along with the locally-tracked last_seen SHA
+    so the UI can highlight which commits are new.
+    """
+    from src.workspace.workspace_store import get_workspace_store
+    ws = get_workspace_store().get(workspace_id)
+    if not ws:
+        raise HTTPException(
+            status_code=404, detail=f"Workspace not found: {workspace_id}")
+    from src.workspace.gh_adapter import list_upstream_commits
+    try:
+        commits = list_upstream_commits(ws, limit=20)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+    return {
+        "workspace_id": workspace_id,
+        "default_branch": ws.default_branch,
+        "last_seen_sha": ws.monitoring.get("upstream_last_sha"),
+        "commits": commits,
+    }
+
+
+@app.get("/api/workspaces/{workspace_id}/issues")
+async def list_workspace_issues(workspace_id: str):
+    """List open GitHub issues for the workspace via gh CLI."""
+    from src.workspace.workspace_store import get_workspace_store
+    ws = get_workspace_store().get(workspace_id)
+    if not ws:
+        raise HTTPException(
+            status_code=404, detail=f"Workspace not found: {workspace_id}")
+    from src.workspace.gh_adapter import list_issues
+    try:
+        return {"issues": list_issues(ws)}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/api/workspaces/{workspace_id}/prs")
+async def list_workspace_prs(workspace_id: str):
+    """List open GitHub pull requests for the workspace via gh CLI."""
+    from src.workspace.workspace_store import get_workspace_store
+    ws = get_workspace_store().get(workspace_id)
+    if not ws:
+        raise HTTPException(
+            status_code=404, detail=f"Workspace not found: {workspace_id}")
+    from src.workspace.gh_adapter import list_prs
+    try:
+        return {"prs": list_prs(ws)}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/api/workspaces/{workspace_id}/ci")
+async def workspace_ci_status(workspace_id: str, branch: str):
+    """GitHub Actions status for a specific branch on the workspace."""
+    from src.workspace.workspace_store import get_workspace_store
+    ws = get_workspace_store().get(workspace_id)
+    if not ws:
+        raise HTTPException(
+            status_code=404, detail=f"Workspace not found: {workspace_id}")
+    from src.workspace.gh_adapter import ci_status_for_branch
+    try:
+        return {"runs": ci_status_for_branch(ws, branch)}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/workspaces/{workspace_id}/push")
+async def push_workspace_branch(workspace_id: str, body: PushBranchBody):
+    """Push a worktree branch upstream.
+
+    Sensitive action --- the UI must confirm with the user before calling
+    this. Auth is the host user's existing git config / SSH agent; Loki
+    never handles credentials.
+    """
+    from src.workspace.workspace_store import get_workspace_store
+    ws = get_workspace_store().get(workspace_id)
+    if not ws:
+        raise HTTPException(
+            status_code=404, detail=f"Workspace not found: {workspace_id}")
+    from src.workspace.gh_adapter import push_branch
+    try:
+        out = push_branch(ws, body.branch, remote=body.remote)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+    return {"status": "pushed", "branch": body.branch, "output": out}
+
+
+@app.post("/api/workspaces/{workspace_id}/pr")
+async def create_workspace_pr(workspace_id: str, body: CreatePRBody):
+    """Create a pull request on the workspace via gh CLI.
+
+    Sensitive action --- the UI must confirm with the user before calling
+    this. Returns the URL of the created PR.
+    """
+    from src.workspace.workspace_store import get_workspace_store
+    ws = get_workspace_store().get(workspace_id)
+    if not ws:
+        raise HTTPException(
+            status_code=404, detail=f"Workspace not found: {workspace_id}")
+    from src.workspace.gh_adapter import create_pr
+    try:
+        url = create_pr(
+            ws, body.branch, body.title, body.body, base=body.base)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+    return {"status": "opened", "url": url}
+
 
 
 # --- Scheduler API ---
