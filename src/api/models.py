@@ -92,6 +92,26 @@ class SessionEventsBody(BaseModel):
     events: list[dict] = []
 
 
+# --- Todo models (focus_011 increment 2) ---
+
+class TodoCreate(BaseModel):
+    text: str
+    status: Optional[str] = "pending"  # pending | in_progress | done
+
+
+class TodoUpdate(BaseModel):
+    text: Optional[str] = None
+    status: Optional[str] = None  # pending | in_progress | done
+
+
+class TodoResponse(BaseModel):
+    id: str
+    text: str
+    status: str
+    created_at: float
+    updated_at: float
+
+
 # --- Browser action models ---
 
 class BrowserAction(BaseModel):

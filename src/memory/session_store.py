@@ -155,6 +155,82 @@ class SessionStore:
             session["updated_at"] = time.time()
             self._save(data)
 
+    # --- Per-session todo list (focus_011 increment 2) ---
+    # Todo shape: {id, text, status, created_at, updated_at}
+    # status ∈ {"pending", "in_progress", "done"}
+    # Intra-session work unit, separate from Focus contract and reflection journal.
+
+    _TODO_STATUSES = ("pending", "in_progress", "done")
+
+    def list_todos(self, session_id):
+        # type: (str) -> Optional[List[dict]]
+        data = self._load()
+        session = data["sessions"].get(session_id)
+        if not session:
+            return None
+        return list(session.get("todos", []))
+
+    def add_todo(self, session_id, text, status="pending"):
+        # type: (str, str, str) -> Optional[dict]
+        if status not in self._TODO_STATUSES:
+            status = "pending"
+        text = (text or "").strip()
+        if not text:
+            return None
+        data = self._load()
+        session = data["sessions"].get(session_id)
+        if not session:
+            return None
+        now = time.time()
+        todo = {
+            "id": str(uuid.uuid4())[:8],
+            "text": text,
+            "status": status,
+            "created_at": now,
+            "updated_at": now,
+        }
+        todos = session.setdefault("todos", [])
+        todos.append(todo)
+        session["updated_at"] = now
+        self._save(data)
+        return todo
+
+    def update_todo(self, session_id, todo_id, text=None, status=None):
+        # type: (str, str, Optional[str], Optional[str]) -> Optional[dict]
+        data = self._load()
+        session = data["sessions"].get(session_id)
+        if not session:
+            return None
+        todos = session.get("todos", [])
+        for todo in todos:
+            if todo["id"] == todo_id:
+                if text is not None:
+                    stripped = text.strip()
+                    if stripped:
+                        todo["text"] = stripped
+                if status is not None and status in self._TODO_STATUSES:
+                    todo["status"] = status
+                todo["updated_at"] = time.time()
+                session["updated_at"] = todo["updated_at"]
+                self._save(data)
+                return todo
+        return None
+
+    def delete_todo(self, session_id, todo_id):
+        # type: (str, str) -> bool
+        data = self._load()
+        session = data["sessions"].get(session_id)
+        if not session:
+            return False
+        todos = session.get("todos", [])
+        for i, todo in enumerate(todos):
+            if todo["id"] == todo_id:
+                todos.pop(i)
+                session["updated_at"] = time.time()
+                self._save(data)
+                return True
+        return False
+
 
 _store_instance = None  # type: Optional[SessionStore]
 

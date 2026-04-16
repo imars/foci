@@ -174,6 +174,46 @@ export async function transcribeAudio(audioBlob) {
   return data.text || '';
 }
 
+// --- Session todos (focus_011 increment 2) ---
+
+/** @param {string} sessionId */
+export async function fetchSessionTodos(sessionId) {
+  const res = await fetch(`${API_BASE}/sessions/${sessionId}/todos`);
+  if (!res.ok) throw new Error(`Failed to fetch todos: ${res.status}`);
+  return res.json();
+}
+
+/** @param {string} sessionId @param {string} text @param {string} [status] */
+export async function createSessionTodo(sessionId, text, status = 'pending') {
+  const res = await fetch(`${API_BASE}/sessions/${sessionId}/todos`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text, status }),
+  });
+  if (!res.ok) throw new Error(`Failed to create todo: ${res.status}`);
+  return res.json();
+}
+
+/** @param {string} sessionId @param {string} todoId @param {{text?: string, status?: string}} patch */
+export async function updateSessionTodo(sessionId, todoId, patch) {
+  const res = await fetch(`${API_BASE}/sessions/${sessionId}/todos/${todoId}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(patch),
+  });
+  if (!res.ok) throw new Error(`Failed to update todo: ${res.status}`);
+  return res.json();
+}
+
+/** @param {string} sessionId @param {string} todoId */
+export async function deleteSessionTodo(sessionId, todoId) {
+  const res = await fetch(`${API_BASE}/sessions/${sessionId}/todos/${todoId}`, {
+    method: 'DELETE',
+  });
+  if (!res.ok) throw new Error(`Failed to delete todo: ${res.status}`);
+  return res.json();
+}
+
 /** @param {string} sessionId @param {Array<object>} events */
 export async function persistSessionEvents(sessionId, events) {
   const res = await fetch(`${API_BASE}/sessions/${sessionId}/events`, {

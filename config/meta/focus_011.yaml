@@ -1,0 +1,74 @@
+name: focus_011
+version: "0.1.0"
+codename: observability_surfaces
+last_updated: "2026-04-16"
+author: systems_architect
+parent: focus_010
+
+purpose: |
+  Additive observability layers over the existing SSE pipeline. Three increments that each
+  add new state/events/UI without touching agent control flow or LangGraph routing. All
+  three must leave agent code untouched or near-untouched; session_store and runtime_nodes
+  gain read/emit paths but no decision logic.
+  The outcome is a Loki UI where the user can see at a glance which agent is active, which
+  phase the session is in, and what intra-session todos are outstanding — matching Claude
+  Code's status line, chapter ToC, and TodoWrite surfaces.
+
+inputs:
+  - name: increment
+    type: integer
+    description: "1 (status line), 2 (todo tracker), 3 (chapter markers)"
+
+outputs:
+  - name: ui_components
+    type: list
+    description: "Svelte components added or modified"
+  - name: api_endpoints
+    type: list
+    description: "New REST/SSE endpoints"
+
+workflow:
+  - increment_1_status_line:
+      goal: "Per-session live indicator: current agent, current step, provider, retries, token count."
+      touches:
+        - src/api  # existing SSE stream; add a status projection
+        - ui/src/lib  # new StatusLine.svelte
+        - src/memory/session_store.py  # lightweight status field, read-only API
+      ship_criteria:
+        - "Renders in both View and Dash modes."
+        - "Updates within 500ms of an SSE event."
+        - "Zero change to agent code; status is derived from existing pipeline events."
+        - "Falls back gracefully when no session is active."
+  - increment_2_todo_tracker:
+      goal: "Per-session live task list, separate from Focus contract and reflection journal."
+      touches:
+        - src/memory/session_store.py
+        - src/api  # CRUD: POST/GET/PATCH /api/sessions/{id}/todos
+        - ui/src/lib  # TodoPanel.svelte inside DashPanel
+      ship_criteria:
+        - "Todos survive page reload within a session."
+        - "Analyst agent can read todos via existing read-only API surface."
+        - "No agent mutates todos yet; writes only via explicit user endpoint in this increment."
+  - increment_3_chapter_markers:
+      goal: "Emit chapter events on pipeline phase shifts (plan/build/verify/refine)."
+      touches:
+        - src/runtime/runtime_nodes.py  # emit signal on phase transition
+        - src/runtime/signal_bus.py  # new 'chapter' event type
+        - ui/src/lib  # chapter ToC in pipeline log
+      ship_criteria:
+        - "Chapters visible in Loki pipeline log with ToC navigation."
+        - "Old sessions without chapter events render unchanged."
+        - "Phase detection is heuristic-free: driven by explicit node transitions, not content inspection."
+
+safety_constraints:
+  - "No increment may block or slow the SSE stream; all new projections are post-fan-out."
+  - "Status/todo/chapter state is best-effort — pipeline must continue if any of it fails to persist."
+
+metrics:
+  - "Status line updates visible within 500ms on a local run."
+  - "Todo CRUD round-trip under 100ms."
+  - "Zero regression in tests/test_concurrent_sessions.py."
+
+dependencies:
+  - focus_001
+  - focus_010

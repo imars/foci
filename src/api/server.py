@@ -34,6 +34,7 @@ from fastapi.staticfiles import StaticFiles
 from src.api.models import (
     TaskSubmission, TaskResponse, MessageBody,
     SessionCreate, SessionUpdate, SessionResponse, SessionDetail, SessionEventsBody,
+    TodoCreate, TodoUpdate, TodoResponse,
     BrowserAction,
     ScheduleJobCreate, ScheduleJobUpdate, PromoteDeferBody, SchedulePreviewBody,
     WorkspaceCreate, WorkspaceResponse, PushBranchBody, CreatePRBody,
@@ -326,6 +327,54 @@ async def persist_session_events(session_id: str, body: SessionEventsBody):
     if not store.append_events(session_id, body.events):
         raise HTTPException(status_code=404, detail=f"Session not found: {session_id}")
     return {"status": "ok", "count": len(body.events)}
+
+
+# --- Per-session todos (focus_011 increment 2) ---
+# Intra-session work unit; user-writable only in this increment. Analyst
+# reads via the same GET endpoint (read-only surface).
+
+@app.get("/api/sessions/{session_id}/todos", response_model=list[TodoResponse])
+async def list_session_todos(session_id: str):
+    from src.memory.session_store import get_session_store
+    todos = get_session_store().list_todos(session_id)
+    if todos is None:
+        raise HTTPException(status_code=404, detail=f"Session not found: {session_id}")
+    return todos
+
+
+@app.post("/api/sessions/{session_id}/todos", response_model=TodoResponse)
+async def create_session_todo(session_id: str, body: TodoCreate):
+    from src.memory.session_store import get_session_store
+    store = get_session_store()
+    if store.get(session_id) is None:
+        raise HTTPException(status_code=404, detail=f"Session not found: {session_id}")
+    todo = store.add_todo(session_id, body.text, body.status or "pending")
+    if todo is None:
+        raise HTTPException(status_code=400, detail="Todo text must be non-empty")
+    return todo
+
+
+@app.patch("/api/sessions/{session_id}/todos/{todo_id}", response_model=TodoResponse)
+async def update_session_todo(session_id: str, todo_id: str, body: TodoUpdate):
+    from src.memory.session_store import get_session_store
+    store = get_session_store()
+    if store.get(session_id) is None:
+        raise HTTPException(status_code=404, detail=f"Session not found: {session_id}")
+    updated = store.update_todo(session_id, todo_id, text=body.text, status=body.status)
+    if updated is None:
+        raise HTTPException(status_code=404, detail=f"Todo not found: {todo_id}")
+    return updated
+
+
+@app.delete("/api/sessions/{session_id}/todos/{todo_id}")
+async def delete_session_todo(session_id: str, todo_id: str):
+    from src.memory.session_store import get_session_store
+    store = get_session_store()
+    if store.get(session_id) is None:
+        raise HTTPException(status_code=404, detail=f"Session not found: {session_id}")
+    if not store.delete_todo(session_id, todo_id):
+        raise HTTPException(status_code=404, detail=f"Todo not found: {todo_id}")
+    return {"status": "deleted"}
 
 
 # --- Workspace API ---
