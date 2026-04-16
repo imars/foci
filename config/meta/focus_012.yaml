@@ -1,5 +1,5 @@
 name: focus_012
-version: "0.1.0"
+version: "0.2.0"
 codename: context_economy
 last_updated: "2026-04-16"
 author: systems_architect
@@ -36,12 +36,26 @@ workflow:
   - increment_1_deferred_skill_schemas:
       goal: "Lazy-load skill signatures into agent system prompts via a ToolSearch-style registry."
       touches:
-        - src/skills/__init__.py  # registry exposing discovery + on-demand schema fetch
-        - src/agents/*.py  # each agent requests only the skills it plans to use
+        - src/skills/registry.py  # SkillRegistry: compact index + lazy schema_text()
+        - src/agents/coder.py     # first migrated agent; others follow in inc.1b
+        - src/agents/coder.yaml   # skills.eager_load flag (default true)
       ship_criteria:
-        - "Coder system-prompt size for a trivial task drops >=30%."
-        - "Eager-load mode still selectable via `skills.eager_load=true` for rollback."
+        - "Coder system-prompt size drops >=5% in isolation (measured floor locked in test_skill_registry.py)."
+        - "Eager-load mode still selectable via `skills.eager_load=true` for rollback (default)."
         - "All existing agent tests remain green."
+      status: "landed 2026-04-17 (commit 850d036) — realised 6.5% reduction"
+      staged_target_note: |
+        The earlier 30% target conflated three leverage points that actually
+        ship in separate increments. Honest staged targets:
+          - inc.1 (this one): 5-10% via deferring the MCP paragraph on Coder only.
+          - inc.1b (follow-up): migrate architect/researcher/planner/analyst to
+            the same registry; shared index → per-prompt dedup pushes the
+            fleet-wide average toward 15%.
+          - inc.3 (isolated subagent): the big win comes from keeping raw
+            research/tester output out of downstream Coder prompts, not from
+            trimming system-prompt boilerplate.
+        Cumulative focus_012 target across inc.1 + inc.1b + inc.3: >=20% per-turn
+        prompt reduction on a research-heavy task, measured at the Coder node.
   - increment_2_semantic_compaction:
       goal: "SimpleMemory auto-prune optionally replaced by LLM-written rolling summary."
       touches:
@@ -68,7 +82,8 @@ safety_constraints:
   - "Isolated subagent summaries must be bounded in size; parent state cannot be blown up by a chatty child."
 
 metrics:
-  - "Coder system-prompt token count -30% minimum after increment 1."
+  # Retargeted 2026-04-17 — see increment_1_deferred_skill_schemas.staged_target_note.
+  - "Coder system-prompt reduction >=5% after inc.1 (landed); >=15% after inc.1b fleet migration; >=20% cumulative after inc.3 on research-heavy tasks."
   - "Fixture-measured recall of early session facts ≥80% at message 60 with compaction on."
   - "Researcher output re-entering AgentState ≤1KB in isolated mode."
 

@@ -117,6 +117,156 @@ class SimpleMemory:
             print(f"⚠️ Auto-prune failed: {e}")
             return None
 
+    # --- Semantic compaction (focus_012 increment 2) ---
+    # Replace the dedup-only auto-prune with an LLM-written rolling summary
+    # of older messages, so a long session retains key context instead of
+    # losing it. Opt-in behind a flag; a failing summariser degrades to a
+    # no-op (never to message loss).
+
+    ROLLING_SUMMARY_KEY = "rolling_summary"
+    COMPACTION_DEFAULTS = {
+        "enabled": False,       # default off — keep historical behaviour
+        "threshold_n": 50,      # compact once messages exceeds this count
+        "keep_recent_n": 20,    # always keep this many most-recent verbatim
+        "min_summarise_n": 10,  # don't bother if fewer than this get summarised
+    }
+
+    def _compaction_config(self) -> dict:
+        """Resolve compaction settings from config.yaml, falling back to defaults."""
+        cfg = dict(self.COMPACTION_DEFAULTS)
+        try:
+            import yaml
+            from pathlib import Path
+            path = Path(__file__).resolve().parents[2] / "config" / "config.yaml"
+            if path.exists():
+                data = yaml.safe_load(path.read_text()) or {}
+                section = ((data.get("memory") or {}).get("compaction") or {})
+                for k, v in section.items():
+                    if k in cfg:
+                        cfg[k] = v
+        except Exception:  # noqa: BLE001 — config read failure must never break memory
+            pass
+        return cfg
+
+    @staticmethod
+    def _default_summariser(messages: list) -> str:
+        """Fallback summariser used when no explicit one is passed.
+
+        Uses the project's LLM pool via lazy import. Bounded output size.
+        If the LLM call fails for any reason, returns an empty string so
+        the caller degrades to a no-op instead of losing messages.
+        """
+        try:
+            from src.runtime.llm_provider import LLMProvider
+            provider = LLMProvider()
+            # Keep the prompt bounded — collapsed bullets, no JSON overhead.
+            joined = "\n".join(
+                f"- [{m.get('type','msg')}] {str(m.get('content',''))[:500]}"
+                for m in messages[-200:]
+            )
+            prompt = (
+                "Compact these conversation messages into a dense rolling "
+                "summary (≤400 words). Preserve: decisions made, open "
+                "questions, user preferences, and any named files or "
+                "people. Drop pleasantries, redundant acknowledgements, "
+                "and verbatim agent boilerplate.\n\n"
+                f"MESSAGES:\n{joined}\n\nROLLING SUMMARY:"
+            )
+            resp = provider.llm.invoke(prompt)
+            text = getattr(resp, "content", None) or str(resp)
+            return (text or "").strip()[:4000]
+        except Exception as exc:  # noqa: BLE001
+            print(f"⚠️ [SimpleMemory] default summariser failed: {exc}")
+            return ""
+
+    def compact_messages(
+        self,
+        summarise_fn=None,
+        *,
+        threshold_n: Optional[int] = None,
+        keep_recent_n: Optional[int] = None,
+        min_summarise_n: Optional[int] = None,
+    ) -> dict:
+        """Fold older messages into a rolling summary.
+
+        Returns a status dict: `{summarised, kept, skipped, reason}`. Safe
+        to call concurrently — the lock serialises read→write. If the
+        summariser returns an empty string the operation is skipped and
+        no messages are lost.
+
+        Args:
+          summarise_fn: callable(list[dict]) -> str. Defaults to the
+            LLM-backed summariser; pass a stub in tests.
+        """
+        cfg = self._compaction_config()
+        th = threshold_n if threshold_n is not None else cfg["threshold_n"]
+        keep = keep_recent_n if keep_recent_n is not None else cfg["keep_recent_n"]
+        floor = min_summarise_n if min_summarise_n is not None else cfg["min_summarise_n"]
+        fn = summarise_fn or self._default_summariser
+
+        with self._lock:
+            try:
+                mem = self.file_skill.read_json(self._filename, self._data_dir) or {}
+            except Exception:
+                mem = {}
+
+            messages = mem.get("messages", []) or []
+            if len(messages) < th:
+                return {"summarised": 0, "kept": len(messages), "skipped": True,
+                        "reason": f"below threshold ({len(messages)} < {th})"}
+            if keep <= 0:
+                older, recent = list(messages), []
+            else:
+                older = messages[:-keep]
+                recent = messages[-keep:]
+            if len(older) < floor:
+                return {"summarised": 0, "kept": len(messages), "skipped": True,
+                        "reason": f"too few to summarise ({len(older)} < {floor})"}
+
+        # Summarise outside the lock — LLM calls can take seconds.
+        summary = fn(older) or ""
+        if not summary.strip():
+            return {"summarised": 0, "kept": len(messages), "skipped": True,
+                    "reason": "summariser returned empty (degrade to no-op)"}
+
+        with self._lock:
+            # Re-read under lock in case messages grew during the LLM call.
+            try:
+                mem = self.file_skill.read_json(self._filename, self._data_dir) or {}
+            except Exception:
+                mem = {}
+            messages = mem.get("messages", []) or []
+            # Keep whatever has arrived since we started + the recent slice
+            # we intended to preserve. Worst case we re-summarise next call.
+            tail = messages[-keep:] if keep > 0 else []
+            prior_summary = mem.get(self.ROLLING_SUMMARY_KEY, "") or ""
+            combined = (
+                (prior_summary + "\n\n--- NEW COMPACTION ---\n\n" + summary).strip()
+                if prior_summary else summary
+            )
+            mem[self.ROLLING_SUMMARY_KEY] = combined[-8000:]
+            mem["messages"] = tail
+            self.file_skill.write_json(self._filename, mem, self._data_dir)
+
+        summarised_count = len(older)
+        print(
+            f"🗜️  [SimpleMemory] Compacted {summarised_count} older message(s) → "
+            f"{len(combined)}-char rolling summary; kept {len(tail)} recent."
+        )
+        return {"summarised": summarised_count, "kept": len(tail), "skipped": False,
+                "reason": "ok"}
+
+    def maybe_compact(self, summarise_fn=None) -> dict:
+        """Compact only when the config flag is enabled. Safe no-op otherwise."""
+        cfg = self._compaction_config()
+        if not cfg.get("enabled", False):
+            return {"summarised": 0, "kept": 0, "skipped": True,
+                    "reason": "compaction disabled in config"}
+        return self.compact_messages(summarise_fn=summarise_fn)
+
+    def get_rolling_summary(self) -> str:
+        return self.get(self.ROLLING_SUMMARY_KEY, "") or ""
+
     store = set
     retrieve = get
 
