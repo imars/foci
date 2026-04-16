@@ -5,7 +5,7 @@
   import OutputPreview from './components/OutputPreview.svelte';
   import SessionSidebar from './components/SessionSidebar.svelte';
   import WorkspacePicker from './components/WorkspacePicker.svelte';
-  import { submitTask, streamEvents, cancelTask, sendMessage, fetchWorkspaces } from './lib/api.js';
+  import { submitTask, streamEvents, cancelTask, sendMessage, fetchWorkspaces, fetchProactivity } from './lib/api.js';
   import { events, currentTaskId, isRunning, latestOutput, sidebarOpen, proactivityLevel, activeSessionId, sessions, sessionStates, activeWorkspace, workspaces, workspacePickerOpen } from './lib/stores.js';
   import { initSessions, autoTitle, setSseCloseCallback, setSseReconnectCallback, updateSessionState } from './lib/sessionManager.js';
 
@@ -147,6 +147,10 @@
     // Preload workspaces so the header chip can render the bound name
     // as soon as the active session is known.
     fetchWorkspaces().then(list => workspaces.set(list)).catch(() => {});
+    // Restore server-side proactivity level (survives page reloads)
+    fetchProactivity()
+      .then(data => proactivityLevel.set(data.proactivity))
+      .catch(() => {});
   });
 
   async function handleSubmit(prompt) {
