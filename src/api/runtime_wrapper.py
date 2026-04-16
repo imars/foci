@@ -1043,6 +1043,12 @@ class EventEmittingRuntime(PARuntime):
                     generation=generation,
                 )
 
+            # Record the user's message server-side so it persists even if
+            # the frontend never gets a chance to sync (e.g. page reload,
+            # session switch before SSE stream ends).
+            self._emit_to_ctx(ctx, "agent_message", agent="user",
+                              content=user_query)
+
             self._emit_to_ctx(ctx, "agent_start", agent="loki", content="Loki is thinking...")
 
             # Loki thinks (fast LLM call)
@@ -1538,8 +1544,10 @@ class EventEmittingRuntime(PARuntime):
         ctx = self._setup_bus(task_id)
         task_start = time.time()
 
+        # Record user message server-side (same as Loki path)
+        self._emit_to_ctx(ctx, "agent_message", agent="user", content=query)
         self._emit_to_ctx(ctx, "agent_start", agent="system",
-                          content=f"Task {task_id} started: {query[:100]}")
+                          content=f"Pipeline started: {query[:100]}")
 
         # Launch in background for !focus too
         asyncio.create_task(self._run_pipeline_background(
