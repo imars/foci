@@ -2333,6 +2333,56 @@ class LearnerAgent:
             )
             if cand and cand.get("_training_match"):
                 return cand
+
+        # components_frequency_rank: collapse a densely-populated grid
+        # into a 1D vector of non-background colors sorted by component
+        # count (f8b3ba0a).
+        for orientation in ("col", "row"):
+            for conn in (4, 8):
+                program = [{
+                    "op": "components_frequency_rank",
+                    "params": {"orientation": orientation,
+                                "connectivity": conn},
+                }]
+                cand = self._candidate_from_program(
+                    program, test_input, train_examples,
+                    source="object_level_rule_executor",
+                    extras={"_op": "components_frequency_rank",
+                             "_orientation": orientation,
+                             "_connectivity": conn},
+                )
+                if cand and cand.get("_training_match"):
+                    return cand
+
+        # crop_to_marker_adjacent: one cell of a "marker" color sits
+        # next to exactly one multi-cell component; output is that
+        # component cropped (48d8fb45). Detect the marker color as the
+        # unique singleton color that's consistent across training.
+        import numpy as np
+        marker_candidates = set()
+        try:
+            first_inp = np.array(train_examples[0]["input"], dtype=np.int64)
+            unique_vals = [int(v) for v in np.unique(first_inp)
+                           if int(v) != 0]
+            marker_candidates = set(unique_vals)
+        except Exception:
+            marker_candidates = set()
+        for marker in sorted(marker_candidates):
+            for conn in (4, 8):
+                program = [{
+                    "op": "crop_to_marker_adjacent",
+                    "params": {"marker_color": marker,
+                                "connectivity": conn},
+                }]
+                cand = self._candidate_from_program(
+                    program, test_input, train_examples,
+                    source="object_level_rule_executor",
+                    extras={"_op": "crop_to_marker_adjacent",
+                             "_marker_color": marker,
+                             "_connectivity": conn},
+                )
+                if cand and cand.get("_training_match"):
+                    return cand
         return None
 
     def _solve_periodic_fill_puzzle(self,
