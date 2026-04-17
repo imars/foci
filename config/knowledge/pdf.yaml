@@ -215,7 +215,11 @@ build_steps:
 
     - step: "Find the line 'CONTENT = {}' and replace it with a populated CONTENT dict. Keep ALL other code EXACTLY as written — do not modify the class, functions, imports, or main(). The CONTENT dict must have: title (str), subtitle (str), date_range (str), executive_summary (str, 2-3 paragraphs), sections (list of 3-5 dicts with title/body/source_url using REAL URLs from RESEARCH FINDINGS), chart_data (list of 1-2 chart specs with type/title/labels/values), sources (list of title/url dicts). Use only ASCII characters — no bullets, em-dashes, or Unicode symbols."
       test: "executive_summary, sections, sources, title, chart_data"
-      diff_hint: py
+      # diff_hint removed: the splice engine recognises only js/html/mixed.
+      # 'py' silently fell back to None (append). Python steps use the
+      # full-file coder path, so leaving diff_hint unset is the correct
+      # shape. focus_013 inc.2 validator surfaces the stale value;
+      # fixed 2026-04-17.
 
 tester_checks:
   - pattern: "from fpdf import|import fpdf"
