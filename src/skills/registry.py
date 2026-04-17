@@ -129,6 +129,10 @@ class SkillRegistry:
             from src.skills.page_extractor import get_page_extractor
             return get_page_extractor()
 
+        def _editing():
+            from src.skills.editing_skill import get_editing_skill
+            return get_editing_skill()
+
         self.register("file_skill", "atomic file writes, JSON helpers, directory listing", _file, ["io"])
         self.register("git_skill", "commits, branches, focus-branch creation", _git, ["vcs"])
         self.register("db_skill", "SQLite facts, vector snapshots, research logging", _db, ["memory"])
@@ -139,6 +143,7 @@ class SkillRegistry:
         self.register("mcp_client", "Model Context Protocol bridge (search, docs, browser, git, etc.)", _mcp, ["external"])
         self.register("dependency_skill", "package resolution + install verification", _dep, ["io"])
         self.register("page_extractor", "structured data extraction from HTML pages", _page, ["research"])
+        self.register("editing_skill", "Read / Edit / Grep / Glob tool primitives for surgical code edits", _editing, ["io", "coding"])
 
     # --- introspection ---
 
