@@ -143,6 +143,71 @@ def test_remember_persists_to_session_cache(monkeypatch, tmp_path):
                                            "commit_and_push") == "allow"
 
 
+def test_always_allow_makes_next_call_bypass_prompt(monkeypatch, tmp_path):
+    """focus_017 inc.4 end-to-end: first ask surfaces the prompt; user
+    clicks 'Always allow'; second call to the same (skill,action) in
+    the same session resolves silently via the session cache — no
+    second prompt."""
+    rt, ctx = _build_wrapper(monkeypatch)
+    rt.PERMISSION_PROMPT_TIMEOUT_S = 3.0
+    rt.install_permission_prompt_provider()
+
+    from src.memory import session_store as ss_mod
+    monkeypatch.setattr("src.config.slate.slate_data_dir", lambda: tmp_path)
+    ss_mod._store_instance = None
+    ss_mod.SessionStore._instance = None
+    store = ss_mod.SessionStore()
+    data = store._load()
+    data["sessions"]["s1"] = {
+        "id": "s1", "index": 0, "title": "t", "created_at": 0,
+        "updated_at": 0, "events": [], "task_ids": [],
+        "workspace_id": None, "pinned": False,
+    }
+    store._save(data)
+
+    from src.skills import permissions as perm
+
+    # Simulate runtime pipeline entry: the runtime sets the thread's
+    # active session id so _cached_session_decision() can find it. In
+    # production this is done during node entry; here we do it
+    # explicitly once per test.
+    perm.set_thread_session("s1")
+
+    prompts_seen = {"n": 0}
+
+    def ui_responder():
+        # Respond to each prompt as it arrives. First and only firing
+        # should click "Always allow".
+        for _ in range(80):
+            if ctx.permission_queue:
+                req = ctx.permission_queue[0]
+                prompts_seen["n"] += 1
+                req.decision = "allow"
+                req.remember = True
+                req.event.set()
+                return
+            time.sleep(0.02)
+
+    threading.Thread(target=ui_responder, daemon=True).start()
+
+    # First call — provider prompts, user grants "Always allow".
+    perm.enforce("git_skill", "commit_and_push", proactivity=2,
+                  config=_cfg(enabled=True))
+
+    # Second call — must NOT prompt; the session cache returns allow.
+    perm.enforce("git_skill", "commit_and_push", proactivity=2,
+                  config=_cfg(enabled=True))
+
+    assert prompts_seen["n"] == 1, (
+        f"expected exactly one prompt across two calls; saw "
+        f"{prompts_seen['n']}"
+    )
+    # And the cache really has the decision persisted.
+    assert store.get_permission_decision(
+        "s1", "git_skill", "commit_and_push") == "allow"
+    perm.set_thread_session(None)  # tidy thread-local for sibling tests
+
+
 def test_install_without_ctx_returns_none_provider(monkeypatch):
     """When no thread-local context is available, the provider returns
     None (treated as no-provider → default deny)."""
