@@ -383,10 +383,24 @@ def score_change_locus(predicted: List[List[int]],
     if not predicted or not predicted[0] or not test_input:
         return 0.5
 
-    # Build training change masks, aligned on min shape
-    min_h = min(len(e["input"]) for e in train_examples)
-    min_w = min(len(e["input"][0]) if e["input"] else 0
-                for e in train_examples)
+    # Build training change masks, aligned on the min shape across
+    # BOTH inputs AND outputs of every training example — otherwise
+    # examples with mismatched in/out shapes produce differently-sized
+    # masks and np.mean blows up with "inhomogeneous shape".
+    try:
+        min_h = min(
+            min(len(e["input"]), len(e["output"]))
+            for e in train_examples
+            if e.get("input") and e.get("output")
+        )
+        min_w = min(
+            min(len(e["input"][0]) if e["input"] else 0,
+                len(e["output"][0]) if e["output"] else 0)
+            for e in train_examples
+            if e.get("input") and e.get("output")
+        )
+    except ValueError:
+        return 0.5
     if min_h == 0 or min_w == 0:
         return 0.5
 
@@ -399,8 +413,17 @@ def score_change_locus(predicted: List[List[int]],
         if h == 0 or w == 0:
             continue
         mask = (inp[:h, :w] != out[:h, :w]).astype(np.float32)
+        # Defensive: enforce the target (min_h, min_w) so every mask
+        # in train_masks is guaranteed to share one shape.
+        if mask.shape != (min_h, min_w):
+            mask = mask[:min_h, :min_w]
         train_masks.append(mask)
 
+    if not train_masks:
+        return 0.5
+    # Filter any residual mismatches (shouldn't happen, but be paranoid).
+    target_shape = train_masks[0].shape
+    train_masks = [m for m in train_masks if m.shape == target_shape]
     if not train_masks:
         return 0.5
 
