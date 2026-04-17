@@ -1468,19 +1468,28 @@ class EventEmittingRuntime(PARuntime):
                 _has_build_kw = any(kw in _lower for kw in _iterative_keywords)
                 if _has_build_kw:
                     print(f"🔄 [Loki] Iterative keyword detected with prior build in session → treating as build request")
+            # focus_018 inc.2 — chat-first proactivity baseline.
+            # Level 0 (silent): never auto-override; Loki's reply is final.
+            # Level 1 (chat):   respect Loki's decision. No keyword override.
+            # Level 2 (active): keyword-driven auto-pipeline kicks in.
+            # Level 3 (root):   aggressive overrides + standalone-only fallback.
+            # Pre-focus_018 this check fired at `>= 1`, which forced the full
+            # pipeline on any build-keyword prompt at the default level —
+            # the opposite of the intended "chat-first with per-turn
+            # spawning" design for level 1.
             proactive_override = (
                 not action_plan.run_pipeline
-                and self._proactivity >= 1
+                and self._proactivity >= 2
                 and (_has_build_kw or _has_confirmation)
             )
             # At proactivity 3 (root), override even when Loki only dispatched
             # standalone agents — the user clearly wants a file produced.
-            # Also override at levels 1-2 when query explicitly asks for a FILE
-            # (pdf, script, app, etc.) — standalone agents can't produce files.
+            # At level 2, when query explicitly asks for a FILE, standalone
+            # agents can't produce it so we still override.
             _file_keywords = ("pdf", "script", "app", "program", "file", "document", "report")
             _wants_file = any(kw in _lower for kw in _file_keywords)
             if proactive_override and _only_standalone and self._proactivity < 3 and not _wants_file:
-                proactive_override = False  # Levels 1-2: respect standalone-only (unless file requested)
+                proactive_override = False  # Level 2: respect standalone-only (unless file requested)
             if proactive_override:
                 print(f"⬆️ [Loki] Proactivity override: detected {'build request' if _has_build_kw else 'confirmation'} → run_pipeline=true")
 
@@ -1492,6 +1501,23 @@ class EventEmittingRuntime(PARuntime):
                     and any(a.get("agent") in ("architect", "coder", "tester", "executor") for a in action_plan.actions)
                 )
             )
+
+            # focus_018 inc.2 — level 0 (silent) is strict chat. Loki's
+            # reply is the full turn; no pipeline, no standalone agents.
+            # This is enforced here (not at the prompt-gate level) so the
+            # user still sees Loki think and reply even at level 0.
+            if self._proactivity == 0:
+                if needs_pipeline or action_plan.actions:
+                    self._emit_to_ctx(
+                        ctx, "agent_message", agent="loki",
+                        content=(
+                            "Silent mode — I'll reply but won't dispatch "
+                            "any agents. Raise proactivity to 1 (chat) or "
+                            "higher to enable spawning."
+                        ),
+                    )
+                needs_pipeline = False
+                action_plan.actions = []
 
             if needs_pipeline:
                 pipeline_query = self._resolve_pipeline_query(stripped, history)

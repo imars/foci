@@ -1,7 +1,8 @@
 <script>
   import { proactivityLevel } from '../lib/stores.js';
 
-  const labels = ['Reactive', 'Suggestive', 'Active', 'Root'];
+  // focus_018 inc.1 — chat-first labels.
+  const labels = ['Silent', 'Chat', 'Active', 'Root'];
   const dotCount = 3; // Only 0-2 clickable; root (3) via long-press on Loki
 
   async function syncToBackend(level) {
