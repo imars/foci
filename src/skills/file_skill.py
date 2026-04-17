@@ -25,7 +25,32 @@ class FileSkill:
         return p
 
     def write_file(self, filename: str, content: str, directory: str = "out") -> str:
-        """Atomic text write + return absolute path."""
+        """Atomic text write + return absolute path.
+
+        focus_015 inc.2: when the target resolves outside the `out/` sandbox,
+        route through the permission matrix as a destructive_local action.
+        Writes inside `out/**` are the expected coder-output path and
+        are not gated — this keeps the matrix tight on genuinely new
+        surface area and avoids gating internal sandboxed writes
+        (data/, .claude/, etc.) that power persistence itself.
+        """
+        resolved = Path(directory).expanduser().resolve()
+        out_root = Path("out").expanduser().resolve()
+        # Only gate when explicitly outside the project's out/ sandbox.
+        try:
+            resolved.relative_to(out_root)
+            gated = False
+        except ValueError:
+            gated = True
+        if gated:
+            try:
+                from src.skills.permissions import enforce, current_proactivity
+                enforce("file_skill", "write",
+                        proactivity=current_proactivity())
+            except Exception as exc:
+                if type(exc).__name__ == "PermissionDenied":
+                    return f"⛔ {exc}"
+                raise
         self.ensure_dir(directory)
         path = Path(directory) / filename
         path.write_text(content, encoding="utf-8")

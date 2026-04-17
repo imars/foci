@@ -122,6 +122,13 @@ class SessionStore:
             data["archived_sessions"] = {}
         data["archived_sessions"][session_id] = session
         self._save(data)
+        # focus_015 inc.5: fire compaction on session-stop when configured.
+        # Best-effort + background-threaded; never blocks the delete.
+        try:
+            from src.memory.simple_memory import get_memory
+            get_memory().trigger_on_session_stop()
+        except Exception:
+            pass
         return True
 
     def append_events(self, session_id, events):
@@ -306,6 +313,76 @@ class SessionStore:
 
     def mark_chip_completed(self, session_id, chip_id):
         return self._update_chip(session_id, chip_id, status="completed")
+
+    def mark_chip_failed(self, session_id, chip_id):
+        return self._update_chip(session_id, chip_id, status="failed")
+
+    # --- Chip ↔ spawned-session reverse lookup (focus_015 inc.4) ---
+    # On chip accept we stamp `parent_chip_ref` on the newly-created
+    # spawned session. When that session's pipeline fires task_complete,
+    # runtime_wrapper consults this ref to transition the parent chip
+    # automatically.
+
+    def set_parent_chip_ref(self, spawned_session_id, parent_session_id,
+                              chip_id):
+        # type: (str, str, str) -> bool
+        data = self._load()
+        session = data["sessions"].get(spawned_session_id)
+        if not session:
+            return False
+        session["parent_chip_ref"] = {
+            "session_id": parent_session_id,
+            "chip_id": chip_id,
+        }
+        session["updated_at"] = time.time()
+        self._save(data)
+        return True
+
+    def get_parent_chip_ref(self, spawned_session_id):
+        # type: (str) -> Optional[dict]
+        data = self._load()
+        session = data["sessions"].get(spawned_session_id)
+        if not session:
+            return None
+        return session.get("parent_chip_ref")
+
+    # --- Persisted permission decisions (focus_015 inc.6) ---
+    # Scoped strictly per-session so a "remember" never leaks across
+    # sessions. Stored as: session["permission_decisions"] = {
+    #   "skill.action": "allow" | "deny",
+    # }.
+
+    def set_permission_decision(self, session_id, skill, action, decision):
+        # type: (str, str, str, str) -> bool
+        data = self._load()
+        session = data["sessions"].get(session_id)
+        if not session:
+            return False
+        decisions = session.setdefault("permission_decisions", {})
+        decisions[f"{skill}.{action}"] = decision
+        session["updated_at"] = time.time()
+        self._save(data)
+        return True
+
+    def get_permission_decision(self, session_id, skill, action):
+        # type: (str, str, str) -> Optional[str]
+        data = self._load()
+        session = data["sessions"].get(session_id)
+        if not session:
+            return None
+        decisions = session.get("permission_decisions") or {}
+        return decisions.get(f"{skill}.{action}")
+
+    def clear_permission_decisions(self, session_id):
+        # type: (str) -> bool
+        data = self._load()
+        session = data["sessions"].get(session_id)
+        if not session:
+            return False
+        session["permission_decisions"] = {}
+        session["updated_at"] = time.time()
+        self._save(data)
+        return True
 
 
 _store_instance = None  # type: Optional[SessionStore]
