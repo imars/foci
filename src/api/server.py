@@ -238,16 +238,37 @@ async def task_status(task_id: str):
     return {"active": not bus.is_closed, "event_count": bus.event_count}
 
 
+# focus_018 inc.1 — proactivity labels now reflect the intended design
+# (chat-first baseline, not auto-pipeline). Clients can render directly
+# off this block instead of hardcoding the four names.
+PROACTIVITY_LABELS = {
+    0: {"name": "silent",
+        "tagline": "Loki replies only. No agent dispatch, no side effects."},
+    1: {"name": "chat",
+        "tagline": "Loki chats and dispatches agents when the request needs them."},
+    2: {"name": "active",
+        "tagline": "Loki runs the full pipeline proactively on build-style prompts."},
+    3: {"name": "root",
+        "tagline": "Autonomous observability + intervention; full tool access."},
+}
+
+
 @app.get("/api/settings/proactivity")
 async def get_proactivity():
-    """Get Loki's current proactivity level."""
+    """Get Loki's current proactivity level + all level labels."""
     runtime = get_runtime()
-    return {"proactivity": runtime.proactivity}
+    return {"proactivity": runtime.proactivity, "labels": PROACTIVITY_LABELS}
 
 
 @app.post("/api/settings/proactivity")
 async def set_proactivity(body: dict):
-    """Set Loki's proactivity level (0=reactive, 1=suggestive, 2=active, 3=root).
+    """Set Loki's proactivity level.
+
+    Levels (focus_018):
+      0 silent — Loki replies only; no agents dispatched
+      1 chat   — chat-first with per-turn spawning (default)
+      2 active — aggressive auto-pipeline on build-style prompts
+      3 root   — autonomous analyst + full tool access
 
     Root mode (3) auto-binds the active session to the foci workspace.
     Exiting root unbinds it. Pass session_id in the body for binding.
