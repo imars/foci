@@ -60,6 +60,7 @@
     if (item.type === 'agent_group') return 3;
     if (item.type === 'file_edit') return 2; // surgical edits — prominent alongside outputs
     if (item.type === 'agent_error') return 1; // always-prominent failure signal
+    if (item.type === 'streaming_message') return 2; // streamed agent messages — prominent
     const t = item.event?.event_type;
     const agent = item.event?.agent || '';
     if (t === 'error' || t === 'task_complete') return 1;
@@ -104,6 +105,48 @@
           kind,
           retriable: !!event.metadata?.retriable,
         });
+        continue;
+      }
+
+      // focus_023 inc.2 — streamed token chunks. Coalesce partial_message
+      // deltas into a single 'streaming_message' item keyed by stream_id
+      // so a series of partial_message events renders as ONE growing
+      // bubble. done=true settles the bubble. A subsequent atomic
+      // agent_message with metadata.streamed=true is suppressed (the
+      // streamed bubble IS the message).
+      if (event.event_type === 'partial_message') {
+        const sid = event.metadata?.stream_id || 'unknown';
+        let existing = null;
+        for (let j = items.length - 1; j >= 0; j--) {
+          if (items[j].type === 'streaming_message' && items[j].streamId === sid) {
+            existing = items[j];
+            break;
+          }
+        }
+        if (!existing) {
+          existing = {
+            type: 'streaming_message',
+            streamId: sid,
+            agent: event.agent || 'system',
+            key: `stream-${sid}`,
+            buffer: '',
+            done: false,
+            error: '',
+            timestamp: event.timestamp,
+          };
+          items.push(existing);
+        }
+        if (event.metadata?.done) {
+          existing.done = true;
+          if (event.metadata?.error) existing.error = event.metadata.error;
+        } else if (event.content) {
+          existing.buffer += event.content;
+        }
+        continue;
+      }
+      if (event.event_type === 'agent_message' && event.metadata?.streamed) {
+        // Atomic final landed alongside the streamed bubble — already
+        // shown. Skip so we don't double-render.
         continue;
       }
 
@@ -723,6 +766,23 @@
           </span>
         </div>
 
+      {:else if item.type === 'streaming_message'}
+        <!-- focus_023 inc.2: streamed message bubble, appended live -->
+        <div class="streaming-bubble flex items-start gap-2 py-1">
+          <AgentBadge agent={item.agent} small={true} />
+          <div class="flex-1 text-xs text-[var(--text-primary)] whitespace-pre-wrap break-words">
+            {item.buffer}{#if !item.done}<span class="stream-caret">▍</span>{/if}
+            {#if item.done && item.error}
+              <div class="text-[10px] text-[var(--error,#f85149)] mt-1">
+                stream error: {item.error}
+              </div>
+            {/if}
+          </div>
+          <span class="text-[9px] text-[var(--text-muted)] tabular-nums shrink-0">
+            {formatTime(item.timestamp)}
+          </span>
+        </div>
+
       {:else if item.type === 'file_edit'}
         <!-- focus_016 inc.5: surgical file-edit strip -->
         <div class="file-edit-row flex items-center gap-2 px-2 py-0.5 text-[10px]">
@@ -877,5 +937,17 @@
     padding: 0;
     transition: opacity 0.15s ease, max-height 0.3s ease 0.15s, margin 0.3s ease 0.15s, padding 0.3s ease 0.15s;
     pointer-events: none;
+  }
+  /* focus_023 inc.2 — streamed-message caret */
+  .stream-caret {
+    display: inline-block;
+    margin-left: 1px;
+    color: var(--agent-loki, #d29922);
+    animation: caret-blink 0.8s steps(2) infinite;
+  }
+  @keyframes caret-blink {
+    0% { opacity: 1; }
+    50% { opacity: 0.25; }
+    100% { opacity: 1; }
   }
 </style>
