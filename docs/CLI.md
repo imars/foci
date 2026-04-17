@@ -65,6 +65,32 @@ python src/main.py --mode api
 | POST | `/api/settings/proactivity` | Set proactivity level (body: `{"level": 0-3}`) |
 | GET | `/api/memory/stats` | Memory statistics (message count, LLM calls) |
 
+*Slash Commands (focus_014)*
+| Method | Path | Description |
+|--------|------|-------------|
+| GET | `/api/commands` | List user-invokable commands (name + args schema) |
+| POST | `/api/commands/{name}` | Invoke a curated skill command without booting the full pipeline |
+
+*Interactive Permissions (focus_017)*
+| Method | Path | Description |
+|--------|------|-------------|
+| GET | `/api/tasks/{task_id}/permissions` | Pending permission-request queue for a task |
+| POST | `/api/tasks/{task_id}/permissions/{request_id}/decide` | Decide a pending request (body: `{"decision": "allow"\|"deny", "remember": bool}`) |
+
+*Remote Triggers (focus_021)*
+| Method | Path | Description |
+|--------|------|-------------|
+| POST | `/api/triggers/inbound` | Spawn a session + submit a task from an external system (optional HMAC signature header) |
+| GET | `/api/triggers` | Recent inbound trigger list for audit |
+
+*Spawn-Task Chips (focus_014 + focus_015)*
+| Method | Path | Description |
+|--------|------|-------------|
+| GET | `/api/sessions/{session_id}/chips` | List Analyst-proposed spawn chips for a session |
+| POST | `/api/sessions/{session_id}/chips` | Create a chip |
+| POST | `/api/sessions/{session_id}/chips/{chip_id}/accept` | Spawn an isolated worktree session from the chip |
+| POST | `/api/sessions/{session_id}/chips/{chip_id}/dismiss` | Dismiss the chip |
+
 *UI*
 | Method | Path | Description |
 |--------|------|-------------|
