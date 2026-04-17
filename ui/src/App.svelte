@@ -10,7 +10,7 @@
   import PlanApprovalBanner from './components/PlanApprovalBanner.svelte';
   import { submitTask, streamEvents, cancelTask, sendMessage, fetchWorkspaces, fetchProactivity } from './lib/api.js';
   import { events, currentTaskId, isRunning, latestOutput, sidebarOpen, proactivityLevel, activeSessionId, sessions, sessionStates, activeWorkspace, workspaces, workspacePickerOpen, workspaceIndexStatus } from './lib/stores.js';
-  import { initSessions, autoTitle, setSseCloseCallback, setSseReconnectCallback, updateSessionState } from './lib/sessionManager.js';
+  import { initSessions, autoTitle, setSseCloseCallback, setSseReconnectCallback, updateSessionState, saveProactivityForSession } from './lib/sessionManager.js';
 
   const proactivityLabels = ['reactive', 'suggestive', 'active', 'root'];
   const proactivityColors = ['var(--text-muted)', 'var(--warning)', 'var(--agent-loki)', '#ff2222'];
@@ -20,6 +20,7 @@
     // can be stale after an async boundary.
     const sessionId = $activeSessionId;
     proactivityLevel.set(level);
+    if (sessionId) saveProactivityForSession(sessionId, level);
     try {
       const payload = { level, session_id: sessionId };
       if (exitingRoot) payload.exiting_root = true;
@@ -134,6 +135,7 @@
 
         if (event.metadata?.proactivity !== undefined) {
           proactivityLevel.set(event.metadata.proactivity);
+          if ($activeSessionId) saveProactivityForSession($activeSessionId, event.metadata.proactivity);
         }
 
         if (event.event_type === 'task_complete' || event.event_type === 'error') {
@@ -228,6 +230,7 @@
         // Sync proactivity if Loki changed it
         if (event.metadata?.proactivity !== undefined) {
           proactivityLevel.set(event.metadata.proactivity);
+          if ($activeSessionId) saveProactivityForSession($activeSessionId, event.metadata.proactivity);
         }
 
         if (event.event_type === 'task_complete' || event.event_type === 'error') {
@@ -278,9 +281,9 @@
   <SessionSidebar />
 
   <!-- Main panel -->
-  <div class="flex-1 flex flex-col min-w-0">
+  <div class="flex-1 flex flex-col min-w-0 relative">
     <!-- Header -->
-    <header class="grid grid-cols-[1fr_auto_1fr] items-center px-4 py-2 min-h-[41px] border-b border-[var(--border)] bg-[var(--bg-secondary)] shrink-0">
+    <header class="grid grid-cols-[1fr_auto_1fr] items-center px-4 py-1 min-h-[32px] border-b border-[var(--border)] bg-[var(--bg-secondary)] shrink-0">
       <div class="flex items-center gap-2 whitespace-nowrap overflow-hidden">
         <button
           onpointerdown={handleLokiPointerDown}
