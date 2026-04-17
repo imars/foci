@@ -21,6 +21,67 @@ github:
     fixing: "auto-fix-in-progress"
     fixed: "auto-fixed"
 
+# SimpleMemory semantic compaction (focus_012 increment 2).
+# Default disabled — FIFO/dedup prune behaviour stays byte-identical to
+# pre-increment. Flip `enabled: true` to opt into LLM-written rolling
+# summaries. On any summariser failure the operation is a safe no-op;
+# messages are never dropped by compaction.
+# Per-skill permission matrix (focus_013 increment 4).
+# Default disabled — proactivity levels drive behaviour exactly as today.
+# Flip `enabled: true` to route skill invocations (currently: git_skill
+# commit_and_push) through src/skills/permissions.py. Policies override
+# the proactivity preset per skill.action; unset names inherit the
+# preset for their category (destructive_local, destructive_remote,
+# local_read, network_read). Unknown actions default to ALLOW so
+# un-migrated skills aren't silently broken when the flag flips.
+#
+# Migration mapping (preset by proactivity level):
+#   level 0 (reactive):   local_read allow, destructive_local deny,  destructive_remote deny
+#   level 1 (suggestive): local_read allow, destructive_local ask,   destructive_remote deny
+#   level 2 (active):     local_read allow, destructive_local allow, destructive_remote ask
+#   level 3 (root):       everything allow
+permission_matrix:
+  enabled: false
+  policies: {}   # e.g. git_skill.commit_and_push: ask
+
+# Plan-approval gate (focus_013 increment 3).
+# Default disabled — architect_node flows straight into coder as today.
+# Flip `enabled: true` to insert an approval pause after Architect. At
+# proactivity >=2 the gate auto-approves with an audit event; at <=1 it
+# holds the pipeline until the user POSTs /api/tasks/{id}/plan/approve
+# or until `timeout_s` elapses (pipeline ends cleanly on timeout).
+plan_approval_gate:
+  enabled: false
+  timeout_s: 600
+
+# Pipeline hooks (focus_013 increment 1).
+# Each entry is a shell command (or list of commands) executed on a
+# daemon thread with a 10s bounded timeout when the named event fires.
+# stdout/stderr are captured into the signal bus for Dash inspection.
+# Hooks never mutate AgentState. Supported events:
+#   on_step_start     — any agent_start event
+#   on_tester_fail    — tester message with success=false
+#   on_focus_complete — task_complete event
+#   on_session_stop   — session is closed/cancelled
+# Env vars passed to each hook: FOCI_EVENT, FOCI_TASK_ID, FOCI_AGENT,
+# FOCI_SESSION_ID, FOCI_PHASE, FOCI_SUCCESS (when known).
+hooks: {}
+
+# Isolated subagent — Researcher (focus_012 increment 3).
+# Default disabled — downstream agents see the full research report, as today.
+# Flip `isolated: true` to have researcher_node re-enter AgentState with a
+# bounded summary only (drops sources + raw_content; caps key_findings).
+# The full report is still persisted to VectorMemory + DbSkill.
+research:
+  isolated: false
+
+memory:
+  compaction:
+    enabled: false
+    threshold_n: 50        # compact once messages > this
+    keep_recent_n: 20      # always preserve this many most-recent verbatim
+    min_summarise_n: 10    # skip if fewer than this would be summarised
+
 # Agent spawner (hybrid in-process + subprocess)
 spawner:
   max_in_process: 4

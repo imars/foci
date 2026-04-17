@@ -1,0 +1,53 @@
+name: focus_010
+version: "0.2.0"
+codename: claude_code_parity
+last_updated: "2026-04-16"
+author: systems_architect
+
+purpose: |
+  Umbrella focus that absorbs the strongest abstractions from Claude Code into Foci without
+  breaking the existing pipeline. The work is decomposed into four sub-focuses that ship in
+  order; every sub-focus is either additive or opt-in behind a feature flag, so the LangGraph
+  routing contract (Planner → Architect → Coder → Tester) keeps working at every step.
+  The end state gives Foci: live observability surfaces, disciplined context economy, operator
+  control and safety gates, and user-facing command surfaces — while preserving provider racing,
+  diff-based splice, versioned output, and the Focus Protocol as Foci's native contract.
+
+sub_focuses:
+  - focus_011  # observability_surfaces: status line, todo tracker, chapter markers
+  - focus_012  # context_economy: deferred skill schemas, semantic compaction, isolated subagent
+  - focus_013  # control_and_safety: hooks, knowledge verification, plan-approval gate, permission matrix
+  - focus_014  # user_surfaces: slash commands, spawn-task chips
+
+execution_order:
+  rationale: |
+    1..n is chosen so each step is either additive or opt-in behind a flag.
+    Observability before control (see before act).
+    Context plumbing before user-exposed commands (so slash commands inherit the smaller prompts).
+    User-facing chips last because they depend on hooks (013) and isolated subagents (012).
+  sequence:
+    - focus_011
+    - focus_012
+    - focus_013
+    - focus_014
+
+non_negotiables:
+  - "Every sub-focus MUST leave the default pipeline path behaviorally identical when its flag is off."
+  - "No sub-focus may rename or remove an existing public skill/agent method — only add."
+  - "Full tests/ suite must pass green before advancing to the next sub-focus."
+  - "The diff-based splice engine (src/runtime/knowledge.py core) is load-bearing for small-model coding and MUST NOT be refactored as part of this effort."
+
+metrics:
+  - "Regression suite pass rate after each sub-focus: 100%"
+  - "Additive sub-focuses (011) land with zero feature flags required."
+  - "Opt-in sub-focuses (012, 013, 014) each ship with flags defaulting to off; on-path verified in a smoke session before marking complete."
+  - "Coder system-prompt token count on a trivial task drops >=30% after focus_012."
+  - "Time-to-first-agent-event visible in Loki UI drops after focus_011 increment 1."
+
+dependencies:
+  - focus_001  # master blueprint
+  - focus_009  # reflection & observability (Analyst powers focus_014 chips)
+
+references:
+  - docs/ARCHITECTURE.md
+  - MEMORY.md entry: project_self_modify_increment3 (worktree isolation underpins focus_014)

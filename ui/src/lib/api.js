@@ -174,6 +174,117 @@ export async function transcribeAudio(audioBlob) {
   return data.text || '';
 }
 
+// --- Slash commands (focus_014 increment 1) ---
+
+/** @returns {Promise<{commands: Array<{name:string, description:string, args_schema:object}>}>} */
+export async function fetchSlashCommands() {
+  const res = await fetch(`${API_BASE}/commands`);
+  if (!res.ok) throw new Error(`Failed to fetch commands: ${res.status}`);
+  return res.json();
+}
+
+/** @param {string} name @param {object} args */
+export async function invokeSlashCommand(name, args) {
+  const res = await fetch(`${API_BASE}/commands/${encodeURIComponent(name)}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(args || {}),
+  });
+  if (res.status === 404) {
+    const detail = await res.json().catch(() => ({}));
+    const err = new Error(detail.detail?.error || `Unknown command: /${name}`);
+    err.available = detail.detail?.available || [];
+    err.notFound = true;
+    throw err;
+  }
+  if (!res.ok) {
+    const txt = await res.text();
+    throw new Error(`Command failed: ${res.status} ${txt}`);
+  }
+  return res.json();
+}
+
+// --- Session todos (focus_011 increment 2) ---
+
+/** @param {string} sessionId */
+export async function fetchSessionTodos(sessionId) {
+  const res = await fetch(`${API_BASE}/sessions/${sessionId}/todos`);
+  if (!res.ok) throw new Error(`Failed to fetch todos: ${res.status}`);
+  return res.json();
+}
+
+/** @param {string} sessionId @param {string} text @param {string} [status] */
+export async function createSessionTodo(sessionId, text, status = 'pending') {
+  const res = await fetch(`${API_BASE}/sessions/${sessionId}/todos`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text, status }),
+  });
+  if (!res.ok) throw new Error(`Failed to create todo: ${res.status}`);
+  return res.json();
+}
+
+/** @param {string} sessionId @param {string} todoId @param {{text?: string, status?: string}} patch */
+export async function updateSessionTodo(sessionId, todoId, patch) {
+  const res = await fetch(`${API_BASE}/sessions/${sessionId}/todos/${todoId}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(patch),
+  });
+  if (!res.ok) throw new Error(`Failed to update todo: ${res.status}`);
+  return res.json();
+}
+
+// --- Spawn-task chips (focus_014 increment 2) ---
+
+/** @param {string} sessionId */
+export async function fetchSessionChips(sessionId) {
+  const res = await fetch(`${API_BASE}/sessions/${sessionId}/chips`);
+  if (!res.ok) throw new Error(`Failed to fetch chips: ${res.status}`);
+  return res.json();
+}
+
+/** @param {string} sessionId @param {{title:string, tldr?:string, prompt:string}} body */
+export async function createSessionChip(sessionId, body) {
+  const res = await fetch(`${API_BASE}/sessions/${sessionId}/chips`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) throw new Error(`Failed to create chip: ${res.status}`);
+  return res.json();
+}
+
+/** @param {string} sessionId @param {string} chipId */
+export async function dismissSessionChip(sessionId, chipId) {
+  const res = await fetch(`${API_BASE}/sessions/${sessionId}/chips/${chipId}/dismiss`, {
+    method: 'POST',
+  });
+  if (!res.ok) throw new Error(`Failed to dismiss chip: ${res.status}`);
+  return res.json();
+}
+
+/** @param {string} sessionId @param {string} chipId */
+export async function acceptSessionChip(sessionId, chipId) {
+  const res = await fetch(`${API_BASE}/sessions/${sessionId}/chips/${chipId}/accept`, {
+    method: 'POST',
+  });
+  if (!res.ok) {
+    const txt = await res.text();
+    throw new Error(`Failed to accept chip: ${res.status} ${txt}`);
+  }
+  return res.json();
+}
+
+/** @param {string} sessionId @param {string} todoId */
+export async function deleteSessionTodo(sessionId, todoId) {
+  const res = await fetch(`${API_BASE}/sessions/${sessionId}/todos/${todoId}`, {
+    method: 'DELETE',
+  });
+  if (!res.ok) throw new Error(`Failed to delete todo: ${res.status}`);
+  return res.json();
+}
+
 /** @param {string} sessionId @param {Array<object>} events */
 export async function persistSessionEvents(sessionId, events) {
   const res = await fetch(`${API_BASE}/sessions/${sessionId}/events`, {

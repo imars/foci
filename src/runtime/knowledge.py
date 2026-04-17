@@ -1,9 +1,16 @@
 # src/runtime/knowledge.py
 """Domain knowledge loader — scans config/knowledge/*.yaml and returns
-rules matching the user's query. Used by coder and tester agents."""
+rules matching the user's query. Used by coder and tester agents.
+
+focus_013 inc.2 adds a pure-read validator (`validate_knowledge_files`)
+used by the Architect to fail loud early on stale knowledge references.
+The splice engine below (splice_step_output) is load-bearing for small-
+model diff-based coding and is NOT modified by the validator.
+"""
 import re
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional
 import yaml
 
 _KNOWLEDGE_DIR = Path("config/knowledge")
@@ -379,3 +386,219 @@ def apply_tester_checks(content: str, query: str) -> list[str]:
             issues.append(error)
 
     return issues
+
+
+# =====================================================================
+# Knowledge-YAML validator (focus_013 increment 2)
+# Pure read. Does not touch the splice engine above or any runtime cache.
+# =====================================================================
+
+_ALLOWED_DIFF_HINTS = ("js", "html", "mixed")
+
+
+@dataclass
+class KnowledgeWarning:
+    file: str              # relative path (e.g. config/knowledge/threejs.yaml)
+    line: int              # 1-based; 1 when the precise line can't be inferred
+    field: str             # dotted path into the YAML doc
+    message: str           # human-readable problem description
+
+    def format(self) -> str:
+        return f"{self.file}:{self.line}  [{self.field}] {self.message}"
+
+
+def _line_of_key(text: str, key: str, occurrence: int = 1) -> int:
+    """Return the 1-based line where `key:` appears for the Nth occurrence.
+    Falls back to 1 if not found."""
+    hit = 0
+    for i, raw in enumerate(text.splitlines(), start=1):
+        stripped = raw.lstrip()
+        if stripped.startswith(f"{key}:") or stripped.startswith(f"- {key}:"):
+            hit += 1
+            if hit == occurrence:
+                return i
+    return 1
+
+
+def _model_priority_names() -> set:
+    """Collect known model names from config/model_priority.yaml, if present.
+
+    Returned set is empty on any failure — the validator treats this as
+    'can't cross-check' rather than flagging false stale-refs.
+    """
+    path = Path("config/model_priority.yaml")
+    if not path.exists():
+        return set()
+    try:
+        data = yaml.safe_load(path.read_text()) or {}
+    except Exception:
+        return set()
+    names: set = set()
+
+    def _walk(obj):
+        if isinstance(obj, str):
+            # Model names are the leaf strings; collect them all.
+            names.add(obj)
+        elif isinstance(obj, list):
+            for x in obj:
+                _walk(x)
+        elif isinstance(obj, dict):
+            for v in obj.values():
+                _walk(v)
+
+    _walk(data)
+    return names
+
+
+def validate_knowledge_files(
+    knowledge_dir: Path | str | None = None,
+    *,
+    cross_check_models: bool = True,
+) -> List[KnowledgeWarning]:
+    """Validate every knowledge YAML under `knowledge_dir`.
+
+    Checks performed (pure-read, no side effects):
+      - YAML parses without syntax error.
+      - Top-level keys present: `name`, `detect_keywords` non-empty.
+      - `detect_keywords` is a list of strings.
+      - `build_steps` (if present) is a dict keyed by family; each value is
+        a list of step dicts; each step has non-empty `step` and `test`.
+      - `diff_hint` (if present) is one of {js, html, mixed}.
+      - `model_hint` (if present, and cross_check_models=True) references
+        a known model name in config/model_priority.yaml.
+
+    Returns a list of KnowledgeWarning — empty means all good.
+    """
+    root = Path(knowledge_dir) if knowledge_dir else _KNOWLEDGE_DIR
+    warnings: List[KnowledgeWarning] = []
+    if not root.exists():
+        return warnings
+
+    known_models = _model_priority_names() if cross_check_models else set()
+
+    for yaml_path in sorted(root.glob("*.yaml")):
+        # Skip _drafts or any hidden sub-dir content; top level only.
+        if yaml_path.parent.name == "_drafts":
+            continue
+        rel = str(yaml_path)
+        text = ""
+        try:
+            text = yaml_path.read_text(encoding="utf-8")
+        except Exception as exc:
+            warnings.append(KnowledgeWarning(
+                file=rel, line=1, field="<file>",
+                message=f"unreadable: {exc}"))
+            continue
+
+        try:
+            data = yaml.safe_load(text)
+        except yaml.YAMLError as exc:
+            line = 1
+            mark = getattr(exc, "problem_mark", None)
+            if mark is not None:
+                line = mark.line + 1
+            warnings.append(KnowledgeWarning(
+                file=rel, line=line, field="<parse>",
+                message=f"yaml parse error: {exc}"))
+            continue
+
+        if not isinstance(data, dict):
+            warnings.append(KnowledgeWarning(
+                file=rel, line=1, field="<root>",
+                message="top-level YAML must be a mapping"))
+            continue
+
+        # --- required top-level keys ---
+        if "name" not in data or not str(data.get("name") or "").strip():
+            warnings.append(KnowledgeWarning(
+                file=rel, line=_line_of_key(text, "name"),
+                field="name", message="missing or empty"))
+
+        kws = data.get("detect_keywords")
+        if not isinstance(kws, list) or not kws:
+            warnings.append(KnowledgeWarning(
+                file=rel, line=_line_of_key(text, "detect_keywords"),
+                field="detect_keywords",
+                message="must be a non-empty list of strings"))
+        else:
+            for i, kw in enumerate(kws):
+                if not isinstance(kw, str) or not kw.strip():
+                    warnings.append(KnowledgeWarning(
+                        file=rel,
+                        line=_line_of_key(text, "detect_keywords"),
+                        field=f"detect_keywords[{i}]",
+                        message="entry must be a non-empty string"))
+
+        # --- build_steps structural checks ---
+        build_steps = data.get("build_steps")
+        if build_steps is not None:
+            if not isinstance(build_steps, dict):
+                warnings.append(KnowledgeWarning(
+                    file=rel, line=_line_of_key(text, "build_steps"),
+                    field="build_steps",
+                    message="must be a mapping of family → list"))
+            else:
+                step_occ = 0
+                for family, steps in build_steps.items():
+                    if not isinstance(steps, list):
+                        warnings.append(KnowledgeWarning(
+                            file=rel, line=_line_of_key(text, family),
+                            field=f"build_steps.{family}",
+                            message="must be a list of step dicts"))
+                        continue
+                    for idx, step in enumerate(steps):
+                        step_occ += 1
+                        step_line = _line_of_key(text, "step", step_occ)
+                        if not isinstance(step, dict):
+                            warnings.append(KnowledgeWarning(
+                                file=rel, line=step_line,
+                                field=f"build_steps.{family}[{idx}]",
+                                message="step must be a mapping"))
+                            continue
+                        if not str(step.get("step") or "").strip():
+                            warnings.append(KnowledgeWarning(
+                                file=rel, line=step_line,
+                                field=f"build_steps.{family}[{idx}].step",
+                                message="empty or missing"))
+                        if not str(step.get("test") or "").strip():
+                            warnings.append(KnowledgeWarning(
+                                file=rel, line=step_line,
+                                field=f"build_steps.{family}[{idx}].test",
+                                message="empty or missing"))
+                        dh = step.get("diff_hint")
+                        if dh is not None and dh not in _ALLOWED_DIFF_HINTS:
+                            warnings.append(KnowledgeWarning(
+                                file=rel, line=step_line,
+                                field=f"build_steps.{family}[{idx}].diff_hint",
+                                message=(
+                                    f"unknown diff_hint {dh!r}; expected one "
+                                    f"of {list(_ALLOWED_DIFF_HINTS)}"
+                                )))
+
+        # --- model_hint cross-check ---
+        # Sentinels like '__cerebras__' are routing hints, not literal model
+        # names — skip cross-check for those so the validator doesn't flag
+        # existing, intentional usages as stale.
+        model_hint = data.get("model_hint")
+        if (isinstance(model_hint, str)
+                and not (model_hint.startswith("__") and model_hint.endswith("__"))
+                and cross_check_models and known_models
+                and model_hint not in known_models):
+            warnings.append(KnowledgeWarning(
+                file=rel, line=_line_of_key(text, "model_hint"),
+                field="model_hint",
+                message=(
+                    f"model {model_hint!r} not found in "
+                    f"config/model_priority.yaml"
+                )))
+
+    return warnings
+
+
+def format_knowledge_warnings(warnings: List[KnowledgeWarning]) -> str:
+    """Render warnings for inclusion in an architect response / log line."""
+    if not warnings:
+        return ""
+    header = f"Knowledge YAML warnings ({len(warnings)}):"
+    body = "\n".join(f"  - {w.format()}" for w in warnings)
+    return header + "\n" + body

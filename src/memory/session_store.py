@@ -155,6 +155,158 @@ class SessionStore:
             session["updated_at"] = time.time()
             self._save(data)
 
+    # --- Per-session todo list (focus_011 increment 2) ---
+    # Todo shape: {id, text, status, created_at, updated_at}
+    # status ∈ {"pending", "in_progress", "done"}
+    # Intra-session work unit, separate from Focus contract and reflection journal.
+
+    _TODO_STATUSES = ("pending", "in_progress", "done")
+
+    def list_todos(self, session_id):
+        # type: (str) -> Optional[List[dict]]
+        data = self._load()
+        session = data["sessions"].get(session_id)
+        if not session:
+            return None
+        return list(session.get("todos", []))
+
+    def add_todo(self, session_id, text, status="pending"):
+        # type: (str, str, str) -> Optional[dict]
+        if status not in self._TODO_STATUSES:
+            status = "pending"
+        text = (text or "").strip()
+        if not text:
+            return None
+        data = self._load()
+        session = data["sessions"].get(session_id)
+        if not session:
+            return None
+        now = time.time()
+        todo = {
+            "id": str(uuid.uuid4())[:8],
+            "text": text,
+            "status": status,
+            "created_at": now,
+            "updated_at": now,
+        }
+        todos = session.setdefault("todos", [])
+        todos.append(todo)
+        session["updated_at"] = now
+        self._save(data)
+        return todo
+
+    def update_todo(self, session_id, todo_id, text=None, status=None):
+        # type: (str, str, Optional[str], Optional[str]) -> Optional[dict]
+        data = self._load()
+        session = data["sessions"].get(session_id)
+        if not session:
+            return None
+        todos = session.get("todos", [])
+        for todo in todos:
+            if todo["id"] == todo_id:
+                if text is not None:
+                    stripped = text.strip()
+                    if stripped:
+                        todo["text"] = stripped
+                if status is not None and status in self._TODO_STATUSES:
+                    todo["status"] = status
+                todo["updated_at"] = time.time()
+                session["updated_at"] = todo["updated_at"]
+                self._save(data)
+                return todo
+        return None
+
+    def delete_todo(self, session_id, todo_id):
+        # type: (str, str) -> bool
+        data = self._load()
+        session = data["sessions"].get(session_id)
+        if not session:
+            return False
+        todos = session.get("todos", [])
+        for i, todo in enumerate(todos):
+            if todo["id"] == todo_id:
+                todos.pop(i)
+                session["updated_at"] = time.time()
+                self._save(data)
+                return True
+        return False
+
+    # --- Spawn-task chips (focus_014 increment 2) ---
+    # Each chip is a proposed out-of-scope task the user can accept
+    # (spinning an isolated worktree session) or dismiss. Analyst
+    # normally proposes them; the UI calls accept/dismiss.
+
+    _CHIP_STATUSES = ("pending", "accepted", "dismissed", "completed")
+
+    def list_chips(self, session_id):
+        # type: (str) -> Optional[List[dict]]
+        data = self._load()
+        session = data["sessions"].get(session_id)
+        if not session:
+            return None
+        return list(session.get("chips", []))
+
+    def add_chip(self, session_id, title, tldr, prompt):
+        # type: (str, str, str, str) -> Optional[dict]
+        title = (title or "").strip()
+        tldr = (tldr or "").strip()
+        prompt = (prompt or "").strip()
+        if not title or not prompt:
+            return None
+        data = self._load()
+        session = data["sessions"].get(session_id)
+        if not session:
+            return None
+        now = time.time()
+        chip = {
+            "id": str(uuid.uuid4())[:8],
+            "title": title[:60],
+            "tldr": tldr[:240],
+            "prompt": prompt,
+            "status": "pending",
+            "created_at": now,
+            "updated_at": now,
+            "accepted_branch": None,
+            "accepted_session_id": None,
+            "accepted_worktree": None,
+        }
+        session.setdefault("chips", []).append(chip)
+        session["updated_at"] = now
+        self._save(data)
+        return chip
+
+    def _update_chip(self, session_id, chip_id, **fields):
+        data = self._load()
+        session = data["sessions"].get(session_id)
+        if not session:
+            return None
+        chips = session.get("chips", [])
+        for chip in chips:
+            if chip["id"] == chip_id:
+                for k, v in fields.items():
+                    chip[k] = v
+                chip["updated_at"] = time.time()
+                session["updated_at"] = chip["updated_at"]
+                self._save(data)
+                return chip
+        return None
+
+    def dismiss_chip(self, session_id, chip_id):
+        return self._update_chip(session_id, chip_id, status="dismissed")
+
+    def accept_chip(self, session_id, chip_id, *, branch, new_session_id,
+                    worktree_path):
+        return self._update_chip(
+            session_id, chip_id,
+            status="accepted",
+            accepted_branch=str(branch),
+            accepted_session_id=str(new_session_id),
+            accepted_worktree=str(worktree_path),
+        )
+
+    def mark_chip_completed(self, session_id, chip_id):
+        return self._update_chip(session_id, chip_id, status="completed")
+
 
 _store_instance = None  # type: Optional[SessionStore]
 

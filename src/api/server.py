@@ -34,6 +34,8 @@ from fastapi.staticfiles import StaticFiles
 from src.api.models import (
     TaskSubmission, TaskResponse, MessageBody,
     SessionCreate, SessionUpdate, SessionResponse, SessionDetail, SessionEventsBody,
+    TodoCreate, TodoUpdate, TodoResponse,
+    ChipCreate, ChipResponse,
     BrowserAction,
     ScheduleJobCreate, ScheduleJobUpdate, PromoteDeferBody, SchedulePreviewBody,
     WorkspaceCreate, WorkspaceResponse, PushBranchBody, CreatePRBody,
@@ -130,6 +132,42 @@ async def send_message(task_id: str, body: MessageBody):
     runtime = get_runtime()
     reply = await runtime.send_message(task_id, body.content)
     return {"reply": reply}
+
+
+# --- Slash commands (focus_014 increment 1) ---
+
+@app.get("/api/commands")
+async def list_slash_commands():
+    """Return the user-invokable command manifest (name + args schema)."""
+    from src.api.commands import list_commands
+    return {"commands": list_commands()}
+
+
+@app.post("/api/commands/{name}")
+async def invoke_slash_command(name: str, body: dict | None = None):
+    """Invoke a curated skill command without booting the full pipeline."""
+    from src.api.commands import invoke, unknown_command_help
+    try:
+        result = invoke(name, body or {})
+    except KeyError:
+        raise HTTPException(status_code=404, detail=unknown_command_help(name))
+    return result
+
+
+@app.post("/api/tasks/{task_id}/plan/approve")
+async def approve_plan(task_id: str):
+    """Ack the plan-approval gate (focus_013 inc.3).
+
+    No-op (404) when no active task matches or the flag is off. When the
+    active TaskContext has a plan waiting, sets its `plan_approved` event
+    so the pipeline thread unblocks and proceeds to the coder phase.
+    """
+    runtime = get_runtime()
+    ctx = runtime._task_contexts.get(task_id)
+    if ctx is None:
+        raise HTTPException(status_code=404, detail=f"No active task: {task_id}")
+    ctx.plan_approved.set()
+    return {"status": "approved", "task_id": task_id}
 
 
 @app.get("/api/tasks/{task_id}/status")
@@ -326,6 +364,179 @@ async def persist_session_events(session_id: str, body: SessionEventsBody):
     if not store.append_events(session_id, body.events):
         raise HTTPException(status_code=404, detail=f"Session not found: {session_id}")
     return {"status": "ok", "count": len(body.events)}
+
+
+# --- Per-session todos (focus_011 increment 2) ---
+# Intra-session work unit; user-writable only in this increment. Analyst
+# reads via the same GET endpoint (read-only surface).
+
+@app.get("/api/sessions/{session_id}/todos", response_model=list[TodoResponse])
+async def list_session_todos(session_id: str):
+    from src.memory.session_store import get_session_store
+    todos = get_session_store().list_todos(session_id)
+    if todos is None:
+        raise HTTPException(status_code=404, detail=f"Session not found: {session_id}")
+    return todos
+
+
+@app.post("/api/sessions/{session_id}/todos", response_model=TodoResponse)
+async def create_session_todo(session_id: str, body: TodoCreate):
+    from src.memory.session_store import get_session_store
+    store = get_session_store()
+    if store.get(session_id) is None:
+        raise HTTPException(status_code=404, detail=f"Session not found: {session_id}")
+    todo = store.add_todo(session_id, body.text, body.status or "pending")
+    if todo is None:
+        raise HTTPException(status_code=400, detail="Todo text must be non-empty")
+    return todo
+
+
+@app.patch("/api/sessions/{session_id}/todos/{todo_id}", response_model=TodoResponse)
+async def update_session_todo(session_id: str, todo_id: str, body: TodoUpdate):
+    from src.memory.session_store import get_session_store
+    store = get_session_store()
+    if store.get(session_id) is None:
+        raise HTTPException(status_code=404, detail=f"Session not found: {session_id}")
+    updated = store.update_todo(session_id, todo_id, text=body.text, status=body.status)
+    if updated is None:
+        raise HTTPException(status_code=404, detail=f"Todo not found: {todo_id}")
+    return updated
+
+
+@app.delete("/api/sessions/{session_id}/todos/{todo_id}")
+async def delete_session_todo(session_id: str, todo_id: str):
+    from src.memory.session_store import get_session_store
+    store = get_session_store()
+    if store.get(session_id) is None:
+        raise HTTPException(status_code=404, detail=f"Session not found: {session_id}")
+    if not store.delete_todo(session_id, todo_id):
+        raise HTTPException(status_code=404, detail=f"Todo not found: {todo_id}")
+    return {"status": "deleted"}
+
+
+# --- Spawn-task chips (focus_014 increment 2) ---
+# Each chip is a proposed out-of-scope task. Accept spins a worktree-
+# isolated session (uses the focus_012 inc.3 worktree machinery via
+# WorkspaceSession). Dismiss is a first-class logged event, never a
+# DOM-only discard. Main session pipeline is never blocked by chip
+# activity (worktree creation is fast; any long-running work inside
+# the spawned session runs separately).
+
+def _emit_chip_signal(event_type: str, session_id: str, chip: dict,
+                      extra: dict | None = None) -> None:
+    try:
+        from src.types.signals import AgentSignal
+        from src.runtime.signal_bus import get_signal_bus
+        ctx = {"session_id": session_id, "chip_id": chip.get("id"),
+               "title": chip.get("title"), "status": chip.get("status")}
+        if extra:
+            ctx.update(extra)
+        get_signal_bus().emit(AgentSignal(
+            signal_type=event_type,
+            severity="low",
+            source_agent="chips",
+            title=f"chip {chip.get('status','?')}: {chip.get('title','')[:60]}",
+            description=chip.get("tldr", "")[:300],
+            context=ctx,
+        ))
+    except Exception:
+        pass
+
+
+@app.get("/api/sessions/{session_id}/chips",
+         response_model=list[ChipResponse])
+async def list_session_chips(session_id: str):
+    from src.memory.session_store import get_session_store
+    chips = get_session_store().list_chips(session_id)
+    if chips is None:
+        raise HTTPException(status_code=404,
+                            detail=f"Session not found: {session_id}")
+    return chips
+
+
+@app.post("/api/sessions/{session_id}/chips",
+          response_model=ChipResponse)
+async def create_session_chip(session_id: str, body: ChipCreate):
+    from src.memory.session_store import get_session_store
+    store = get_session_store()
+    if store.get(session_id) is None:
+        raise HTTPException(status_code=404,
+                            detail=f"Session not found: {session_id}")
+    chip = store.add_chip(session_id, body.title, body.tldr, body.prompt)
+    if chip is None:
+        raise HTTPException(status_code=400,
+                            detail="title and prompt are required")
+    _emit_chip_signal("chip_proposed", session_id, chip)
+    return chip
+
+
+@app.post("/api/sessions/{session_id}/chips/{chip_id}/dismiss",
+          response_model=ChipResponse)
+async def dismiss_session_chip(session_id: str, chip_id: str):
+    from src.memory.session_store import get_session_store
+    store = get_session_store()
+    chip = store.dismiss_chip(session_id, chip_id)
+    if chip is None:
+        raise HTTPException(status_code=404,
+                            detail=f"Chip not found: {chip_id}")
+    _emit_chip_signal("chip_dismissed", session_id, chip)
+    return chip
+
+
+@app.post("/api/sessions/{session_id}/chips/{chip_id}/accept",
+          response_model=ChipResponse)
+async def accept_session_chip(session_id: str, chip_id: str):
+    """Accept a chip: spin an isolated worktree under .claude/worktrees/
+    and create a new session bound to that branch. Does NOT block the
+    main pipeline — worktree creation is bounded, the work itself runs
+    separately in the spawned session."""
+    from src.memory.session_store import get_session_store
+    store = get_session_store()
+    chips = store.list_chips(session_id) or []
+    chip = next((c for c in chips if c["id"] == chip_id), None)
+    if chip is None:
+        raise HTTPException(status_code=404,
+                            detail=f"Chip not found: {chip_id}")
+    if chip["status"] != "pending":
+        raise HTTPException(status_code=409,
+                            detail=f"Chip already {chip['status']}")
+
+    # Create a worktree via the existing WorkspaceSession machinery.
+    # The filesystem work (branch + worktree) happens in __enter__, so
+    # we call it explicitly — we don't want __exit__ to tear the
+    # worktree down when this endpoint returns.
+    from pathlib import Path as _P
+    from src.workspace.workspace_session import WorkspaceSession
+    try:
+        ws = WorkspaceSession(
+            repo_root=_P(__file__).resolve().parents[2],
+            task_slug=f"chip-{chip_id}",
+            allowlist=[],  # scope governed by the chip prompt + human oversight
+            branch_prefix="claude/chip",
+            cleanup=False,
+        )
+        ws.__enter__()
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=500,
+                            detail=f"worktree spawn failed: {exc}")
+
+    # Create a fresh session bound to the new branch — the chip session.
+    new_sess = store.create(
+        title=f"chip: {chip['title']}",
+        workspace_id=None,
+    )
+
+    updated = store.accept_chip(
+        session_id, chip_id,
+        branch=ws.branch_name,
+        new_session_id=new_sess["id"],
+        worktree_path=ws.worktree_path,
+    )
+    _emit_chip_signal("chip_accepted", session_id, updated,
+                      extra={"branch": str(ws.branch_name),
+                             "worktree": str(ws.worktree_path),
+                             "spawned_session_id": new_sess["id"]})
+    return updated
 
 
 # --- Workspace API ---

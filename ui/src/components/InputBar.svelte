@@ -1,7 +1,8 @@
 <script>
   import { isRunning, sessions, activeSessionId, sessionSidebarState, panelMode, sidebarOpen, activeWorkspace, workspacePickerOpen, workspaceIndexStatus } from '../lib/stores.js';
   import { createSession, getGreekLetter } from '../lib/sessionManager.js';
-  import { fetchWorkspaceUpstream, fetchWorkspaceIssues, fetchWorkspacePRs, fetchWorkspaceIndexStatus, reindexWorkspace, deleteWorkspaceIndex, transcribeAudio } from '../lib/api.js';
+  import { fetchWorkspaceUpstream, fetchWorkspaceIssues, fetchWorkspacePRs, fetchWorkspaceIndexStatus, reindexWorkspace, deleteWorkspaceIndex, transcribeAudio, invokeSlashCommand } from '../lib/api.js';
+  import { events } from '../lib/stores.js';
   import DetailSlider from './DetailSlider.svelte';
 
   // Workspace tray state
@@ -290,12 +291,69 @@
     return session ? getGreekLetter(session.index) : 'α';
   });
 
+  // Slash commands (focus_014 inc.1): /research, /email, /arc-solve.
+  // Single-line UX maps the remainder of the input to the command's
+  // primary required arg (query / id). Multi-field commands (email)
+  // surface a structured error — the dedicated palette lands in a
+  // follow-up increment.
+  const SLASH_PRIMARY_ARG = {
+    research: 'query',
+    'arc-solve': 'id',
+  };
+
+  function parseSlashCommand(line) {
+    // "/research my topic" → {name:"research", rest:"my topic"}
+    const m = /^\/([a-z0-9][a-z0-9-]*)\s*(.*)$/is.exec(line);
+    if (!m) return null;
+    return { name: m[1].toLowerCase(), rest: (m[2] || '').trim() };
+  }
+
+  async function runSlashCommand(trimmed) {
+    const parsed = parseSlashCommand(trimmed);
+    if (!parsed) return false;
+    const { name, rest } = parsed;
+    const primary = SLASH_PRIMARY_ARG[name];
+    const args = primary && rest ? { [primary]: rest } : {};
+    const now = Date.now() / 1000;
+    events.update(evs => [...evs, {
+      event_type: 'agent_message', agent: 'user',
+      content: trimmed, timestamp: now, metadata: {},
+    }]);
+    try {
+      const result = await invokeSlashCommand(name, args);
+      const summary = result.summary || result.message || JSON.stringify(result);
+      events.update(evs => [...evs, {
+        event_type: 'agent_message', agent: 'system',
+        content: `/${name} →\n${summary}`,
+        timestamp: Date.now() / 1000,
+        metadata: { slash: name, ok: !!result.ok },
+      }]);
+    } catch (err) {
+      const msg = err.notFound
+        ? `Unknown command: /${name}. Available: ${(err.available||[]).map(n=>'/'+n).join(', ')}`
+        : `Command /${name} failed: ${err.message}`;
+      events.update(evs => [...evs, {
+        event_type: 'error', agent: 'system',
+        content: msg, timestamp: Date.now() / 1000, metadata: {},
+      }]);
+    }
+    return true;
+  }
+
   function handleSubmit() {
     const trimmed = inputValue.trim();
     if (!trimmed) return;
     // Stop any active recording before submitting
     if (isListening && mediaRecorder) {
       mediaRecorder.stop();
+    }
+    // Slash commands bypass the LangGraph pipeline entirely.
+    if (trimmed.startsWith('/')) {
+      runSlashCommand(trimmed);
+      inputValue = '';
+      preRecordText = '';
+      resetHeight();
+      return;
     }
     onsubmit(trimmed);
     inputValue = '';

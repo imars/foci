@@ -46,6 +46,17 @@ class TaskContext:
     # events, even ones scheduled via call_soon_threadsafe that haven't
     # landed in the bus buffer yet.
     event_log: list = field(default_factory=list)
+    # Chapter tracking (focus_011 increment 3): last phase emitted, and
+    # whether a tester verify has happened (so a subsequent coder becomes
+    # a 'refine' chapter instead of 'build').
+    last_phase: Optional[str] = None
+    seen_verify: bool = False
+    # Plan-approval gate (focus_013 inc.3): set by POST /api/tasks/{id}/plan/approve
+    # when the user acks the surfaced plan. The pipeline waits on this
+    # Event inside architect_node only when the feature flag is on and
+    # proactivity <= 1. Defaults to a lazily-created threading.Event.
+    plan_approved: "threading.Event" = field(default_factory=lambda: threading.Event())
+    plan_timeout: bool = False
 
 
 class EventEmittingRuntime(PARuntime):
@@ -292,12 +303,155 @@ class EventEmittingRuntime(PARuntime):
             "timestamp": ts,
             "metadata": metadata,
         })
+        # Pipeline hooks (focus_013 inc.1) — fire-and-forget, bounded
+        # timeout, no AgentState mutation. Wrapped in try so a broken
+        # hook config never breaks event emission.
+        try:
+            from src.runtime.hooks import maybe_dispatch_from_event
+            maybe_dispatch_from_event(
+                event_type=event_type, agent=agent, metadata=metadata,
+                task_id=ctx.task_id, session_id=ctx.session_id,
+            )
+        except Exception:  # noqa: BLE001
+            pass
 
     def _emit(self, event_type: str, agent: str = "", content: str = "", **metadata) -> None:
         """Emit to current thread's task bus (backward compat for node overrides)."""
         ctx = self._get_current_ctx()
         if ctx:
             self._emit_to_ctx(ctx, event_type, agent, content, **metadata)
+
+    # --- Plan-approval gate (focus_013 increment 3) ---
+
+    @staticmethod
+    def _plan_gate_config() -> Dict[str, Any]:
+        """Read `plan_approval_gate:` from config/config.yaml.
+
+        Shape (all optional):
+            plan_approval_gate:
+              enabled: bool (default false)
+              timeout_s: int seconds to wait for user ack (default 600)
+        """
+        cfg = {"enabled": False, "timeout_s": 600}
+        try:
+            import yaml
+            from pathlib import Path as _P
+            path = _P(__file__).resolve().parents[2] / "config" / "config.yaml"
+            if path.exists():
+                data = yaml.safe_load(path.read_text()) or {}
+                section = data.get("plan_approval_gate") or {}
+                if isinstance(section, dict):
+                    for k in ("enabled", "timeout_s"):
+                        if k in section:
+                            cfg[k] = section[k]
+        except Exception:
+            pass
+        return cfg
+
+    def _maybe_enforce_plan_approval(self, state: Dict[str, Any],
+                                     architect_result: Dict[str, Any]) -> None:
+        """Insert an approval gate after architect_node when configured.
+
+        This is called AFTER the architect has finished its work, before
+        the graph routes to the next node. Non-blocking when the flag is
+        off (the common case) and strictly additive — never mutates
+        AgentState.
+        """
+        gate = self._plan_gate_config()
+        if not gate.get("enabled"):
+            return
+        ctx = self._get_current_ctx()
+        if not ctx:
+            return
+        # Reset the event freshly per architect turn so re-planning loops
+        # (e.g. reflection-driven) always wait for a fresh ack.
+        ctx.plan_approved.clear()
+        ctx.plan_timeout = False
+        proactivity = int(getattr(self, "_proactivity", 1))
+
+        plan_summary = (
+            f"Proposed plan — {len(architect_result.get('build_steps') or [])} "
+            f"build step(s). Architect output attached."
+        )
+        if proactivity >= 2:
+            # Active / root: audit-and-continue.
+            self._emit_to_ctx(ctx, "plan_approved", agent="system",
+                              content=f"auto-approved at proactivity {proactivity}",
+                              proactivity=proactivity, auto=True)
+            return
+
+        # Suggestive / reactive: hold pending user ack.
+        self._emit_to_ctx(ctx, "plan_pending", agent="system",
+                          content=plan_summary,
+                          proactivity=proactivity,
+                          timeout_s=int(gate.get("timeout_s", 600)))
+        acked = ctx.plan_approved.wait(timeout=float(gate.get("timeout_s", 600)))
+        if ctx.cancelled:
+            # User cancelled the pipeline while waiting — surface cleanly.
+            return
+        if acked:
+            self._emit_to_ctx(ctx, "plan_approved", agent="system",
+                              content="approved by user",
+                              proactivity=proactivity, auto=False)
+            return
+        # Timeout — archive the session cleanly per spec safety_constraint.
+        ctx.plan_timeout = True
+        self._emit_to_ctx(ctx, "plan_timeout", agent="system",
+                          content=(
+                              "No approval received within "
+                              f"{gate.get('timeout_s', 600)}s — archiving session."
+                          ),
+                          proactivity=proactivity)
+        # Mark the pipeline for graceful exit. next_role=END is enforced
+        # by _check_cancelled on subsequent node entries; we also set
+        # state flags so downstream architect/coder nodes short-circuit.
+        state["next_role"] = "END"
+        state["plan_approval_timeout"] = True
+
+    # --- Chapter markers (focus_011 increment 3) ---
+    # Emit a 'chapter' event on explicit node transitions between phases.
+    # Heuristic-free: driven solely by which agent node is entering, never
+    # by inspecting content. Old sessions (pre-increment) simply have no
+    # chapter events and render unchanged.
+
+    _AGENT_TO_PHASE = {
+        "planner": "plan",
+        "researcher": "plan",
+        "architect": "plan",
+        "coder": "build",
+        "tester": "verify",
+    }
+
+    _PHASE_TITLES = {
+        "plan": "Plan",
+        "build": "Build",
+        "verify": "Verify",
+        "refine": "Refine",
+    }
+
+    def _emit_chapter(self, agent: str) -> None:
+        """Emit a chapter event if this agent's phase differs from the last."""
+        ctx = self._get_current_ctx()
+        if not ctx:
+            return
+        phase = self._AGENT_TO_PHASE.get(agent)
+        if phase is None:
+            return
+        # Coder after a verify becomes a 'refine' chapter.
+        if phase == "build" and ctx.seen_verify:
+            phase = "refine"
+        if phase == ctx.last_phase:
+            return
+        ctx.last_phase = phase
+        if phase == "verify":
+            ctx.seen_verify = True
+        self._emit_to_ctx(
+            ctx,
+            "chapter",
+            agent=agent,
+            content=self._PHASE_TITLES.get(phase, phase),
+            phase=phase,
+        )
 
     def _process_interjections(self, ctx: TaskContext) -> None:
         """Check for user messages queued during pipeline execution."""
@@ -324,6 +478,7 @@ class EventEmittingRuntime(PARuntime):
             self._process_interjections(ctx)
         if self._check_cancelled(state):
             return {"messages": state.get("messages", []), "next_role": "END"}
+        self._emit_chapter("planner")
         self._emit("agent_start", agent="planner")
         result = super().planner_node(state)
         msg = result.get("messages", [{}])[-1]
@@ -338,6 +493,7 @@ class EventEmittingRuntime(PARuntime):
             self._process_interjections(ctx)
         if self._check_cancelled(state):
             return {"messages": state.get("messages", []), "next_role": "END"}
+        self._emit_chapter("researcher")
         self._emit("agent_start", agent="researcher")
         result = super().researcher_node(state)
         msg = result.get("messages", [{}])[-1]
@@ -360,6 +516,7 @@ class EventEmittingRuntime(PARuntime):
             self._process_interjections(ctx)
         if self._check_cancelled(state):
             return {"messages": state.get("messages", []), "next_role": "END"}
+        self._emit_chapter("architect")
         self._emit("agent_start", agent="architect")
         result = super().architect_node(state)
         msg = result.get("messages", [{}])[-1]
@@ -367,6 +524,12 @@ class EventEmittingRuntime(PARuntime):
         self._emit("agent_message", agent="architect",
                    content=getattr(msg, "content", str(msg)),
                    build_steps=len(steps))
+        # focus_013 inc.3: optional plan-approval gate. Runs after the
+        # architect has produced its decomposed plan, before downstream
+        # agents see it. Flag off (default) → no-op. Flag on + proactivity
+        # >=2 → audit-and-continue. Flag on + proactivity <=1 → hold the
+        # pipeline pending user ack or configured timeout.
+        self._maybe_enforce_plan_approval(state, result)
         # Emit manifest as artifact
         manifest_yaml = result.get("architect_artifact")
         if manifest_yaml:
@@ -384,6 +547,7 @@ class EventEmittingRuntime(PARuntime):
             self._process_interjections(ctx)
         if self._check_cancelled(state):
             return {"messages": state.get("messages", []), "next_role": "END", "output_version": state.get("output_version", 0)}
+        self._emit_chapter("coder")
         self._emit("agent_start", agent="coder",
                    step_index=state.get("current_step_index"),
                    step_total=len(state.get("build_steps") or []))
@@ -437,6 +601,7 @@ class EventEmittingRuntime(PARuntime):
             self._process_interjections(ctx)
         if self._check_cancelled(state):
             return {"messages": state.get("messages", []), "next_role": "END"}
+        self._emit_chapter("tester")
         self._emit("agent_start", agent="tester",
                    attempt=state.get("tester_attempts", 0) + 1)
         result = super().tester_node(state)

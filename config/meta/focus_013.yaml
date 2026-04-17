@@ -1,0 +1,92 @@
+name: focus_013
+version: "0.1.0"
+codename: control_and_safety
+last_updated: "2026-04-16"
+author: systems_architect
+parent: focus_010
+
+purpose: |
+  Four increments, ordered lightest-to-heaviest, that add operator-facing guardrails over
+  the pipeline. Lifecycle hooks first (no-op by default), then a read-only knowledge-YAML
+  validator that fails loud early, then a user-approval gate between Architect and Coder,
+  finally a per-skill permission matrix that the existing 4-level proactivity system
+  collapses to as presets. Everything is either no-op-without-config or opt-in behind a
+  feature flag.
+  This mirrors Claude Code's hooks + permission matrix + plan-mode gating, adapted to
+  Foci's multi-agent topology.
+
+inputs:
+  - name: increment
+    type: integer
+    description: "1 (hooks), 2 (knowledge verification), 3 (plan-approval gate), 4 (permission matrix)"
+  - name: feature_flags
+    type: dict
+    description: "plan_approval_gate (default: false); permission_matrix (default: false)"
+
+outputs:
+  - name: hook_events_supported
+    type: list
+    description: "Lifecycle events wired for hook dispatch"
+  - name: permission_matrix_migration
+    type: dict
+    description: "Mapping from the 4 proactivity levels to matrix presets"
+
+workflow:
+  - increment_1_pipeline_hooks:
+      goal: "Dispatch shell hooks on lifecycle events: on_step_start, on_tester_fail, on_focus_complete, on_session_stop."
+      touches:
+        - config/config.yaml  # hooks: section
+        - src/runtime/runtime_nodes.py  # emit to dispatcher at well-defined points
+        - src/runtime/signal_bus.py  # new dispatch path
+      ship_criteria:
+        - "Hooks absent in config → no behavior change, no error."
+        - "Hook stdout/stderr captured into signal bus for later inspection."
+        - "Hook timeout enforced: a hanging hook never blocks the pipeline >10s."
+  - increment_2_knowledge_verification:
+      goal: "Architect validates referenced files/flags in config/knowledge/*.yaml before dispatching to Coder."
+      touches:
+        - src/agents/architect.py  # pre-dispatch validator
+        - src/runtime/knowledge.py  # read-only lookup helpers ONLY; splice untouched
+      ship_criteria:
+        - "Stale knowledge refs surface in Architect output with file:line evidence."
+        - "Existing valid knowledge YAMLs pass without warnings."
+        - "Validator is pure-read; no existing splice behavior is altered."
+  - increment_3_plan_approval_gate:
+      goal: "New PlanMode node between Architect and Coder; surfaces decomposed build steps for approval."
+      touches:
+        - src/runtime/runtime_graph.py  # insert conditional node behind flag
+        - src/runtime/runtime_nodes.py  # plan_mode_node
+        - src/api + ui/src/lib  # approval surface
+      feature_flag: "plan_approval_gate (default: false)"
+      ship_criteria:
+        - "Flag off → graph behaviorally identical to pre-increment."
+        - "Flag on at proactivity <=1 → plan surfaced, explicit user ack required."
+        - "Flag on at proactivity >=2 → auto-approved with audit event in signal bus."
+  - increment_4_permission_matrix:
+      goal: "Per-skill allow/deny/ask matrix; 4-level proactivity becomes presets over it."
+      touches:
+        - config/config.yaml
+        - src/skills/*  # wrap each skill call through a permission check
+        - src/runtime/pa_runtime.py
+      feature_flag: "permission_matrix (default: false)"
+      ship_criteria:
+        - "Flag off → proactivity levels behave exactly as today."
+        - "Flag on → allow/deny/ask enforced per skill call."
+        - "Migration doc shows level-N → preset mapping; no user loses current behavior."
+
+safety_constraints:
+  - "No increment may alter the default pipeline path with its flag off."
+  - "Hook dispatch must never mutate AgentState; hooks are fire-and-forget with bounded timeout."
+  - "Plan-approval gate MUST degrade to auto-approve on UI disconnect at proactivity >=2; at <=1 it must hold the run pending timeout, then archive the session cleanly."
+  - "Permission matrix decisions must be logged to the signal bus for audit."
+
+metrics:
+  - "Hook dispatch overhead per event: <5ms median, <50ms p99 when no hooks configured."
+  - "Architect-level knowledge validation catches ≥90% of stale-ref failures that today would surface as late Coder errors, measured on the tests/ fixture corpus."
+  - "Plan-approval gate ack→start latency: <1s after user approval."
+  - "Permission matrix overhead per skill call: <1ms median when using a preset."
+
+dependencies:
+  - focus_001
+  - focus_010
+  - focus_012  # context economy done first so plan surfaces stay small
