@@ -877,6 +877,7 @@ def cmd_solve_iter_batch(args):
                     score_threshold=args.score_threshold,
                     diversity_window=args.diversity_window,
                     use_seq2seq_hint=use_seq2seq,
+                    eval_mode=not args.learn_in_batch,
                 )
                 icon = {"correct": "✅", "wrong": "❌",
                         "parse_error": "⚠️", "error": "💥"
@@ -1458,6 +1459,13 @@ def build_parser():
                              "iterative prompt (for ablation runs)")
     p_sib.add_argument("--tag", dest="tag", type=str, default=None,
                         help="Tag appended to the results JSON filename")
+    p_sib.add_argument("--learn-in-batch", dest="learn_in_batch",
+                        action="store_true",
+                        help="Enable feedback writes (concept-transformer "
+                             "examples + validator weights) during the "
+                             "batch. Default off: batches are for eval, "
+                             "and writes would drift learner state between "
+                             "runs of the same seed.")
     p_sib.set_defaults(func=cmd_solve_iter_batch)
 
     # probe
