@@ -3058,19 +3058,54 @@ class LearnerAgent:
         Catches the case where the LLM outputs prose + a single grid
         (the thing it's supposed to predict) without wrapping it in
         the expected JSON structure.
+
+        Uses bracket-counting rather than a nested-quantifier regex
+        — the previous version (r'\\[\\s*\\[(?:\\s*\\d+\\s*,?\\s*)+\\]...')
+        had catastrophic backtracking on pathological LLM output
+        (confirmed via sample trace 2026-04-17: 100% of CPU in
+        sre_ucs2_match for a single puzzle, hung indefinitely).
         """
-        # Look for [[...]] pattern with digits
-        matches = re.findall(r"\[\s*\[(?:\s*\d+\s*,?\s*)+\](?:\s*,\s*\[(?:\s*\d+\s*,?\s*)+\])*\s*\]", text)
-        for m in matches:
-            try:
-                grid = json.loads(m)
-                if (isinstance(grid, list) and grid and
-                        all(isinstance(row, list) and
-                            all(isinstance(c, int) for c in row)
-                            for row in grid)):
-                    return grid
-            except json.JSONDecodeError:
-                continue
+        n = len(text)
+        i = 0
+        while i < n:
+            # Find the next '[[' — candidate 2D array start
+            j = text.find("[[", i)
+            if j < 0:
+                return None
+            # Walk forward, counting brackets, giving up on non-grid chars
+            depth = 0
+            k = j
+            valid = True
+            while k < n:
+                ch = text[k]
+                if ch == "[":
+                    depth += 1
+                    k += 1
+                elif ch == "]":
+                    depth -= 1
+                    k += 1
+                    if depth == 0:
+                        # Candidate span is text[j:k]
+                        candidate = text[j:k]
+                        try:
+                            grid = json.loads(candidate)
+                        except json.JSONDecodeError:
+                            break
+                        if (isinstance(grid, list) and grid and
+                                all(isinstance(row, list) and
+                                    all(isinstance(c, int) for c in row)
+                                    for row in grid)):
+                            return grid
+                        break
+                elif ch in "0123456789, \t\n\r-":
+                    # Legal grid-content chars
+                    k += 1
+                else:
+                    # Non-grid char inside candidate — abandon this start
+                    valid = False
+                    break
+            # Move past this start regardless of outcome
+            i = j + 1
         return None
 
     def _append_iteration_log(self, puzzle_id: str, iteration: int,
