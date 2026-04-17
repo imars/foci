@@ -340,7 +340,7 @@
   {#if $events.length === 0}
     <div class="flex items-center justify-center h-full text-[var(--text-muted)]">
       <div class="text-center space-y-3">
-        <div class="text-4xl opacity-30">&#9670;</div>
+        <div class="text-4xl opacity-30">ᛚᛟᚲᛁ</div>
         <p class="text-sm">Ask Loki anything</p>
       </div>
     </div>
