@@ -1,0 +1,103 @@
+name: focus_015
+version: "0.1.0"
+codename: parity_consolidation
+last_updated: "2026-04-17"
+author: systems_architect
+
+purpose: |
+  Tightens what focus_010 landed. Every improvement in focus_011..014 is
+  either behind a feature flag or missing a trigger; focus_015 wires the
+  bells to the strings so the user gets the benefit without hand-editing
+  config.yaml or running code by hand. No new abstractions — pure
+  consolidation against the liability list surfaced in the post-010
+  comparison.
+
+inputs:
+  - name: increment
+    type: integer
+    description: "1..6 — each independently releasable."
+
+outputs:
+  - name: wiring_delta
+    type: dict
+    description: "Which flag/trigger/wrap each increment closes."
+
+workflow:
+  - increment_1_flag_on_soak_fixture:
+      goal: "pytest fixture that flips every new flag, drives a synthetic task through the key code paths, and asserts cumulative prompt reduction >=20%."
+      touches: [tests/test_flag_on_soak.py]
+      ship_criteria:
+        - "Runs offline (no real LLM); uses mock Researcher + fixture prompts."
+        - "Measures Coder system-prompt size with all flags off vs. all flags on."
+        - "Fails the build if cumulative reduction drops below 20% on the fixture task."
+
+  - increment_2_extend_permission_wraps:
+      goal: "Route github_skill.create_issue / create_pr, email_skill.send, and file_skill.write(non-out/**) through permissions.enforce()."
+      touches:
+        - src/skills/github_skill.py
+        - src/skills/email_skill.py
+        - src/skills/file_skill.py
+      ship_criteria:
+        - "Each wrapped method calls enforce() once per invocation when matrix enabled."
+        - "PermissionDenied short-circuits before any network/filesystem side effect."
+        - "flag-off: each wrapped method is byte-identical to pre-increment."
+        - "tests cover deny/allow/ask paths for each wrap."
+
+  - increment_3_analyst_auto_proposes_chips:
+      goal: "Analyst.analyze() detects out-of-scope patterns (stale TODO, dead config, failing peripheral test) and calls add_chip() for them."
+      touches:
+        - src/agents/analyst.py
+        - src/memory/session_store.py (read-only)
+      ship_criteria:
+        - "At proactivity >=2, analyst surfaces chips for 3 canonical patterns."
+        - "Auto-proposed chip carries source evidence in tldr (file:line or signal id)."
+        - "User-facing: chips appear in ChipTray without manual API calls."
+
+  - increment_4_chip_completion_detection:
+      goal: "Watch a chip's spawned session for task_complete; transition the parent chip to 'completed'."
+      touches:
+        - src/api/runtime_wrapper.py
+        - src/api/server.py
+      ship_criteria:
+        - "Chip session's task_complete event triggers parent's mark_chip_completed()."
+        - "Works even if the parent session is closed in the UI (event-driven, not poll)."
+        - "Failure in the spawned session transitions chip to 'failed' (new status)."
+
+  - increment_5_semantic_compaction_trigger:
+      goal: "SimpleMemory.maybe_compact() fires on session-close and on every-N-message crossings (configurable)."
+      touches:
+        - src/memory/simple_memory.py
+        - src/memory/session_store.py
+        - src/api/runtime_wrapper.py
+      ship_criteria:
+        - "Trigger cadence configurable: `memory.compaction.on_session_stop: true`, `every_n_messages: 25`."
+        - "Flag-off defaults preserve today's no-trigger behaviour."
+        - "Compaction runs on a background thread, never blocks pipeline."
+
+  - increment_6_ask_remember_decision:
+      goal: "ASK-granted decisions can be persisted as 'always-allow' per (skill,action) for the current session."
+      touches:
+        - src/skills/permissions.py
+        - src/memory/session_store.py
+      ship_criteria:
+        - "`permissions.ack(skill, action, remember=True)` persists to session settings."
+        - "Subsequent calls inside the same session bypass the ask without a new ack."
+        - "Persistence is session-scoped; a new session starts fresh."
+
+safety_constraints:
+  - "No increment may flip an existing flag's default to true."
+  - "Auto-proposed chips are advisory only; auto-accept is never enabled."
+  - "Compaction trigger never runs synchronously on the main pipeline thread."
+  - "Remembered asks are session-scoped — never global and never cross-user."
+
+metrics:
+  - "Coder system-prompt reduction on the soak fixture: >=20% cumulative."
+  - "Permission wrap overhead: <1ms per call when matrix disabled."
+  - "Chip completion latency: within 2s of spawned-session task_complete."
+
+dependencies:
+  - focus_010
+  - focus_011
+  - focus_012
+  - focus_013
+  - focus_014
