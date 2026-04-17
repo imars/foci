@@ -1,0 +1,119 @@
+<!--
+  StatusLine — compact live indicator for the active session.
+
+  Reads exclusively from the `statusLine` derived store (see lib/stores.js),
+  which projects from existing SSE-populated state. No new endpoint, no
+  agent-code changes. Visible in both View and Dash modes because it mounts
+  in the top-level header, above the panel split.
+-->
+<script>
+  import { statusLine } from '../lib/stores.js';
+
+  const phaseColors = {
+    orchestrate: 'var(--agent-loki, #d29922)',
+    plan: '#58a6ff',
+    research: '#bc8cff',
+    architect: '#f78166',
+    build: '#3fb950',
+    verify: '#f85149',
+    execute: '#f0883e',
+    analyse: '#79c0ff',
+    learn: '#79c0ff',
+    system: 'var(--text-muted, #8b949e)',
+    input: 'var(--text-muted, #8b949e)',
+  };
+
+  let elapsed = $state('');
+  let timer = null;
+
+  function formatElapsed(sec) {
+    if (sec < 60) return `${Math.floor(sec)}s`;
+    const m = Math.floor(sec / 60);
+    const s = Math.floor(sec % 60);
+    return `${m}m${s.toString().padStart(2, '0')}s`;
+  }
+
+  $effect(() => {
+    const s = $statusLine;
+    if (timer) clearInterval(timer);
+    if (s.isRunning && s.lastEventAt) {
+      const tick = () => {
+        elapsed = formatElapsed(Math.max(0, Date.now() / 1000 - s.lastEventAt));
+      };
+      tick();
+      timer = setInterval(tick, 500);
+    } else {
+      elapsed = '';
+    }
+    return () => { if (timer) clearInterval(timer); };
+  });
+</script>
+
+{#if $statusLine.agent || $statusLine.isRunning}
+  <div
+    class="status-line flex items-center gap-2 text-[10px] font-mono whitespace-nowrap select-none"
+    title={$statusLine.lastContent || ''}
+  >
+    {#if $statusLine.isRunning}
+      <span
+        class="pulse-dot"
+        style="background: {phaseColors[$statusLine.phase] || 'var(--text-muted)'}"
+        aria-label="running"
+      ></span>
+    {:else}
+      <span
+        class="idle-dot"
+        style="background: var(--text-muted, #8b949e)"
+        aria-label="idle"
+      ></span>
+    {/if}
+
+    {#if $statusLine.agent}
+      <span
+        class="font-semibold"
+        style="color: {phaseColors[$statusLine.phase] || 'var(--text-secondary)'}"
+      >{$statusLine.agent}</span>
+    {:else}
+      <span class="text-[var(--text-muted)]">idle</span>
+    {/if}
+
+    {#if $statusLine.phase && $statusLine.phase !== $statusLine.agent}
+      <span class="text-[var(--text-muted)]">· {$statusLine.phase}</span>
+    {/if}
+
+    {#if $statusLine.provider}
+      <span class="text-[var(--text-muted)]">· {$statusLine.provider}</span>
+    {/if}
+
+    {#if $statusLine.model}
+      <span class="text-[var(--text-muted)]">/{$statusLine.model}</span>
+    {/if}
+
+    {#if $statusLine.retries > 0}
+      <span style="color: var(--warning, #d29922)">· retry×{$statusLine.retries}</span>
+    {/if}
+
+    {#if elapsed}
+      <span class="text-[var(--text-muted)]">· {elapsed}</span>
+    {/if}
+  </div>
+{/if}
+
+<style>
+  .pulse-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    animation: pulse 1.4s ease-in-out infinite;
+  }
+  .idle-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    opacity: 0.5;
+  }
+  @keyframes pulse {
+    0%, 100% { opacity: 0.45; transform: scale(0.9); }
+    50%      { opacity: 1;    transform: scale(1.15); }
+  }
+</style>

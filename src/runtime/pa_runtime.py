@@ -28,6 +28,59 @@ from src.agents.researcher import ResearcherAgent
 from src.agents.architect import ArchitectAgent
 from src.types.agent_state import AgentState
 
+# === Isolated Researcher (focus_012 increment 3) ===
+# Optional: strip the full research report down to a bounded summary before
+# re-entering AgentState, so downstream agents (architect → coder) don't
+# inline megabytes of raw sources into their prompts. Full report is still
+# persisted to VectorMemory + DbSkill by researcher_node, so nothing is lost.
+
+def _load_isolated_research_flag() -> bool:
+    """Read `research.isolated` from config/config.yaml. Default False."""
+    try:
+        root = Path(__file__).resolve().parents[2]
+        cfg_path = root / "config" / "config.yaml"
+        if not cfg_path.exists():
+            return False
+        data = yaml.safe_load(cfg_path.read_text()) or {}
+        return bool((data.get("research") or {}).get("isolated", False))
+    except Exception:
+        return False
+
+
+# Bounds for the isolated summary that re-enters AgentState. Chosen to
+# carry "what the architect needs" without dragging in raw search hits.
+_ISOLATED_SUMMARY_MAX_CHARS = 600
+_ISOLATED_MAX_FINDINGS = 5
+_ISOLATED_FINDING_MAX_CHARS = 200
+
+
+def _isolate_report(report: Dict[str, Any]) -> Dict[str, Any]:
+    """Return a bounded version of a research report.
+
+    Preserves: summary (truncated), top-N key_findings (each truncated),
+    confidence. Drops: sources, raw_content, any large auxiliary fields.
+    Non-dict input is returned unchanged so the caller doesn't need to
+    defend against shape drift.
+    """
+    if not isinstance(report, dict):
+        return report
+    summary = str(report.get("summary", "") or "")[:_ISOLATED_SUMMARY_MAX_CHARS]
+    findings_raw = report.get("key_findings") or []
+    findings: list = []
+    for item in findings_raw[:_ISOLATED_MAX_FINDINGS]:
+        findings.append(str(item)[:_ISOLATED_FINDING_MAX_CHARS])
+    out: Dict[str, Any] = {
+        "summary": summary,
+        "key_findings": findings,
+        "confidence": report.get("confidence", 0),
+        "isolated": True,  # marker so downstream can tell compaction happened
+    }
+    # Keep query back-pointer if present — tiny, useful for observability.
+    if "query" in report:
+        out["query"] = str(report["query"])[:200]
+    return out
+
+
 # === Load config from sibling YAML (safe fallback) ===
 BOOTSTRAP_PATH = Path(__file__).parent / "pa_runtime.yaml"
 try:
@@ -522,13 +575,16 @@ class PARuntime:
                 findings_text = "\n".join(f"- {f}" for f in findings)
                 state["prior_research_context"] = f"{prior}\n\n--- Iteration {iteration} (confidence: {confidence}) ---\n{summary}\nKey findings:\n{findings_text}"
 
-        # Include researcher_artifact YAML so runtime_wrapper can emit it for UI drill-down
+        # Include researcher_artifact YAML so runtime_wrapper can emit it for UI drill-down.
+        # artifact carries the full report (for the UI); state["research_report"] may be
+        # isolated per focus_012 inc.3 so downstream agents get a bounded prompt payload.
         report_yaml = yaml.dump(report, default_flow_style=False)
+        state_report = _isolate_report(report) if _load_isolated_research_flag() else report
         return self._carry_preferences(state, {
             "messages": [AIMessage(content=response)],
             "next_role": next_role,
             "llm_stats": updated_stats,
-            "research_report": report,
+            "research_report": state_report,
             "researcher_artifact": report_yaml,
             "cycles": state["cycles"],
             "researcher_iterations": state["researcher_iterations"],

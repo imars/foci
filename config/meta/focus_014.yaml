@@ -1,0 +1,73 @@
+name: focus_014
+version: "0.1.0"
+codename: user_surfaces
+last_updated: "2026-04-16"
+author: systems_architect
+parent: focus_010
+
+purpose: |
+  Two increments that expose user-initiated work surfaces on top of the machinery built in
+  focus_011..013. Slash commands let the user drive curated skills without a full pipeline
+  round-trip; spawn-task chips let the Analyst surface out-of-scope findings that the user
+  can accept (spinning an isolated worktree session) or dismiss.
+  This mirrors Claude Code's user-invocable skills and spawn_task chip surface, and reuses
+  Foci's already-landed worktree isolation (MEMORY.md: project_self_modify_increment3).
+
+inputs:
+  - name: increment
+    type: integer
+    description: "1 (slash commands), 2 (spawn-task chips)"
+
+outputs:
+  - name: command_registry
+    type: list
+    description: "Slash commands exposed to the UI"
+  - name: chip_events
+    type: list
+    description: "Chip lifecycle events: surfaced, dismissed, accepted, completed"
+
+workflow:
+  - increment_1_slash_commands:
+      goal: "Expose curated skills as user-invokable slash commands from the Loki UI."
+      touches:
+        - src/api  # GET /api/commands discovery; POST /api/commands/{name} invocation
+        - src/skills/__init__.py  # command metadata registry
+        - ui/src/lib  # command palette
+      ship_criteria:
+        - "At least 3 commands live: /research, /email, /arc-solve."
+        - "GET /api/commands returns a JSON manifest with name, args schema, description."
+        - "One-skill calls bypass agent pipeline entirely (no LangGraph run)."
+        - "Unknown command → 404 with helpful listing, not a pipeline invocation."
+  - increment_2_spawn_task_chips:
+      goal: "Analyst-detected out-of-scope issues surface as dismissable UI chips; accept spins an isolated worktree session."
+      touches:
+        - src/agents/analyst.py  # chip proposal emission
+        - src/runtime/self_modify_session.py  # spawn worktree-isolated session on accept
+        - src/api  # chip CRUD + accept/dismiss
+        - ui/src/lib  # chip surface in Loki UI
+      depends_on:
+        - focus_013 increment 1 (hooks)
+        - focus_012 increment 3 (isolated subagent)
+      ship_criteria:
+        - "Chip dismissal is a first-class event, logged to signal bus — not a DOM-only discard."
+        - "Accepted chip creates a branch under .claude/worktrees/ with an isolated session id."
+        - "Main session pipeline is never blocked by chip activity."
+        - "Chip lifecycle visible in DashPanel for audit."
+
+safety_constraints:
+  - "Slash commands must inherit the permission matrix from focus_013 increment 4 if the flag is on; must default to today's proactivity gating if off."
+  - "Chip acceptance must always run inside a worktree — the main working tree is never touched by a chip-initiated session."
+  - "Analyst-proposed chips are advisory only; auto-accept is never enabled, even at proactivity level 3."
+
+metrics:
+  - "GET /api/commands latency: <50ms."
+  - "Slash command round-trip for a trivial skill: <500ms end-to-end in a local run."
+  - "Chip accept → worktree ready: <3s on a clean repo."
+  - "Zero incidents of a chip session writing outside its worktree after 100 acceptances (tracked in signal bus audit)."
+
+dependencies:
+  - focus_001
+  - focus_009  # Analyst
+  - focus_010
+  - focus_012  # isolated subagent
+  - focus_013  # hooks

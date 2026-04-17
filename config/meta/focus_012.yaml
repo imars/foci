@@ -1,0 +1,93 @@
+name: focus_012
+version: "0.2.0"
+codename: context_economy
+last_updated: "2026-04-16"
+author: systems_architect
+parent: focus_010
+
+purpose: |
+  Three increments that shrink and manage the context budget carried through the pipeline.
+  Each is opt-in behind a feature flag so the current (known-good) context-handling path
+  stays available as a fallback during stabilisation. The goal is a measurable reduction in
+  Coder system-prompt size, a durable memory-prune strategy that preserves key context, and
+  an isolated-subagent primitive that prevents raw research/test output from polluting
+  downstream agent windows.
+  This mirrors Claude Code's ToolSearch deferral, semantic auto-compaction, and Agent-tool
+  context isolation — the three levers that let its main loop stay coherent across long
+  sessions.
+
+inputs:
+  - name: increment
+    type: integer
+    description: "1 (deferred skill schemas), 2 (semantic compaction), 3 (isolated subagent)"
+  - name: feature_flags
+    type: dict
+    description: "skills.eager_load (default: true during stabilisation, flip to false after soak); semantic_compaction (default: false); isolated_researcher (default: false)"
+
+outputs:
+  - name: prompt_size_delta
+    type: dict
+    description: "Before/after token count for Coder system prompt on a trivial task"
+  - name: compaction_fixture
+    type: string
+    description: "Regression fixture proving key context is preserved across >50-message sessions"
+
+workflow:
+  - increment_1_deferred_skill_schemas:
+      goal: "Lazy-load skill signatures into agent system prompts via a ToolSearch-style registry."
+      touches:
+        - src/skills/registry.py  # SkillRegistry: compact index + lazy schema_text()
+        - src/agents/coder.py     # first migrated agent; others follow in inc.1b
+        - src/agents/coder.yaml   # skills.eager_load flag (default true)
+      ship_criteria:
+        - "Coder system-prompt size drops >=5% in isolation (measured floor locked in test_skill_registry.py)."
+        - "Eager-load mode still selectable via `skills.eager_load=true` for rollback (default)."
+        - "All existing agent tests remain green."
+      status: "landed 2026-04-17 (commit 850d036) — realised 6.5% reduction"
+      staged_target_note: |
+        The earlier 30% target conflated three leverage points that actually
+        ship in separate increments. Honest staged targets:
+          - inc.1 (this one): 5-10% via deferring the MCP paragraph on Coder only.
+          - inc.1b (follow-up): migrate architect/researcher/planner/analyst to
+            the same registry; shared index → per-prompt dedup pushes the
+            fleet-wide average toward 15%.
+          - inc.3 (isolated subagent): the big win comes from keeping raw
+            research/tester output out of downstream Coder prompts, not from
+            trimming system-prompt boilerplate.
+        Cumulative focus_012 target across inc.1 + inc.1b + inc.3: >=20% per-turn
+        prompt reduction on a research-heavy task, measured at the Coder node.
+  - increment_2_semantic_compaction:
+      goal: "SimpleMemory auto-prune optionally replaced by LLM-written rolling summary."
+      touches:
+        - src/memory/simple_memory.py
+        - config/config.yaml  # semantic_compaction flag + cheap-model override
+      ship_criteria:
+        - "Flag off → FIFO prune behavior unchanged."
+        - "Flag on → regression fixture shows key facts from early messages recoverable at message 60+."
+        - "Compaction runs off the main pipeline thread; never blocks an agent call."
+  - increment_3_isolated_subagent:
+      goal: "New LangGraph node type that runs an agent in isolated context and returns only a summary."
+      touches:
+        - src/runtime/agent_spawner.py  # extend to isolated mode
+        - src/runtime/runtime_graph.py  # new node type
+        - src/agents/researcher.py  # opt-in wrapper
+      ship_criteria:
+        - "Flag off → Researcher behavior byte-identical to today."
+        - "Flag on → Researcher runs isolated; only a structured summary re-enters AgentState."
+        - "Downstream Coder prompt on research-heavy tasks measurably smaller vs baseline."
+
+safety_constraints:
+  - "No increment may touch src/runtime/knowledge.py splice logic — it is load-bearing for small-model diff-based coding."
+  - "Semantic compaction must use a cheap small model and must degrade to FIFO prune on any failure."
+  - "Isolated subagent summaries must be bounded in size; parent state cannot be blown up by a chatty child."
+
+metrics:
+  # Retargeted 2026-04-17 — see increment_1_deferred_skill_schemas.staged_target_note.
+  - "Coder system-prompt reduction >=5% after inc.1 (landed); >=15% after inc.1b fleet migration; >=20% cumulative after inc.3 on research-heavy tasks."
+  - "Fixture-measured recall of early session facts ≥80% at message 60 with compaction on."
+  - "Researcher output re-entering AgentState ≤1KB in isolated mode."
+
+dependencies:
+  - focus_001
+  - focus_010
+  - focus_011  # don't pile changes on top of un-soaked observability; ship 011 first

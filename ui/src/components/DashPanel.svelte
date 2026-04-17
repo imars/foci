@@ -6,6 +6,8 @@
   import PipelineGantt from './PipelineGantt.svelte';
   import AgentCard from './AgentCard.svelte';
   import TaskDrilldown from './TaskDrilldown.svelte';
+  import TodoPanel from './TodoPanel.svelte';
+  import ChipTray from './ChipTray.svelte';
 
   /** @type {{ thumbnail: boolean }} */
   let { thumbnail = false } = $props();
@@ -258,6 +260,12 @@
       isActive={pipelineActive}
       onSelectTask={(id) => { if (id) expandedTaskId = id; }}
     />
+
+    <!-- Per-session todos (focus_011 increment 2) -->
+    <TodoPanel />
+
+    <!-- Spawn-task chips (focus_014 increment 2) -->
+    <ChipTray />
 
     <!-- Agent Detail (always shown when data available) -->
     {#if agentDetail.length > 0}

@@ -65,7 +65,48 @@ class ArchitectAgent:
         self.prompts = _BOOTSTRAP["prompt_templates"]
         self.is_mock_llm = self.llm and "Mock" in str(type(self.llm).__name__)
         self.researcher = ResearcherAgent(project_context, llm_provider, llm, skill_registry) if ResearcherAgent else None
+        # focus_013 inc.2: fail loud early on stale knowledge refs. Pure
+        # read — does not touch the splice engine or alter any routing.
+        self.knowledge_warnings = self._validate_knowledge_on_init()
         print(f"✅ [ArchitectAgent] Initialized (mode={mode} | LLM-powered: {'YES' if self.llm else 'smart-static'} | MockLLM: {self.is_mock_llm} | Researcher+tools ready: {bool(self.researcher)})")
+
+    def _validate_knowledge_on_init(self) -> list:
+        """Run the knowledge-YAML validator once at init.
+
+        Warnings are logged, emitted to the signal bus at low severity, and
+        returned so downstream callers (e.g. process()) can surface them in
+        the response. Any unexpected failure inside validation degrades to
+        an empty list so Architect always boots.
+        """
+        try:
+            from src.runtime.knowledge import validate_knowledge_files, format_knowledge_warnings
+            warnings = validate_knowledge_files()
+            if warnings:
+                print(f"⚠️ [ArchitectAgent] Knowledge validator: {len(warnings)} warning(s)")
+                # Single-line each, so log stays scannable.
+                for w in warnings:
+                    print(f"   {w.format()}")
+                # Also emit to the signal bus for DashPanel visibility.
+                try:
+                    from src.types.signals import AgentSignal
+                    from src.runtime.signal_bus import get_signal_bus
+                    bus = get_signal_bus()
+                    for w in warnings[:50]:  # cap — protect the bus from floods
+                        bus.emit(AgentSignal(
+                            signal_type="knowledge_warning",
+                            severity="low",
+                            source_agent="architect",
+                            title=f"knowledge: {w.field}",
+                            description=w.format(),
+                            context={"file": w.file, "line": w.line,
+                                     "field": w.field},
+                        ))
+                except Exception:
+                    pass
+            return warnings
+        except Exception as exc:  # noqa: BLE001
+            print(f"⚠️ [ArchitectAgent] Knowledge validator skipped: {exc}")
+            return []
 
     def set_llm(self, llm):
         """Swap the LLM for task-appropriate load balancing."""
