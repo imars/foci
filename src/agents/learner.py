@@ -2285,15 +2285,101 @@ class LearnerAgent:
 
         for op_name in ("keep_largest_component",
                          "crop_to_largest_component"):
+            for which in ("largest", "smallest"):
+                for conn in (4, 8):
+                    program = [{
+                        "op": op_name,
+                        "params": {"connectivity": conn, "which": which},
+                    }]
+                    cand = self._candidate_from_program(
+                        program, test_input, train_examples,
+                        source="object_level_rule_executor",
+                        extras={"_op": op_name,
+                                 "_connectivity": conn,
+                                 "_which": which},
+                    )
+                    if cand and cand.get("_training_match"):
+                        return cand
+
+        # components_serialize: linearize a horizontal/vertical line of
+        # components into a 1D vector of their colors. Axis is auto-
+        # detected per-grid so one parameterless program covers both
+        # layouts even if training examples mix them (4be741c5).
+        for conn in (4, 8):
+            program = [{
+                "op": "components_serialize",
+                "params": {"connectivity": conn},
+            }]
+            cand = self._candidate_from_program(
+                program, test_input, train_examples,
+                source="object_level_rule_executor",
+                extras={"_op": "components_serialize",
+                         "_connectivity": conn},
+            )
+            if cand and cand.get("_training_match"):
+                return cand
+
+        # seed_recolor: singleton seeds on a line recolor the large
+        # components whose bbox overlaps their row/column (ddf7fa4f).
+        for conn in (4, 8):
+            program = [{
+                "op": "seed_recolor",
+                "params": {"connectivity": conn},
+            }]
+            cand = self._candidate_from_program(
+                program, test_input, train_examples,
+                source="object_level_rule_executor",
+                extras={"_op": "seed_recolor", "_connectivity": conn},
+            )
+            if cand and cand.get("_training_match"):
+                return cand
+
+        # components_frequency_rank: collapse a densely-populated grid
+        # into a 1D vector of non-background colors sorted by component
+        # count (f8b3ba0a).
+        for orientation in ("col", "row"):
             for conn in (4, 8):
                 program = [{
-                    "op": op_name,
-                    "params": {"connectivity": conn},
+                    "op": "components_frequency_rank",
+                    "params": {"orientation": orientation,
+                                "connectivity": conn},
                 }]
                 cand = self._candidate_from_program(
                     program, test_input, train_examples,
                     source="object_level_rule_executor",
-                    extras={"_op": op_name, "_connectivity": conn},
+                    extras={"_op": "components_frequency_rank",
+                             "_orientation": orientation,
+                             "_connectivity": conn},
+                )
+                if cand and cand.get("_training_match"):
+                    return cand
+
+        # crop_to_marker_adjacent: one cell of a "marker" color sits
+        # next to exactly one multi-cell component; output is that
+        # component cropped (48d8fb45). Detect the marker color as the
+        # unique singleton color that's consistent across training.
+        import numpy as np
+        marker_candidates = set()
+        try:
+            first_inp = np.array(train_examples[0]["input"], dtype=np.int64)
+            unique_vals = [int(v) for v in np.unique(first_inp)
+                           if int(v) != 0]
+            marker_candidates = set(unique_vals)
+        except Exception:
+            marker_candidates = set()
+        for marker in sorted(marker_candidates):
+            for conn in (4, 8):
+                program = [{
+                    "op": "crop_to_marker_adjacent",
+                    "params": {"marker_color": marker,
+                                "connectivity": conn},
+                }]
+                cand = self._candidate_from_program(
+                    program, test_input, train_examples,
+                    source="object_level_rule_executor",
+                    extras={"_op": "crop_to_marker_adjacent",
+                             "_marker_color": marker,
+                             "_connectivity": conn},
                 )
                 if cand and cand.get("_training_match"):
                     return cand
@@ -2518,6 +2604,10 @@ class LearnerAgent:
             {"op": "gravity", "params": {"direction": "right"}},
             {"op": "crop_bbox_nonzero"},
             {"op": "crop_bbox_rarest"},
+            {"op": "crop_to_largest_component",
+             "params": {"which": "largest"}},
+            {"op": "crop_to_largest_component",
+             "params": {"which": "smallest"}},
         ]
 
         # Last-op library for F-last search. Each entry pairs an op
