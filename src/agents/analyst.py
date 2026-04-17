@@ -33,6 +33,121 @@ class AnalystAgent:
         self._transformer_cache = {}  # puzzle_id → loaded trainer
         print(f"✅ [AnalystAgent] v{CONFIG['version']} initialized")
 
+    def propose_chips(self, session_id: str,
+                       proactivity: int = 2) -> list:
+        """focus_015 inc.3: scan for out-of-scope patterns and propose chips.
+
+        Only runs at proactivity >= 2 (explicit opt-in). Returns the list
+        of chips proposed (may be empty). Each chip carries file:line or
+        signal evidence in its tldr so the user can audit the suggestion.
+        Chips are advisory — auto-accept is never enabled.
+        """
+        if proactivity < 2:
+            return []
+        try:
+            from src.memory.session_store import get_session_store
+        except Exception:
+            return []
+        store = get_session_store()
+        if store.get(session_id) is None:
+            return []
+
+        proposed: list = []
+        existing = {c.get("title"): c for c in (store.list_chips(session_id) or [])}
+
+        def _add(title: str, tldr: str, prompt: str) -> None:
+            # Dedup by title so re-runs of analyze() don't pile up chips.
+            if title in existing:
+                return
+            chip = store.add_chip(session_id, title, tldr, prompt)
+            if chip is not None:
+                proposed.append(chip)
+
+        # Pattern 1: knowledge-YAML validator warnings (file:line evidence).
+        try:
+            from src.runtime.knowledge import validate_knowledge_files
+            warns = validate_knowledge_files()
+            for w in warns[:5]:
+                _add(
+                    title=f"Fix knowledge warning in {w.file.split('/')[-1]}",
+                    tldr=f"{w.file}:{w.line} · [{w.field}] {w.message[:120]}",
+                    prompt=(
+                        f"The knowledge validator flagged "
+                        f"{w.file}:{w.line} — {w.field}: {w.message}. "
+                        f"Review the file, apply the minimal fix, and "
+                        f"ensure tests/test_knowledge_validator.py still "
+                        f"shows zero warnings on real project YAMLs."
+                    ),
+                )
+        except Exception:
+            pass
+
+        # Pattern 2: accumulated systemic signals (>= 3 high/critical).
+        try:
+            if self.signal_bus:
+                signals = self.signal_bus.get_signals()
+                hi = [s for s in signals
+                      if s.severity in ("critical", "high")
+                      and s.is_systemic()]
+                if len(hi) >= 3:
+                    sample = hi[-3:]
+                    summary = "; ".join(
+                        f"{s.source_agent}:{s.title[:40]}" for s in sample
+                    )
+                    _add(
+                        title=f"Triage {len(hi)} systemic signals",
+                        tldr=f"Recent: {summary[:200]}",
+                        prompt=(
+                            f"The signal bus has accumulated {len(hi)} "
+                            f"high-severity systemic signals. Most recent: "
+                            f"{summary}. Investigate root causes and "
+                            f"surface remediation as separate focus specs "
+                            f"or knowledge YAML updates."
+                        ),
+                    )
+        except Exception:
+            pass
+
+        # Pattern 3: reflection engine flags high-effort recurring task types.
+        try:
+            from src.reflection.engine import analyze as reflect_analyze
+            reflections = reflect_analyze() or []
+            for r in reflections[:3]:
+                cat = getattr(r, "category", "unknown")
+                if cat not in ("high_effort", "recurring_failure"):
+                    continue
+                title = f"Address recurring pattern: {cat}"
+                tldr = (getattr(r, "suggestion", "") or
+                        getattr(r, "evidence", "") or "")[:200]
+                prompt = (
+                    f"Reflection engine flagged a {cat} pattern: "
+                    f"{getattr(r, 'evidence', '')}. Suggestion: "
+                    f"{getattr(r, 'suggestion', '')}. Plan a focused "
+                    f"remediation in a separate session."
+                )
+                _add(title=title, tldr=tldr, prompt=prompt)
+        except Exception:
+            pass
+
+        # Emit a single low-severity signal summarising the proposal pass
+        # so DashPanel can show the audit trail.
+        if proposed and self.signal_bus:
+            try:
+                from src.types.signals import AgentSignal
+                self.signal_bus.emit(AgentSignal(
+                    signal_type="chips_proposed",
+                    severity="low",
+                    source_agent="analyst",
+                    title=f"proposed {len(proposed)} chip(s)",
+                    description=f"session={session_id}",
+                    context={"session_id": session_id,
+                             "count": len(proposed)},
+                ))
+            except Exception:
+                pass
+
+        return proposed
+
     def analyze(self, query: str = "", scope: str = "full") -> str:
         """Run analysis and return a text report.
 

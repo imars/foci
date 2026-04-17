@@ -144,6 +144,12 @@ function projectStatus(eventsList, running, proactivity) {
   let retries = 0;
   let lastEventAt = null;
   let lastContent = null;
+  // focus_019 inc.3 — token accounting surfaces. Tokens are cumulative
+  // across the stream; contextWindow + lastTotal come from the most
+  // recent token_usage event.
+  let tokensCumulative = 0;
+  let lastTurnTokens = 0;
+  let contextWindow = 0;
 
   for (let i = 0; i < eventsList.length; i++) {
     const e = eventsList[i];
@@ -152,6 +158,14 @@ function projectStatus(eventsList, running, proactivity) {
         agent = e.agent;
         phase = AGENT_TO_PHASE[e.agent.toLowerCase()] || e.agent;
       }
+    }
+    if (e.event_type === 'token_usage' && e.metadata) {
+      tokensCumulative = Math.max(tokensCumulative, Number(e.metadata.cumulative_total) || 0);
+      lastTurnTokens = Number(e.metadata.total) || 0;
+      if (e.metadata.context_window) {
+        contextWindow = Number(e.metadata.context_window) || contextWindow;
+      }
+      if (e.metadata.model) model = e.metadata.model;
     }
     if (e.metadata) {
       if (e.metadata.provider) provider = e.metadata.provider;
@@ -174,6 +188,9 @@ function projectStatus(eventsList, running, proactivity) {
     lastContent,
     isRunning: running,
     proactivity,
+    tokensCumulative,
+    lastTurnTokens,
+    contextWindow,
   };
 }
 

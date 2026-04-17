@@ -58,6 +58,7 @@
     if (item.type === 'agent_group' && item.output) return 2; // coder with output = prominent
     if (item.type === 'agent_group' && item.agent === 'planner') return 4; // planner only at verbose
     if (item.type === 'agent_group') return 3;
+    if (item.type === 'file_edit') return 2; // surgical edits — prominent alongside outputs
     const t = item.event?.event_type;
     const agent = item.event?.agent || '';
     if (t === 'error' || t === 'task_complete') return 1;
@@ -184,6 +185,23 @@
       // Non-groupable agent — reset group tracking
       if (!GROUPABLE_AGENTS.has(event.agent)) {
         currentAgentGroup = null;
+      }
+
+      if (event.event_type === 'file_edit') {
+        // focus_016 inc.5: surgical-edit events from CoderAgent.run_tool_mode.
+        // Render as a compact strip; click routes to OutputPreview when the
+        // path resolves under out/.
+        const path = event.metadata?.path || event.content || '';
+        items.push({
+          type: 'file_edit',
+          key: `file_edit-${event.timestamp}-${path}`,
+          event,
+          path,
+          bytesChanged: event.metadata?.bytes_changed ?? 0,
+          occurrencesReplaced: event.metadata?.occurrences_replaced ?? 0,
+          idempotent: !!event.metadata?.idempotent,
+        });
+        continue;
       }
 
       if (event.event_type === 'output_written') {
@@ -656,6 +674,31 @@
             {/if}
           </div>
         {/if}
+
+      {:else if item.type === 'file_edit'}
+        <!-- focus_016 inc.5: surgical file-edit strip -->
+        <div class="file-edit-row flex items-center gap-2 px-2 py-0.5 text-[10px]">
+          <span class="text-[var(--text-muted)] uppercase tracking-wider">
+            edit
+          </span>
+          <code class="flex-1 truncate font-mono text-[var(--text-secondary)]"
+                title={item.path}>{item.path}</code>
+          {#if item.idempotent}
+            <span class="text-[var(--text-muted)] italic">no-op</span>
+          {:else}
+            <span class="text-[var(--success, #3fb950)]">
+              {item.bytesChanged > 0 ? '+' : ''}{item.bytesChanged} B
+            </span>
+            {#if item.occurrencesReplaced > 1}
+              <span class="text-[var(--text-muted)]">
+                ×{item.occurrencesReplaced}
+              </span>
+            {/if}
+          {/if}
+          <span class="text-[var(--text-muted)] tabular-nums">
+            {formatTime(item.event.timestamp)}
+          </span>
+        </div>
 
       {:else if item.event.event_type === 'agent_start'}
         <!-- Agent separator — compact heading -->

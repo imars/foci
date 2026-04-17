@@ -66,6 +66,15 @@ class GitHubSkill:
     def create_issue(self, title: str, body: str, labels: Optional[List[str]] = None,
                      repo: Optional[str] = None) -> Dict:
         """Create a GitHub issue. Returns {"ok", "number", "url"} or error."""
+        # focus_015 inc.2: destructive_remote — gated through the matrix.
+        try:
+            from src.skills.permissions import enforce, current_proactivity
+            enforce("github_skill", "create_issue",
+                    proactivity=current_proactivity())
+        except Exception as exc:
+            if type(exc).__name__ == "PermissionDenied":
+                return {"ok": False, "error": str(exc)}
+            raise
         args = ["issue", "create", "--title", title, "--body", body]
         if labels:
             for label in labels:
@@ -138,6 +147,15 @@ class GitHubSkill:
     def create_pr(self, title: str, body: str, head: str, base: str = "main",
                   repo: Optional[str] = None) -> Dict:
         """Create a pull request. Returns {"ok", "number", "url"} or error."""
+        # focus_015 inc.2: destructive_remote — gated through the matrix.
+        try:
+            from src.skills.permissions import enforce, current_proactivity
+            enforce("github_skill", "create_pr",
+                    proactivity=current_proactivity())
+        except Exception as exc:
+            if type(exc).__name__ == "PermissionDenied":
+                return {"ok": False, "error": str(exc)}
+            raise
         args = ["pr", "create", "--title", title, "--body", body,
                 "--head", head, "--base", base]
         if repo:

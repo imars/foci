@@ -34,6 +34,27 @@ def _extract_uid(task: str) -> str | None:
 
 
 @dataclass
+class PermissionRequest:
+    """A pending interactive permission ask (focus_017 inc.1).
+
+    Queued onto TaskContext.permission_queue by permissions.enforce()
+    when the policy resolves to ASK and no pre-ack or session-cached
+    decision is present. The API endpoint POST
+    /api/tasks/{task_id}/permissions/{req_id}/decide sets `decision`
+    and fires the event; the blocked enforce() call wakes up and
+    proceeds (allow) or raises (deny).
+    """
+    id: str
+    skill: str
+    action: str
+    proactivity: int
+    created_at: float
+    event: "threading.Event" = field(default_factory=lambda: threading.Event())
+    decision: Optional[str] = None  # 'allow' | 'deny' | None
+    remember: bool = False
+
+
+@dataclass
 class TaskContext:
     """Per-task isolation: each running pipeline gets its own bus, cancel flag, and message queue."""
     bus: TaskEventBus
@@ -57,6 +78,11 @@ class TaskContext:
     # proactivity <= 1. Defaults to a lazily-created threading.Event.
     plan_approved: "threading.Event" = field(default_factory=lambda: threading.Event())
     plan_timeout: bool = False
+    # Interactive permission-request queue (focus_017 inc.1). Populated
+    # by permissions.enforce() when the policy resolves to ASK. The API
+    # layer exposes this through /api/tasks/{id}/permissions; the UI
+    # surfaces a PermissionPrompt banner per pending request.
+    permission_queue: List["PermissionRequest"] = field(default_factory=list)
 
 
 class EventEmittingRuntime(PARuntime):
@@ -314,12 +340,143 @@ class EventEmittingRuntime(PARuntime):
             )
         except Exception:  # noqa: BLE001
             pass
+        # Chip completion auto-transition (focus_015 inc.4). When a
+        # spawned session's pipeline reports task_complete, consult its
+        # parent_chip_ref and transition the parent chip to completed
+        # (or failed on non-success). Never blocks — pure best-effort.
+        if event_type == "task_complete" and ctx.session_id:
+            try:
+                self._maybe_transition_parent_chip(ctx.session_id, metadata)
+            except Exception:
+                pass
+
+    # --- Interactive permission prompt (focus_017 inc.1+2) ---
+
+    # Configurable timeout for a user reply. Per-request; matches the
+    # plan-approval gate's timeout_s pattern.
+    PERMISSION_PROMPT_TIMEOUT_S = 120.0
+
+    def _current_permission_ctx(self) -> Optional[TaskContext]:
+        """Locate the TaskContext for the thread issuing the current ask.
+
+        Reuses the existing thread-local mapping set up when a pipeline
+        invokes a node. When no thread-local context is available (e.g.
+        tests, out-of-pipeline skill calls) returns None — the caller
+        treats that as 'no provider' and falls through to default deny.
+        """
+        return self._get_current_ctx()
+
+    def install_permission_prompt_provider(self) -> None:
+        """Install the permissions.prompt_provider that queues requests
+        onto the active task's context and blocks on a reply."""
+        from src.skills import permissions as perm
+        import uuid as _uuid
+
+        def _provider(skill: str, action: str, proactivity: int) -> Optional[str]:
+            ctx = self._current_permission_ctx()
+            if ctx is None:
+                return None
+            req = PermissionRequest(
+                id=_uuid.uuid4().hex[:8],
+                skill=skill,
+                action=action,
+                proactivity=proactivity,
+                created_at=time.time(),
+            )
+            ctx.permission_queue.append(req)
+            # Emit an event so the UI knows a prompt is pending.
+            self._emit_to_ctx(
+                ctx, "permission_pending", agent="system",
+                content=f"{skill}.{action}",
+                skill=skill, action=action,
+                proactivity=proactivity, request_id=req.id,
+            )
+            acked = req.event.wait(timeout=self.PERMISSION_PROMPT_TIMEOUT_S)
+            # Drop the request from the queue regardless of outcome.
+            try:
+                ctx.permission_queue.remove(req)
+            except ValueError:
+                pass
+            if not acked or req.decision is None:
+                return None
+            # Emit resolution for audit.
+            self._emit_to_ctx(
+                ctx, "permission_resolved", agent="system",
+                content=req.decision,
+                skill=skill, action=action,
+                request_id=req.id, remember=bool(req.remember),
+            )
+            if req.remember and ctx.session_id:
+                try:
+                    from src.memory.session_store import get_session_store
+                    get_session_store().set_permission_decision(
+                        ctx.session_id, skill, action, req.decision)
+                except Exception:
+                    pass
+            return req.decision
+
+        perm.set_prompt_provider(_provider)
+
+    def _maybe_transition_parent_chip(self, spawned_session_id: str,
+                                       metadata: Dict[str, Any]) -> None:
+        from src.memory.session_store import get_session_store
+        store = get_session_store()
+        ref = store.get_parent_chip_ref(spawned_session_id)
+        if not ref:
+            return
+        parent_sid = ref.get("session_id")
+        chip_id = ref.get("chip_id")
+        if not parent_sid or not chip_id:
+            return
+        succeeded = bool(metadata.get("success", True))
+        if succeeded:
+            store.mark_chip_completed(parent_sid, chip_id)
+        else:
+            store.mark_chip_failed(parent_sid, chip_id)
 
     def _emit(self, event_type: str, agent: str = "", content: str = "", **metadata) -> None:
         """Emit to current thread's task bus (backward compat for node overrides)."""
         ctx = self._get_current_ctx()
         if ctx:
             self._emit_to_ctx(ctx, event_type, agent, content, **metadata)
+
+    # --- Token accounting (focus_019 inc.2) ---
+
+    def _emit_token_event(self, response, model_name: str = "") -> None:
+        """Extract per-turn token usage from a provider response and emit
+        a `token_usage` PipelineEvent carrying the delta + running total.
+
+        Best-effort: unknown shapes degrade to no-op; any exception is
+        swallowed so a missing field never breaks pipeline emission.
+        """
+        try:
+            from src.utils.llm_utils import (
+                extract_token_usage, context_window_for,
+            )
+            usage = extract_token_usage(response)
+            if not usage.get("total"):
+                return
+            # Cumulative lives in SimpleMemory (written by
+            # accumulate_token_usage when callers use it); read it back
+            # so the event carries both the delta and the running total.
+            from src.memory.simple_memory import get_memory
+            stats = get_memory().get("llm_stats", {}) or {}
+            cumulative_total = int(stats.get("total_tokens") or 0)
+            ctx = self._get_current_ctx()
+            if ctx is None:
+                return
+            self._emit_to_ctx(
+                ctx, "token_usage", agent="system",
+                content=f"{usage['total']} tokens",
+                prompt=usage["prompt"],
+                completion=usage["completion"],
+                total=usage["total"],
+                cumulative_total=cumulative_total,
+                model=model_name,
+                context_window=context_window_for(model_name),
+            )
+        except Exception:
+            pass
 
     # --- Plan-approval gate (focus_013 increment 3) ---
 
@@ -1349,19 +1506,28 @@ class EventEmittingRuntime(PARuntime):
                 _has_build_kw = any(kw in _lower for kw in _iterative_keywords)
                 if _has_build_kw:
                     print(f"🔄 [Loki] Iterative keyword detected with prior build in session → treating as build request")
+            # focus_018 inc.2 — chat-first proactivity baseline.
+            # Level 0 (silent): never auto-override; Loki's reply is final.
+            # Level 1 (chat):   respect Loki's decision. No keyword override.
+            # Level 2 (active): keyword-driven auto-pipeline kicks in.
+            # Level 3 (root):   aggressive overrides + standalone-only fallback.
+            # Pre-focus_018 this check fired at `>= 1`, which forced the full
+            # pipeline on any build-keyword prompt at the default level —
+            # the opposite of the intended "chat-first with per-turn
+            # spawning" design for level 1.
             proactive_override = (
                 not action_plan.run_pipeline
-                and self._proactivity >= 1
+                and self._proactivity >= 2
                 and (_has_build_kw or _has_confirmation)
             )
             # At proactivity 3 (root), override even when Loki only dispatched
             # standalone agents — the user clearly wants a file produced.
-            # Also override at levels 1-2 when query explicitly asks for a FILE
-            # (pdf, script, app, etc.) — standalone agents can't produce files.
+            # At level 2, when query explicitly asks for a FILE, standalone
+            # agents can't produce it so we still override.
             _file_keywords = ("pdf", "script", "app", "program", "file", "document", "report")
             _wants_file = any(kw in _lower for kw in _file_keywords)
             if proactive_override and _only_standalone and self._proactivity < 3 and not _wants_file:
-                proactive_override = False  # Levels 1-2: respect standalone-only (unless file requested)
+                proactive_override = False  # Level 2: respect standalone-only (unless file requested)
             if proactive_override:
                 print(f"⬆️ [Loki] Proactivity override: detected {'build request' if _has_build_kw else 'confirmation'} → run_pipeline=true")
 
@@ -1373,6 +1539,23 @@ class EventEmittingRuntime(PARuntime):
                     and any(a.get("agent") in ("architect", "coder", "tester", "executor") for a in action_plan.actions)
                 )
             )
+
+            # focus_018 inc.2 — level 0 (silent) is strict chat. Loki's
+            # reply is the full turn; no pipeline, no standalone agents.
+            # This is enforced here (not at the prompt-gate level) so the
+            # user still sees Loki think and reply even at level 0.
+            if self._proactivity == 0:
+                if needs_pipeline or action_plan.actions:
+                    self._emit_to_ctx(
+                        ctx, "agent_message", agent="loki",
+                        content=(
+                            "Silent mode — I'll reply but won't dispatch "
+                            "any agents. Raise proactivity to 1 (chat) or "
+                            "higher to enable spawning."
+                        ),
+                    )
+                needs_pipeline = False
+                action_plan.actions = []
 
             if needs_pipeline:
                 pipeline_query = self._resolve_pipeline_query(stripped, history)
@@ -1689,9 +1872,18 @@ class EventEmittingRuntime(PARuntime):
             # (before add_task), so the worktree path is already in
             # init_state. No second open here — just reuse sm_session.
 
-            # Set thread-local task_id so node overrides know which bus to use
+            # Set thread-local task_id so node overrides know which bus to use.
+            # Also bind the session id for permissions (focus_017 inc.4) so
+            # `_cached_session_decision` finds session-scoped 'remember'
+            # decisions without an explicit argument at each call site.
             def _run_with_context():
                 self._thread_task_id.value = task_id
+                try:
+                    from src.skills.permissions import set_thread_session
+                    _ctx = self._task_contexts.get(task_id)
+                    set_thread_session(_ctx.session_id if _ctx else None)
+                except Exception:
+                    pass
                 return self.run(init_state)
 
             try:

@@ -1,0 +1,85 @@
+name: focus_017
+version: "0.1.0"
+codename: interactive_permissions
+last_updated: "2026-04-17"
+author: systems_architect
+
+purpose: |
+  Close the ASK permission loop with a real interactive UI round-trip.
+  focus_013 inc.4 shipped the policy resolver + one-shot ack, but a
+  human user has no way to be prompted live — an ASK without a
+  pre-installed ack currently fails as DENY. This focus adds a request
+  queue on TaskContext, a pair of API endpoints, a PermissionPrompt
+  banner (mirroring PlanApprovalBanner), and "remember this decision"
+  persistence that converts ASKs into session-scoped allow/deny.
+
+inputs:
+  - name: increment
+    type: integer
+    description: "1..4 — each independently releasable."
+
+outputs:
+  - name: permission_request_queue
+    type: module
+    description: "Per-task queue of pending PermissionRequest objects."
+  - name: decision_persistence
+    type: module
+    description: "Session-scoped allow/deny cache for (skill, action) pairs."
+
+workflow:
+  - increment_1_request_queue_on_task_context:
+      goal: "Add PermissionRequest dataclass + pending queue on TaskContext; enforce() enqueues on ASK."
+      touches:
+        - src/api/runtime_wrapper.py
+        - src/skills/permissions.py
+      ship_criteria:
+        - "Every ASK without an ack enqueues a PermissionRequest with {id, skill, action, proactivity, created_at}."
+        - "enforce() blocks the calling thread on a threading.Event until the decision is set."
+        - "Decision timeout (configurable, default 120s) falls back to DENY with audit event."
+        - "Flag-off path unchanged: enforce() returns immediately on ALLOW."
+
+  - increment_2_api_endpoints:
+      goal: "GET/POST /api/tasks/{task_id}/permissions endpoints for listing pending + decide."
+      touches:
+        - src/api/server.py
+        - src/api/models.py
+      ship_criteria:
+        - "GET returns the pending-request list with {id, skill, action, created_at}."
+        - "POST .../{req_id}/decide body={decision: allow|deny, remember: bool} sets the Event + persists if remember."
+        - "404 when task or request not found; 409 when already decided."
+
+  - increment_3_permission_prompt_banner:
+      goal: "New Svelte component surfaces pending permission requests; user can Allow/Deny/Always-allow."
+      touches:
+        - ui/src/components/PermissionPrompt.svelte
+        - ui/src/App.svelte
+      ship_criteria:
+        - "Banner appears when a permission_pending event lands; matches PlanApprovalBanner styling."
+        - "Allow / Deny / Always-allow buttons POST the decide endpoint."
+        - "Pending-request polling is minimal — fires once per pending request, not a loop."
+
+  - increment_4_session_scoped_decision_cache:
+      goal: "`remember: true` decisions persist in session_store; subsequent enforce() consults the cache before prompting."
+      touches:
+        - src/memory/session_store.py
+        - src/skills/permissions.py
+      ship_criteria:
+        - "Cache keyed by (session_id, skill, action); entry stores decision + created_at."
+        - "ASK resolution order: per-thread ack → session cache → prompt queue."
+        - "Cache is session-scoped; deleting the session purges its cache."
+        - "Tests verify cache hit, cache miss, cache cleared on session delete."
+
+safety_constraints:
+  - "Pipeline must never block on a permission request for longer than the configured timeout; timeout → deny."
+  - "Remembered 'deny' decisions cannot be overridden without an explicit user 'clear' action (no implicit escalation)."
+  - "Session cache is per-session — never global, never cross-user."
+
+metrics:
+  - "ASK → decision round-trip (live UI): p50 <500ms, p99 <3s."
+  - "Cache hit rate on a session that granted one 'always-allow' after first ask: 100% on subsequent calls."
+  - "Flag-off regression: zero change to enforce() behaviour when matrix disabled."
+
+dependencies:
+  - focus_010
+  - focus_013  # inc.4 permission matrix is the prerequisite
+  - focus_015  # permission wraps extension gives meaningful surface area
