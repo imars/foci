@@ -1,6 +1,6 @@
 <script>
   import { sessions, activeSessionId, sessionSidebarState, sessionStates, isRunning, pinnedSessions } from '../lib/stores.js';
-  import { switchSession, createSession, deleteSession, reorderSessions, getGreekLetter, togglePin, renameSession } from '../lib/sessionManager.js';
+  import { switchSession, createSession, deleteSession, reorderSessions, getRuneLetter, togglePin, renameSession } from '../lib/sessionManager.js';
 
   const widths = { closed: 0, narrow: 40, wide: 200 };
   let width = $derived(widths[$sessionSidebarState] || 0);
@@ -149,7 +149,7 @@
     {:else}
       <button
         onclick={() => createSession()}
-        class="flex items-center gap-2 px-2 py-2 min-h-[41px] border-b border-[var(--border)] text-[var(--text-muted)] hover:text-[var(--accent)] transition-all duration-300 ease-in-out cursor-pointer shrink-0"
+        class="flex items-center gap-2 px-2 py-1 min-h-[32px] border-b border-[var(--border)] text-[var(--text-muted)] hover:text-[var(--accent)] transition-all duration-300 ease-in-out cursor-pointer shrink-0"
         title="New session"
       >
         <span class="w-8 text-center text-base shrink-0">+</span>
@@ -176,7 +176,7 @@
           oncontextmenu={(e) => e.preventDefault()}
           role="button"
           tabindex="0"
-          class="w-full flex items-center gap-2 px-2 {isWide ? 'py-0' : 'py-2'} transition-all duration-300 ease-in-out cursor-pointer relative
+          class="w-full flex items-center gap-2 px-2 {isWide ? 'py-0' : 'py-1'} transition-all duration-300 ease-in-out cursor-pointer relative
                  {draggedId === session.id ? 'opacity-30' : ''}
                  {dropTargetId === session.id && draggedId !== session.id ? 'border-t-2 !border-t-[var(--accent)]' : ''}
                  {isArmed
@@ -186,14 +186,14 @@
                      : isPinned
                        ? 'border-l-2 border-[var(--pinned)] hover:bg-[var(--bg-primary)]'
                        : 'border-l-2 border-transparent hover:bg-[var(--bg-primary)]'}"
-          title={isArmed ? 'Click to delete' : isPinned ? `📌 ${session.title || `Session ${getGreekLetter(session.index)}`}` : session.title || `Session ${getGreekLetter(session.index)}`}
+          title={isArmed ? 'Click to delete' : isPinned ? `📌 ${session.title || `Session ${getRuneLetter(session.index)}`}` : session.title || `Session ${getRuneLetter(session.index)}`}
         >
           <!-- Greek letter — long-press here = arm delete -->
           <span
             onpointerdown={() => onPointerDown(session.id, 'letter')}
-            class="w-8 text-center text-lg shrink-0 select-none {isSessionRunning ? 'session-pulse' : ''} {isPinned && !isArmed ? 'pinned-glow' : ''}"
+            class="w-8 text-center text-xs shrink-0 select-none {isSessionRunning ? 'session-pulse' : ''} {isPinned && !isArmed ? 'pinned-glow' : ''}"
             style="font-family: 'Times New Roman', 'Georgia', serif; color: {isArmed ? '#f85149' : isPinned ? 'var(--pinned)' : isActive ? 'var(--accent)' : 'var(--text-secondary)'}"
-          >{isArmed ? '×' : getGreekLetter(session.index)}</span>
+          >{isArmed ? '×' : getRuneLetter(session.index)}</span>
           {#if needsAttention}
             <span class="attention-dot"></span>
           {/if}

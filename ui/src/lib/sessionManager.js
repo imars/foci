@@ -12,15 +12,14 @@ import {
   updateSessionApi, deleteSessionApi, persistSessionEvents, checkTaskStatus, streamEvents,
 } from './api.js';
 
-const GREEK = ['α','β','γ','δ','ε','ζ','η','θ','ι','κ','λ','μ','ν','ξ','ο','π','ρ','σ','τ','υ','φ','χ','ψ','ω'];
+const RUNES = ['ᚠ','ᚢ','ᚦ','ᚨ','ᚱ','ᚲ','ᚷ','ᚹ','ᚺ','ᚾ','ᛁ','ᛃ','ᛈ','ᛇ','ᛉ','ᛊ','ᛏ','ᛒ','ᛖ','ᛗ','ᛚ','ᛜ','ᛞ','ᛟ'];
 const SUBSCRIPT_DIGITS = ['₀','₁','₂','₃','₄','₅','₆','₇','₈','₉'];
 
 /**
- * Map index to Greek letter. Wraps after 24 with subscript numbers.
- * 0→α, 23→ω, 24→α₂, 47→ω₂, 48→α₃, etc.
+ * Map index to Elder Futhark rune. Wraps after 24 with subscript numbers.
  */
-export function getGreekLetter(index) {
-  const letter = GREEK[index % 24];
+export function getRuneLetter(index) {
+  const letter = RUNES[index % 24];
   const cycle = Math.floor(index / 24);
   if (cycle === 0) return letter;
   const sub = String(cycle + 1).split('').map(d => SUBSCRIPT_DIGITS[+d]).join('');
@@ -29,6 +28,28 @@ export function getGreekLetter(index) {
 
 /** In-memory cache of session state keyed by session ID */
 const sessionCache = new Map();
+
+/** localStorage keys */
+const PROACTIVITY_KEY = (sid) => `foci:proactivity:${sid}`;
+
+/** Read per-session proactivity from localStorage (null if unset/invalid). */
+export function loadProactivityForSession(sessionId) {
+  try {
+    const raw = localStorage.getItem(PROACTIVITY_KEY(sessionId));
+    if (raw === null) return null;
+    const n = parseInt(raw, 10);
+    return Number.isFinite(n) ? n : null;
+  } catch { return null; }
+}
+
+/** Persist per-session proactivity to localStorage. */
+export function saveProactivityForSession(sessionId, level) {
+  try { localStorage.setItem(PROACTIVITY_KEY(sessionId), String(level)); } catch {}
+}
+
+function clearProactivityForSession(sessionId) {
+  try { localStorage.removeItem(PROACTIVITY_KEY(sessionId)); } catch {}
+}
 
 /** Reference to the active SSE controller (set by App.svelte) */
 let _sseCloseCallback = null;
@@ -97,7 +118,12 @@ async function restoreFromCache(sessionId) {
   // Only restore proactivity from cache if it was explicitly snapshotted
   // (i.e. from a session switch). On cold load, let the server-side fetch
   // in onMount be the source of truth — don't overwrite with default 1.
-  if (cached.proactivityLevel !== undefined) {
+  // Proactivity restore order: localStorage (per-session) → in-memory cache → leave as-is.
+  // Survives page reload; cold load falls back to global fetch in App.onMount.
+  const persisted = loadProactivityForSession(sessionId);
+  if (persisted !== null) {
+    proactivityLevel.set(persisted);
+  } else if (cached.proactivityLevel !== undefined) {
     proactivityLevel.set(cached.proactivityLevel);
   }
 
@@ -229,6 +255,7 @@ export async function deleteSession(sessionId) {
 
     // Remove from local cache
     sessionCache.delete(sessionId);
+    clearProactivityForSession(sessionId);
     sessionStates.update(prev => {
       const next = { ...prev };
       delete next[sessionId];
