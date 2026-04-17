@@ -12,7 +12,7 @@ efficiency win of the outsourcing layer: shared cache across providers.
 
 The cache never evicts automatically — artifacts are small and cheap,
 and losing a cached model means paying GPU-hours to regenerate. Manual
-cleanup via `./arc.py train-cache --prune` when the directory gets big.
+cleanup via `./tools/arc/arc.py train-cache --prune` when the directory gets big.
 """
 
 from __future__ import annotations

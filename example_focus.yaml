@@ -1,8 +1,0 @@
-version: 1.0
-focus_id: "agi-weekly-pdf-test"
-title: "AGI Weekly PDF Report"
-goal: |
-  Please produce an informative pdf, containing last weeks important AGI announcements and discoveries. Include images, links and journalistic copy.
-max_iterations: 10
-timeout_seconds: 600
-tags: [pdf, agi, report, research]

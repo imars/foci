@@ -10,7 +10,7 @@ PROMPT="${1:-Please produce an informative pdf, containing last weeks important 
 
 # Check server is running
 if ! curl -s "$BASE/" >/dev/null 2>&1; then
-    echo "Loki not running on port $PORT. Run ./start.sh first."
+    echo "Loki not running on port $PORT. Run ./scripts/start.sh first."
     exit 1
 fi
 
