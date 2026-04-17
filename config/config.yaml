@@ -26,6 +26,24 @@ github:
 # pre-increment. Flip `enabled: true` to opt into LLM-written rolling
 # summaries. On any summariser failure the operation is a safe no-op;
 # messages are never dropped by compaction.
+# Per-skill permission matrix (focus_013 increment 4).
+# Default disabled — proactivity levels drive behaviour exactly as today.
+# Flip `enabled: true` to route skill invocations (currently: git_skill
+# commit_and_push) through src/skills/permissions.py. Policies override
+# the proactivity preset per skill.action; unset names inherit the
+# preset for their category (destructive_local, destructive_remote,
+# local_read, network_read). Unknown actions default to ALLOW so
+# un-migrated skills aren't silently broken when the flag flips.
+#
+# Migration mapping (preset by proactivity level):
+#   level 0 (reactive):   local_read allow, destructive_local deny,  destructive_remote deny
+#   level 1 (suggestive): local_read allow, destructive_local ask,   destructive_remote deny
+#   level 2 (active):     local_read allow, destructive_local allow, destructive_remote ask
+#   level 3 (root):       everything allow
+permission_matrix:
+  enabled: false
+  policies: {}   # e.g. git_skill.commit_and_push: ask
+
 # Plan-approval gate (focus_013 increment 3).
 # Default disabled — architect_node flows straight into coder as today.
 # Flip `enabled: true` to insert an approval pause after Architect. At
