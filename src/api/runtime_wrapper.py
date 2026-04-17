@@ -1324,10 +1324,18 @@ class EventEmittingRuntime(PARuntime):
                 mem.set(key, None)
         except Exception:
             last_error = None
+        # focus_024 inc.3 — streaming opt-in. Pass a bound
+        # stream_fn so loki_planner can drive partial_message events
+        # via the runtime's helper when the provider supports .stream().
+        # loki_planner itself checks streaming.enabled before using it.
+        def _stream_fn(chunk_iter):
+            return self._emit_partial_tokens(
+                chunk_iter, agent="loki",
+            )
         return await asyncio.to_thread(
             loki_plan, user_prompt, history, notes, deferred,
             self._proactivity, llm, last_result, scheduled_jobs,
-            last_error,
+            last_error, _stream_fn,
         )
 
     # === Message interjection (user sends while pipeline runs) ===
