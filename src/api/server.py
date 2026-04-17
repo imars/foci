@@ -532,6 +532,9 @@ async def accept_session_chip(session_id: str, chip_id: str):
         new_session_id=new_sess["id"],
         worktree_path=ws.worktree_path,
     )
+    # focus_015 inc.4: stamp the spawned session with a reverse ref so
+    # task_complete on that session automatically transitions this chip.
+    store.set_parent_chip_ref(new_sess["id"], session_id, chip_id)
     _emit_chip_signal("chip_accepted", session_id, updated,
                       extra={"branch": str(ws.branch_name),
                              "worktree": str(ws.worktree_path),
