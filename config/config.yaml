@@ -71,6 +71,14 @@ triggers:
     enabled: false
     poll_interval_s: 300
 
+# Token-streaming (focus_023). When `enabled: true`, agents that call
+# runtime._emit_partial_tokens(stream) emit per-chunk partial_message
+# PipelineEvents that the UI coalesces into a live bubble. Default off
+# so providers without a working .stream() path keep emitting atomic
+# agent_message events unchanged.
+streaming:
+  enabled: false
+
 # Pipeline hooks (focus_013 increment 1).
 # Each entry is a shell command (or list of commands) executed on a
 # daemon thread with a 10s bounded timeout when the named event fires.
