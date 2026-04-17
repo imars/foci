@@ -81,6 +81,12 @@ memory:
     threshold_n: 50        # compact once messages > this
     keep_recent_n: 20      # always preserve this many most-recent verbatim
     min_summarise_n: 10    # skip if fewer than this would be summarised
+    # focus_015 inc.5 triggers — both default off/silent so flipping
+    # `enabled` alone doesn't start firing compactions. Set either
+    # trigger to opt in. Compaction always runs on a background thread
+    # so the caller never blocks on the LLM summariser.
+    on_session_stop: false   # fire maybe_compact() when a session closes
+    every_n_messages: 0      # fire every N add_message() calls; 0 disables
 
 # Agent spawner (hybrid in-process + subprocess)
 spawner:
