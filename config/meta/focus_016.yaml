@@ -1,0 +1,99 @@
+name: focus_016
+version: "0.1.0"
+codename: editing_primitives
+last_updated: "2026-04-17"
+author: systems_architect
+
+purpose: |
+  Give CoderAgent structured code-editing tool calls — Read, Edit, Grep,
+  Glob — alongside the current full-file / diff-splice paths. Unlocks
+  surgical multi-file edits that today require whole-file regeneration,
+  which is token-expensive and error-prone on large files. This is the
+  biggest capability delta between Foci's Coder and Claude Code.
+  The existing full-file and diff-splice paths remain intact as first-
+  class modes; the new `tool` mode is opt-in per task.
+
+inputs:
+  - name: increment
+    type: integer
+    description: "1..5 — each independently releasable."
+
+outputs:
+  - name: editing_skill
+    type: module
+    description: "src/skills/editing_skill.py exposing Read/Edit/Grep/Glob as tool functions."
+  - name: coder_mode
+    type: string
+    description: "Adds 'tool' as a fourth CoderAgent mode (joining tool-call / text-extraction / diff-based)."
+
+workflow:
+  - increment_1_editing_skill_read_grep_glob:
+      goal: "New EditingSkill exposing read_file, grep, glob — read-only tools mirroring Claude Code's Read/Grep/Glob."
+      touches:
+        - src/skills/editing_skill.py
+        - src/skills/__init__.py (registration)
+        - src/skills/registry.py (schema entry)
+      ship_criteria:
+        - "read_file(path, offset?, limit?) returns text with cat-n line numbers; bounded at 2000 lines default."
+        - "grep(pattern, glob?, path?) returns files_with_matches or content mode."
+        - "glob(pattern) returns matching paths sorted by mtime."
+        - "All three are pure-read; no filesystem mutations."
+        - "Tests cover paging, binary rejection, missing-file handling."
+
+  - increment_2_editing_skill_edit:
+      goal: "Add edit_file(path, old_string, new_string, replace_all?) with idempotency + unique-match enforcement."
+      touches:
+        - src/skills/editing_skill.py
+        - src/skills/permissions.py (new category 'edit_file')
+      ship_criteria:
+        - "edit_file requires old_string to be unique in the file unless replace_all=True."
+        - "Non-matching old_string raises EditMatchError with file context."
+        - "Idempotent: a second identical edit is a no-op with a clear diagnostic."
+        - "Route through permissions.enforce('editing_skill', 'edit_file') with destructive_local category."
+
+  - increment_3_coder_tool_mode:
+      goal: "Add 'tool' as a fourth CoderAgent generation mode; uses read/grep/edit instead of whole-file output."
+      touches:
+        - src/agents/coder.py
+        - src/agents/coder.yaml
+      ship_criteria:
+        - "coder.mode = 'tool' triggers a tool-call loop with Read/Edit/Grep exposed to the LLM."
+        - "Auto-selects 'tool' when a task targets an existing file >=8KB and requests a surgical change."
+        - "Full-file and diff-splice paths remain unchanged."
+        - "Coder emits `file_edit` PipelineEvents carrying {path, bytes_changed} per edit."
+
+  - increment_4_surgical_edit_regression:
+      goal: "pytest fixture proves a single-line edit on a 5KB file succeeds in 'tool' mode with an order-of-magnitude smaller prompt than full-file mode."
+      touches:
+        - tests/test_coder_tool_mode.py
+      ship_criteria:
+        - "Fixture file ~5KB; change: swap one identifier."
+        - "Tool-mode prompt measured <=1KB system + edit call."
+        - "Full-file mode prompt measured >=10KB (for contrast)."
+        - "Both modes produce identical final file content."
+
+  - increment_5_file_edit_events_in_ui:
+      goal: "PipelineLog renders file_edit events as a compact bar (path + bytes_changed); OutputPreview opens the edited file."
+      touches:
+        - ui/src/components/PipelineLog.svelte
+        - ui/src/components/OutputPreview.svelte
+      ship_criteria:
+        - "file_edit events render inline in the pipeline log."
+        - "Clicking opens the file in OutputPreview with the edited version."
+        - "Fallback: if path isn't resolvable in out/, render the event as text without opening the preview."
+
+safety_constraints:
+  - "edit_file MUST reject empty old_string (prevents accidental prepend-everywhere)."
+  - "Tool mode MUST still route every edit through the permission matrix."
+  - "No increment may remove the diff-splice (`knowledge.splice_step_output`) path — it is load-bearing for small-model coding."
+  - "Tool mode defaults to off; selection is auto only for the documented trigger (>=8KB + surgical task)."
+
+metrics:
+  - "Surgical-edit prompt size <=1KB (vs. full-file on same fixture)."
+  - "Edit correctness: fixture file byte-identical to expected output under both modes."
+  - "No regression in tests/test_rubik_decomposition.py (the diff-splice load-bearing test)."
+
+dependencies:
+  - focus_010
+  - focus_013  # permission matrix must cover edit_file
+  - focus_015  # permission wraps extension already landed

@@ -308,6 +308,149 @@ class CoderAgent:
         self.max_attempts = self.config.get("iteration", {}).get("max_attempts", 5)
         print(f"✅ [CoderAgent] v{self.config['version']} (tools: {len(self.tools)}, max_iter: {self.max_attempts})")
 
+    # ------------------------------------------------------------------
+    # Tool mode (focus_016 inc.3) — surgical editing via EditingSkill
+    # ------------------------------------------------------------------
+    # Self-contained entry: does not route through the existing
+    # full-file / text-extraction / diff-splice paths. Caller passes
+    # an existing file path + an instruction; we ask the LLM for a
+    # JSON list of edit_file operations and apply them via
+    # EditingSkill.edit_file (which enforces uniqueness + permissions).
+    #
+    # The JSON format is intentionally trivial so any model can
+    # produce it:
+    #
+    #     {"edits": [
+    #        {"old_string": "...", "new_string": "..."},
+    #        {"old_string": "...", "new_string": "...", "replace_all": true}
+    #     ]}
+
+    TOOL_MODE_SYSTEM_PROMPT = (
+        "You are editing an existing file with surgical precision. "
+        "Return a JSON object with an 'edits' list where each entry has "
+        "'old_string' and 'new_string' (and optional 'replace_all'). "
+        "old_string must match EXACTLY (whitespace-sensitive) and must "
+        "be unique in the file unless replace_all=true. Do not include "
+        "explanatory prose outside the JSON."
+    )
+
+    def run_tool_mode(
+        self,
+        target_file: str,
+        instruction: str,
+        llm=None,
+        max_edits: int = 10,
+    ) -> dict:
+        """Apply a set of surgical edits to an existing file.
+
+        Returns: {
+          ok: bool,
+          edits_applied: int,
+          bytes_before: int,
+          bytes_after: int,
+          file_edits: [{path, bytes_changed, occurrences_replaced}, ...],
+          error?: str,
+        }
+        """
+        import json as _json
+        from pathlib import Path as _P
+        from src.skills.editing_skill import (
+            get_editing_skill, EditError, EditMatchError,
+        )
+
+        skill = get_editing_skill()
+        path = _P(target_file)
+        if not path.exists():
+            return {"ok": False, "edits_applied": 0,
+                    "bytes_before": 0, "bytes_after": 0,
+                    "file_edits": [],
+                    "error": f"tool_mode: target file not found: {path}"}
+
+        # Slurp file into a cat-n view to embed in the prompt.
+        file_view = skill.read_file(str(path))
+        bytes_before = path.stat().st_size
+
+        llm_to_use = llm or self.llm
+        if llm_to_use is None:
+            return {"ok": False, "edits_applied": 0,
+                    "bytes_before": bytes_before, "bytes_after": bytes_before,
+                    "file_edits": [],
+                    "error": "tool_mode: no LLM available"}
+
+        prompt = (
+            f"{self.TOOL_MODE_SYSTEM_PROMPT}\n\n"
+            f"TARGET FILE: {path}\n"
+            f"FILE CONTENTS (cat -n style):\n{file_view}\n\n"
+            f"INSTRUCTION:\n{instruction}\n\n"
+            f"Respond with JSON only."
+        )
+        try:
+            response = llm_to_use.invoke(prompt)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "edits_applied": 0,
+                    "bytes_before": bytes_before, "bytes_after": bytes_before,
+                    "file_edits": [],
+                    "error": f"tool_mode: LLM call failed: {exc}"}
+
+        text = getattr(response, "content", None) or str(response)
+        # Tolerate fenced JSON blocks.
+        if "```" in text:
+            m = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL)
+            if m:
+                text = m.group(1)
+        try:
+            spec = _json.loads(text)
+        except Exception as exc:
+            return {"ok": False, "edits_applied": 0,
+                    "bytes_before": bytes_before, "bytes_after": bytes_before,
+                    "file_edits": [],
+                    "error": f"tool_mode: invalid JSON from LLM: {exc}"}
+
+        edits = spec.get("edits") or []
+        if not isinstance(edits, list):
+            return {"ok": False, "edits_applied": 0,
+                    "bytes_before": bytes_before, "bytes_after": bytes_before,
+                    "file_edits": [],
+                    "error": "tool_mode: 'edits' must be a list"}
+        edits = edits[: int(max_edits)]
+
+        file_edits: list = []
+        applied = 0
+        error: str | None = None
+        for ed in edits:
+            if not isinstance(ed, dict):
+                continue
+            try:
+                res = skill.edit_file(
+                    str(path),
+                    ed.get("old_string", ""),
+                    ed.get("new_string", ""),
+                    replace_all=bool(ed.get("replace_all", False)),
+                )
+            except (EditError, EditMatchError) as exc:
+                error = f"tool_mode: edit failed: {exc}"
+                break
+            if not res.get("ok"):
+                error = res.get("reason") or "tool_mode: edit refused"
+                break
+            applied += 1
+            file_edits.append({
+                "path": str(path),
+                "bytes_changed": res.get("bytes_after", 0) - res.get("bytes_before", 0),
+                "occurrences_replaced": res.get("occurrences_replaced", 0),
+                "idempotent": res.get("idempotent", False),
+            })
+
+        bytes_after = path.stat().st_size if path.exists() else 0
+        return {
+            "ok": error is None,
+            "edits_applied": applied,
+            "bytes_before": bytes_before,
+            "bytes_after": bytes_after,
+            "file_edits": file_edits,
+            "error": error,
+        }
+
     def _parse_task_context(self, messages: list) -> dict:
         """Extract target_filename, user_request, and tester_feedback from messages."""
         ctx = {"target_filename": "foci.py", "user_request": "", "tester_feedback": ""}

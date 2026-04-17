@@ -142,6 +142,15 @@ class EmailSkill:
              attachments: List[str] | None = None,
              html: bool = False) -> Dict[str, Any]:
         """Send an email. Returns {"ok": True, "message_id": "..."}."""
+        # focus_015 inc.2: destructive_remote — gated through the matrix.
+        try:
+            from src.skills.permissions import enforce, current_proactivity
+            enforce("email_skill", "send",
+                    proactivity=current_proactivity())
+        except Exception as exc:
+            if type(exc).__name__ == "PermissionDenied":
+                return {"ok": False, "error": str(exc)}
+            raise
         if isinstance(to, str):
             to = [to]
         if isinstance(cc, str):

@@ -66,6 +66,14 @@ def get_runtime() -> EventEmittingRuntime:
     global _runtime
     if _runtime is None:
         _runtime = EventEmittingRuntime(mode="pa")
+        # focus_017 inc.1+2: wire the interactive-permission prompt
+        # provider once, as part of runtime bootstrap. Flag-off path is
+        # still unchanged because enforce() short-circuits before the
+        # provider is consulted when permission_matrix.enabled is false.
+        try:
+            _runtime.install_permission_prompt_provider()
+        except Exception as exc:
+            print(f"⚠️ [server] permission prompt provider install failed: {exc}")
     return _runtime
 
 
@@ -152,6 +160,57 @@ async def invoke_slash_command(name: str, body: dict | None = None):
     except KeyError:
         raise HTTPException(status_code=404, detail=unknown_command_help(name))
     return result
+
+
+# --- Interactive permission prompts (focus_017 inc.2) ---
+
+@app.get("/api/tasks/{task_id}/permissions")
+async def list_task_permissions(task_id: str):
+    """Return the pending permission-request list for a task."""
+    runtime = get_runtime()
+    ctx = runtime._task_contexts.get(task_id)
+    if ctx is None:
+        raise HTTPException(status_code=404, detail=f"No active task: {task_id}")
+    return {
+        "permissions": [
+            {
+                "id": r.id, "skill": r.skill, "action": r.action,
+                "proactivity": r.proactivity, "created_at": r.created_at,
+                "decided": r.decision is not None,
+            }
+            for r in ctx.permission_queue
+        ]
+    }
+
+
+@app.post("/api/tasks/{task_id}/permissions/{request_id}/decide")
+async def decide_task_permission(task_id: str, request_id: str,
+                                   body: dict | None = None):
+    """Decide a pending permission request.
+
+    body = { "decision": "allow" | "deny", "remember": bool }
+    """
+    runtime = get_runtime()
+    ctx = runtime._task_contexts.get(task_id)
+    if ctx is None:
+        raise HTTPException(status_code=404,
+                            detail=f"No active task: {task_id}")
+    req = next((r for r in ctx.permission_queue if r.id == request_id), None)
+    if req is None:
+        raise HTTPException(status_code=404,
+                            detail=f"No pending request: {request_id}")
+    if req.decision is not None:
+        raise HTTPException(status_code=409,
+                            detail=f"Request already decided: {req.decision}")
+    data = body or {}
+    decision = str(data.get("decision", "")).strip().lower()
+    if decision not in ("allow", "deny"):
+        raise HTTPException(status_code=400,
+                            detail="decision must be 'allow' or 'deny'")
+    req.decision = decision
+    req.remember = bool(data.get("remember", False))
+    req.event.set()
+    return {"id": req.id, "decision": decision, "remember": req.remember}
 
 
 @app.post("/api/tasks/{task_id}/plan/approve")
@@ -532,6 +591,9 @@ async def accept_session_chip(session_id: str, chip_id: str):
         new_session_id=new_sess["id"],
         worktree_path=ws.worktree_path,
     )
+    # focus_015 inc.4: stamp the spawned session with a reverse ref so
+    # task_complete on that session automatically transitions this chip.
+    store.set_parent_chip_ref(new_sess["id"], session_id, chip_id)
     _emit_chip_signal("chip_accepted", session_id, updated,
                       extra={"branch": str(ws.branch_name),
                              "worktree": str(ws.worktree_path),

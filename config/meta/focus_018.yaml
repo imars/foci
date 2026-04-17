@@ -1,0 +1,91 @@
+name: focus_018
+version: "0.1.0"
+codename: conversation_baseline
+last_updated: "2026-04-17"
+author: systems_architect
+
+purpose: |
+  Realign proactivity levels with their original design intent. Today's
+  level 1 ("Suggestive") runs the full Planner→Architect→Coder→Tester
+  pipeline on every prompt. The intended design — and the right default
+  for user-facing Loki — is chat-first with per-turn spawning: Loki
+  converses, reasons about whether a request needs agent work, and
+  dispatches only when it does. This mirrors Claude Code's chat loop.
+  The machinery already exists (src.api.loki_planner.plan produces a
+  LokiActionPlan that can return a chat reply or dispatch instructions);
+  it's just not wired as the level-1 default. This focus makes it so,
+  without touching levels 2 and 3.
+
+inputs:
+  - name: increment
+    type: integer
+    description: "1..4 — each independently releasable."
+
+outputs:
+  - name: proactivity_label_map
+    type: dict
+    description: "New level → label mapping, with migration notes."
+  - name: loki_gate_wiring
+    type: module
+    description: "runtime_wrapper routes level-1 prompts through loki_planner.plan() before the full pipeline."
+
+workflow:
+  - increment_1_relabel_levels:
+      goal: "Update proactivity labels in API + UI to reflect the chat-first intent."
+      touches:
+        - src/api/server.py
+        - ui/src/lib/stores.js
+        - ui/src/App.svelte
+      ship_criteria:
+        - "Labels: 0 'silent' · 1 'chat' · 2 'active' · 3 'root'."
+        - "Tooltip/help surface describes per-level behaviour."
+        - "Existing API responses gain a `labels` block for clients to render without hardcoding."
+        - "No behaviour change yet — inc.2 does the routing shift."
+
+  - increment_2_level1_loki_gate:
+      goal: "At proactivity 1, route user prompts through loki_planner.plan() before deciding to spawn the pipeline."
+      touches:
+        - src/api/runtime_wrapper.py
+        - src/api/loki_planner.py (read-only)
+      ship_criteria:
+        - "Level 0 (silent): pure chat, no agent dispatch even if Loki's plan says dispatch."
+        - "Level 1 (chat): Loki plan.action=='reply' → return reply, no pipeline; plan.action=='dispatch' → spawn the specific agent(s) Loki chose, NOT the full pipeline by default."
+        - "Level 2 (active): today's behaviour — auto-run the full pipeline on every prompt."
+        - "Level 3 (root): unchanged."
+        - "Flag-free: default is level 1 (chat-first) post-migration."
+
+  - increment_3_migration_guidance:
+      goal: "Surface a migration note + settings UI so existing users who relied on level-1-as-pipeline-default aren't surprised."
+      touches:
+        - docs/PROACTIVITY_MIGRATION.md (new)
+        - ui/src/components/ProactivitySlider.svelte
+      ship_criteria:
+        - "New doc explains: pre-018 level 1 ≈ post-018 level 2."
+        - "UI shows a one-shot banner on first post-018 session: 'proactivity labels changed — tap for details'."
+        - "First-run check: if the user had the old default (level 1) persisted, show the banner; dismiss persists."
+
+  - increment_4_regression_coverage:
+      goal: "pytest proves the level-1 route is conversational: short 'hi' goes to chat, 'build me an X' goes to dispatch."
+      touches:
+        - tests/test_conversation_baseline.py
+      ship_criteria:
+        - "Fixture: mock loki_planner.plan so tests are deterministic."
+        - "Level 0 'build X' → no dispatch."
+        - "Level 1 'hi' → plan.reply returned, no pipeline call."
+        - "Level 1 'build me X' → dispatch path taken; pipeline agents entered."
+        - "Level 2 'hi' → full pipeline runs (backward-compat sanity)."
+
+safety_constraints:
+  - "inc.2 must not change the behaviour of level 2 or level 3 — only level 0 and 1."
+  - "Level-1 dispatch must be per-turn: a single request cannot silently escalate mid-conversation."
+  - "Level 0 is strict chat: Loki cannot spawn agents even if its plan says so. UI must reflect this (disabled 'dispatch' path)."
+
+metrics:
+  - "Level-1 round-trip latency for chat-only prompts: <500ms p50 (no pipeline boot)."
+  - "Level-1 false-positive dispatch rate on chat-like prompts: <5% on the regression fixture."
+  - "Zero change to level 2 / level 3 behaviour vs. pre-018 baseline."
+
+dependencies:
+  - focus_010
+  - focus_013  # permission matrix presets are keyed by proactivity; relabel must not break the mapping
+  - focus_015  # inc.3 Analyst chip proposer uses proactivity threshold — needs to keep working
