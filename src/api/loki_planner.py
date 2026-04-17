@@ -116,11 +116,24 @@ def _get_environment_summary() -> str:
 def _build_context(conversation_history: List[Dict], notes: List[str],
                    deferred: List[Dict], last_result: Optional[str] = None,
                    reflections_text: str = "",
-                   scheduled_jobs: Optional[List[Dict]] = None) -> str:
+                   scheduled_jobs: Optional[List[Dict]] = None,
+                   last_error: Optional[Dict] = None) -> str:
     parts = []
     env_summary = _get_environment_summary()
     if env_summary:
         parts.append(env_summary)
+    # focus_020 inc.4 — surface the last structured AgentError so Loki
+    # can branch on .kind without grepping content. Only the most recent
+    # error is shown; cleared once a subsequent non-error turn lands.
+    if last_error:
+        kind = last_error.get("kind", "unknown")
+        agent = last_error.get("agent", "?")
+        msg = str(last_error.get("message", ""))[:300]
+        retriable = last_error.get("retriable", False)
+        parts.append(
+            f"Last failure (structured):\n  kind={kind} agent={agent} "
+            f"retriable={retriable}\n  {msg}"
+        )
     if conversation_history:
         recent = conversation_history[-12:]  # Last 6 turns
         lines = []
@@ -214,10 +227,26 @@ def _parse_plan(text: str) -> LokiActionPlan:
     return LokiActionPlan(reply=text.strip() or "I'm here to help! What would you like to do?")
 
 
+def _streaming_enabled() -> bool:
+    """Read streaming.enabled from config.yaml. Default False."""
+    try:
+        import yaml
+        from pathlib import Path
+        p = Path(__file__).resolve().parents[2] / "config" / "config.yaml"
+        if not p.exists():
+            return False
+        data = yaml.safe_load(p.read_text()) or {}
+        return bool((data.get("streaming") or {}).get("enabled", False))
+    except Exception:
+        return False
+
+
 def plan(user_prompt: str, conversation_history: List[Dict],
          notes: List[str], deferred: List[Dict],
          proactivity: int, llm, last_result: Optional[str] = None,
-         scheduled_jobs: Optional[List[Dict]] = None) -> LokiActionPlan:
+         scheduled_jobs: Optional[List[Dict]] = None,
+         last_error: Optional[Dict] = None,
+         stream_fn=None) -> LokiActionPlan:
     """Generate a Loki action plan for the given user prompt."""
     # Run reflection analysis (heuristic, no LLM, fast)
     reflections_text = ""
@@ -230,16 +259,64 @@ def plan(user_prompt: str, conversation_history: List[Dict],
 
     context = _build_context(conversation_history, notes, deferred, last_result,
                              reflections_text=reflections_text,
-                             scheduled_jobs=scheduled_jobs)
+                             scheduled_jobs=scheduled_jobs,
+                             last_error=last_error)
     system = SYSTEM_PROMPT.format(proactivity=proactivity, context=context)
     prompt = f"{system}\n\nUser: {user_prompt}"
 
     try:
+        # focus_024 inc.3 — opt-in streaming path. When the caller
+        # supplied a stream_fn AND streaming.enabled AND the provider
+        # supports .stream(), collect tokens live via the helper
+        # (which emits partial_message events + the atomic final).
+        # Otherwise fall through to the classic invoke path.
+        streamed_text = None
+        if stream_fn is not None and _streaming_enabled() \
+                and hasattr(llm, "stream"):
+            try:
+                streamed_text = stream_fn(llm.stream(prompt))
+            except Exception as exc:
+                print(f"⚠️ [Loki Planner] streaming failed, falling back: {exc}")
+                streamed_text = None
+
+        if streamed_text is not None:
+            # Token accounting from streaming path is not straightforward
+            # (chunks don't always carry usage_metadata); the atomic
+            # agent_message emitted downstream is what consumers rely on.
+            text = streamed_text.strip()
+            return _parse_plan(text)
+
         response = llm.invoke(prompt)
+        # focus_019 inc.1 — accumulate token usage into llm_stats
+        try:
+            from src.utils.llm_utils import accumulate_token_usage
+            model_name = getattr(llm, "model_name", "") or getattr(llm, "model", "")
+            accumulate_token_usage(response, model_name=str(model_name))
+        except Exception:
+            pass
         text = response.content.strip()
         return _parse_plan(text)
     except Exception as e:
         print(f"⚠️ [Loki Planner] LLM call failed: {type(e).__name__}: {e}")
+        # focus_020 inc.2 — surface the failure as a structured AgentError
+        # so downstream consumers (Analyst, reflection engine) can react
+        # without content-matching the reply string.
+        try:
+            from src.types.agent_error import classify_exception
+            from src.runtime.signal_bus import get_signal_bus
+            from src.types.signals import AgentSignal
+            err = classify_exception(e, agent="loki",
+                                       context={"phase": "plan"})
+            get_signal_bus().emit(AgentSignal(
+                signal_type="agent_error",
+                severity="high" if not err.retriable else "medium",
+                source_agent="loki",
+                title=f"loki planner {err.kind}: {err.message[:80]}",
+                description=err.message,
+                context={**err.to_event_metadata(), "phase": "plan"},
+            ))
+        except Exception:
+            pass
         return LokiActionPlan(
             reply="I'm here — what can I help you with?",
         )

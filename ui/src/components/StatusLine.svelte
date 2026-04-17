@@ -26,6 +26,21 @@
   let elapsed = $state('');
   let timer = null;
 
+  // focus_019 inc.3 — format tokens as compact k/M + context-window fill.
+  function formatTokens(n) {
+    if (!n || n < 0) return '';
+    if (n < 1000) return `${n}`;
+    if (n < 1_000_000) return `${(n / 1000).toFixed(1)}k`;
+    return `${(n / 1_000_000).toFixed(2)}M`;
+  }
+
+  function budgetColor(fill) {
+    if (fill == null) return 'var(--text-muted)';
+    if (fill > 0.85) return 'var(--error, #f85149)';
+    if (fill > 0.50) return 'var(--warning, #d29922)';
+    return 'var(--success, #3fb950)';
+  }
+
   function formatElapsed(sec) {
     if (sec < 60) return `${Math.floor(sec)}s`;
     const m = Math.floor(sec / 60);
@@ -95,6 +110,21 @@
 
     {#if elapsed}
       <span class="text-[var(--text-muted)]">· {elapsed}</span>
+    {/if}
+
+    {#if $statusLine.tokensCumulative > 0}
+      {@const fill = $statusLine.contextWindow
+        ? $statusLine.tokensCumulative / $statusLine.contextWindow
+        : null}
+      <span
+        class="text-[var(--text-muted)]"
+        title="cumulative tokens{$statusLine.contextWindow
+          ? ` · ${(fill * 100).toFixed(1)}% of ${formatTokens($statusLine.contextWindow)}`
+          : ''}"
+      >· </span>
+      <span style="color: {budgetColor(fill)}">
+        {formatTokens($statusLine.tokensCumulative)}{#if fill != null}&nbsp;·&nbsp;{(fill * 100).toFixed(0)}%{/if}
+      </span>
     {/if}
   </div>
 {/if}

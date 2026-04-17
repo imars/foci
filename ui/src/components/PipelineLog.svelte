@@ -58,6 +58,9 @@
     if (item.type === 'agent_group' && item.output) return 2; // coder with output = prominent
     if (item.type === 'agent_group' && item.agent === 'planner') return 4; // planner only at verbose
     if (item.type === 'agent_group') return 3;
+    if (item.type === 'file_edit') return 2; // surgical edits — prominent alongside outputs
+    if (item.type === 'agent_error') return 1; // always-prominent failure signal
+    if (item.type === 'streaming_message') return 2; // streamed agent messages — prominent
     const t = item.event?.event_type;
     const agent = item.event?.agent || '';
     if (t === 'error' || t === 'task_complete') return 1;
@@ -86,6 +89,64 @@
           timestamp: event.timestamp,
           key: `user-${i}`,
         });
+        continue;
+      }
+
+      // focus_020 inc.3 — structured errors are always-prominent and
+      // render with their own row. Keep this branch ABOVE the Loki-turn
+      // grouping below so a loki-origin agent_error (e.g. planner LLM
+      // timeout) isn't silently absorbed into the turn summary.
+      if (event.event_type === 'agent_error') {
+        const kind = event.metadata?.kind || 'unknown';
+        items.push({
+          type: 'agent_error',
+          key: `agent_error-${event.timestamp}-${kind}-${i}`,
+          event,
+          kind,
+          retriable: !!event.metadata?.retriable,
+        });
+        continue;
+      }
+
+      // focus_023 inc.2 — streamed token chunks. Coalesce partial_message
+      // deltas into a single 'streaming_message' item keyed by stream_id
+      // so a series of partial_message events renders as ONE growing
+      // bubble. done=true settles the bubble. A subsequent atomic
+      // agent_message with metadata.streamed=true is suppressed (the
+      // streamed bubble IS the message).
+      if (event.event_type === 'partial_message') {
+        const sid = event.metadata?.stream_id || 'unknown';
+        let existing = null;
+        for (let j = items.length - 1; j >= 0; j--) {
+          if (items[j].type === 'streaming_message' && items[j].streamId === sid) {
+            existing = items[j];
+            break;
+          }
+        }
+        if (!existing) {
+          existing = {
+            type: 'streaming_message',
+            streamId: sid,
+            agent: event.agent || 'system',
+            key: `stream-${sid}`,
+            buffer: '',
+            done: false,
+            error: '',
+            timestamp: event.timestamp,
+          };
+          items.push(existing);
+        }
+        if (event.metadata?.done) {
+          existing.done = true;
+          if (event.metadata?.error) existing.error = event.metadata.error;
+        } else if (event.content) {
+          existing.buffer += event.content;
+        }
+        continue;
+      }
+      if (event.event_type === 'agent_message' && event.metadata?.streamed) {
+        // Atomic final landed alongside the streamed bubble — already
+        // shown. Skip so we don't double-render.
         continue;
       }
 
@@ -184,6 +245,23 @@
       // Non-groupable agent — reset group tracking
       if (!GROUPABLE_AGENTS.has(event.agent)) {
         currentAgentGroup = null;
+      }
+
+      if (event.event_type === 'file_edit') {
+        // focus_016 inc.5: surgical-edit events from CoderAgent.run_tool_mode.
+        // Render as a compact strip; click routes to OutputPreview when the
+        // path resolves under out/.
+        const path = event.metadata?.path || event.content || '';
+        items.push({
+          type: 'file_edit',
+          key: `file_edit-${event.timestamp}-${path}`,
+          event,
+          path,
+          bytesChanged: event.metadata?.bytes_changed ?? 0,
+          occurrencesReplaced: event.metadata?.occurrences_replaced ?? 0,
+          idempotent: !!event.metadata?.idempotent,
+        });
+        continue;
       }
 
       if (event.event_type === 'output_written') {
@@ -657,6 +735,79 @@
           </div>
         {/if}
 
+      {:else if item.type === 'agent_error'}
+        <!-- focus_020 inc.3: structured error row with kind chip -->
+        {@const kindColor = {
+          validation: 'var(--warning, #d29922)',
+          llm_timeout: 'var(--warning, #d29922)',
+          tool_error: 'var(--accent, #f0883e)',
+          permission_denied: 'var(--error, #f85149)',
+          resource_exhausted: 'var(--error, #f85149)',
+          internal: 'var(--error, #f85149)',
+          unknown: 'var(--text-muted, #8b949e)',
+        }[item.kind] || 'var(--text-muted, #8b949e)'}
+        <div class="agent-error-row flex items-center gap-2 px-2 py-0.5 text-[10px]"
+             title={item.event.content || ''}>
+          <span class="text-[var(--text-muted)] uppercase tracking-wider">
+            agent_err
+          </span>
+          <span
+            class="kind-chip px-1.5 py-[1px] rounded-full border font-mono text-[9px] uppercase tracking-wider"
+            style="color: {kindColor}; border-color: {kindColor}80"
+          >{item.kind}</span>
+          {#if !item.retriable}
+            <span class="text-[9px] text-[var(--text-muted)]">· terminal</span>
+          {/if}
+          <span class="flex-1 truncate text-[var(--text-secondary)]">
+            {item.event.content}
+          </span>
+          <span class="text-[var(--text-muted)] tabular-nums">
+            {formatTime(item.event.timestamp)}
+          </span>
+        </div>
+
+      {:else if item.type === 'streaming_message'}
+        <!-- focus_023 inc.2: streamed message bubble, appended live -->
+        <div class="streaming-bubble flex items-start gap-2 py-1">
+          <AgentBadge agent={item.agent} small={true} />
+          <div class="flex-1 text-xs text-[var(--text-primary)] whitespace-pre-wrap break-words">
+            {item.buffer}{#if !item.done}<span class="stream-caret">▍</span>{/if}
+            {#if item.done && item.error}
+              <div class="text-[10px] text-[var(--error,#f85149)] mt-1">
+                stream error: {item.error}
+              </div>
+            {/if}
+          </div>
+          <span class="text-[9px] text-[var(--text-muted)] tabular-nums shrink-0">
+            {formatTime(item.timestamp)}
+          </span>
+        </div>
+
+      {:else if item.type === 'file_edit'}
+        <!-- focus_016 inc.5: surgical file-edit strip -->
+        <div class="file-edit-row flex items-center gap-2 px-2 py-0.5 text-[10px]">
+          <span class="text-[var(--text-muted)] uppercase tracking-wider">
+            edit
+          </span>
+          <code class="flex-1 truncate font-mono text-[var(--text-secondary)]"
+                title={item.path}>{item.path}</code>
+          {#if item.idempotent}
+            <span class="text-[var(--text-muted)] italic">no-op</span>
+          {:else}
+            <span class="text-[var(--success, #3fb950)]">
+              {item.bytesChanged > 0 ? '+' : ''}{item.bytesChanged} B
+            </span>
+            {#if item.occurrencesReplaced > 1}
+              <span class="text-[var(--text-muted)]">
+                ×{item.occurrencesReplaced}
+              </span>
+            {/if}
+          {/if}
+          <span class="text-[var(--text-muted)] tabular-nums">
+            {formatTime(item.event.timestamp)}
+          </span>
+        </div>
+
       {:else if item.event.event_type === 'agent_start'}
         <!-- Agent separator — compact heading -->
         {#if item.event.content}
@@ -786,5 +937,17 @@
     padding: 0;
     transition: opacity 0.15s ease, max-height 0.3s ease 0.15s, margin 0.3s ease 0.15s, padding 0.3s ease 0.15s;
     pointer-events: none;
+  }
+  /* focus_023 inc.2 — streamed-message caret */
+  .stream-caret {
+    display: inline-block;
+    margin-left: 1px;
+    color: var(--agent-loki, #d29922);
+    animation: caret-blink 0.8s steps(2) infinite;
+  }
+  @keyframes caret-blink {
+    0% { opacity: 1; }
+    50% { opacity: 0.25; }
+    100% { opacity: 1; }
   }
 </style>

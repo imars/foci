@@ -54,6 +54,31 @@ plan_approval_gate:
   enabled: false
   timeout_s: 600
 
+# Remote/external inbound triggers (focus_021).
+# `enabled: true` keeps the POST /api/triggers/inbound endpoint live.
+# When `hmac_secret` is set (here or via FOCI_TRIGGER_SECRET env), the
+# endpoint requires a valid X-Foci-Signature: sha256=<hex> header.
+# Empty secret → advisory mode (requests accepted without signature).
+# `email.enabled: true` starts a background IMAP poller when the
+# existing EMAIL_IMAP_* env vars are also configured. Poller respects
+# the current proactivity: at level 0 (silent) the message is recorded
+# but no task is spawned.
+triggers:
+  enabled: true
+  hmac_secret: ""
+  rate_limit_per_min: 60
+  email:
+    enabled: false
+    poll_interval_s: 300
+
+# Token-streaming (focus_023). When `enabled: true`, agents that call
+# runtime._emit_partial_tokens(stream) emit per-chunk partial_message
+# PipelineEvents that the UI coalesces into a live bubble. Default off
+# so providers without a working .stream() path keep emitting atomic
+# agent_message events unchanged.
+streaming:
+  enabled: false
+
 # Pipeline hooks (focus_013 increment 1).
 # Each entry is a shell command (or list of commands) executed on a
 # daemon thread with a 10s bounded timeout when the named event fires.
@@ -81,6 +106,12 @@ memory:
     threshold_n: 50        # compact once messages > this
     keep_recent_n: 20      # always preserve this many most-recent verbatim
     min_summarise_n: 10    # skip if fewer than this would be summarised
+    # focus_015 inc.5 triggers — both default off/silent so flipping
+    # `enabled` alone doesn't start firing compactions. Set either
+    # trigger to opt in. Compaction always runs on a background thread
+    # so the caller never blocks on the LLM summariser.
+    on_session_stop: false   # fire maybe_compact() when a session closes
+    every_n_messages: 0      # fire every N add_message() calls; 0 disables
 
 # Agent spawner (hybrid in-process + subprocess)
 spawner:

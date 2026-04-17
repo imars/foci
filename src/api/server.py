@@ -66,6 +66,14 @@ def get_runtime() -> EventEmittingRuntime:
     global _runtime
     if _runtime is None:
         _runtime = EventEmittingRuntime(mode="pa")
+        # focus_017 inc.1+2: wire the interactive-permission prompt
+        # provider once, as part of runtime bootstrap. Flag-off path is
+        # still unchanged because enforce() short-circuits before the
+        # provider is consulted when permission_matrix.enabled is false.
+        try:
+            _runtime.install_permission_prompt_provider()
+        except Exception as exc:
+            print(f"⚠️ [server] permission prompt provider install failed: {exc}")
     return _runtime
 
 
@@ -86,6 +94,13 @@ async def startup_init():
         get_runtime().start_scheduler()
     except Exception as e:
         print(f"⚠️ [server] scheduler start failed: {e}")
+    # focus_021 inc.2 — start the optional IMAP email poller. No-op
+    # unless triggers.email.enabled + IMAP creds are both set.
+    try:
+        from src.api.triggers import start_email_poller_if_configured
+        await start_email_poller_if_configured(get_runtime())
+    except Exception as e:
+        print(f"⚠️ [server] email trigger poller skipped: {e}")
 
 
 @app.on_event("shutdown")
@@ -134,6 +149,53 @@ async def send_message(task_id: str, body: MessageBody):
     return {"reply": reply}
 
 
+# --- Remote/external inbound triggers (focus_021 inc.1) ---
+
+@app.post("/api/triggers/inbound")
+async def trigger_inbound(request: Request):
+    """Accept an inbound trigger (webhook / email-relay / cron).
+
+    Body must be JSON. HMAC-SHA256 signature in `X-Foci-Signature`
+    (hex or `sha256=<hex>`) required when a secret is configured.
+    Returns the trigger record + spawned task/session ids.
+    """
+    from src.api import triggers as triggers_mod
+    cfg = triggers_mod._load_config()
+    if not cfg.get("enabled", True):
+        raise HTTPException(status_code=503, detail="Triggers disabled")
+
+    body_bytes = await request.body()
+    secret = triggers_mod._resolve_hmac_secret(cfg)
+    sig = request.headers.get("X-Foci-Signature", "")
+    if not triggers_mod.verify_signature(secret, body_bytes, sig):
+        raise HTTPException(status_code=401,
+                            detail="Invalid or missing signature")
+
+    try:
+        payload = json.loads(body_bytes.decode("utf-8")) if body_bytes else {}
+    except json.JSONDecodeError:
+        raise HTTPException(status_code=400, detail="Body must be JSON")
+
+    source = str(payload.get("source") or "webhook")
+    prompt = triggers_mod.extract_prompt(payload)
+    from_addr = str(payload.get("from") or payload.get("from_addr") or "")
+    subject = str(payload.get("subject") or "")
+
+    runtime = get_runtime()
+    rec = await triggers_mod.spawn_from_trigger(
+        runtime, source=source, prompt=prompt,
+        from_addr=from_addr, subject=subject,
+    )
+    return rec.as_dict()
+
+
+@app.get("/api/triggers")
+async def list_triggers(limit: int = 10):
+    """Return the most recent N trigger records for Dash observability."""
+    from src.api.triggers import TriggerLedger
+    return {"triggers": TriggerLedger.get().recent(limit=int(limit))}
+
+
 # --- Slash commands (focus_014 increment 1) ---
 
 @app.get("/api/commands")
@@ -152,6 +214,57 @@ async def invoke_slash_command(name: str, body: dict | None = None):
     except KeyError:
         raise HTTPException(status_code=404, detail=unknown_command_help(name))
     return result
+
+
+# --- Interactive permission prompts (focus_017 inc.2) ---
+
+@app.get("/api/tasks/{task_id}/permissions")
+async def list_task_permissions(task_id: str):
+    """Return the pending permission-request list for a task."""
+    runtime = get_runtime()
+    ctx = runtime._task_contexts.get(task_id)
+    if ctx is None:
+        raise HTTPException(status_code=404, detail=f"No active task: {task_id}")
+    return {
+        "permissions": [
+            {
+                "id": r.id, "skill": r.skill, "action": r.action,
+                "proactivity": r.proactivity, "created_at": r.created_at,
+                "decided": r.decision is not None,
+            }
+            for r in ctx.permission_queue
+        ]
+    }
+
+
+@app.post("/api/tasks/{task_id}/permissions/{request_id}/decide")
+async def decide_task_permission(task_id: str, request_id: str,
+                                   body: dict | None = None):
+    """Decide a pending permission request.
+
+    body = { "decision": "allow" | "deny", "remember": bool }
+    """
+    runtime = get_runtime()
+    ctx = runtime._task_contexts.get(task_id)
+    if ctx is None:
+        raise HTTPException(status_code=404,
+                            detail=f"No active task: {task_id}")
+    req = next((r for r in ctx.permission_queue if r.id == request_id), None)
+    if req is None:
+        raise HTTPException(status_code=404,
+                            detail=f"No pending request: {request_id}")
+    if req.decision is not None:
+        raise HTTPException(status_code=409,
+                            detail=f"Request already decided: {req.decision}")
+    data = body or {}
+    decision = str(data.get("decision", "")).strip().lower()
+    if decision not in ("allow", "deny"):
+        raise HTTPException(status_code=400,
+                            detail="decision must be 'allow' or 'deny'")
+    req.decision = decision
+    req.remember = bool(data.get("remember", False))
+    req.event.set()
+    return {"id": req.id, "decision": decision, "remember": req.remember}
 
 
 @app.post("/api/tasks/{task_id}/plan/approve")
@@ -179,16 +292,37 @@ async def task_status(task_id: str):
     return {"active": not bus.is_closed, "event_count": bus.event_count}
 
 
+# focus_018 inc.1 — proactivity labels now reflect the intended design
+# (chat-first baseline, not auto-pipeline). Clients can render directly
+# off this block instead of hardcoding the four names.
+PROACTIVITY_LABELS = {
+    0: {"name": "silent",
+        "tagline": "Loki replies only. No agent dispatch, no side effects."},
+    1: {"name": "chat",
+        "tagline": "Loki chats and dispatches agents when the request needs them."},
+    2: {"name": "active",
+        "tagline": "Loki runs the full pipeline proactively on build-style prompts."},
+    3: {"name": "root",
+        "tagline": "Autonomous observability + intervention; full tool access."},
+}
+
+
 @app.get("/api/settings/proactivity")
 async def get_proactivity():
-    """Get Loki's current proactivity level."""
+    """Get Loki's current proactivity level + all level labels."""
     runtime = get_runtime()
-    return {"proactivity": runtime.proactivity}
+    return {"proactivity": runtime.proactivity, "labels": PROACTIVITY_LABELS}
 
 
 @app.post("/api/settings/proactivity")
 async def set_proactivity(body: dict):
-    """Set Loki's proactivity level (0=reactive, 1=suggestive, 2=active, 3=root).
+    """Set Loki's proactivity level.
+
+    Levels (focus_018):
+      0 silent — Loki replies only; no agents dispatched
+      1 chat   — chat-first with per-turn spawning (default)
+      2 active — aggressive auto-pipeline on build-style prompts
+      3 root   — autonomous analyst + full tool access
 
     Root mode (3) auto-binds the active session to the foci workspace.
     Exiting root unbinds it. Pass session_id in the body for binding.
@@ -532,6 +666,9 @@ async def accept_session_chip(session_id: str, chip_id: str):
         new_session_id=new_sess["id"],
         worktree_path=ws.worktree_path,
     )
+    # focus_015 inc.4: stamp the spawned session with a reverse ref so
+    # task_complete on that session automatically transitions this chip.
+    store.set_parent_chip_ref(new_sess["id"], session_id, chip_id)
     _emit_chip_signal("chip_accepted", session_id, updated,
                       extra={"branch": str(ws.branch_name),
                              "worktree": str(ws.worktree_path),
@@ -1283,11 +1420,29 @@ async def get_memory_stats():
     except Exception:
         pass
 
+    # focus_019 inc.3 — surface the cumulative token counter + context
+    # window so the StatusLine can render a compact budget meter.
+    llm_stats = memory.get("llm_stats", {}) or {}
+    model_name = llm_stats.get("model", "")
+    try:
+        from src.utils.llm_utils import context_window_for
+        window = context_window_for(model_name)
+    except Exception:
+        window = 0
+
     return {
         "conversations": len(loki_history) // 2,  # Each turn is 2 entries (human + assistant)
         "loki_notes": len(loki_notes),
         "vector_entries": vector_entries,
         "last_result": last_result,
+        "tokens": {
+            "total": int(llm_stats.get("total_tokens") or 0),
+            "last_prompt": int(llm_stats.get("last_prompt_tokens") or 0),
+            "last_completion": int(llm_stats.get("last_completion_tokens") or 0),
+            "calls": int(llm_stats.get("calls") or 0),
+            "model": model_name,
+            "context_window": window,
+        },
     }
 
 

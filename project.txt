@@ -1,2 +1,0 @@
-# DEPRECATED – see project.yaml (the new canonical, machine-readable protocol definition)
-# Last version in this file was v1.5 (2026-02-19). All future changes live in project.yaml.

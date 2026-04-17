@@ -8,11 +8,16 @@
   import StatusLine from './components/StatusLine.svelte';
   import ChapterToC from './components/ChapterToC.svelte';
   import PlanApprovalBanner from './components/PlanApprovalBanner.svelte';
+  import PermissionPrompt from './components/PermissionPrompt.svelte';
+  import ProactivityMigrationBanner from './components/ProactivityMigrationBanner.svelte';
   import { submitTask, streamEvents, cancelTask, sendMessage, fetchWorkspaces, fetchProactivity } from './lib/api.js';
   import { events, currentTaskId, isRunning, latestOutput, sidebarOpen, proactivityLevel, activeSessionId, sessions, sessionStates, activeWorkspace, workspaces, workspacePickerOpen, workspaceIndexStatus } from './lib/stores.js';
   import { initSessions, autoTitle, setSseCloseCallback, setSseReconnectCallback, updateSessionState, saveProactivityForSession } from './lib/sessionManager.js';
 
-  const proactivityLabels = ['reactive', 'suggestive', 'active', 'root'];
+  // focus_018 inc.1 — chat-first labels replace the pre-focus_018 names.
+  // Server exposes the canonical source via GET /api/settings/proactivity
+  // but we keep a frontend fallback so the UI never renders 'undefined'.
+  const proactivityLabels = ['silent', 'chat', 'active', 'root'];
   const proactivityColors = ['var(--text-muted)', 'var(--warning)', 'var(--agent-loki)', '#ff2222'];
 
   async function setProactivity(level, { exitingRoot = false } = {}) {
@@ -319,6 +324,12 @@
 
     <!-- Plan-approval gate banner (focus_013 inc.3; silent when gate off) -->
     <PlanApprovalBanner />
+
+    <!-- Interactive permission prompt (focus_017 inc.3; silent when matrix off) -->
+    <PermissionPrompt />
+
+    <!-- Proactivity relabel migration notice (focus_018 inc.3) -->
+    <ProactivityMigrationBanner />
 
     <!-- Pipeline log -->
     <PipelineLog />

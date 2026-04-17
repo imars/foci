@@ -813,7 +813,8 @@ class LearnerAgent:
                             consistency_weight: float = 0.8,
                             llm_validator_floor: float = 0.80,
                             llm_override=None,
-                            use_seq2seq_hint: bool = True) -> Dict[str, Any]:
+                            use_seq2seq_hint: bool = True,
+                            eval_mode: bool = False) -> Dict[str, Any]:
         """Solve an ARC puzzle via an LLM↔transformer conversation loop.
 
         The LLM proposes candidate rules + output grids. The transformer scores
@@ -1566,34 +1567,40 @@ class LearnerAgent:
 
         result["elapsed_s"] = round(time.time() - start, 1)
 
-        if result["status"] == "correct" and profile and best_rule:
-            try:
-                self._record_concept_example(
-                    profile, test_input, best_rule)
-            except Exception:
-                pass
+        # eval_mode disables in-place feedback writes so a batch run is
+        # reproducible — the concept dataset and per-puzzle-type validator
+        # weights shift results on subsequent runs otherwise.
+        if eval_mode:
+            print("  🔒 [eval_mode] skipping concept + validator feedback writes")
+        else:
+            if result["status"] == "correct" and profile and best_rule:
+                try:
+                    self._record_concept_example(
+                        profile, test_input, best_rule)
+                except Exception:
+                    pass
 
-        # Feedback-driven validator weight learning.
-        # Record the outcome so future runs on this puzzle type can use
-        # learned weights from the observed correct/wrong feature patterns.
-        try:
-            from src.transformers.validators import (
-                record_solve_outcome, SelfConsistencyValidator,
-            )
-            if best_pred is not None and profile:
-                pt_info = profile.get("puzzle_type_classifier", {})
-                ptype = (pt_info.get("class") if isinstance(pt_info, dict)
-                         else None) or "unknown"
-                v = SelfConsistencyValidator(puzzle_type=ptype)
-                _, breakdown = v.score_with_breakdown(
-                    best_pred, train_examples, test_input)
-                record_solve_outcome(
-                    ptype,
-                    correct=(result["status"] == "correct"),
-                    best_breakdown=breakdown,
+            # Feedback-driven validator weight learning.
+            # Record the outcome so future runs on this puzzle type can use
+            # learned weights from the observed correct/wrong feature patterns.
+            try:
+                from src.transformers.validators import (
+                    record_solve_outcome, SelfConsistencyValidator,
                 )
-        except Exception as e:
-            print(f"  ⚠️ [Feedback] failed to record: {e}")
+                if best_pred is not None and profile:
+                    pt_info = profile.get("puzzle_type_classifier", {})
+                    ptype = (pt_info.get("class") if isinstance(pt_info, dict)
+                             else None) or "unknown"
+                    v = SelfConsistencyValidator(puzzle_type=ptype)
+                    _, breakdown = v.score_with_breakdown(
+                        best_pred, train_examples, test_input)
+                    record_solve_outcome(
+                        ptype,
+                        correct=(result["status"] == "correct"),
+                        best_breakdown=breakdown,
+                    )
+            except Exception as e:
+                print(f"  ⚠️ [Feedback] failed to record: {e}")
 
         if result["status"] != "correct" and self.signal_bus:
             self._emit_arc_signal(result)
@@ -2278,15 +2285,101 @@ class LearnerAgent:
 
         for op_name in ("keep_largest_component",
                          "crop_to_largest_component"):
+            for which in ("largest", "smallest"):
+                for conn in (4, 8):
+                    program = [{
+                        "op": op_name,
+                        "params": {"connectivity": conn, "which": which},
+                    }]
+                    cand = self._candidate_from_program(
+                        program, test_input, train_examples,
+                        source="object_level_rule_executor",
+                        extras={"_op": op_name,
+                                 "_connectivity": conn,
+                                 "_which": which},
+                    )
+                    if cand and cand.get("_training_match"):
+                        return cand
+
+        # components_serialize: linearize a horizontal/vertical line of
+        # components into a 1D vector of their colors. Axis is auto-
+        # detected per-grid so one parameterless program covers both
+        # layouts even if training examples mix them (4be741c5).
+        for conn in (4, 8):
+            program = [{
+                "op": "components_serialize",
+                "params": {"connectivity": conn},
+            }]
+            cand = self._candidate_from_program(
+                program, test_input, train_examples,
+                source="object_level_rule_executor",
+                extras={"_op": "components_serialize",
+                         "_connectivity": conn},
+            )
+            if cand and cand.get("_training_match"):
+                return cand
+
+        # seed_recolor: singleton seeds on a line recolor the large
+        # components whose bbox overlaps their row/column (ddf7fa4f).
+        for conn in (4, 8):
+            program = [{
+                "op": "seed_recolor",
+                "params": {"connectivity": conn},
+            }]
+            cand = self._candidate_from_program(
+                program, test_input, train_examples,
+                source="object_level_rule_executor",
+                extras={"_op": "seed_recolor", "_connectivity": conn},
+            )
+            if cand and cand.get("_training_match"):
+                return cand
+
+        # components_frequency_rank: collapse a densely-populated grid
+        # into a 1D vector of non-background colors sorted by component
+        # count (f8b3ba0a).
+        for orientation in ("col", "row"):
             for conn in (4, 8):
                 program = [{
-                    "op": op_name,
-                    "params": {"connectivity": conn},
+                    "op": "components_frequency_rank",
+                    "params": {"orientation": orientation,
+                                "connectivity": conn},
                 }]
                 cand = self._candidate_from_program(
                     program, test_input, train_examples,
                     source="object_level_rule_executor",
-                    extras={"_op": op_name, "_connectivity": conn},
+                    extras={"_op": "components_frequency_rank",
+                             "_orientation": orientation,
+                             "_connectivity": conn},
+                )
+                if cand and cand.get("_training_match"):
+                    return cand
+
+        # crop_to_marker_adjacent: one cell of a "marker" color sits
+        # next to exactly one multi-cell component; output is that
+        # component cropped (48d8fb45). Detect the marker color as the
+        # unique singleton color that's consistent across training.
+        import numpy as np
+        marker_candidates = set()
+        try:
+            first_inp = np.array(train_examples[0]["input"], dtype=np.int64)
+            unique_vals = [int(v) for v in np.unique(first_inp)
+                           if int(v) != 0]
+            marker_candidates = set(unique_vals)
+        except Exception:
+            marker_candidates = set()
+        for marker in sorted(marker_candidates):
+            for conn in (4, 8):
+                program = [{
+                    "op": "crop_to_marker_adjacent",
+                    "params": {"marker_color": marker,
+                                "connectivity": conn},
+                }]
+                cand = self._candidate_from_program(
+                    program, test_input, train_examples,
+                    source="object_level_rule_executor",
+                    extras={"_op": "crop_to_marker_adjacent",
+                             "_marker_color": marker,
+                             "_connectivity": conn},
                 )
                 if cand and cand.get("_training_match"):
                     return cand
@@ -2364,8 +2457,13 @@ class LearnerAgent:
         if not train_examples or not test_input or not test_input[0]:
             return None
 
-        # Normalize pairs + detect split axis
+        # Normalize pairs + detect split axis. Two shape contracts:
+        #   clean-halving: output is exactly half of input along one axis
+        #                  (ih == 2*oh, or iw == 2*ow)
+        #   marker-split:  input has one extra row/col acting as a divider
+        #                  (ih == 2*oh + 1, or iw == 2*ow + 1)
         axis: Optional[str] = None
+        marker_mode: Optional[bool] = None
         pairs = []
         for ex in train_examples:
             if not ex.get("input") or not ex.get("output"):
@@ -2379,16 +2477,22 @@ class LearnerAgent:
                 return None
             ih, iw = inp.shape
             oh, ow = out.shape
+            pair_axis = None
+            pair_marker = None
             if oh == ih and ow * 2 == iw:
-                pair_axis = "h"
+                pair_axis, pair_marker = "h", False
             elif ow == iw and oh * 2 == ih:
-                pair_axis = "v"
+                pair_axis, pair_marker = "v", False
+            elif oh == ih and ow * 2 + 1 == iw:
+                pair_axis, pair_marker = "h", True
+            elif ow == iw and oh * 2 + 1 == ih:
+                pair_axis, pair_marker = "v", True
             else:
-                return None  # shape doesn't match split contract
+                return None
             if axis is None:
-                axis = pair_axis
-            elif axis != pair_axis:
-                return None  # inconsistent axis across pairs
+                axis, marker_mode = pair_axis, pair_marker
+            elif axis != pair_axis or marker_mode != pair_marker:
+                return None  # inconsistent across pairs
             pairs.append((inp, out))
 
         # Infer output color: single non-zero value consistent across
@@ -2406,21 +2510,48 @@ class LearnerAgent:
         if output_color is None:
             return None
 
+        # Infer marker_color (only for marker_mode). The divider sits
+        # at the expected middle position (row=oh for axis='v',
+        # col=ow for axis='h') and must be a single non-zero color,
+        # consistent across all training pairs. Other "accidentally
+        # uniform" rows/cols elsewhere in the grid (e.g. a full row
+        # of the lower-block color) are ignored.
+        marker_color: Optional[int] = None
+        if marker_mode:
+            for inp, out in pairs:
+                if axis == "v":
+                    divider_idx = out.shape[0]  # oh
+                    line = inp[divider_idx, :]
+                else:  # axis == "h"
+                    divider_idx = out.shape[1]  # ow
+                    line = inp[:, divider_idx]
+                uniq = np.unique(line)
+                if uniq.size != 1 or int(uniq[0]) == 0:
+                    return None
+                found = int(uniq[0])
+                if marker_color is None:
+                    marker_color = found
+                elif marker_color != found:
+                    return None
+
         # Try each operator
         for operator in ("or", "xor", "and"):
-            program = [{
-                "op": "split_merge",
-                "params": {
-                    "axis": axis,
-                    "operator": operator,
-                    "output_color": int(output_color),
-                },
-            }]
+            params: Dict[str, Any] = {
+                "axis": axis,
+                "operator": operator,
+                "output_color": int(output_color),
+            }
+            if marker_color is not None:
+                params["marker_color"] = int(marker_color)
+            program = [{"op": "split_merge", "params": params}]
+            extras = {"_axis": axis, "_operator": operator,
+                      "_output_color": int(output_color)}
+            if marker_color is not None:
+                extras["_marker_color"] = int(marker_color)
             cand = self._candidate_from_program(
                 program, test_input, train_examples,
                 source="split_merge_rule_executor",
-                extras={"_axis": axis, "_operator": operator,
-                         "_output_color": int(output_color)},
+                extras=extras,
             )
             if cand and cand.get("_training_match"):
                 return cand
@@ -2473,6 +2604,10 @@ class LearnerAgent:
             {"op": "gravity", "params": {"direction": "right"}},
             {"op": "crop_bbox_nonzero"},
             {"op": "crop_bbox_rarest"},
+            {"op": "crop_to_largest_component",
+             "params": {"which": "largest"}},
+            {"op": "crop_to_largest_component",
+             "params": {"which": "smallest"}},
         ]
 
         # Last-op library for F-last search. Each entry pairs an op

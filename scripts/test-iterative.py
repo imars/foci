@@ -115,7 +115,7 @@ def main():
     try:
         urllib.request.urlopen(f"{BASE}/", timeout=5)
     except Exception:
-        red(f"Loki not running on port {PORT}. Run ./start.sh first.")
+        red(f"Loki not running on port {PORT}. Run ./scripts/start.sh first.")
         sys.exit(1)
 
     os.chdir(os.path.dirname(os.path.abspath(__file__)) or ".")

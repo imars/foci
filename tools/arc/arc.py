@@ -32,37 +32,37 @@ COMMANDS:
 EXAMPLES:
 
   # First-time setup (trains screeners on 100 puzzles, ~2 minutes)
-  ./arc.py setup
+  ./tools/arc/arc.py setup
 
   # Solve a specific puzzle
-  ./arc.py solve 99fa7670
+  ./tools/arc/arc.py solve 99fa7670
 
   # Solve by numeric index from the cached list
-  ./arc.py solve 42
-  ./arc.py solve last           # re-solve last puzzle
+  ./tools/arc/arc.py solve 42
+  ./tools/arc/arc.py solve last           # re-solve last puzzle
 
   # Browse available puzzles
-  ./arc.py list                 # show first 40
-  ./arc.py list --start 100 --count 50
+  ./tools/arc/arc.py list                 # show first 40
+  ./tools/arc/arc.py list --start 100 --count 50
 
   # Pick a random puzzle and solve
-  ./arc.py random
+  ./tools/arc/arc.py random
 
   # Solve 5 curated puzzles with 2 retry attempts
-  ./arc.py batch --puzzles 5 --attempts 2
+  ./tools/arc/arc.py batch --puzzles 5 --attempts 2
 
   # Re-run whatever you did last
-  ./arc.py last                 # show details
-  ./arc.py replay               # actually re-run
+  ./tools/arc/arc.py last                 # show details
+  ./tools/arc/arc.py replay               # actually re-run
 
   # Use a smaller transformer tier
-  ./arc.py solve 99fa7670 --tier micro
+  ./tools/arc/arc.py solve 99fa7670 --tier micro
 
   # Parallel solving with local model pool
-  ./arc.py batch --puzzles 10 --parallel
+  ./tools/arc/arc.py batch --puzzles 10 --parallel
 
   # Check last run results and fleet health
-  ./arc.py status
+  ./tools/arc/arc.py status
 
 TIERS (transformer architecture sizes):
 
@@ -256,7 +256,7 @@ def cmd_random(args):
     """Pick a random puzzle and solve."""
     all_ids = _load_all_ids()
     if all_ids is None:
-        print("Run './arc.py setup' first to fetch puzzle IDs.")
+        print("Run './tools/arc/arc.py setup' first to fetch puzzle IDs.")
         return 1
     random.seed(args.seed or None)
     pid = random.choice(all_ids)
@@ -302,7 +302,7 @@ def cmd_list(args):
     """List puzzle IDs with their indices, paginated."""
     all_ids = _load_all_ids()
     if all_ids is None:
-        print("Run './arc.py setup' first to fetch puzzle IDs.")
+        print("Run './tools/arc/arc.py setup' first to fetch puzzle IDs.")
         return 1
 
     start = args.start
@@ -323,8 +323,8 @@ def cmd_list(args):
             row.append(f"  [{idx:3d}] {all_ids[idx]}")
         print("".join(row))
 
-    print(f"\nUse: ./arc.py solve <index>  or  ./arc.py solve <id>")
-    print(f"Next page: ./arc.py list --start {end}")
+    print(f"\nUse: ./tools/arc/arc.py solve <index>  or  ./tools/arc/arc.py solve <id>")
+    print(f"Next page: ./tools/arc/arc.py list --start {end}")
     return 0
 
 
@@ -352,7 +352,7 @@ def cmd_last(args):
     for k in ("tier", "attempts", "parallel", "start", "puzzles"):
         if k in last and last[k] is not None:
             print(f"  {k}: {last[k]}")
-    print(f"\nReplay with: ./arc.py replay")
+    print(f"\nReplay with: ./tools/arc/arc.py replay")
     return 0
 
 
@@ -673,7 +673,7 @@ def cmd_train_seq2seq(args):
     n = training_data_count()
     if n < 5:
         print(f"Need at least 5 training examples (have {n}).")
-        print("Run: ./arc.py bootstrap --limit 50")
+        print("Run: ./tools/arc/arc.py bootstrap --limit 50")
         return 1
 
     print(f"Loading {n} training examples...")
@@ -750,7 +750,7 @@ def cmd_sweep(args):
         except Exception as e:
             print(f"  ❌ Failed: {e}")
 
-    print(f"\n=== Sweep complete. Run './arc.py experiments' to compare ===")
+    print(f"\n=== Sweep complete. Run './tools/arc/arc.py experiments' to compare ===")
     return 0
 
 
@@ -762,7 +762,7 @@ def cmd_experiments(args):
     records = reg.all()
 
     if not records:
-        print("No experiments yet. Run: ./arc.py train-seq2seq")
+        print("No experiments yet. Run: ./tools/arc/arc.py train-seq2seq")
         return 0
 
     # Sort by chosen metric
@@ -811,7 +811,7 @@ def cmd_solve_iter_batch(args):
     """Run solve-iter on a batch of randomly-selected puzzles."""
     all_ids = _load_all_ids()
     if all_ids is None:
-        print("Run './arc.py setup' first.")
+        print("Run './tools/arc/arc.py setup' first.")
         return 1
 
     random.seed(args.seed)
@@ -821,10 +821,12 @@ def cmd_solve_iter_batch(args):
         puzzle_ids = random.sample(all_ids, args.n)
 
     use_seq2seq = not getattr(args, "no_seq2seq_hint", False)
+    eval_mode = not getattr(args, "no_eval_mode", False)
     tag = getattr(args, "tag", None)
     hint_label = "seq2seq=on" if use_seq2seq else "seq2seq=OFF"
+    eval_label = "eval_mode=ON" if eval_mode else "eval_mode=off(learning)"
     print(f"=== solve-iter batch: {len(puzzle_ids)} random puzzles "
-          f"(seed={args.seed}, {hint_label}) ===\n")
+          f"(seed={args.seed}, {hint_label}, {eval_label}) ===\n")
 
     from src.runtime.llm_provider import LLMProvider, get_llm
     from src.runtime.signal_bus import get_signal_bus
@@ -844,7 +846,7 @@ def cmd_solve_iter_batch(args):
 
     learner = LearnerAgent(llm=llm, signal_bus=signal_bus)
 
-    # Heartbeat so the process probe (./arc.py probe, Analyst, etc.)
+    # Heartbeat so the process probe (./tools/arc/arc.py probe, Analyst, etc.)
     # can report progress, ETA, and current puzzle without shell-greps.
     from src.runtime.process_probe import (
         new_heartbeat, write_heartbeat, clear_heartbeat,
@@ -858,6 +860,7 @@ def cmd_solve_iter_batch(args):
         "seed": args.seed,
         "max_iterations": args.max_iterations,
         "use_seq2seq_hint": use_seq2seq,
+        "eval_mode": eval_mode,
     }
     heartbeat.phase = "running"
     write_heartbeat(heartbeat)
@@ -877,6 +880,7 @@ def cmd_solve_iter_batch(args):
                     score_threshold=args.score_threshold,
                     diversity_window=args.diversity_window,
                     use_seq2seq_hint=use_seq2seq,
+                    eval_mode=eval_mode,
                 )
                 icon = {"correct": "✅", "wrong": "❌",
                         "parse_error": "⚠️", "error": "💥"
@@ -951,6 +955,7 @@ def cmd_solve_iter_batch(args):
             "n_puzzles": total,
             "correct": correct,
             "use_seq2seq_hint": use_seq2seq,
+            "eval_mode": eval_mode,
             "tag": tag,
             "results": [{k: v for k, v in r.items() if k != "iterations"}
                         for r in results],
@@ -999,6 +1004,7 @@ def cmd_solve_iter(args):
         parallel_candidates=args.parallel_candidates,
         score_threshold=args.score_threshold,
         diversity_window=args.diversity_window,
+        eval_mode=getattr(args, "eval_mode", False),
     )
 
     # Summary
@@ -1083,9 +1089,9 @@ def cmd_data(args):
           f"{scr['hits']} hits")
 
     print(f"\nCommands:")
-    print(f"  ./arc.py data vacuum                reclaim disk space")
-    print(f"  ./arc.py data prune [--min-hits N]  remove unused LLM cache entries")
-    print(f"  ./arc.py data invalidate-screeners  clear screener cache after retraining")
+    print(f"  ./tools/arc/arc.py data vacuum                reclaim disk space")
+    print(f"  ./tools/arc/arc.py data prune [--min-hits N]  remove unused LLM cache entries")
+    print(f"  ./tools/arc/arc.py data invalidate-screeners  clear screener cache after retraining")
     return 0
 
 
@@ -1146,7 +1152,7 @@ def cmd_status(args):
             avg_t = sum(r.get("elapsed_s", 0) for r in results) / total
             print(f"   Avg time: {avg_t:.0f}s/puzzle")
     else:
-        print("\n📊 No results yet. Run './arc.py solve <id>' first.")
+        print("\n📊 No results yet. Run './tools/arc/arc.py solve <id>' first.")
 
     # Strategy rules count
     strategies = ROOT / "config/knowledge/arc-solver.yaml"
@@ -1193,7 +1199,7 @@ def _run_solver(ids=None, puzzles=5, start=0, attempts=1,
                 all_ids = json.load(f)
             puzzle_ids = all_ids[start:start + puzzles]
         else:
-            print("Run './arc.py setup' first to cache puzzle IDs.")
+            print("Run './tools/arc/arc.py setup' first to cache puzzle IDs.")
             return 1
     else:
         puzzle_ids = ids
@@ -1259,7 +1265,7 @@ def build_parser():
         prog="arc.py",
         description="Loki ARC-AGI solver CLI",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="Run './arc.py help' for detailed examples.",
+        epilog="Run './tools/arc/arc.py help' for detailed examples.",
     )
     sub = parser.add_subparsers(dest="cmd", required=False)
 
@@ -1437,6 +1443,11 @@ def build_parser():
                        type=float, default=0.95)
     p_si.add_argument("--diversity-window", dest="diversity_window",
                        type=int, default=2)
+    p_si.add_argument("--eval-mode", dest="eval_mode",
+                       action="store_true",
+                       help="Disable in-place concept + validator feedback "
+                            "writes so the run is reproducible (default: "
+                            "learning enabled)")
     p_si.set_defaults(func=cmd_solve_iter)
 
     # solve-iter-batch
@@ -1456,6 +1467,11 @@ def build_parser():
                         action="store_true",
                         help="Disable the ConceptSeq2Seq DSL hint in the "
                              "iterative prompt (for ablation runs)")
+    p_sib.add_argument("--no-eval-mode", dest="no_eval_mode",
+                        action="store_true",
+                        help="Re-enable in-place feedback writes during the "
+                             "batch (default: eval_mode ON, writes disabled "
+                             "for reproducibility)")
     p_sib.add_argument("--tag", dest="tag", type=str, default=None,
                         help="Tag appended to the results JSON filename")
     p_sib.set_defaults(func=cmd_solve_iter_batch)

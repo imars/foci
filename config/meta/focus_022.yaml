@@ -1,0 +1,74 @@
+name: focus_022
+version: "0.1.0"
+codename: agents_as_markdown
+last_updated: "2026-04-17"
+author: systems_architect
+
+purpose: |
+  Today's Foci agents are Python classes + YAML configs. Adding a new
+  role requires code. This focus introduces a markdown authoring
+  surface: a .md file with YAML frontmatter defines the agent name,
+  role, model hint, skills allowlist, and system prompt; the loader
+  parses it into a MarkdownAgent at boot. Closest analog is Claude
+  Code's subagent markdown specs — lowest possible floor for adding
+  new roles without a code round-trip.
+
+inputs:
+  - name: increment
+    type: integer
+    description: "1..3 — each independently releasable."
+
+outputs:
+  - name: loader
+    type: module
+    description: "src/agents/markdown_loader.py — frontmatter parser + MarkdownAgent shim."
+  - name: registry_integration
+    type: surface
+    description: "minimal_registry auto-registers any config/agents/*.md on boot."
+  - name: example_agent
+    type: markdown
+    description: "config/agents/summariser.md as a working reference."
+
+workflow:
+  - increment_1_loader_and_shim:
+      goal: "Parse config/agents/*.md files with YAML frontmatter into a MarkdownAgent class that conforms to the minimum agent protocol (invoke, name, description)."
+      touches:
+        - src/agents/markdown_loader.py (new)
+      ship_criteria:
+        - "Parser tolerates files with missing / malformed frontmatter — a bad file never breaks loading others."
+        - "MarkdownAgent.invoke(prompt, llm=None) runs the LLM with the rendered system prompt + user prompt."
+        - "Skills allowlist restricts which skills the agent can look up via registry.schema_text."
+        - "Tests cover happy-path parse, malformed frontmatter, missing file, and invocation with a stub LLM."
+
+  - increment_2_registry_integration:
+      goal: "On boot, discover config/agents/*.md and register each into MinimalAgentRegistry."
+      touches:
+        - src/agents/minimal_registry.py
+      ship_criteria:
+        - "Auto-discovery is opt-in via a config flag `agents.markdown_dir` (default 'config/agents')."
+        - "Missing dir → silent no-op. Present but empty → 0 agents registered cleanly."
+        - "Duplicate name between .py agents and .md agents → .py wins; .md is ignored with a WARN."
+        - "Registered markdown agents are discoverable by name in GET /api/agents/status (optional nice-to-have)."
+
+  - increment_3_example_agent_and_docs:
+      goal: "Ship a working example + docs so future markdown agents have a template."
+      touches:
+        - config/agents/summariser.md (new)
+        - docs/AGENTS_AS_MARKDOWN.md (new)
+      ship_criteria:
+        - "Example agent's frontmatter uses every supported field (name, description, model_hint, skills, tags)."
+        - "Running a quick `summariser.invoke(prompt, llm=stub)` produces a summary in tests."
+        - "Docs show the schema + 2-3 use cases."
+
+safety_constraints:
+  - "Markdown agents MUST route skill calls through the same permission matrix as Python agents."
+  - "A broken .md file NEVER prevents server boot — failed parses are logged and skipped."
+  - "Skills allowlist in frontmatter is advisory; runtime permission checks are authoritative."
+
+metrics:
+  - "Loader overhead on boot: <10ms for 20 markdown agents."
+  - "Zero test regressions in existing agent test suites."
+
+dependencies:
+  - focus_010
+  - focus_013  # permission matrix
