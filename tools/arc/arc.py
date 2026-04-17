@@ -91,7 +91,11 @@ import random
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent
+# arc.py used to live at the repo root; PR #277 relocated it to
+# tools/arc/. ROOT must still point at the repo root so `import src...`
+# resolves AND so data-file paths ("data/arc_*.json") stay at the
+# project-root locations they had before the move.
+ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT))
 
 USAGE = __doc__
@@ -1039,6 +1043,58 @@ def cmd_probe(args):
     return 0
 
 
+def cmd_state(args):
+    """Snapshot / restore / list the learner's mutable state files."""
+    from src.runtime.state_snapshot import (
+        snapshot, restore, list_snapshots, delete_snapshot,
+    )
+    action = args.action
+    if action == "snapshot":
+        m = snapshot(args.label, note=args.note)
+        n_present = sum(1 for e in m["entries"] if e.get("present"))
+        n_total = len(m["entries"])
+        print(f"✅ snapshot '{args.label}' — {n_present}/{n_total} state "
+              f"files captured")
+        for e in m["entries"]:
+            if e.get("present"):
+                print(f"   {e['source']} — {e['size_bytes']} bytes, "
+                      f"sha256 {e['sha256'][:12]}…")
+            else:
+                print(f"   {e['source']} — (absent on disk)")
+        return 0
+    if action == "restore":
+        result = restore(args.label)
+        print(f"✅ restored snapshot '{args.label}' — "
+              f"{len(result['restored'])} files")
+        for p in result["restored"]:
+            print(f"   {p}")
+        if result["missing_in_snapshot"]:
+            print("⚠ files absent in snapshot (live versions untouched):")
+            for p in result["missing_in_snapshot"]:
+                print(f"   {p}")
+        return 0
+    if action == "list":
+        snaps = list_snapshots()
+        if not snaps:
+            print("(no snapshots)")
+            return 0
+        import datetime as _dt
+        for s in snaps:
+            ts = _dt.datetime.fromtimestamp(
+                s["created_at"]).strftime("%Y-%m-%d %H:%M")
+            note = f" — {s['note']}" if s["note"] else ""
+            print(f"  {s['label']:<30} {ts}  "
+                  f"{s['files']} files, "
+                  f"{s['total_bytes']:,} bytes{note}")
+        return 0
+    if action == "delete":
+        delete_snapshot(args.label)
+        print(f"✅ deleted snapshot '{args.label}'")
+        return 0
+    print(f"unknown state action: {action}")
+    return 2
+
+
 def cmd_data(args):
     """Show ArcDataStore stats, vacuum, or prune."""
     from src.runtime.arc_data_store import get_store
@@ -1494,6 +1550,21 @@ def build_parser():
     p_probe.set_defaults(func=cmd_probe)
 
     # data
+    # state: snapshot/restore the learner's mutable state
+    p_state = sub.add_parser(
+        "state",
+        help="Snapshot/restore learner state (concept dataset, "
+             "validator weights). See `state -h` for actions.")
+    p_state.add_argument(
+        "action",
+        choices=["snapshot", "restore", "list", "delete"])
+    p_state.add_argument("label", nargs="?", default=None,
+                          help="snapshot label (required for "
+                               "snapshot/restore/delete)")
+    p_state.add_argument("--note", default=None,
+                          help="optional free-text note on snapshot")
+    p_state.set_defaults(func=cmd_state)
+
     p_data = sub.add_parser("data",
                              help="Inspect/manage the ArcDataStore cache")
     p_data.add_argument("action", nargs="?", default="stats",
