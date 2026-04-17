@@ -440,6 +440,44 @@ class EventEmittingRuntime(PARuntime):
         if ctx:
             self._emit_to_ctx(ctx, event_type, agent, content, **metadata)
 
+    # --- Token accounting (focus_019 inc.2) ---
+
+    def _emit_token_event(self, response, model_name: str = "") -> None:
+        """Extract per-turn token usage from a provider response and emit
+        a `token_usage` PipelineEvent carrying the delta + running total.
+
+        Best-effort: unknown shapes degrade to no-op; any exception is
+        swallowed so a missing field never breaks pipeline emission.
+        """
+        try:
+            from src.utils.llm_utils import (
+                extract_token_usage, context_window_for,
+            )
+            usage = extract_token_usage(response)
+            if not usage.get("total"):
+                return
+            # Cumulative lives in SimpleMemory (written by
+            # accumulate_token_usage when callers use it); read it back
+            # so the event carries both the delta and the running total.
+            from src.memory.simple_memory import get_memory
+            stats = get_memory().get("llm_stats", {}) or {}
+            cumulative_total = int(stats.get("total_tokens") or 0)
+            ctx = self._get_current_ctx()
+            if ctx is None:
+                return
+            self._emit_to_ctx(
+                ctx, "token_usage", agent="system",
+                content=f"{usage['total']} tokens",
+                prompt=usage["prompt"],
+                completion=usage["completion"],
+                total=usage["total"],
+                cumulative_total=cumulative_total,
+                model=model_name,
+                context_window=context_window_for(model_name),
+            )
+        except Exception:
+            pass
+
     # --- Plan-approval gate (focus_013 increment 3) ---
 
     @staticmethod
