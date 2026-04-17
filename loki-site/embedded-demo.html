@@ -1,553 +1,505 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Embedded Loki Demo</title>
-    <style>
-        /* Global styles */
-        * {
-            box-sizing: border-box;
-            margin: 0;
-            padding: 0;
-        }
-        body {
-            font-family: 'JetBrains Mono', monospace;
-            background-color: #0d1117;
-            color: #c9d1d9;
-            line-height: 1.6;
-        }
-        /* Palette */
-        #bg {
-            background-color: #0d1117;
-        }
-        #surface {
-            background-color: #161b22;
-        }
-        #border {
-            border: 1px solid #30363d;
-        }
-        #text {
-            color: #c9d1d9;
-        }
-        #accent {
-            background-color: #f97583;
-        }
-        /* Widget styles */
-        #launcher {
-            position: fixed;
-            bottom: 20px;
-            right: 20px;
-            width: 60px;
-            height: 60px;
-            border-radius: 50%;
-            background-color: #f97583;
-            display: flex;
-            justify-content: center;
-            align-items: center;
-            cursor: pointer;
-            z-index: 1000;
-            box-shadow: 0 4px 12px rgba(0, 0, 0, 0.3);
-            transition: transform 0.2s ease;
-        }
-        #launcher:hover {
-            transform: scale(1.05);
-        }
-        #launcher i {
-            font-size: 28px;
-            color: #161b22;
-        }
-        #panel {
-            position: fixed;
-            bottom: 90px;
-            right: 20px;
-            width: 380px;
-            height: 500px;
-            background-color: #161b22;
-            border: 1px solid #30363d;
-            border-radius: 12px;
-            padding: 16px;
-            display: none;
-            z-index: 1000;
-            box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
-            flex-direction: column;
-        }
-        #panel.show {
-            display: flex;
-        }
-        #panel header {
-            font-family: 'Cinzel', serif;
-            font-size: 24px;
-            margin-bottom: 16px;
-            color: #f97583;
-            text-align: center;
-        }
-        #panel .close {
-            position: absolute;
-            top: 16px;
-            right: 16px;
-            cursor: pointer;
-            background: none;
-            border: none;
-            color: #c9d1d9;
-            font-size: 20px;
-            width: 30px;
-            height: 30px;
-            border-radius: 50%;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-        }
-        #panel .close:hover {
-            background-color: #30363d;
-            color: #f97583;
-        }
-        #panel .messages {
-            height: 350px;
-            overflow-y: auto;
-            padding: 8px;
-            background-color: #0d1117;
-            border-radius: 8px;
-            margin-bottom: 16px;
-            border: 1px solid #30363d;
-        }
-        #panel .messages .bubble {
-            padding: 8px;
-            margin-bottom: 12px;
-            display: flex;
-        }
-        #panel .messages .bubble.user {
-            justify-content: flex-end;
-        }
-        #panel .messages .bubble .text {
-            background-color: #30363d;
-            color: #c9d1d9;
-            padding: 12px;
-            border-radius: 12px;
-            max-width: 80%;
-            line-height: 1.4;
-        }
-        #panel .messages .bubble.user .text {
-            background-color: #f97583;
-            color: #161b22;
-        }
-        #panel .messages .bubble .text.typing {
-            background-color: #30363d;
-            color: #c9d1d9;
-            display: flex;
-            align-items: center;
-            gap: 4px;
-        }
-        .dot {
-            width: 6px;
-            height: 6px;
-            background-color: #c9d1d9;
-            border-radius: 50%;
-            animation: typing 1.4s infinite ease-in-out;
-        }
-        .dot:nth-child(2) {
-            animation-delay: 0.2s;
-        }
-        .dot:nth-child(3) {
-            animation-delay: 0.4s;
-        }
-        @keyframes typing {
-            0%, 60%, 100% {
-                transform: translateY(0);
-            }
-            30% {
-                transform: translateY(-4px);
-            }
-        }
-        #panel .input-area {
-            display: flex;
-            gap: 8px;
-        }
-        #panel .input {
-            flex: 1;
-            padding: 12px;
-            border: 1px solid #30363d;
-            border-radius: 8px;
-            background-color: #0d1117;
-            color: #c9d1d9;
-            font-family: 'JetBrains Mono', monospace;
-        }
-        #panel .input:disabled {
-            opacity: 0.6;
-            cursor: not-allowed;
-        }
-        #panel .send {
-            padding: 
-            border: 1px solid #30363d;
-            border-radius: 8px;
-            background-color: #f97583;
-            color: #161b22;
-            cursor: pointer;
-            font-family: 'JetBrains Mono', monospace;
-            font-weight: bold;
-        }
-        #panel .send:disabled {
-            opacity: 0.6;
-            cursor: not-allowed;
-        }
-        #panel .send:hover:not(:disabled) {
-            background-color: #ff8b99;
-        }
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Embedded Loki — Demo</title>
+  <meta name="description" content="Disconnected preview of the embedded Loki chat widget.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@400;500;600;700&family=JetBrains+Mono:wght@300;400;500;600&family=Noto+Sans+Runic&display=swap" rel="stylesheet">
+  <style>
+    :root {
+      --bg:           #0d1117;
+      --bg-2:         #010409;
+      --surface:      #161b22;
+      --surface-2:    #1c2128;
+      --border:       #30363d;
+      --border-light: #21262d;
+      --text:         #e6edf3;
+      --text-muted:   #8b949e;
+      --text-dim:     #6e7681;
+      --loki:         #f97583;
+      --loki-bright:  #ffa0ac;
+      --loki-dim:     #8b4049;
+      --bronze:       #c9a961;
 
-        /* Demo page content */
-        .container {
-            max-width: 1000px;
-            margin: 0 auto;
-            padding: 40
-        }
-        .hero {
-            text-align: center;
-            margin-bottom: 60px;
-        }
-        .hero h1 {
-            font-family: 'Cinzel', serif;
-            font-size: 48px;
-            color: #f97583;
-            margin-bottom: 20px;
-        }
+      --font-mono:    'JetBrains Mono', ui-monospace, monospace;
+      --font-display: 'Cinzel', 'Times New Roman', serif;
+      --font-rune:    'Noto Sans Runic', serif;
+    }
 
-            font-size: 18px;
-            color: #8b949e;
-            max-width: 600px;
-            margin: 0 auto;
-        }
-        .features {
-            display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
-            gap: 30px;
-            margin-bottom: 60px;
-        }
-        .feature {
-            background-color: #161b22;
-            padding: 30px;
-            border-radius: 12px;
-            border: 1
-        }
-        .feature h3 {
-            font-family: 'Cinzel', serif;
-            color: #f97583;
-            margin-bottom: 16px;
-            font-size: 24px;
-        }
-        .feature p {
-            color: #8b949e;
-            line-height: 1.6;
-        }
-        .demo-section {
-            background-color: #161b22;
-            padding: 40px;
-            border-radius: 12px;
-            border: 1px solid #30363d;
-            margin-bottom: 40px;
-        }
-        .demo-section h2 {
-            font-family: 'Cinzel', ser
-            color: #f97583;
-            margin-bottom: 24px;
-            text-align: center;
-            font-size: 32px;
-        }
-        .demo-content {
-            display: grid;
-            grid-template-columns: 1fr 1fr;
-            gap: 40px;
-            align-items: center;
-        }
-        .demo-text {
-            color: #8b949e;
-        }
-        .demo-text h3 {
-            color: #f97583;
-            margin-bottom: 16px;
-            font-size: 20px;
-        }
-        .demo-text ul {
-            list-style: none;
-            padding-left: 0;
-        }
-        .demo-text li {
-            margin-bottom: 12px;
-            padding-left: 24px;
-            position: relative;
-        }
-        .demo-text li:before {
-            content: "";
-            color: #f97583;
-            font-weight: bold;
-            position: absolute;
-            left: 0;
-        }
-        .code-sample {
-            background-color: #0d1117;
-            padding: 24px;
-            border-radius: 8px;
-            border: 1px solid #30363
-            font-family: 'JetBrains Mono', monospace;
-            font-size: 14px;
-            color: #c9d1d9;
-            overflow-x: auto;
-        }
-        .code-sample pre {
-            margin: 0;
-        }
-        .code-comment {
-            color: #8b949e;
-        }
-        .code-tag {
-            color: #7ee787;
-        }
-        .code-attr {
-            color: #79c0ff;
-        }
-        .code-value {
-            color: #ffa657;
-        }
-        footer {
-            text-align: center;
-            padding: 40px 0;
-            color: #8b949e;
-            border-top: 1px solid #30363d;
-        }
-        footer a {
-            color: #f97583;
-            text-decoration: none;
-        }
-        footer a:hover {
-            text-decoration: underline;
-        }
-    </style>
-    <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono&display=swap" rel="stylesheet">
-    <link href="https://fonts.googleapis.com/css2?family=Cinzel&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css">
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    html { scroll-behavior: smooth; }
+
+    body {
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font-mono);
+      font-size: 14px;
+      line-height: 1.75;
+      min-height: 100vh;
+      position: relative;
+      overflow-x: hidden;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    /* Huge rune watermark — matches loki-site base layout */
+    body::before {
+      content: "ᛚᛟᚲᛁ";
+      position: fixed;
+      top: 50%; left: 50%;
+      transform: translate(-50%, -50%);
+      font-family: var(--font-rune);
+      font-size: clamp(18rem, 42vw, 58rem);
+      color: rgba(249, 117, 131, 0.028);
+      letter-spacing: 0.15em;
+      white-space: nowrap;
+      pointer-events: none;
+      z-index: 0;
+      user-select: none;
+      text-shadow: 0 0 120px rgba(249, 117, 131, 0.03);
+    }
+
+    /* Starfield */
+    body::after {
+      content: "";
+      position: fixed; inset: 0;
+      background:
+        radial-gradient(1px 1px at 20% 30%, rgba(255,255,255,0.22), transparent),
+        radial-gradient(1px 1px at 70% 60%, rgba(255,255,255,0.16), transparent),
+        radial-gradient(1px 1px at 40% 80%, rgba(255,255,255,0.13), transparent),
+        radial-gradient(2px 2px at 85% 20%, rgba(201, 169, 97, 0.18), transparent),
+        radial-gradient(1px 1px at 10% 70%, rgba(255,255,255,0.11), transparent);
+      pointer-events: none;
+      z-index: 0;
+    }
+
+    main, header, footer { position: relative; z-index: 1; }
+
+    header {
+      border-bottom: 1px solid var(--border);
+      background: rgba(13, 17, 23, 0.8);
+      backdrop-filter: blur(8px);
+      position: sticky; top: 0; z-index: 50;
+    }
+    header nav {
+      max-width: 64rem;
+      margin: 0 auto;
+      padding: 1rem 1.5rem;
+      display: flex; align-items: baseline; gap: 0.6rem;
+    }
+    header .rune { font-family: var(--font-rune); font-size: 1.25rem; color: var(--loki); }
+    header .brand { font-family: var(--font-display); font-weight: 600; letter-spacing: 0.1em; font-size: 1.05rem; }
+    header .sep { color: var(--text-dim); margin: 0 0.6rem; }
+    header .crumb { color: var(--text-muted); font-size: 0.75rem; letter-spacing: 0.15em; text-transform: uppercase; }
+
+    main.container {
+      max-width: 48rem;
+      margin: 0 auto;
+      padding: 5rem 1.5rem 8rem;
+    }
+
+    .tag {
+      display: inline-block;
+      padding: 0.35rem 0.9rem;
+      border: 1px solid var(--loki-dim);
+      border-radius: 999px;
+      color: rgba(249,117,131,0.85);
+      font-size: 0.7rem;
+      letter-spacing: 0.28em;
+      text-transform: uppercase;
+      background: rgba(13,17,23,0.4);
+      margin-bottom: 1.5rem;
+    }
+
+    h1 {
+      font-family: var(--font-display);
+      font-weight: 600;
+      font-size: clamp(2.5rem, 6vw, 3.75rem);
+      letter-spacing: 0.02em;
+      line-height: 1.1;
+      margin-bottom: 1.25rem;
+    }
+    h1 .accent { color: var(--loki); }
+
+    .lede {
+      color: var(--text-muted);
+      font-size: 1rem;
+      line-height: 1.8;
+      max-width: 36rem;
+      margin-bottom: 2.5rem;
+    }
+
+    .note-card {
+      border: 1px solid var(--border);
+      border-radius: 0.5rem;
+      background: var(--surface);
+      padding: 1.5rem 1.75rem;
+      margin-bottom: 2rem;
+    }
+    .note-card h2 {
+      font-family: var(--font-display);
+      font-size: 1rem;
+      letter-spacing: 0.18em;
+      text-transform: uppercase;
+      color: var(--bronze);
+      margin-bottom: 0.75rem;
+    }
+    .note-card p { color: var(--text-muted); font-size: 0.9rem; }
+
+    .hint {
+      color: var(--text-dim);
+      font-size: 0.8rem;
+      letter-spacing: 0.08em;
+      margin-top: 2.5rem;
+    }
+    .hint .kbd {
+      display: inline-block;
+      padding: 0.1rem 0.45rem;
+      border: 1px solid var(--border);
+      border-bottom-width: 2px;
+      border-radius: 0.25rem;
+      background: var(--surface);
+      color: var(--text);
+      font-size: 0.7rem;
+      margin: 0 0.15rem;
+    }
+
+    footer {
+      max-width: 48rem;
+      margin: 0 auto;
+      padding: 2rem 1.5rem 3rem;
+      color: var(--text-dim);
+      font-size: 0.75rem;
+      letter-spacing: 0.12em;
+      text-align: center;
+      border-top: 1px solid var(--border-light);
+    }
+    footer a { color: var(--loki); text-decoration: none; }
+    footer a:hover { color: var(--loki-bright); }
+
+    /* ── Widget ───────────────────────────────────────────────────── */
+    .loki-launcher {
+      position: fixed;
+      bottom: 1.5rem; right: 1.5rem;
+      width: 56px; height: 56px;
+      border-radius: 50%;
+      border: 1px solid var(--loki-dim);
+      background: radial-gradient(circle at 30% 30%, #ffb2bb, var(--loki) 60%, #c85764);
+      cursor: pointer;
+      z-index: 100;
+      display: flex; align-items: center; justify-content: center;
+      box-shadow: 0 10px 28px rgba(0,0,0,0.45), 0 0 0 6px rgba(249,117,131,0.08);
+      transition: transform 0.18s ease, box-shadow 0.18s ease;
+    }
+    .loki-launcher:hover { transform: translateY(-2px) scale(1.03); }
+    .loki-launcher:focus-visible {
+      outline: none;
+      box-shadow: 0 10px 28px rgba(0,0,0,0.45), 0 0 0 3px var(--loki-bright);
+    }
+    .loki-launcher .rune {
+      font-family: var(--font-rune);
+      font-size: 1.5rem;
+      color: #1a0b0e;
+      letter-spacing: 0.05em;
+      text-shadow: 0 1px 0 rgba(255,255,255,0.25);
+    }
+
+    .loki-panel {
+      position: fixed;
+      bottom: 5.75rem; right: 1.5rem;
+      width: 360px; max-width: calc(100vw - 3rem);
+      height: 500px; max-height: calc(100vh - 8rem);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 0.75rem;
+      box-shadow: 0 24px 64px rgba(0,0,0,0.55);
+      display: none;
+      flex-direction: column;
+      z-index: 100;
+      overflow: hidden;
+    }
+    .loki-panel.open { display: flex; }
+
+    .loki-panel__header {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 0.9rem 1rem;
+      border-bottom: 1px solid var(--border);
+      background: var(--surface-2);
+    }
+    .loki-panel__title {
+      display: flex; align-items: baseline; gap: 0.5rem;
+    }
+    .loki-panel__title .rune {
+      font-family: var(--font-rune);
+      color: var(--loki);
+      font-size: 1.1rem;
+    }
+    .loki-panel__title .name {
+      font-family: var(--font-display);
+      font-weight: 600;
+      letter-spacing: 0.1em;
+      color: var(--text);
+    }
+    .loki-panel__close {
+      background: none;
+      border: 1px solid transparent;
+      color: var(--text-muted);
+      font-family: var(--font-mono);
+      font-size: 1.1rem;
+      line-height: 1;
+      width: 28px; height: 28px;
+      border-radius: 0.25rem;
+      cursor: pointer;
+      display: flex; align-items: center; justify-content: center;
+    }
+    .loki-panel__close:hover { color: var(--loki); border-color: var(--border); }
+
+    .loki-panel__disclaimer {
+      padding: 0.55rem 1rem;
+      background: rgba(249,117,131,0.05);
+      border-bottom: 1px solid var(--border-light);
+      color: var(--text-dim);
+      font-size: 0.7rem;
+      letter-spacing: 0.08em;
+      text-align: center;
+    }
+
+    .loki-panel__messages {
+      flex: 1;
+      overflow-y: auto;
+      padding: 1rem;
+      display: flex; flex-direction: column; gap: 0.65rem;
+      background: var(--bg);
+    }
+    .loki-panel__messages::-webkit-scrollbar { width: 6px; }
+    .loki-panel__messages::-webkit-scrollbar-thumb { background: var(--border); border-radius: 3px; }
+
+    .bubble {
+      max-width: 85%;
+      padding: 0.6rem 0.8rem;
+      border-radius: 0.65rem;
+      font-size: 0.82rem;
+      line-height: 1.55;
+      word-wrap: break-word;
+      border: 1px solid var(--border);
+    }
+    .bubble.user {
+      align-self: flex-end;
+      background: rgba(249,117,131,0.15);
+      border-color: var(--loki-dim);
+      color: var(--text);
+    }
+    .bubble.loki {
+      align-self: flex-start;
+      background: var(--surface-2);
+      color: var(--text);
+    }
+
+    .typing {
+      display: inline-flex; gap: 4px; align-items: center;
+      padding: 0.1rem 0;
+    }
+    .typing span {
+      width: 6px; height: 6px;
+      border-radius: 50%;
+      background: var(--text-muted);
+      animation: typing 1.3s infinite ease-in-out;
+    }
+    .typing span:nth-child(2) { animation-delay: 0.15s; }
+    .typing span:nth-child(3) { animation-delay: 0.3s; }
+    @keyframes typing {
+      0%, 70%, 100% { transform: translateY(0); opacity: 0.5; }
+      35% { transform: translateY(-4px); opacity: 1; }
+    }
+
+    .loki-panel__input {
+      padding: 0.75rem;
+      border-top: 1px solid var(--border);
+      display: flex; gap: 0.5rem;
+      background: var(--surface);
+    }
+    .loki-panel__input input {
+      flex: 1;
+      padding: 0.5rem 0.65rem;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 0.4rem;
+      color: var(--text-dim);
+      font-family: var(--font-mono);
+      font-size: 0.8rem;
+    }
+    .loki-panel__input input:disabled { cursor: not-allowed; }
+    .loki-panel__input button {
+      padding: 0.5rem 0.9rem;
+      border: 1px solid var(--border);
+      border-radius: 0.4rem;
+      background: var(--surface-2);
+      color: var(--text-dim);
+      font-family: var(--font-mono);
+      font-size: 0.75rem;
+      letter-spacing: 0.15em;
+      text-transform: uppercase;
+      cursor: not-allowed;
+    }
+  </style>
 </head>
 <body>
-    <div class="container">
-        <div class="hero">
-            <h1>Loki Chat Widget</h1>
-            <p>Embed intelligent conversation into your website with Loki's customizable chat widget. Seamless integration, dark theme, and AI-powered responses.</p>
-        </div>
+  <header>
+    <nav>
+      <span class="rune">ᛚᛟᚲᛁ</span>
+      <span class="brand">LOKI</span>
+      <span class="sep">·</span>
+      <span class="crumb">Embedded Demo</span>
+    </nav>
+  </header>
 
-        <div class
-            <div class="feature">
-                <h3><i class="fas fa-puzzle-piece"></i> Easy Integration</h3>
-                <p>Add Loki to your site with a simple script tag. No complex setup required. Works with any modern web framework.</p>
-            </div>
-            <div class="feature">
-                <h3><i class="fas fa-paint-brush"></i> Customizable</h3>
-                <
-            </div>
-            <div class="feature">
-                <h3><i class="fas fa-shield-alt"></
-                <p>All conversations are encrypted and stored securely. Your data remains yours - we never sell or share it.</p>
-            </div>
-        </div>
+  <main class="container">
+    <span class="tag">Disconnected preview</span>
+    <h1>Embedded <span class="accent">Loki</span> — Demo</h1>
+    <p class="lede">
+      This page is a self-contained preview of the floating Loki chat widget.
+      No backend is wired up — the conversation is scripted and the input is
+      disabled. Click the rune at the bottom-right to start, press
+      <span class="kbd" style="display:inline">Esc</span> to close.
+    </p>
 
-        <div class="demo-section">
-            <h2>Live Demo</h2>
-            <div class="demo-content">
-                <div class="demo-text">
-                    <h3>Features Showcase</h3>
-                    <ul>
-                        <li>Pinned to bottom-right corner</li>
-                        <li>Smooth open/close animations</li>
-                        <li>Typing indicators</li>
-                        <li>Dark theme optimized</li>
-                        <li>Mobile responsive</li>
-                        <li>Keyboard shortcuts (ESC to close)</li>
-                    </ul>
-                    <h3>How to Use</h3>
-                    <p>Click the chat icon in the bottom-right to open the widget. The demo shows sample conversations with typing indicators.</p>
-                </div>
-                <div class="code-sample">
-                    <pre><span class="code-comment">&lt;!-- Add this to your HTML --&gt;</span>
-&lt;<span class="code-tag">script</span> <span class="code-attr">src</span>=<span class="code-value">"https://cdn.loki.foqi.org/widget.js"</span>&gt;&lt;/<span class="code-tag">script</span>&gt;
-&lt;<span class="code-tag">script</span>&gt;
-    <span class="code-comment">// Initialize the widget</span>
-    LokiWidget.init({
-        position: <span class="code-value">'bottom-right'</span>,
-        theme: <span class="code-value">'dark'</span>,
-        accentColor: <span class="code-value">'#f97583'</span>
-    });
-&lt;/<span class="code-t
-                </div>
-            </div>
-        </div>
+    <div class="note-card">
+      <h2>What you're looking at</h2>
+      <p>
+        A single HTML file — fonts from Google, no frameworks, no network
+        calls. The intent is to shake out the shape of an embedded Loki on
+        public pages before wiring it to the real agent runtime at
+        <a href="https://loki.foqi.org" style="color:var(--loki);text-decoration:none">loki.foqi.org</a>.
+      </p>
     </div>
 
-    <footer>
-        <p>Learn more about Loki and Foci at <a href="https://loki.foqi.org">loki.foqi.org</a></p>
-        <p> 2024 Foci. All rights reserved.</p>
-    </footer>
+    <p class="hint">
+      Shortcuts: <span class="kbd">Esc</span> closes the panel.
+      Reload to replay the scripted exchange.
+    </p>
+  </main>
 
-    <!-- Loki Widget -->
-    <div id="launcher" onclick="openPanel()">
-        <i class="fas fa-comment-dots"></i>
-    </div>
-    <div id="panel">
-        <header>Loki</header>
-        <button class="close" onclick="closePanel()"></button>
-        <div class="messages">
-            <div class="bubble user">
-                <div class="text">What is Foci?</div>
-            </div>
-            <div class="bubble">
-                <div class="text typing">
-                    <span class="dot"></span>
-                    <span class="dot"></span>
-                    <span class="dot"></span>
-                </div>
-            </div>
-            <div class="bubble">
-                <div class="text">Foci is the substrate I live on - focused agent swarms, versioned goals, Git-native memory.</div>
-            </div>
-            <div class="bubble user">
-                <div class="text">Show me something you built</div>
-            </
-            <div class="bubble">
-                <div class="text typing">
-                    <span class="dot"></span>
-                    <span class="dot"></span>
-                    <span class="dot"></span>
-                </div>
-            </div>
-            <div class="bubble">
-                <div class="text">See /showcases - a Rubik's cube solver and an ARC puzzle solver, both hand-built.</div>
-            </div>
-        </div>
-        <div class="input-area">
-            <input type="text" class="input" disabled value="(demo - disconnected)">
-            <button class="send" disabled>Send</button>
-        </div>
+  <footer>
+    <p>
+      Part of the Loki promotional site &nbsp;·&nbsp;
+      <a href="https://loki.foqi.org">loki.foqi.org</a>
+    </p>
+  </footer>
+
+  <!-- ── Widget ────────────────────────────────────────────────── -->
+  <button
+    class="loki-launcher"
+    id="lokiLauncher"
+    aria-label="Open Loki chat (demo)"
+    aria-expanded="false"
+    aria-controls="lokiPanel">
+    <span class="rune" aria-hidden="true">ᛚᛟ</span>
+  </button>
+
+  <section
+    class="loki-panel"
+    id="lokiPanel"
+    role="dialog"
+    aria-modal="false"
+    aria-labelledby="lokiPanelTitle"
+    aria-hidden="true">
+    <div class="loki-panel__header">
+      <div class="loki-panel__title" id="lokiPanelTitle">
+        <span class="rune" aria-hidden="true">ᛚᛟᚲᛁ</span>
+        <span class="name">Loki</span>
+      </div>
+      <button class="loki-panel__close" id="lokiClose" aria-label="Close">×</button>
     </div>
 
-    <script>
-        let panelOpen = false;
-        let currentMessageIndex = 0;
-        const messages = [
-            "What is Foci?",
-            "Foci is the substrate I live on - focused agent swarms, versioned goals, Git-native memory.",
-            "Show me something you built",
-            "See /showcases - a Rubik's cube solver and an ARC puzzle solver, both hand-built.",
-            "How do I integrate Loki?",
-            "Just add our script tag and initialize with your API key. Check the code sample above!"
-        ];
+    <div class="loki-panel__disclaimer">demo — not connected to a live backend</div>
 
-        function openPanel() {
-            panelOpen = true;
-            document.getElementById('panel').classList.add('show');
-            
-            // Reset messages to initial state
-            const messagesContainer = document.querySelector('.messages');
-            messagesContainer.innerHTML = `
-                <div class="bubble user">
-                    <div class="text">${messages[0]}</div>
-                </div>
-                <div class="bubble">
-                    <div class="text typing">
-                        <span class
-                        <span class="dot"></span>
-                        <span class="dot"></span>
-                    </div>
-                </div>
-            `;
-            
-            currentMessageIndex = 1;
-            
-            // Simulate typing and responses
-            simulateConversation();
+    <div class="loki-panel__messages" id="lokiMessages" role="log" aria-live="polite"></div>
+
+    <div class="loki-panel__input">
+      <input type="text" value="(demo — input disabled)" disabled aria-label="Message input (disabled)">
+      <button disabled>Send</button>
+    </div>
+  </section>
+
+  <script>
+    (function () {
+      const launcher = document.getElementById('lokiLauncher');
+      const panel    = document.getElementById('lokiPanel');
+      const closeBtn = document.getElementById('lokiClose');
+      const messages = document.getElementById('lokiMessages');
+
+      const script = [
+        { from: 'user', text: 'What is Foci?' },
+        { from: 'loki', text: 'Foci is the substrate I live on — focused agent swarms, versioned goals, Git-native memory.' },
+        { from: 'user', text: 'Show me something you built.' },
+        { from: 'loki', text: 'See /showcases — a Rubik\u2019s cube solver and an ARC puzzle solver, both hand-built.' }
+      ];
+
+      let played = false;
+
+      function addBubble(from, text) {
+        const el = document.createElement('div');
+        el.className = 'bubble ' + from;
+        el.textContent = text;
+        messages.appendChild(el);
+        messages.scrollTop = messages.scrollHeight;
+        return el;
+      }
+
+      function addTyping() {
+        const el = document.createElement('div');
+        el.className = 'bubble loki';
+        el.innerHTML = '<span class="typing"><span></span><span></span><span></span></span>';
+        messages.appendChild(el);
+        messages.scrollTop = messages.scrollHeight;
+        return el;
+      }
+
+      function delay(ms) { return new Promise(r => setTimeout(r, ms)); }
+
+      async function play() {
+        if (played) return;
+        played = true;
+        messages.innerHTML = '';
+        for (const turn of script) {
+          if (turn.from === 'user') {
+            await delay(500);
+            addBubble('user', turn.text);
+          } else {
+            const t = addTyping();
+            await delay(1200);
+            t.remove();
+            addBubble('loki', turn.text);
+          }
         }
+      }
 
-        function closePanel() {
-            panelOpen = false;
-            document.getElementById('panel').classList.remove('show');
-        }
+      function openPanel() {
+        panel.classList.add('open');
+        panel.setAttribute('aria-hidden', 'false');
+        launcher.setAttribute('aria-expanded', 'true');
+        closeBtn.focus();
+        play();
+      }
 
-        function simulateConversation() {
-            if (!panelOpen) return;
-            
-            setTimeout(() => {
-                const messagesContainer = document.querySelector('.messages');
-                messagesContainer.innerHTML = `
-                    <div class="bubble user">
-                        <div class="text">${messages[0]}</div>
-                    </div>
-                    <div class="bubble">
-                        <div class="text">${messages[1]}</div>
-                    </div>
-                    <div class="bubble user">
-                        <div class="text">${messages[2]}</div>
-                    </div>
-                    <div class="bubble">
-                        <div class="text typing">
-                            <span class="dot"></span>
-                            <span class="dot"></span>
-                            <span class="dot"></span>
-                        </div>
-                    </div>
-                `;
-                
-                setTimeout(() => {
-                    messagesContainer.innerHTML = `
-                        <div class="bubble user">
-                            <div class="text">${messages[0]}</div>
-                        </div>
-                        <div class="bubble">
-                            <div class="text">${messages[1]}</
-                        </div>
-                        <div class="bubble user">
-                            <div class="text">${messages[2]}</div>
-                        </div>
-                        <div class="bubble">
-                            <div class="text">${messages[3]}</div>
-                        </div>
-                    `;
-                    
-                    // Continue conversation after delay
-                    setTimeout(() => {
-                        if (panelOpen) {
-                            messagesContainer.innerHTML += `
-                                <div class="bubble user">
-                                    <div class="text">${messages[4]}</div>
-                                </div>
-                                <div class="bubble">
-                                    <div class="text typing">
-                                        <span class="dot"></span>
-                                        <span class="dot"></span>
-                                        <span class="dot"></span>
-                                    </div>
-                                </div>
-                            `;
-                            
-                            setTimeout(() => {
-                                messagesContainer.innerHTML += `
-                                    <div class="bubble">
-                                        <div class="text">${messages[5]}</div>
-                                    </div>
-                                `;
-                            }, 1500);
-                        }
-                    }, 2000);
-                }, 1500);
-            }, 1500);
-        }
+      function closePanel() {
+        panel.classList.remove('open');
+        panel.setAttribute('aria-hidden', 'true');
+        launcher.setAttribute('aria-expanded', 'false');
+        launcher.focus();
+      }
 
-        document.addEventListener('keydown', (e) => {
-            if (panelOpen && e.key === 'Escape') {
-                closePanel();
-            }
-        });
-
-        // Auto-open panel after page load for demo purposes
-        setTimeout(() => {
-            if (!panelOpen) {
-                openPanel();
-            }
-        }, 3000);
-    </script>
+      launcher.addEventListener('click', () => {
+        if (panel.classList.contains('open')) closePanel(); else openPanel();
+      });
+      closeBtn.addEventListener('click', closePanel);
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && panel.classList.contains('open')) closePanel();
+      });
+    })();
+  </script>
 </body>
 </html>
