@@ -174,6 +174,36 @@ export async function transcribeAudio(audioBlob) {
   return data.text || '';
 }
 
+// --- Slash commands (focus_014 increment 1) ---
+
+/** @returns {Promise<{commands: Array<{name:string, description:string, args_schema:object}>}>} */
+export async function fetchSlashCommands() {
+  const res = await fetch(`${API_BASE}/commands`);
+  if (!res.ok) throw new Error(`Failed to fetch commands: ${res.status}`);
+  return res.json();
+}
+
+/** @param {string} name @param {object} args */
+export async function invokeSlashCommand(name, args) {
+  const res = await fetch(`${API_BASE}/commands/${encodeURIComponent(name)}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(args || {}),
+  });
+  if (res.status === 404) {
+    const detail = await res.json().catch(() => ({}));
+    const err = new Error(detail.detail?.error || `Unknown command: /${name}`);
+    err.available = detail.detail?.available || [];
+    err.notFound = true;
+    throw err;
+  }
+  if (!res.ok) {
+    const txt = await res.text();
+    throw new Error(`Command failed: ${res.status} ${txt}`);
+  }
+  return res.json();
+}
+
 // --- Session todos (focus_011 increment 2) ---
 
 /** @param {string} sessionId */
