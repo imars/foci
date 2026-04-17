@@ -8,6 +8,7 @@
   import TaskDrilldown from './TaskDrilldown.svelte';
   import TodoPanel from './TodoPanel.svelte';
   import ChipTray from './ChipTray.svelte';
+  import TriggersPanel from './TriggersPanel.svelte';
 
   /** @type {{ thumbnail: boolean }} */
   let { thumbnail = false } = $props();
@@ -266,6 +267,9 @@
 
     <!-- Spawn-task chips (focus_014 increment 2) -->
     <ChipTray />
+
+    <!-- Remote triggers (focus_021 increment 3) -->
+    <TriggersPanel />
 
     <!-- Agent Detail (always shown when data available) -->
     {#if agentDetail.length > 0}

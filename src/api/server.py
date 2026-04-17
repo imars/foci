@@ -94,6 +94,13 @@ async def startup_init():
         get_runtime().start_scheduler()
     except Exception as e:
         print(f"⚠️ [server] scheduler start failed: {e}")
+    # focus_021 inc.2 — start the optional IMAP email poller. No-op
+    # unless triggers.email.enabled + IMAP creds are both set.
+    try:
+        from src.api.triggers import start_email_poller_if_configured
+        await start_email_poller_if_configured(get_runtime())
+    except Exception as e:
+        print(f"⚠️ [server] email trigger poller skipped: {e}")
 
 
 @app.on_event("shutdown")
@@ -140,6 +147,53 @@ async def send_message(task_id: str, body: MessageBody):
     runtime = get_runtime()
     reply = await runtime.send_message(task_id, body.content)
     return {"reply": reply}
+
+
+# --- Remote/external inbound triggers (focus_021 inc.1) ---
+
+@app.post("/api/triggers/inbound")
+async def trigger_inbound(request: Request):
+    """Accept an inbound trigger (webhook / email-relay / cron).
+
+    Body must be JSON. HMAC-SHA256 signature in `X-Foci-Signature`
+    (hex or `sha256=<hex>`) required when a secret is configured.
+    Returns the trigger record + spawned task/session ids.
+    """
+    from src.api import triggers as triggers_mod
+    cfg = triggers_mod._load_config()
+    if not cfg.get("enabled", True):
+        raise HTTPException(status_code=503, detail="Triggers disabled")
+
+    body_bytes = await request.body()
+    secret = triggers_mod._resolve_hmac_secret(cfg)
+    sig = request.headers.get("X-Foci-Signature", "")
+    if not triggers_mod.verify_signature(secret, body_bytes, sig):
+        raise HTTPException(status_code=401,
+                            detail="Invalid or missing signature")
+
+    try:
+        payload = json.loads(body_bytes.decode("utf-8")) if body_bytes else {}
+    except json.JSONDecodeError:
+        raise HTTPException(status_code=400, detail="Body must be JSON")
+
+    source = str(payload.get("source") or "webhook")
+    prompt = triggers_mod.extract_prompt(payload)
+    from_addr = str(payload.get("from") or payload.get("from_addr") or "")
+    subject = str(payload.get("subject") or "")
+
+    runtime = get_runtime()
+    rec = await triggers_mod.spawn_from_trigger(
+        runtime, source=source, prompt=prompt,
+        from_addr=from_addr, subject=subject,
+    )
+    return rec.as_dict()
+
+
+@app.get("/api/triggers")
+async def list_triggers(limit: int = 10):
+    """Return the most recent N trigger records for Dash observability."""
+    from src.api.triggers import TriggerLedger
+    return {"triggers": TriggerLedger.get().recent(limit=int(limit))}
 
 
 # --- Slash commands (focus_014 increment 1) ---

@@ -1,0 +1,82 @@
+name: focus_021
+version: "0.1.0"
+codename: remote_triggers
+last_updated: "2026-04-17"
+author: systems_architect
+
+purpose: |
+  Make Loki event-driven — let external systems (webhooks, inbound
+  email via IMAP polling, cron fires) spawn a session + submit a
+  prompt without a human at the keyboard. Today's entry points are
+  only the chat UI and /api/tasks POST; this focus adds a dedicated
+  /api/triggers/inbound endpoint with HMAC signature verification, an
+  IMAP poller that converts new messages into trigger events, and a
+  Dash surface showing recent triggers.
+
+inputs:
+  - name: increment
+    type: integer
+    description: "1..3 — each independently releasable."
+
+outputs:
+  - name: triggers_module
+    type: module
+    description: "src/api/triggers.py — inbound registry + session-spawn helper."
+  - name: triggers_endpoints
+    type: api
+    description: "POST /api/triggers/inbound + GET /api/triggers (recent list)."
+  - name: email_poller
+    type: optional
+    description: "Background task that polls IMAP and fires inbound triggers when creds configured."
+
+workflow:
+  - increment_1_inbound_endpoint_and_hmac:
+      goal: "POST /api/triggers/inbound spawns a session + submits a task. Optional HMAC signature."
+      touches:
+        - src/api/triggers.py (new)
+        - src/api/server.py (2 endpoints)
+        - config/config.yaml (`triggers:` section)
+      ship_criteria:
+        - "Unsigned request works when no secret is configured."
+        - "With secret configured, missing/bad X-Foci-Signature → 401."
+        - "Good signature → 200 with {task_id, session_id, trigger_id}."
+        - "Trigger registry keeps the last 50 (configurable) for GET /api/triggers."
+        - "Runtime is unchanged — triggers funnel into run_task()."
+
+  - increment_2_email_poller:
+      goal: "Optional background poller: when EMAIL_IMAP_* env is set, fetch unseen messages and fire a trigger for each."
+      touches:
+        - src/api/triggers.py
+        - src/api/server.py (startup hook)
+      ship_criteria:
+        - "No IMAP creds → poller is a no-op; server boots cleanly."
+        - "With creds: configurable poll interval (default 300s); at most N messages per poll."
+        - "Each message → one trigger with {source:'email', from, subject, body[:8000]}."
+        - "Poller never blocks the event loop; runs in asyncio.to_thread."
+        - "Bounded: failed IMAP connect does not retry-storm (linear backoff cap)."
+
+  - increment_3_ui_triggers_surface:
+      goal: "DashPanel shows recent inbound triggers with source/time/status."
+      touches:
+        - ui/src/components/DashPanel.svelte (new TriggersPanel section)
+        - ui/src/lib/dashApi.js
+      ship_criteria:
+        - "Panel lists the latest 10 triggers with source chip (webhook/email/cron)."
+        - "Click → opens the spawned session in the sidebar."
+        - "Empty state shown when no triggers recorded."
+
+safety_constraints:
+  - "HMAC signature verification uses constant-time compare (hmac.compare_digest)."
+  - "Inbound endpoint has a per-IP rate limit baseline (configurable, default 60/min)."
+  - "Email poller MUST respect the existing proactivity level — at level 0 (silent), inbound triggers are recorded but do NOT spawn agents."
+  - "No trigger payload is written to disk outside the session store; webhook secrets are never logged."
+
+metrics:
+  - "Inbound trigger → session spawn latency: p50 <200ms, p99 <1s (local)."
+  - "Poller overhead when no creds: <1ms per poll attempt (early-exit)."
+  - "Zero new network calls on boot when triggers are disabled."
+
+dependencies:
+  - focus_010
+  - focus_013  # permission matrix — triggers still run through it
+  - focus_018  # proactivity respected
