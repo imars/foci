@@ -192,7 +192,7 @@ def main():
 
     ids_file = Path("data/arc_training_ids.json")
     if not ids_file.exists():
-        print("Run ./arc.py setup first.")
+        print("Run ./tools/arc/arc.py setup first.")
         return 1
     with open(ids_file) as f:
         all_ids = json.load(f)

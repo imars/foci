@@ -33,7 +33,7 @@ check() {
 
 # Check server is running
 if ! curl -s "$BASE/" >/dev/null 2>&1; then
-    red "Loki not running on port $PORT. Run ./start.sh first."
+    red "Loki not running on port $PORT. Run ./scripts/start.sh first."
     exit 1
 fi
 

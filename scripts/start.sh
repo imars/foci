@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # start.sh — One-line Loki startup with clean state
-# Usage: ./start.sh [port]
+# Usage: ./scripts/start.sh [port]
 #
 # What it does:
 #   1. Kills any existing server on the port
