@@ -2364,8 +2364,13 @@ class LearnerAgent:
         if not train_examples or not test_input or not test_input[0]:
             return None
 
-        # Normalize pairs + detect split axis
+        # Normalize pairs + detect split axis. Two shape contracts:
+        #   clean-halving: output is exactly half of input along one axis
+        #                  (ih == 2*oh, or iw == 2*ow)
+        #   marker-split:  input has one extra row/col acting as a divider
+        #                  (ih == 2*oh + 1, or iw == 2*ow + 1)
         axis: Optional[str] = None
+        marker_mode: Optional[bool] = None
         pairs = []
         for ex in train_examples:
             if not ex.get("input") or not ex.get("output"):
@@ -2379,16 +2384,22 @@ class LearnerAgent:
                 return None
             ih, iw = inp.shape
             oh, ow = out.shape
+            pair_axis = None
+            pair_marker = None
             if oh == ih and ow * 2 == iw:
-                pair_axis = "h"
+                pair_axis, pair_marker = "h", False
             elif ow == iw and oh * 2 == ih:
-                pair_axis = "v"
+                pair_axis, pair_marker = "v", False
+            elif oh == ih and ow * 2 + 1 == iw:
+                pair_axis, pair_marker = "h", True
+            elif ow == iw and oh * 2 + 1 == ih:
+                pair_axis, pair_marker = "v", True
             else:
-                return None  # shape doesn't match split contract
+                return None
             if axis is None:
-                axis = pair_axis
-            elif axis != pair_axis:
-                return None  # inconsistent axis across pairs
+                axis, marker_mode = pair_axis, pair_marker
+            elif axis != pair_axis or marker_mode != pair_marker:
+                return None  # inconsistent across pairs
             pairs.append((inp, out))
 
         # Infer output color: single non-zero value consistent across
@@ -2406,21 +2417,48 @@ class LearnerAgent:
         if output_color is None:
             return None
 
+        # Infer marker_color (only for marker_mode). The divider sits
+        # at the expected middle position (row=oh for axis='v',
+        # col=ow for axis='h') and must be a single non-zero color,
+        # consistent across all training pairs. Other "accidentally
+        # uniform" rows/cols elsewhere in the grid (e.g. a full row
+        # of the lower-block color) are ignored.
+        marker_color: Optional[int] = None
+        if marker_mode:
+            for inp, out in pairs:
+                if axis == "v":
+                    divider_idx = out.shape[0]  # oh
+                    line = inp[divider_idx, :]
+                else:  # axis == "h"
+                    divider_idx = out.shape[1]  # ow
+                    line = inp[:, divider_idx]
+                uniq = np.unique(line)
+                if uniq.size != 1 or int(uniq[0]) == 0:
+                    return None
+                found = int(uniq[0])
+                if marker_color is None:
+                    marker_color = found
+                elif marker_color != found:
+                    return None
+
         # Try each operator
         for operator in ("or", "xor", "and"):
-            program = [{
-                "op": "split_merge",
-                "params": {
-                    "axis": axis,
-                    "operator": operator,
-                    "output_color": int(output_color),
-                },
-            }]
+            params: Dict[str, Any] = {
+                "axis": axis,
+                "operator": operator,
+                "output_color": int(output_color),
+            }
+            if marker_color is not None:
+                params["marker_color"] = int(marker_color)
+            program = [{"op": "split_merge", "params": params}]
+            extras = {"_axis": axis, "_operator": operator,
+                      "_output_color": int(output_color)}
+            if marker_color is not None:
+                extras["_marker_color"] = int(marker_color)
             cand = self._candidate_from_program(
                 program, test_input, train_examples,
                 source="split_merge_rule_executor",
-                extras={"_axis": axis, "_operator": operator,
-                         "_output_color": int(output_color)},
+                extras=extras,
             )
             if cand and cand.get("_training_match"):
                 return cand

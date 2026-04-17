@@ -344,26 +344,71 @@ def _op_split_merge(grid: np.ndarray, params: Dict[str, Any]) -> np.ndarray:
                  the two halves pixel by pixel
       output_color: the color to paint "true" cells in the result; "false"
                  cells become 0
+      marker_color: (optional int) if set, split around the unique
+                 row/column of this color instead of in the middle.
+                 For axis='v' the divider is a full row; for axis='h'
+                 a full column. The divider itself is dropped from
+                 the output. Requires exactly one such full-color
+                 line in the grid.
 
     The output shape is the shape of one half. Raises ValueError if
-    the grid can't be cleanly halved along the requested axis.
+    the grid can't be cleanly split along the requested axis.
     """
     axis = params.get("axis")
     op = params.get("operator")
     color = int(params.get("output_color", 1))
+    marker_color = params.get("marker_color")
     h, w = grid.shape
     if axis == "h":
-        if w % 2 != 0:
-            raise ValueError(f"split_merge h: odd width {w}")
-        half = w // 2
-        left = grid[:, :half]
-        right = grid[:, half:]
+        if marker_color is not None:
+            mcol = None
+            for c in range(w):
+                if (grid[:, c] == int(marker_color)).all():
+                    if mcol is not None:
+                        raise ValueError(
+                            f"split_merge marker_color={marker_color}: "
+                            f"multiple candidate columns")
+                    mcol = c
+            if mcol is None:
+                raise ValueError(
+                    f"split_merge marker_color={marker_color}: not found")
+            left = grid[:, :mcol]
+            right = grid[:, mcol + 1:]
+            if left.shape[1] != right.shape[1]:
+                raise ValueError(
+                    f"split_merge marker h: uneven halves "
+                    f"{left.shape[1]} vs {right.shape[1]}")
+        else:
+            if w % 2 != 0:
+                raise ValueError(f"split_merge h: odd width {w}")
+            half = w // 2
+            left = grid[:, :half]
+            right = grid[:, half:]
     elif axis == "v":
-        if h % 2 != 0:
-            raise ValueError(f"split_merge v: odd height {h}")
-        half = h // 2
-        left = grid[:half, :]
-        right = grid[half:, :]
+        if marker_color is not None:
+            mrow = None
+            for r in range(h):
+                if (grid[r, :] == int(marker_color)).all():
+                    if mrow is not None:
+                        raise ValueError(
+                            f"split_merge marker_color={marker_color}: "
+                            f"multiple candidate rows")
+                    mrow = r
+            if mrow is None:
+                raise ValueError(
+                    f"split_merge marker_color={marker_color}: not found")
+            left = grid[:mrow, :]
+            right = grid[mrow + 1:, :]
+            if left.shape[0] != right.shape[0]:
+                raise ValueError(
+                    f"split_merge marker v: uneven halves "
+                    f"{left.shape[0]} vs {right.shape[0]}")
+        else:
+            if h % 2 != 0:
+                raise ValueError(f"split_merge v: odd height {h}")
+            half = h // 2
+            left = grid[:half, :]
+            right = grid[half:, :]
     else:
         raise ValueError(f"split_merge: unknown axis {axis!r}")
     m_left = left != 0
