@@ -933,8 +933,15 @@ class EventEmittingRuntime(PARuntime):
 
     # === Agent dispatch (standalone, outside full pipeline) ===
 
-    def _execute_action(self, agent_name: str, task: str) -> str:
-        """Dispatch a single agent and return its result as text."""
+    def _execute_action(self, agent_name: str, task: str,
+                        action: Optional[Dict[str, Any]] = None) -> str:
+        """Dispatch a single agent and return its result as text.
+
+        `action` is the full action dict (agent, task, and any
+        agent-specific fields). Passed so agents that need structured
+        inputs (currently: writer) can read them without encoding
+        everything into the `task` string.
+        """
         from src.runtime.llm_provider import LLMProvider
         provider = LLMProvider()
 
@@ -971,6 +978,162 @@ class EventEmittingRuntime(PARuntime):
             elif "reflect" in task.lower() or "pattern" in task.lower():
                 scope = "reflections"
             return analyst.analyze(query=task, scope=scope)
+        elif agent_name == "writer":
+            # General-purpose prose agent. Two-turn flow:
+            #   Turn 1 — draft the prose with identity + style guide + context
+            #   Turn 2 — self-check the draft, return cleaned-up prose
+            # Then writes the final prose to action["target_file"].
+            from pathlib import Path as _Path
+            from src.agents.markdown_loader import load_markdown_agents
+            action_dict = action or {}
+            target_file = action_dict.get("target_file") or "/tmp/writer_output.md"
+            content_type = action_dict.get("content_type") or "generic"
+            style_guide_path = action_dict.get("style_guide_path") or ""
+            context_files = action_dict.get("context_files") or []
+            output_format = action_dict.get("output_format") or "markdown"
+            length_hint = action_dict.get("length_hint") or ""
+            draft_mode = bool(action_dict.get("draft_mode", False))
+
+            # Load writer agent from config/agents/writer.md
+            agents = load_markdown_agents("config/agents")
+            writer_agent = next(
+                (a for a in agents if a.name == "writer"), None)
+            if writer_agent is None:
+                raise RuntimeError(
+                    "Writer agent not found at config/agents/writer.md")
+
+            # Load baseline identity — ALWAYS.
+            identity_parts: List[str] = []
+            for p in ("src/agents/assistant/Loki.yaml",
+                      "src/agents/assistant/önd.yaml"):
+                try:
+                    identity_parts.append(
+                        f"--- {p} ---\n"
+                        + _Path(p).read_text(encoding="utf-8"))
+                except Exception as exc:
+                    identity_parts.append(
+                        f"--- {p} ---\n[could not read: {exc}]")
+            identity_block = "\n\n".join(identity_parts)
+
+            # Optional style guide (overlay on identity).
+            style_block = ""
+            if style_guide_path:
+                try:
+                    style_block = (
+                        f"--- {style_guide_path} "
+                        "(STYLE GUIDE — overrides baseline where specific) ---\n"
+                        + _Path(style_guide_path).read_text(encoding="utf-8"))
+                except Exception as exc:
+                    style_block = (
+                        f"[style guide at {style_guide_path} "
+                        f"could not be read: {exc}]")
+
+            # Context files (existing content as tuning forks).
+            context_block = ""
+            for p in context_files:
+                try:
+                    txt = _Path(p).read_text(encoding="utf-8")[:8000]
+                    context_block += (
+                        f"\n\n--- {p} (context / tuning fork) ---\n{txt}")
+                except Exception as exc:
+                    context_block += (
+                        f"\n\n--- {p} ---\n[could not read: {exc}]")
+
+            # ─── Turn 1: draft ───
+            draft_parts = [
+                "## Identity (Loki — always)",
+                identity_block,
+            ]
+            if style_block:
+                draft_parts += ["## Style guide (overlay)", style_block]
+            if context_block:
+                draft_parts += ["## Context files", context_block.strip()]
+            draft_parts += [
+                "## Your task",
+                f"- Content type: {content_type}",
+                f"- Output format: {output_format}",
+                f"- Length hint: {length_hint or 'use your judgement'}",
+                f"- Target file (caller will save; don't emit markers): "
+                f"{target_file}",
+                f"- Draft mode: {draft_mode} "
+                f"(true = scratchpad, no deploy)",
+                "",
+                task,
+                "",
+                "Produce the complete draft. Return ONLY the prose, "
+                "no commentary, no preamble, no explanation.",
+            ]
+            draft_prompt = "\n\n".join(draft_parts)
+            draft = writer_agent.invoke(draft_prompt, llm=provider.llm) or ""
+            if not draft.strip():
+                raise RuntimeError("Writer returned empty draft.")
+
+            # ─── Turn 2: self-check ───
+            universal_checks = (
+                "Universal self-check:\n"
+                "1. Could any capable LLM have written this? If yes, "
+                "rewrite until no.\n"
+                "2. Does any sentence announce itself "
+                "('I'm going to tell you...', 'Let me explain...')? "
+                "Cut it.\n"
+                "3. Can any sentence be removed without loss? Cut it.\n"
+                "4. Is there a specific (name, number, place) where "
+                "there could be? Add one.\n"
+                "5. Does the first sentence earn the reader's next "
+                "twenty seconds? If not, rewrite it.\n"
+            )
+            check_parts = [
+                "You produced this draft:",
+                "---",
+                draft,
+                "---",
+                "",
+                "Apply the following self-check and return the REVISED "
+                "prose. Not a critique, not a diff, not an explanation — "
+                "just the corrected version of the prose itself, ready "
+                "to save.",
+                "",
+                universal_checks,
+            ]
+            if style_block:
+                check_parts += [
+                    "Also apply any self-check items defined in the "
+                    "style guide below. Style guide self-check takes "
+                    "priority where it differs from the universal set.",
+                    "",
+                    style_block,
+                ]
+            check_parts += [
+                "",
+                "Return ONLY the revised prose. No commentary.",
+            ]
+            check_prompt = "\n\n".join(check_parts)
+            final = writer_agent.invoke(check_prompt, llm=provider.llm) or ""
+            if not final.strip():
+                # Self-check failed to respond — keep the original draft.
+                final = draft
+
+            # Save to disk.
+            try:
+                out_path = _Path(target_file)
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_text(final, encoding="utf-8")
+            except Exception as exc:
+                raise RuntimeError(
+                    f"Writer could not save to {target_file}: {exc}")
+
+            # Report summary. Keeps session events readable without
+            # dumping the full prose into the agent_message event.
+            word_count = len(final.split())
+            char_count = len(final)
+            preview = final.lstrip().splitlines()[0][:80] if final.lstrip() else ""
+            return (
+                f"✍ Wrote {word_count} words ({char_count} chars) "
+                f"to {target_file}\n"
+                f"content_type={content_type}  format={output_format}  "
+                f"draft_mode={draft_mode}\n"
+                f"first line: {preview}"
+            )
         elif agent_name == "triage":
             from src.agents.foci import FociAgent
             from src.runtime.agent_spawner import get_spawner
@@ -1552,6 +1715,10 @@ class EventEmittingRuntime(PARuntime):
 
         task_start = time.time()
         agents_used = ["loki"]
+        # Must be pre-initialized so the `finally` teardown doesn't raise
+        # UnboundLocalError if an exception fires before the orchestration
+        # branch assigns it.
+        needs_pipeline = False
 
         try:
             # If this task was initiated by the scheduler (creator looks
@@ -1641,7 +1808,7 @@ class EventEmittingRuntime(PARuntime):
             # Pipeline decision
             # Analyst/triage/researcher are standalone agents — if Loki only
             # dispatched standalone agents, never force the build pipeline.
-            _standalone_agents = {"analyst", "triage", "researcher", "emailer"}
+            _standalone_agents = {"analyst", "triage", "researcher", "emailer", "writer"}
             _only_standalone = (
                 action_plan.actions
                 and all(a.get("agent") in _standalone_agents for a in action_plan.actions)
@@ -1666,6 +1833,134 @@ class EventEmittingRuntime(PARuntime):
                 _has_build_kw = any(kw in _lower for kw in _iterative_keywords)
                 if _has_build_kw:
                     print(f"🔄 [Loki] Iterative keyword detected with prior build in session → treating as build request")
+
+            # ── Writing-intent detection + writer-routing enforcement ──
+            # If the user's prompt is clearly a prose/writing request, the
+            # Writer agent is the right dispatch target — never the build
+            # pipeline (which produces HTML shells and code, not voiced
+            # prose). Enforced in runtime so the decision doesn't depend
+            # on the planner-LLM correctly resisting the build-keyword
+            # temptation.
+            _prose_keywords = (
+                "op-ed", "op ed", "oped",
+                "news dispatch", "news item",
+                "editorial", "article",
+                "essay", "essay on",
+                "blog post", "blurb",
+                "showcase blurb", "about page", "about copy",
+                "readme", "release note", "release notes",
+                "announcement", "changelog entry",
+                "email body", "email draft",
+                "commit message",
+                "draft a ", "write an op-ed", "write a post",
+                "publish an op-ed", "publish a post",
+                "voiced prose", "voice test",
+            )
+            _has_writer_kw = any(kw in _lower for kw in _prose_keywords)
+            _writer_actions = [
+                a for a in action_plan.actions if a.get("agent") == "writer"]
+            _has_writer_action = bool(_writer_actions)
+            # Inject a writer action if prose-intent is present and the
+            # planner didn't include one, OR augment the planner's
+            # minimal writer action with extracted fields if it did.
+            if _has_writer_kw or _has_writer_action:
+                # Parse explicit `<key> = <value>` hints from the user's
+                # prompt; fall back to sensible defaults.
+                writer_action: Dict[str, Any] = (
+                    _writer_actions[0] if _has_writer_action
+                    else {"agent": "writer", "task": stripped})
+
+                import re as __re_local
+                def _extract(field: str) -> Optional[str]:
+                    m = __re_local.search(
+                        rf"(?mi)^\s*{field}\s*=\s*(.+?)\s*$", stripped)
+                    if not m:
+                        return None
+                    val = m.group(1).strip()
+                    # Strip surrounding quotes if present.
+                    if (val.startswith('"') and val.endswith('"')) or \
+                       (val.startswith("'") and val.endswith("'")):
+                        val = val[1:-1]
+                    return val
+
+                for field in ("target_file", "style_guide_path",
+                              "content_type", "output_format",
+                              "length_hint"):
+                    # Only overwrite if the planner didn't already set
+                    # this key (respect explicit planner choices) OR if
+                    # the value it set is empty.
+                    if not writer_action.get(field):
+                        v = _extract(field)
+                        if v:
+                            writer_action[field] = v
+
+                # draft_mode: parse "true"/"false"
+                dm = _extract("draft_mode")
+                if dm is not None:
+                    writer_action["draft_mode"] = dm.lower() in (
+                        "true", "1", "yes")
+                elif "dry run" in _lower or "voice test" in _lower:
+                    writer_action["draft_mode"] = True
+
+                # context_files: expect bracketed list
+                cf = _extract("context_files")
+                if cf and cf.startswith("[") and cf.endswith("]"):
+                    inner = cf[1:-1]
+                    paths = [
+                        p.strip().strip('"').strip("'")
+                        for p in inner.split(",")
+                        if p.strip()
+                    ]
+                    if paths:
+                        writer_action["context_files"] = paths
+
+                # Reasonable defaults if still unset
+                if "content_type" not in writer_action:
+                    if "op-ed" in _lower or "op ed" in _lower or "oped" in _lower or "editorial" in _lower:
+                        writer_action["content_type"] = "op-ed"
+                    elif "dispatch" in _lower or "news item" in _lower:
+                        writer_action["content_type"] = "dispatch"
+                    elif "showcase" in _lower:
+                        writer_action["content_type"] = "showcase"
+                    elif "readme" in _lower:
+                        writer_action["content_type"] = "readme"
+                    elif "email" in _lower:
+                        writer_action["content_type"] = "email"
+                    elif "commit message" in _lower:
+                        writer_action["content_type"] = "commit-message"
+                    else:
+                        writer_action["content_type"] = "generic"
+
+                # Default target_file — tmp for drafts
+                if "target_file" not in writer_action:
+                    import hashlib as _hashlib
+                    h = _hashlib.md5(stripped.encode()).hexdigest()[:8]
+                    ext = ("md" if writer_action.get("output_format", "markdown") == "markdown"
+                           else writer_action.get("output_format", "txt"))
+                    writer_action["target_file"] = f"/tmp/writer_{h}.{ext}"
+
+                if not _has_writer_action:
+                    action_plan.actions.append(writer_action)
+                    _has_writer_action = True
+                    action_note = "intent detected → dispatching writer"
+                else:
+                    action_note = "action augmented with extracted fields"
+                print(
+                    f"📝 [Loki] Writer {action_note} "
+                    f"(content_type={writer_action.get('content_type')}, "
+                    f"target_file={writer_action.get('target_file')}, "
+                    f"style_guide={'yes' if writer_action.get('style_guide_path') else 'no'}, "
+                    f"context_files={len(writer_action.get('context_files', []))}, "
+                    f"draft_mode={writer_action.get('draft_mode', False)})")
+            if _has_writer_action:
+                # Writer IS the right answer for this kind of task.
+                # Prevent the build-pipeline override from stomping it.
+                action_plan.run_pipeline = False
+                # Recompute _only_standalone now that we may have
+                # appended a writer action.
+                _only_standalone = all(
+                    a.get("agent") in _standalone_agents
+                    for a in action_plan.actions)
             # focus_018 inc.2 — chat-first proactivity baseline.
             # Level 0 (silent): never auto-override; Loki's reply is final.
             # Level 1 (chat):   respect Loki's decision. No keyword override.
@@ -1688,6 +1983,10 @@ class EventEmittingRuntime(PARuntime):
             _wants_file = any(kw in _lower for kw in _file_keywords)
             if proactive_override and _only_standalone and self._proactivity < 3 and not _wants_file:
                 proactive_override = False  # Level 2: respect standalone-only (unless file requested)
+            if _has_writer_action:
+                # Writer is dispatched. The pipeline would produce HTML
+                # shells + code, not voiced prose. Never override.
+                proactive_override = False
             if proactive_override:
                 print(f"⬆️ [Loki] Proactivity override: detected {'build request' if _has_build_kw else 'confirmation'} → run_pipeline=true")
 
@@ -1770,7 +2069,7 @@ class EventEmittingRuntime(PARuntime):
                                   content=f"{agent_name.title()} working on: {agent_task[:80]}...")
                 try:
                     result = await asyncio.to_thread(
-                        self._execute_action, agent_name, agent_task)
+                        self._execute_action, agent_name, agent_task, action)
                     self._emit_to_ctx(ctx, "agent_message", agent=agent_name, content=result)
                     last_action_result = result
                 except Exception as e:
