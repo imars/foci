@@ -1808,9 +1808,18 @@ class EventEmittingRuntime(PARuntime):
             # (before add_task), so the worktree path is already in
             # init_state. No second open here — just reuse sm_session.
 
-            # Set thread-local task_id so node overrides know which bus to use
+            # Set thread-local task_id so node overrides know which bus to use.
+            # Also bind the session id for permissions (focus_017 inc.4) so
+            # `_cached_session_decision` finds session-scoped 'remember'
+            # decisions without an explicit argument at each call site.
             def _run_with_context():
                 self._thread_task_id.value = task_id
+                try:
+                    from src.skills.permissions import set_thread_session
+                    _ctx = self._task_contexts.get(task_id)
+                    set_thread_session(_ctx.session_id if _ctx else None)
+                except Exception:
+                    pass
                 return self.run(init_state)
 
             try:
