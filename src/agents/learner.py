@@ -2293,6 +2293,39 @@ class LearnerAgent:
                     )
                     if cand and cand.get("_training_match"):
                         return cand
+
+        # components_serialize: linearize a horizontal/vertical line of
+        # components into a 1D vector of their colors. Axis is auto-
+        # detected per-grid so one parameterless program covers both
+        # layouts even if training examples mix them (4be741c5).
+        for conn in (4, 8):
+            program = [{
+                "op": "components_serialize",
+                "params": {"connectivity": conn},
+            }]
+            cand = self._candidate_from_program(
+                program, test_input, train_examples,
+                source="object_level_rule_executor",
+                extras={"_op": "components_serialize",
+                         "_connectivity": conn},
+            )
+            if cand and cand.get("_training_match"):
+                return cand
+
+        # seed_recolor: singleton seeds on a line recolor the large
+        # components whose bbox overlaps their row/column (ddf7fa4f).
+        for conn in (4, 8):
+            program = [{
+                "op": "seed_recolor",
+                "params": {"connectivity": conn},
+            }]
+            cand = self._candidate_from_program(
+                program, test_input, train_examples,
+                source="object_level_rule_executor",
+                extras={"_op": "seed_recolor", "_connectivity": conn},
+            )
+            if cand and cand.get("_training_match"):
+                return cand
         return None
 
     def _solve_periodic_fill_puzzle(self,
