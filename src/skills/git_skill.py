@@ -123,6 +123,20 @@ def commit_and_push(
     pr_title: Optional[str] = None,
     repo_path: Optional[str] = None,
 ) -> str:
+    # focus_013 inc.4: route through the permission matrix before touching
+    # the remote. Flag off (default) → this is a fast no-op and today's
+    # proactivity gating drives behaviour as before.
+    try:
+        from src.skills.permissions import enforce, current_proactivity
+        enforce("git_skill", "commit_and_push",
+                proactivity=current_proactivity())
+    except Exception as exc:
+        # PermissionDenied surfaces as a string error here so the existing
+        # agent error-handling path picks it up without a crash.
+        cls = type(exc).__name__
+        if cls == "PermissionDenied":
+            return f"⛔ {exc}"
+        raise
     commit_result = git_commit(message, repo_path)
     if "Committed" in commit_result:
         # Push to remote
