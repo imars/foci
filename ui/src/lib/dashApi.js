@@ -63,6 +63,16 @@ export async function fetchAgentDetail() {
  * @param {string} query - optional natural-language question
  * @returns {Promise<{report: string, timestamp: number, scope: string}>}
  */
+/**
+ * focus_021 inc.3 — fetch the recent inbound-triggers ledger.
+ * Shape: { triggers: [{ id, source, prompt, received_at, status, task_id, session_id, from_addr, subject }] }
+ */
+export async function fetchTriggers(limit = 10) {
+  const res = await fetch(`${API_BASE}/triggers?limit=${limit}`);
+  if (!res.ok) throw new Error(`Triggers: ${res.status}`);
+  return res.json();
+}
+
 export async function runAnalystReport(scope = 'full', query = '') {
   const res = await fetch(`${API_BASE}/analyst/run`, {
     method: 'POST',
