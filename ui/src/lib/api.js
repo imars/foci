@@ -235,6 +235,47 @@ export async function updateSessionTodo(sessionId, todoId, patch) {
   return res.json();
 }
 
+// --- Spawn-task chips (focus_014 increment 2) ---
+
+/** @param {string} sessionId */
+export async function fetchSessionChips(sessionId) {
+  const res = await fetch(`${API_BASE}/sessions/${sessionId}/chips`);
+  if (!res.ok) throw new Error(`Failed to fetch chips: ${res.status}`);
+  return res.json();
+}
+
+/** @param {string} sessionId @param {{title:string, tldr?:string, prompt:string}} body */
+export async function createSessionChip(sessionId, body) {
+  const res = await fetch(`${API_BASE}/sessions/${sessionId}/chips`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) throw new Error(`Failed to create chip: ${res.status}`);
+  return res.json();
+}
+
+/** @param {string} sessionId @param {string} chipId */
+export async function dismissSessionChip(sessionId, chipId) {
+  const res = await fetch(`${API_BASE}/sessions/${sessionId}/chips/${chipId}/dismiss`, {
+    method: 'POST',
+  });
+  if (!res.ok) throw new Error(`Failed to dismiss chip: ${res.status}`);
+  return res.json();
+}
+
+/** @param {string} sessionId @param {string} chipId */
+export async function acceptSessionChip(sessionId, chipId) {
+  const res = await fetch(`${API_BASE}/sessions/${sessionId}/chips/${chipId}/accept`, {
+    method: 'POST',
+  });
+  if (!res.ok) {
+    const txt = await res.text();
+    throw new Error(`Failed to accept chip: ${res.status} ${txt}`);
+  }
+  return res.json();
+}
+
 /** @param {string} sessionId @param {string} todoId */
 export async function deleteSessionTodo(sessionId, todoId) {
   const res = await fetch(`${API_BASE}/sessions/${sessionId}/todos/${todoId}`, {
