@@ -440,6 +440,55 @@ class EventEmittingRuntime(PARuntime):
         if ctx:
             self._emit_to_ctx(ctx, event_type, agent, content, **metadata)
 
+    # --- Structured errors (focus_020 inc.2) ---
+
+    def _emit_agent_error(self, err, *, agent: str = "",
+                           content_override: Optional[str] = None) -> None:
+        """Emit a structured `agent_error` PipelineEvent + persist a
+        compact summary to SimpleMemory under `loki_last_error` so the
+        next Loki turn can react (focus_020 inc.2+4).
+
+        Accepts either a raw Exception (classifies it) or a pre-built
+        AgentError. Wrapped in try so an import/emit failure never
+        compounds on top of the original agent failure.
+        """
+        try:
+            from src.types.agent_error import (
+                AgentError as _AE, classify_exception,
+            )
+            if isinstance(err, _AE):
+                structured = err
+                if agent and not structured.agent:
+                    structured.agent = agent
+            else:
+                structured = classify_exception(err, agent=agent)
+            ctx = self._get_current_ctx()
+            if ctx is None:
+                return
+            human = content_override or structured.message or structured.kind
+            self._emit_to_ctx(
+                ctx, "agent_error",
+                agent=structured.agent or agent or "system",
+                content=human,
+                **structured.to_event_metadata(),
+            )
+            # inc.4 — stash for the next Loki turn. Bounded by
+            # _MAX_CONTEXT_CHARS via structured.to_event_metadata().
+            try:
+                from src.memory.simple_memory import get_memory
+                key = self._ctx_key("loki_last_error", ctx.session_id)
+                get_memory().set(key, {
+                    "kind": structured.kind,
+                    "agent": structured.agent,
+                    "message": structured.message,
+                    "retriable": structured.retriable,
+                    "timestamp": structured.timestamp,
+                })
+            except Exception:
+                pass
+        except Exception:  # noqa: BLE001 — never compound
+            pass
+
     # --- Token accounting (focus_019 inc.2) ---
 
     def _emit_token_event(self, response, model_name: str = "") -> None:
@@ -769,6 +818,27 @@ class EventEmittingRuntime(PARuntime):
                    content=msg_content,
                    success=result.get("success", False),
                    next_role=result.get("next_role", ""))
+        # focus_020 inc.2 — emit a structured agent_error alongside the
+        # legacy agent_message so downstream agents can branch on .kind.
+        if not is_success:
+            try:
+                from src.types.agent_error import make_validation_error
+                self._emit_agent_error(
+                    make_validation_error(
+                        agent="tester",
+                        message=msg_content[:400],
+                        context={
+                            "attempts": int(state.get("tester_attempts", 0) or 0) + 1,
+                            "target_filename": state.get("target_filename", ""),
+                        },
+                    ),
+                    content_override=(
+                        f"Validation failed (attempt "
+                        f"{int(state.get('tester_attempts', 0) or 0) + 1})"
+                    ),
+                )
+            except Exception:
+                pass
         # Emit validation result as artifact
         self._emit("output_written", agent="tester",
                    content="validation",
@@ -1173,9 +1243,23 @@ class EventEmittingRuntime(PARuntime):
 
         from src.runtime.llm_provider import LLMProvider
         llm = LLMProvider().get_task_llm(user_prompt)
+        # focus_020 inc.4 — surface the most recent structured failure
+        # from this session (if any). One-shot: clear after read so
+        # subsequent turns without a new failure aren't carrying stale
+        # context.
+        last_error = None
+        try:
+            mem = self._get_memory()
+            key = self._ctx_key("loki_last_error", session_id)
+            last_error = mem.get(key, None)
+            if last_error:
+                mem.set(key, None)
+        except Exception:
+            last_error = None
         return await asyncio.to_thread(
             loki_plan, user_prompt, history, notes, deferred,
             self._proactivity, llm, last_result, scheduled_jobs,
+            last_error,
         )
 
     # === Message interjection (user sends while pipeline runs) ===
