@@ -256,6 +256,112 @@ def _op_keep_largest_component(grid: np.ndarray,
     return out
 
 
+def _op_components_frequency_rank(grid: np.ndarray,
+                                    params: Dict[str, Any]) -> np.ndarray:
+    """Collapse a grid of many components into a 1D vector listing the
+    non-background colors by descending component count.
+
+    The "background" color is the one with the most components in the
+    grid (in a grid full of repeating 2-cell pieces of several colors,
+    this is the color that appears in most of those pieces). The
+    output is all other colors, sorted by component count descending
+    (most-common rare color first), emitted as N×1 or 1×N.
+
+    params:
+      connectivity: 4 (default) or 8
+      orientation:  "col" (default) → output is N×1
+                    "row" → output is 1×N
+
+    Raises ValueError if there is no unique most-common color or
+    fewer than 1 non-background color.
+    """
+    conn = int(params.get("connectivity", 4))
+    orientation = params.get("orientation", "col")
+    comps = _connected_components(grid, connectivity=conn)
+    if not comps:
+        raise ValueError("components_frequency_rank: no components")
+    from collections import Counter
+    counts = Counter(c["color"] for c in comps)
+    max_count = max(counts.values())
+    top = [c for c, n in counts.items() if n == max_count]
+    if len(top) != 1:
+        raise ValueError(
+            f"components_frequency_rank: multiple colors tied for most "
+            f"components ({sorted(top)} with {max_count} each)")
+    bg = top[0]
+    # Sort non-bg colors by count desc, tiebreak by color asc
+    others = sorted(
+        [c for c in counts if c != bg],
+        key=lambda c: (-counts[c], c),
+    )
+    if not others:
+        raise ValueError(
+            "components_frequency_rank: only one color present")
+    if orientation == "col":
+        return np.array([[c] for c in others], dtype=np.int64)
+    if orientation == "row":
+        return np.array([others], dtype=np.int64)
+    raise ValueError(
+        f"components_frequency_rank: unknown orientation {orientation!r}")
+
+
+def _op_crop_to_marker_adjacent(grid: np.ndarray,
+                                  params: Dict[str, Any]) -> np.ndarray:
+    """Crop to the bounding box of the component adjacent to a marker.
+
+    The grid has one or more cells of a "marker" color that sit next
+    to exactly one multi-cell component (of a different color). The
+    op returns that component cropped to its bbox; the marker itself
+    is excluded from the output.
+
+    params:
+      marker_color: int — the color of the marker cells
+      connectivity: 4 (default) or 8 — used for both CCs AND adjacency
+
+    Raises ValueError if the marker color is not present, if no
+    marker cell is adjacent to any multi-cell component, or if
+    multiple distinct components are adjacent.
+    """
+    marker_color = int(params.get("marker_color"))
+    conn = int(params.get("connectivity", 4))
+    h, w = grid.shape
+    marker_cells = list(zip(*np.where(grid == marker_color)))
+    if not marker_cells:
+        raise ValueError(
+            f"crop_to_marker_adjacent: marker color {marker_color} absent")
+    # Components of the non-marker, non-zero cells. Zero out the marker
+    # first so the marker cells don't merge into the component.
+    masked = grid.copy()
+    masked[grid == marker_color] = 0
+    comps = _connected_components(masked, connectivity=conn)
+    if not comps:
+        raise ValueError(
+            "crop_to_marker_adjacent: no non-marker components")
+    # Adjacency: a component is adjacent to the marker if any of its
+    # cells is a neighbor of a marker cell.
+    nbrs = [(-1, 0), (1, 0), (0, -1), (0, 1)]
+    if conn == 8:
+        nbrs = nbrs + [(-1, -1), (-1, 1), (1, -1), (1, 1)]
+    marker_set = set(marker_cells)
+    adj_indices = set()
+    for i, comp in enumerate(comps):
+        for (r, c) in comp["cells"]:
+            for dy, dx in nbrs:
+                if (r + dy, c + dx) in marker_set:
+                    adj_indices.add(i)
+                    break
+            else:
+                continue
+            break
+    if len(adj_indices) != 1:
+        raise ValueError(
+            f"crop_to_marker_adjacent: {len(adj_indices)} components "
+            f"adjacent to marker (need exactly 1)")
+    comp = comps[next(iter(adj_indices))]
+    y0, y1, x0, x1 = comp["bbox"]
+    return masked[y0:y1 + 1, x0:x1 + 1].copy()
+
+
 def _op_seed_recolor(grid: np.ndarray,
                        params: Dict[str, Any]) -> np.ndarray:
     """Recolor each large connected component to the color of a
@@ -616,7 +722,9 @@ OPS: Dict[str, Callable[[np.ndarray, Dict[str, Any]], np.ndarray]] = {
     "keep_largest_component": _op_keep_largest_component,
     "crop_to_largest_component": _op_crop_to_largest_component,
     "components_serialize": _op_components_serialize,
+    "components_frequency_rank": _op_components_frequency_rank,
     "seed_recolor": _op_seed_recolor,
+    "crop_to_marker_adjacent": _op_crop_to_marker_adjacent,
 }
 
 
@@ -711,6 +819,18 @@ def _op_tokens(op: DslOp) -> List[str]:
             name,
             f"conn={params.get('connectivity', 4)}",
         ]
+    if name == "components_frequency_rank":
+        return [
+            name,
+            f"orient={params.get('orientation', 'col')}",
+            f"conn={params.get('connectivity', 4)}",
+        ]
+    if name == "crop_to_marker_adjacent":
+        return [
+            name,
+            f"marker={params.get('marker_color')}",
+            f"conn={params.get('connectivity', 4)}",
+        ]
     # geometric ops are self-describing
     return [name]
 
@@ -783,6 +903,16 @@ def program_rule_text(program: DslProgram) -> str:
                 "recolor each multi-cell component to the color of the "
                 "singleton 'seed' cell whose column (or row) falls "
                 "inside its bounding box")
+        elif name == "components_frequency_rank":
+            orient = params.get("orientation", "col")
+            parts.append(
+                f"emit non-background colors as a {orient}-vector, "
+                "ordered by component count descending")
+        elif name == "crop_to_marker_adjacent":
+            parts.append(
+                f"crop to the bounding box of the component sitting "
+                f"next to a marker cell of color "
+                f"{params.get('marker_color')}")
         elif name == "flip_h":
             parts.append("flip horizontally (left-right mirror)")
         elif name == "flip_v":
