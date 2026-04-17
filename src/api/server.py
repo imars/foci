@@ -35,6 +35,7 @@ from src.api.models import (
     TaskSubmission, TaskResponse, MessageBody,
     SessionCreate, SessionUpdate, SessionResponse, SessionDetail, SessionEventsBody,
     TodoCreate, TodoUpdate, TodoResponse,
+    ChipCreate, ChipResponse,
     BrowserAction,
     ScheduleJobCreate, ScheduleJobUpdate, PromoteDeferBody, SchedulePreviewBody,
     WorkspaceCreate, WorkspaceResponse, PushBranchBody, CreatePRBody,
@@ -411,6 +412,131 @@ async def delete_session_todo(session_id: str, todo_id: str):
     if not store.delete_todo(session_id, todo_id):
         raise HTTPException(status_code=404, detail=f"Todo not found: {todo_id}")
     return {"status": "deleted"}
+
+
+# --- Spawn-task chips (focus_014 increment 2) ---
+# Each chip is a proposed out-of-scope task. Accept spins a worktree-
+# isolated session (uses the focus_012 inc.3 worktree machinery via
+# WorkspaceSession). Dismiss is a first-class logged event, never a
+# DOM-only discard. Main session pipeline is never blocked by chip
+# activity (worktree creation is fast; any long-running work inside
+# the spawned session runs separately).
+
+def _emit_chip_signal(event_type: str, session_id: str, chip: dict,
+                      extra: dict | None = None) -> None:
+    try:
+        from src.types.signals import AgentSignal
+        from src.runtime.signal_bus import get_signal_bus
+        ctx = {"session_id": session_id, "chip_id": chip.get("id"),
+               "title": chip.get("title"), "status": chip.get("status")}
+        if extra:
+            ctx.update(extra)
+        get_signal_bus().emit(AgentSignal(
+            signal_type=event_type,
+            severity="low",
+            source_agent="chips",
+            title=f"chip {chip.get('status','?')}: {chip.get('title','')[:60]}",
+            description=chip.get("tldr", "")[:300],
+            context=ctx,
+        ))
+    except Exception:
+        pass
+
+
+@app.get("/api/sessions/{session_id}/chips",
+         response_model=list[ChipResponse])
+async def list_session_chips(session_id: str):
+    from src.memory.session_store import get_session_store
+    chips = get_session_store().list_chips(session_id)
+    if chips is None:
+        raise HTTPException(status_code=404,
+                            detail=f"Session not found: {session_id}")
+    return chips
+
+
+@app.post("/api/sessions/{session_id}/chips",
+          response_model=ChipResponse)
+async def create_session_chip(session_id: str, body: ChipCreate):
+    from src.memory.session_store import get_session_store
+    store = get_session_store()
+    if store.get(session_id) is None:
+        raise HTTPException(status_code=404,
+                            detail=f"Session not found: {session_id}")
+    chip = store.add_chip(session_id, body.title, body.tldr, body.prompt)
+    if chip is None:
+        raise HTTPException(status_code=400,
+                            detail="title and prompt are required")
+    _emit_chip_signal("chip_proposed", session_id, chip)
+    return chip
+
+
+@app.post("/api/sessions/{session_id}/chips/{chip_id}/dismiss",
+          response_model=ChipResponse)
+async def dismiss_session_chip(session_id: str, chip_id: str):
+    from src.memory.session_store import get_session_store
+    store = get_session_store()
+    chip = store.dismiss_chip(session_id, chip_id)
+    if chip is None:
+        raise HTTPException(status_code=404,
+                            detail=f"Chip not found: {chip_id}")
+    _emit_chip_signal("chip_dismissed", session_id, chip)
+    return chip
+
+
+@app.post("/api/sessions/{session_id}/chips/{chip_id}/accept",
+          response_model=ChipResponse)
+async def accept_session_chip(session_id: str, chip_id: str):
+    """Accept a chip: spin an isolated worktree under .claude/worktrees/
+    and create a new session bound to that branch. Does NOT block the
+    main pipeline — worktree creation is bounded, the work itself runs
+    separately in the spawned session."""
+    from src.memory.session_store import get_session_store
+    store = get_session_store()
+    chips = store.list_chips(session_id) or []
+    chip = next((c for c in chips if c["id"] == chip_id), None)
+    if chip is None:
+        raise HTTPException(status_code=404,
+                            detail=f"Chip not found: {chip_id}")
+    if chip["status"] != "pending":
+        raise HTTPException(status_code=409,
+                            detail=f"Chip already {chip['status']}")
+
+    # Create a worktree via the existing WorkspaceSession machinery.
+    # The filesystem work (branch + worktree) happens in __enter__, so
+    # we call it explicitly — we don't want __exit__ to tear the
+    # worktree down when this endpoint returns.
+    from pathlib import Path as _P
+    from src.workspace.workspace_session import WorkspaceSession
+    try:
+        ws = WorkspaceSession(
+            repo_root=_P(__file__).resolve().parents[2],
+            task_slug=f"chip-{chip_id}",
+            allowlist=[],  # scope governed by the chip prompt + human oversight
+            branch_prefix="claude/chip",
+            cleanup=False,
+        )
+        ws.__enter__()
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=500,
+                            detail=f"worktree spawn failed: {exc}")
+
+    # Create a fresh session bound to the new branch — the chip session.
+    new_sess = store.create(
+        title=f"chip: {chip['title']}",
+        workspace_id=None,
+    )
+
+    updated = store.accept_chip(
+        session_id, chip_id,
+        branch=ws.branch_name,
+        new_session_id=new_sess["id"],
+        worktree_path=ws.worktree_path,
+    )
+    _emit_chip_signal("chip_accepted", session_id, updated,
+                      extra={"branch": str(ws.branch_name),
+                             "worktree": str(ws.worktree_path),
+                             "spawned_session_id": new_sess["id"]})
+    return updated
 
 
 # --- Workspace API ---

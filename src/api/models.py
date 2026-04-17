@@ -112,6 +112,27 @@ class TodoResponse(BaseModel):
     updated_at: float
 
 
+# --- Spawn-task chip models (focus_014 increment 2) ---
+
+class ChipCreate(BaseModel):
+    title: str
+    tldr: str = ""
+    prompt: str
+
+
+class ChipResponse(BaseModel):
+    id: str
+    title: str
+    tldr: str
+    prompt: str
+    status: str
+    created_at: float
+    updated_at: float
+    accepted_branch: Optional[str] = None
+    accepted_session_id: Optional[str] = None
+    accepted_worktree: Optional[str] = None
+
+
 # --- Browser action models ---
 
 class BrowserAction(BaseModel):
