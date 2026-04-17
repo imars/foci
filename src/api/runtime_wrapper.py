@@ -297,6 +297,17 @@ class EventEmittingRuntime(PARuntime):
             "timestamp": ts,
             "metadata": metadata,
         })
+        # Pipeline hooks (focus_013 inc.1) — fire-and-forget, bounded
+        # timeout, no AgentState mutation. Wrapped in try so a broken
+        # hook config never breaks event emission.
+        try:
+            from src.runtime.hooks import maybe_dispatch_from_event
+            maybe_dispatch_from_event(
+                event_type=event_type, agent=agent, metadata=metadata,
+                task_id=ctx.task_id, session_id=ctx.session_id,
+            )
+        except Exception:  # noqa: BLE001
+            pass
 
     def _emit(self, event_type: str, agent: str = "", content: str = "", **metadata) -> None:
         """Emit to current thread's task bus (backward compat for node overrides)."""

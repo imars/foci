@@ -26,6 +26,19 @@ github:
 # pre-increment. Flip `enabled: true` to opt into LLM-written rolling
 # summaries. On any summariser failure the operation is a safe no-op;
 # messages are never dropped by compaction.
+# Pipeline hooks (focus_013 increment 1).
+# Each entry is a shell command (or list of commands) executed on a
+# daemon thread with a 10s bounded timeout when the named event fires.
+# stdout/stderr are captured into the signal bus for Dash inspection.
+# Hooks never mutate AgentState. Supported events:
+#   on_step_start     — any agent_start event
+#   on_tester_fail    — tester message with success=false
+#   on_focus_complete — task_complete event
+#   on_session_stop   — session is closed/cancelled
+# Env vars passed to each hook: FOCI_EVENT, FOCI_TASK_ID, FOCI_AGENT,
+# FOCI_SESSION_ID, FOCI_PHASE, FOCI_SUCCESS (when known).
+hooks: {}
+
 # Isolated subagent — Researcher (focus_012 increment 3).
 # Default disabled — downstream agents see the full research report, as today.
 # Flip `isolated: true` to have researcher_node re-enter AgentState with a
