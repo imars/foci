@@ -91,7 +91,11 @@ import random
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent
+# arc.py used to live at the repo root; PR #277 relocated it to
+# tools/arc/. ROOT must still point at the repo root so `import src...`
+# resolves AND so data-file paths ("data/arc_*.json") stay at the
+# project-root locations they had before the move.
+ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT))
 
 USAGE = __doc__
