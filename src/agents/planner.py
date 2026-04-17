@@ -56,6 +56,23 @@ class PlannerAgent:
                 "focus_manifest": str(focus_manifest),
                 "conversation": conversation,
             })
+            # focus_024 inc.1 — accumulate token usage from this call.
+            # chain.invoke returns a string for most LLMChain configs,
+            # but the underlying AIMessage is reachable via the llm's
+            # last response when available. Best-effort — extraction
+            # failures are silent no-ops.
+            try:
+                from src.utils.llm_utils import accumulate_token_usage
+                # Most chains don't expose the AIMessage directly; try the
+                # underlying llm's `_last_message` or similar. Fall back to
+                # passing the chain output, which extract_token_usage will
+                # read as a string (no usage fields → zeros).
+                candidate = getattr(self, "_last_llm_response", None) or response
+                model_name = getattr(self.llm, "model_name", "") or \
+                    getattr(self.llm, "model", "") or ""
+                accumulate_token_usage(candidate, model_name=str(model_name))
+            except Exception:
+                pass
             print("✅ [Planner] Coordinator decision made")
         except Exception as e:
             print(f"⚠️ Planner error: {e} — fallback to architect")
