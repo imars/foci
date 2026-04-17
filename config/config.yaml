@@ -26,6 +26,16 @@ github:
 # pre-increment. Flip `enabled: true` to opt into LLM-written rolling
 # summaries. On any summariser failure the operation is a safe no-op;
 # messages are never dropped by compaction.
+# Plan-approval gate (focus_013 increment 3).
+# Default disabled — architect_node flows straight into coder as today.
+# Flip `enabled: true` to insert an approval pause after Architect. At
+# proactivity >=2 the gate auto-approves with an audit event; at <=1 it
+# holds the pipeline until the user POSTs /api/tasks/{id}/plan/approve
+# or until `timeout_s` elapses (pipeline ends cleanly on timeout).
+plan_approval_gate:
+  enabled: false
+  timeout_s: 600
+
 # Pipeline hooks (focus_013 increment 1).
 # Each entry is a shell command (or list of commands) executed on a
 # daemon thread with a 10s bounded timeout when the named event fires.

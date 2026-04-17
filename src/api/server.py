@@ -133,6 +133,22 @@ async def send_message(task_id: str, body: MessageBody):
     return {"reply": reply}
 
 
+@app.post("/api/tasks/{task_id}/plan/approve")
+async def approve_plan(task_id: str):
+    """Ack the plan-approval gate (focus_013 inc.3).
+
+    No-op (404) when no active task matches or the flag is off. When the
+    active TaskContext has a plan waiting, sets its `plan_approved` event
+    so the pipeline thread unblocks and proceeds to the coder phase.
+    """
+    runtime = get_runtime()
+    ctx = runtime._task_contexts.get(task_id)
+    if ctx is None:
+        raise HTTPException(status_code=404, detail=f"No active task: {task_id}")
+    ctx.plan_approved.set()
+    return {"status": "approved", "task_id": task_id}
+
+
 @app.get("/api/tasks/{task_id}/status")
 async def task_status(task_id: str):
     """Check whether a task is still active (bus exists and not closed)."""
