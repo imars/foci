@@ -236,6 +236,13 @@ def plan(user_prompt: str, conversation_history: List[Dict],
 
     try:
         response = llm.invoke(prompt)
+        # focus_019 inc.1 — accumulate token usage into llm_stats
+        try:
+            from src.utils.llm_utils import accumulate_token_usage
+            model_name = getattr(llm, "model_name", "") or getattr(llm, "model", "")
+            accumulate_token_usage(response, model_name=str(model_name))
+        except Exception:
+            pass
         text = response.content.strip()
         return _parse_plan(text)
     except Exception as e:
