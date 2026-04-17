@@ -1,0 +1,86 @@
+name: focus_020
+version: "0.1.0"
+codename: structured_errors
+last_updated: "2026-04-17"
+author: systems_architect
+
+purpose: |
+  Today's agent failures surface as unstructured strings: an exception in
+  coder bubbles up as "coder crashed: timeout", a tester fail emits a
+  text message ending in "VALIDATION FAILED: …", permission denials are
+  prose. Downstream consumers (Loki, planner, reflection engine) have
+  to pattern-match strings to decide retry policy. focus_020 introduces
+  a typed AgentError shape with a small vocabulary of kinds
+  (llm_timeout, tool_error, validation, permission_denied,
+  resource_exhausted, internal) carried in a dedicated PipelineEvent +
+  a structured_errors field on AgentSignal, so consumers can branch on
+  kind instead of grepping content.
+
+inputs:
+  - name: increment
+    type: integer
+    description: "1..4 — each independently releasable."
+
+outputs:
+  - name: agent_error_dataclass
+    type: module
+    description: "src/types/agent_error.py defining the AgentError shape + classifier."
+  - name: structured_error_events
+    type: pipeline_events
+    description: "New 'agent_error' PipelineEvent type carrying the structured payload."
+
+workflow:
+  - increment_1_dataclass_and_classifier:
+      goal: "Define AgentError + classify_exception; both pure-data, no side effects."
+      touches:
+        - src/types/agent_error.py (new)
+        - tests/test_agent_error.py (new)
+      ship_criteria:
+        - "AgentError fields: kind, agent, message, retriable, context (dict), timestamp."
+        - "classify_exception walks common exception types (TimeoutError, PermissionDenied, ConnectionError, ValueError, etc.) and assigns a kind."
+        - "Unknown exception → kind='internal', retriable=False."
+        - "Tests cover every kind + the unknown fallback."
+
+  - increment_2_emit_helper_and_call_sites:
+      goal: "Add runtime_wrapper._emit_agent_error helper and wire 3-4 known failure sites."
+      touches:
+        - src/api/runtime_wrapper.py
+      ship_criteria:
+        - "Helper emits an 'agent_error' PipelineEvent carrying the full AgentError payload + a human-readable content string."
+        - "Wired at: coder node exception, tester validation failure, permission-denied in hook path, LLM-call failure in _loki_think."
+        - "Existing 'error' event emissions preserved (no regression in old-session UI)."
+
+  - increment_3_ui_rendering:
+      goal: "PipelineLog renders agent_error events with a kind chip."
+      touches:
+        - ui/src/components/PipelineLog.svelte
+      ship_criteria:
+        - "Compact row: AGENT_ERR [kind_chip] message · HH:MM:SS"
+        - "Kind chip is color-tiered by severity: validation amber, timeout amber, permission_denied red, internal red, tool_error orange, resource_exhausted red."
+        - "Fallback: missing metadata.kind → 'unknown' chip, never breaks the row."
+
+  - increment_4_loki_uses_error_kind:
+      goal: "Loki-planner consults the most recent AgentError on subsequent turns to inform retry/escalation decisions."
+      touches:
+        - src/api/loki_planner.py
+        - src/api/runtime_wrapper.py (context assembly)
+      ship_criteria:
+        - "When the session's event log ends with an agent_error, Loki's context includes '{kind}: {message}' in the last_result surface."
+        - "Tests cover: plan receives error context → reply/action reflects it (mocked LLM responses)."
+        - "No regression in sessions without recent errors."
+
+safety_constraints:
+  - "Emission helpers NEVER raise — classifier tolerates any exception input."
+  - "No existing 'error' event is removed; the structured payload ships alongside."
+  - "The 'permission_denied' kind must map to exactly the exception raised by src.skills.permissions.PermissionDenied so downstream logic can match cleanly."
+  - "Context dict is bounded (<4KB) — a chatty exception context can't bloat the event stream."
+
+metrics:
+  - "Classifier overhead: <1ms per call on the test corpus."
+  - "agent_error emission adds <5ms to the failure path (measured on a tester-fail fixture)."
+  - "Zero additional PipelineEvents on sessions without failures."
+
+dependencies:
+  - focus_010
+  - focus_013  # permission matrix exceptions
+  - focus_017  # interactive permissions (another failure source)
