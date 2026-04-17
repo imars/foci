@@ -98,14 +98,71 @@ main, header, footer { position: relative; z-index: 1; }
 
 ## 4. Runes — Elder Futhark, rendered in Noto Sans Runic
 
-The word "Loki" in Elder Futhark is **ᛚᛟᚲᛁ**. Use the literal characters,
-not images, not SVG, not icon fonts. Common placements:
+The word "Loki" in Elder Futhark is **ᛚᛟᚲᛁ** (Unicode `U+16DA U+16DF U+16B2 U+16C1`).
+Use the literal characters, not images, not SVG, not icon fonts. Common
+placements:
 
 - Header brand: `<span class="rune">ᛚᛟᚲᛁ</span>` next to the Cinzel wordmark.
 - Watermark: the body backdrop above.
 - Floating launcher for a chat widget: `<span class="rune">ᛚᛟ</span>` (two
   runes fit a 56×56 circle; the full four only if the circle is ≥80px).
 - Panel header for a chat widget: the full `ᛚᛟᚲᛁ`.
+
+### Unicode-preserving fallbacks (REQUIRED when writing runes or em-dashes)
+
+LLM output pipelines can strip non-ASCII characters silently. Always use an
+encoding that survives a plain-text roundtrip:
+
+| Context | Use this, never the bare glyph |
+|---|---|
+| CSS `content:` for a pseudo-element | `content: "\16DA\16DF\16B2\16C1";` (full rune) or `"\16DA\16DF";` (short) |
+| HTML text | `&#x16DA;&#x16DF;&#x16B2;&#x16C1;` |
+| Em-dash in HTML | `&mdash;` (never the bare `—` in generated output) |
+| Em-dash in CSS `content:` | `"\2014"` |
+| Close button label | `&times;` (not `×`) |
+
+If the rune appears as empty `<span></span>` or as `content: ""`, you
+generated ASCII-stripped output — re-emit using the escapes above.
+
+## 4b. Page shell — every standalone demo page needs one
+
+A widget without a page is a broken page. Even on a demo whose main
+point is the widget, the page itself must render meaningful content
+around it. Required structure:
+
+```html
+<body>
+  <header>
+    <nav>
+      <span class="rune">&#x16DA;&#x16DF;&#x16B2;&#x16C1;</span>
+      <span class="brand">LOKI</span>
+      <span class="sep">&middot;</span>
+      <span class="crumb">PAGE TITLE</span>
+    </nav>
+  </header>
+
+  <main class="container">
+    <span class="tag">SHORT LABEL</span>
+    <h1>Main Heading &mdash; <span class="accent">Accent Word</span></h1>
+    <p class="lede">One-to-two-sentence explanation of what this page is.</p>
+    <div class="note-card">
+      <h2>WHAT YOU'RE LOOKING AT</h2>
+      <p>A short paragraph explaining purpose, scope, and any caveats.</p>
+    </div>
+    <p class="hint">Shortcuts or tips, e.g. <span class="kbd">Esc</span> closes.</p>
+  </main>
+
+  <footer>
+    <p>Part of the Loki promotional site &middot; <a href="https://loki.foqi.org">loki.foqi.org</a></p>
+  </footer>
+
+  <!-- widget markup last -->
+</body>
+```
+
+Max-width `48rem` on `main.container`, padding `5rem 1.5rem 8rem`.
+Footer max-width `48rem`, padding `2rem 1.5rem 3rem`, top border
+`1px solid var(--color-border-light)`.
 
 ## 5. Widget pattern — accessible floating chat panel
 
@@ -128,9 +185,33 @@ When a page needs an embedded Loki panel, mirror the structure of
   literal like `(demo — input disabled)`.
 - Keyboard: Esc closes, focus moves into the dialog on open and back to the
   launcher on close.
-- Scripted conversation: 4 turns (user → loki → user → loki). User bubbles
+- Scripted conversation: 4 turns (user &rarr; loki &rarr; user &rarr; loki). User bubbles
   are pink-tinted, right-aligned; Loki bubbles are surface-2, left-aligned.
   Typing indicator: three bouncing dots between user-send and loki-reply.
+
+### Scripted playback (MUST be dynamic, not static HTML)
+
+The messages must NOT be hard-coded in the initial markup. The messages
+container starts empty; on `openPanel()`, run an async function that plays
+turns sequentially with delays:
+
+```js
+const script = [
+  { from: 'user', text: 'What is Foci?' },
+  { from: 'loki', text: 'Foci is the substrate I live on &mdash; focused agent swarms, versioned goals, Git-native memory.' },
+  { from: 'user', text: 'Show me something you built.' },
+  { from: 'loki', text: 'See /showcases &mdash; a Rubik\u2019s cube solver and an ARC puzzle solver, both hand-built.' }
+];
+async function play() {
+  for (const turn of script) {
+    if (turn.from === 'user') { await delay(500); addBubble('user', turn.text); }
+    else { const t = addTyping(); await delay(1200); t.remove(); addBubble('loki', turn.text); }
+  }
+}
+```
+
+Each Loki reply is preceded by the typing-dots bubble, which is removed
+when the reply lands. Only play once per page load (guard with a flag).
 
 ## 6. Typography rules
 
