@@ -34,6 +34,27 @@ def _extract_uid(task: str) -> str | None:
 
 
 @dataclass
+class PermissionRequest:
+    """A pending interactive permission ask (focus_017 inc.1).
+
+    Queued onto TaskContext.permission_queue by permissions.enforce()
+    when the policy resolves to ASK and no pre-ack or session-cached
+    decision is present. The API endpoint POST
+    /api/tasks/{task_id}/permissions/{req_id}/decide sets `decision`
+    and fires the event; the blocked enforce() call wakes up and
+    proceeds (allow) or raises (deny).
+    """
+    id: str
+    skill: str
+    action: str
+    proactivity: int
+    created_at: float
+    event: "threading.Event" = field(default_factory=lambda: threading.Event())
+    decision: Optional[str] = None  # 'allow' | 'deny' | None
+    remember: bool = False
+
+
+@dataclass
 class TaskContext:
     """Per-task isolation: each running pipeline gets its own bus, cancel flag, and message queue."""
     bus: TaskEventBus
@@ -57,6 +78,11 @@ class TaskContext:
     # proactivity <= 1. Defaults to a lazily-created threading.Event.
     plan_approved: "threading.Event" = field(default_factory=lambda: threading.Event())
     plan_timeout: bool = False
+    # Interactive permission-request queue (focus_017 inc.1). Populated
+    # by permissions.enforce() when the policy resolves to ASK. The API
+    # layer exposes this through /api/tasks/{id}/permissions; the UI
+    # surfaces a PermissionPrompt banner per pending request.
+    permission_queue: List["PermissionRequest"] = field(default_factory=list)
 
 
 class EventEmittingRuntime(PARuntime):
@@ -323,6 +349,73 @@ class EventEmittingRuntime(PARuntime):
                 self._maybe_transition_parent_chip(ctx.session_id, metadata)
             except Exception:
                 pass
+
+    # --- Interactive permission prompt (focus_017 inc.1+2) ---
+
+    # Configurable timeout for a user reply. Per-request; matches the
+    # plan-approval gate's timeout_s pattern.
+    PERMISSION_PROMPT_TIMEOUT_S = 120.0
+
+    def _current_permission_ctx(self) -> Optional[TaskContext]:
+        """Locate the TaskContext for the thread issuing the current ask.
+
+        Reuses the existing thread-local mapping set up when a pipeline
+        invokes a node. When no thread-local context is available (e.g.
+        tests, out-of-pipeline skill calls) returns None — the caller
+        treats that as 'no provider' and falls through to default deny.
+        """
+        return self._get_current_ctx()
+
+    def install_permission_prompt_provider(self) -> None:
+        """Install the permissions.prompt_provider that queues requests
+        onto the active task's context and blocks on a reply."""
+        from src.skills import permissions as perm
+        import uuid as _uuid
+
+        def _provider(skill: str, action: str, proactivity: int) -> Optional[str]:
+            ctx = self._current_permission_ctx()
+            if ctx is None:
+                return None
+            req = PermissionRequest(
+                id=_uuid.uuid4().hex[:8],
+                skill=skill,
+                action=action,
+                proactivity=proactivity,
+                created_at=time.time(),
+            )
+            ctx.permission_queue.append(req)
+            # Emit an event so the UI knows a prompt is pending.
+            self._emit_to_ctx(
+                ctx, "permission_pending", agent="system",
+                content=f"{skill}.{action}",
+                skill=skill, action=action,
+                proactivity=proactivity, request_id=req.id,
+            )
+            acked = req.event.wait(timeout=self.PERMISSION_PROMPT_TIMEOUT_S)
+            # Drop the request from the queue regardless of outcome.
+            try:
+                ctx.permission_queue.remove(req)
+            except ValueError:
+                pass
+            if not acked or req.decision is None:
+                return None
+            # Emit resolution for audit.
+            self._emit_to_ctx(
+                ctx, "permission_resolved", agent="system",
+                content=req.decision,
+                skill=skill, action=action,
+                request_id=req.id, remember=bool(req.remember),
+            )
+            if req.remember and ctx.session_id:
+                try:
+                    from src.memory.session_store import get_session_store
+                    get_session_store().set_permission_decision(
+                        ctx.session_id, skill, action, req.decision)
+                except Exception:
+                    pass
+            return req.decision
+
+        perm.set_prompt_provider(_provider)
 
     def _maybe_transition_parent_chip(self, spawned_session_id: str,
                                        metadata: Dict[str, Any]) -> None:
