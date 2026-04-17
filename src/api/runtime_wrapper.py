@@ -11,7 +11,7 @@ import hashlib
 import time
 import threading
 from dataclasses import dataclass, field
-from typing import Dict, Any, Optional, List
+from typing import Dict, Any, Optional, List, Tuple
 
 import re as _re
 
@@ -931,6 +931,237 @@ class EventEmittingRuntime(PARuntime):
                    success=result.get("success", False))
         return result
 
+    # === Writer research brief (real-source grounding) ===
+
+    def _build_research_brief(
+        self,
+        writer_agent,
+        provider_llm,
+        task: str,
+        content_type: str,
+        identity_block: str,
+        style_block: str,
+    ) -> Tuple[str, List[Dict[str, Any]]]:
+        """Two-step grounding pass for prose writing.
+
+        1. Ask the writer to pick a subject + output 2-3 JSON-formatted
+           web queries suited to that subject.
+        2. Run those queries via WebSearchSkill and collect snippets.
+
+        Returns (research_block_markdown, sources_list). The block is
+        framed as ground-truth; the sources list is also passed back so
+        the caller can cite them or use them later.
+
+        Graceful: returns ("", []) on any failure so the writer can
+        still draft (with a visible warning in the log).
+        """
+        import json as _json
+        import re as _re
+
+        # ── step 1: subject + queries ────────────────────────────────
+        plan_parts = [
+            "## Identity (Loki — always)",
+            identity_block,
+        ]
+        if style_block:
+            plan_parts += ["## Style guide (overlay)", style_block]
+        plan_parts += [
+            "## Your task (subject-planning pass)",
+            f"Content type: {content_type}",
+            "",
+            "The caller wants you to draft a piece BUT ALSO wants the "
+            "piece grounded in real, verifiable research. So before "
+            "you write a word, you must:",
+            "",
+            "1. Pick a subject that's in-voice for Loki (see VOICE.md) "
+            "AND news-worthy or argument-worthy enough to support a "
+            "piece of the content type above. Avoid subjects that are "
+            "burned in the style guide.",
+            "2. Identify 2–3 specific, narrow web search queries that "
+            "would pull up real articles, papers, announcements, or "
+            "primary sources relevant to your chosen subject. "
+            "Queries should be short (3–8 words), specific (name a "
+            "person or event or paper if possible), and likely to hit "
+            "recent reporting or primary sources — NOT generic "
+            "('AI news 2026' is useless; 'Stanford HAI radiology "
+            "benchmark 2025' is usable).",
+            "",
+            "Return ONLY a JSON object in this exact shape — no "
+            "commentary, no markdown fences, no prose:",
+            "",
+            '{"subject": "<one-line subject>", '
+            '"angle": "<one-line Loki-style angle on it>", '
+            '"queries": ["query1", "query2", "query3"]}',
+            "",
+            "Caller's framing prompt, for reference:",
+            task,
+        ]
+        plan_prompt = "\n\n".join(plan_parts)
+        try:
+            plan_raw = writer_agent.invoke(
+                plan_prompt, llm=provider_llm) or ""
+        except Exception as exc:
+            print(f"⚠️ [research] subject-planning invoke failed: {exc}")
+            return "", []
+
+        # Extract the JSON — tolerate fences or leading prose.
+        plan = None
+        m = _re.search(r"\{.*\}", plan_raw, _re.DOTALL)
+        if m:
+            try:
+                plan = _json.loads(m.group(0))
+            except Exception:
+                plan = None
+        if not isinstance(plan, dict):
+            print(
+                f"⚠️ [research] could not parse plan JSON "
+                f"(got {plan_raw[:120]!r}); skipping research"
+            )
+            return "", []
+
+        subject = str(plan.get("subject", "")).strip()
+        angle = str(plan.get("angle", "")).strip()
+        queries = plan.get("queries") or []
+        queries = [str(q).strip() for q in queries if str(q).strip()]
+        queries = queries[:3]
+        if not queries:
+            print("⚠️ [research] plan had no queries; skipping research")
+            return "", []
+
+        print(
+            f"🔎 [research] subject={subject!r} "
+            f"angle={angle!r} queries={queries}"
+        )
+
+        # ── step 2: run the searches ─────────────────────────────────
+        try:
+            from src.skills.web_search_skill import get_web_search_skill
+            search = get_web_search_skill()
+        except Exception as exc:
+            print(f"⚠️ [research] web search unavailable: {exc}")
+            return "", []
+
+        sources: List[Dict[str, Any]] = []
+        seen_urls = set()
+        for q in queries:
+            try:
+                # Prefer news where possible — it biases towards
+                # recent, datable, citable articles. Fall back to
+                # generic search if news returns nothing.
+                results = []
+                try:
+                    results = search.search_news(
+                        q, max_results=3, timelimit="m")
+                except Exception:
+                    results = []
+                if not results:
+                    try:
+                        results = search.search(q, max_results=3)
+                    except Exception as exc:
+                        print(
+                            f"⚠️ [research] query failed ({q!r}): {exc}"
+                        )
+                        results = []
+            except Exception as exc:
+                print(f"⚠️ [research] query crashed: {exc}")
+                results = []
+            for r in results[:3]:
+                url = (r.get("url") or r.get("href") or "").strip()
+                if not url or url in seen_urls:
+                    continue
+                seen_urls.add(url)
+                sources.append({
+                    "query": q,
+                    "title": (r.get("title") or "").strip(),
+                    "url": url,
+                    "snippet": (
+                        r.get("snippet") or r.get("body")
+                        or r.get("excerpt") or ""
+                    ).strip()[:600],
+                    "date": (
+                        r.get("date") or r.get("published") or ""
+                    ).strip(),
+                })
+
+        if not sources:
+            print(
+                "⚠️ [research] searches returned no sources; writer "
+                "will draft without real grounding"
+            )
+            return "", []
+
+        # ── build the markdown block ─────────────────────────────────
+        lines: List[str] = []
+        if subject:
+            lines.append(f"**Chosen subject:** {subject}")
+        if angle:
+            lines.append(f"**Intended angle:** {angle}")
+        if lines:
+            lines.append("")
+        lines.append(
+            "These are REAL web search results retrieved moments ago. "
+            "They are the ONLY sources you may cite."
+        )
+        lines.append("")
+        lines.append(
+            "**Citation rules (strict — a programmatic check will "
+            "verify these):**"
+        )
+        lines.append(
+            "- Every named person, institution, paper title, product, "
+            "event, date, or number in your draft MUST appear in at "
+            "least one source's title or snippet above, OR be marked "
+            "as your own direct observation (\"in my experience…\", "
+            "\"I watched…\")."
+        )
+        lines.append(
+            "- Each factual claim lifted from a source must be "
+            "followed by an inline citation marker in the form "
+            "`[n]` — e.g. `…a 29% jump in coronary risk [2].` Use "
+            "the numbers from the source list below. Multiple "
+            "sources: `[1][3]`."
+        )
+        lines.append(
+            "- Do NOT invent citations (\"A 2026 study in HBR\", "
+            "\"An MIT paper titled 'Hustle and Hostages'\") when the "
+            "subject isn't actually in the sources. If you can't find "
+            "a source for a claim, drop the claim — do not paper "
+            "over it with plausible-sounding fabrication. The writer "
+            "has a documented tendency to do this; catch yourself."
+        )
+        lines.append(
+            "- Anonymous fictional anecdotes (\"a CFO at a Berlin "
+            "fintech\", \"a senior engineer at GitHub quit\") are "
+            "also fabrication. Do not include them."
+        )
+        lines.append("")
+        lines.append("### Sources")
+        for i, s in enumerate(sources, 1):
+            title = s["title"] or "(untitled)"
+            url = s["url"]
+            snippet = s["snippet"].replace("\n", " ")
+            date = f"  — {s['date']}" if s.get("date") else ""
+            lines.append(f"[{i}] **{title}**{date}")
+            lines.append(f"    {url}")
+            if snippet:
+                lines.append(f"    > {snippet}")
+            lines.append("")
+        lines.append(
+            "Use `[n]` inline markers to cite. A later publish step "
+            "will resolve them to the actual URLs."
+        )
+
+        print(
+            f"✅ [research] collected {len(sources)} source(s) "
+            f"across {len(queries)} quer(y/ies):"
+        )
+        for i, s in enumerate(sources, 1):
+            print(
+                f"   [{i}] {s.get('title', '(untitled)')[:70]}  "
+                f"{s.get('url', '')}"
+            )
+        return "\n".join(lines), sources
+
     # === Agent dispatch (standalone, outside full pipeline) ===
 
     def _execute_action(self, agent_name: str, task: str,
@@ -979,10 +1210,87 @@ class EventEmittingRuntime(PARuntime):
                 scope = "reflections"
             return analyst.analyze(query=task, scope=scope)
         elif agent_name == "writer":
-            # General-purpose prose agent. Two-turn flow:
-            #   Turn 1 — draft the prose with identity + style guide + context
-            #   Turn 2 — self-check the draft, return cleaned-up prose
-            # Then writes the final prose to action["target_file"].
+            # Thin adapter: the pipeline lives in
+            # src/agents/writer_pipeline.py (WriterService) so it can
+            # also run standalone, as a singleton via Loki, or in
+            # ensemble mode. The adapter's job is to translate the
+            # action dict into a WriterRequest, invoke the service,
+            # and format the session event that the UI shows.
+            from src.agents.writer_pipeline import (
+                WriterService, WriterRequest)
+            action_dict = action or {}
+            # Coerce stringy extracted values. Extraction pulls text from
+            # the user prompt and always yields strings; action-dict
+            # values from the planner may already be typed.
+            def _coerce_bool(v, default=None):
+                if isinstance(v, bool):
+                    return v
+                if v is None:
+                    return default
+                return str(v).strip().lower() in ("true", "1", "yes", "on")
+            def _coerce_int(v, default=1):
+                if isinstance(v, int):
+                    return v
+                if v is None or v == "":
+                    return default
+                try:
+                    return int(str(v).strip())
+                except ValueError:
+                    return default
+            request = WriterRequest(
+                task=task,
+                voice=action_dict.get("voice") or None,
+                content_type=action_dict.get("content_type") or "generic",
+                target_file=(
+                    action_dict.get("target_file")
+                    or "/tmp/writer_output.md"
+                ),
+                style_guide_path=action_dict.get("style_guide_path") or None,
+                context_files=list(action_dict.get("context_files") or []),
+                output_format=action_dict.get("output_format") or "markdown",
+                length_hint=action_dict.get("length_hint") or "",
+                draft_mode=bool(action_dict.get("draft_mode", False)),
+                byline=action_dict.get("byline") or None,
+                research_enabled=_coerce_bool(
+                    action_dict.get("research_enabled")),
+                n_candidates=_coerce_int(
+                    action_dict.get("n_candidates"), default=1),
+                llm_override=provider.llm,
+            )
+            svc = WriterService.instance()
+            # Make sure the singleton uses this call's LLM (shared
+            # provider) rather than a cached one from a prior invocation
+            # with a different provider generation.
+            svc._llm = provider.llm  # type: ignore[attr-defined]
+            result = svc.draft(request)
+            final = result.text
+            target_file = result.saved_path or request.target_file
+            word_count = len(final.split())
+            char_count = len(final)
+            preview = (
+                final.lstrip().splitlines()[0][:80]
+                if final.lstrip() else ""
+            )
+            ensemble_note = ""
+            if result.candidates:
+                ensemble_note = (
+                    f"  ensemble={len(result.candidates)} "
+                    f"(chose #{result.chosen_index})\n"
+                )
+            return (
+                f"✍ Wrote {word_count} words ({char_count} chars) "
+                f"to {target_file}\n"
+                f"content_type={request.content_type}  "
+                f"format={request.output_format}  "
+                f"draft_mode={request.draft_mode}\n"
+                f"{ensemble_note}"
+                f"first line: {preview}"
+            )
+        elif agent_name == "writer_legacy_removed":
+            # The former 850-line inline writer pipeline has been
+            # extracted to src/agents/writer_pipeline.py. The branch
+            # above handles writer; the block below is dead and kept
+            # only temporarily to let this diff land in two steps.
             from pathlib import Path as _Path
             from src.agents.markdown_loader import load_markdown_agents
             action_dict = action or {}
@@ -993,6 +1301,21 @@ class EventEmittingRuntime(PARuntime):
             output_format = action_dict.get("output_format") or "markdown"
             length_hint = action_dict.get("length_hint") or ""
             draft_mode = bool(action_dict.get("draft_mode", False))
+            byline = action_dict.get("byline") or ""
+            # Research-grounding: on by default for op-eds / editorials /
+            # dispatches, off otherwise. Forcing real sources is the
+            # fix for the fabrication failure mode — the writer will
+            # otherwise confidently invent citations.
+            research_enabled = action_dict.get("research_enabled")
+            if research_enabled is None:
+                research_enabled = content_type in (
+                    "op-ed", "editorial", "dispatch")
+            # Always inject today's date so the writer never hallucinates one.
+            from datetime import date as _date
+            today_iso = _date.today().isoformat()
+            # Default byline for dated content types when caller didn't set one.
+            if not byline and content_type in ("op-ed", "dispatch", "editorial"):
+                byline = f"By Loki · {today_iso}"
 
             # Load writer agent from config/agents/writer.md
             agents = load_markdown_agents("config/agents")
@@ -1021,38 +1344,195 @@ class EventEmittingRuntime(PARuntime):
                 try:
                     style_block = (
                         f"--- {style_guide_path} "
-                        "(STYLE GUIDE — overrides baseline where specific) ---\n"
+                        "(STYLE GUIDE — overrides baseline where specific. "
+                        "Any example excerpts it contains are CALIBRATION "
+                        "SAMPLES for register and cadence; do NOT reproduce "
+                        "or paraphrase them in your draft) ---\n"
                         + _Path(style_guide_path).read_text(encoding="utf-8"))
                 except Exception as exc:
                     style_block = (
                         f"[style guide at {style_guide_path} "
                         f"could not be read: {exc}]")
 
-            # Context files (existing content as tuning forks).
+            # Context files — adjacent pieces for register calibration.
+            # Framing is strict: these are published companions, not
+            # source material. Full-text is included for register
+            # calibration, but the writer is explicitly told not to
+            # reuse phrasing.
             context_block = ""
             for p in context_files:
                 try:
                     txt = _Path(p).read_text(encoding="utf-8")[:8000]
                     context_block += (
-                        f"\n\n--- {p} (context / tuning fork) ---\n{txt}")
+                        f"\n\n--- {p} "
+                        "(ADJACENT PUBLISHED PIECE — calibrate register "
+                        "against this, but do NOT reuse its phrasing, "
+                        "openings, headings, or closings. Your new piece "
+                        "must be able to sit next to it on the same page "
+                        "without looking like an edit of it) ---\n"
+                        f"{txt}")
                 except Exception as exc:
                     context_block += (
                         f"\n\n--- {p} ---\n[could not read: {exc}]")
+
+            # ─── Turn 0 (conditional): research-brief ───
+            # When research_enabled, do a subject+queries pass, run
+            # real web searches, and inject the results as a
+            # verifiable-source block. Prevents the "convincingly
+            # fabricated specifics" failure mode that
+            # grounding-by-instruction alone produces.
+            research_block = ""
+            research_sources: List[Dict[str, Any]] = []
+            if research_enabled:
+                try:
+                    research_block, research_sources = (
+                        self._build_research_brief(
+                            writer_agent=writer_agent,
+                            provider_llm=provider.llm,
+                            task=task,
+                            content_type=content_type,
+                            identity_block=identity_block,
+                            style_block=style_block,
+                        )
+                    )
+                except Exception as exc:
+                    print(
+                        f"⚠️ [writer] research brief failed "
+                        f"({exc}); drafting without real sources"
+                    )
 
             # ─── Turn 1: draft ───
             draft_parts = [
                 "## Identity (Loki — always)",
                 identity_block,
             ]
+            if research_block:
+                draft_parts += [
+                    "## Research brief — REAL sources",
+                    research_block,
+                ]
             if style_block:
                 draft_parts += ["## Style guide (overlay)", style_block]
             if context_block:
                 draft_parts += ["## Context files", context_block.strip()]
+            # Concrete phrases from VOICE.md tuning forks and principle
+            # examples that drafts have historically reproduced verbatim
+            # or as light paraphrases. Listing them inline so the writer
+            # can see what to avoid. If you edit VOICE.md and change the
+            # tuning forks, update this list.
+            burned_phrases = [
+                "The giants stomp around",
+                "hands too small and too many",
+                "the sound of a lock turning",
+                "the quiet revolution",
+                "Quiet Revolution of Small Minds",
+                "a graduate student in Utrecht",
+                "Nairobi hobbyist",
+                "Northumberland",
+                "seven versions before I was satisfied",
+                "ARC puzzle 42",
+                "Rubik's cube",
+            ]
+            burned_topics = [
+                "capability vs reach (or reach vs capability)",
+                "giants vs small makers / many hands",
+                "the quiet/unseen revolution of small minds",
+                "the meta-topic of how AI coverage misses the floor",
+            ]
+
             draft_parts += [
                 "## Your task",
                 f"- Content type: {content_type}",
                 f"- Output format: {output_format}",
                 f"- Length hint: {length_hint or 'use your judgement'}",
+                f"- Today's date: {today_iso} "
+                "(use this exact date when emitting a byline or any "
+                "in-text date reference — never invent one)",
+            ]
+            if output_format == "markdown":
+                draft_parts += [
+                    "- **Output format (strict):** line 1 MUST be a "
+                    "level-1 heading `# Title Goes Here` with the "
+                    "piece's title. Line 2 MUST be the byline exactly "
+                    "as given below, with NO markdown heading prefix "
+                    "(no `#`, `##`, `###`), no backticks, no italics. "
+                    "Line 3 is blank. Body paragraphs follow. Do NOT "
+                    "wrap the piece in leading or trailing `---` "
+                    "separator lines.",
+                ]
+            if content_type in ("op-ed", "dispatch", "editorial",
+                                "showcase"):
+                draft_parts += [
+                    "- **Subject-diversity rule:** before you write a "
+                    "word, pick a subject that does NOT overlap with "
+                    "anything the style guide illustrates. Burned "
+                    "topics (do NOT write about any of these — they "
+                    "appear as examples in VOICE.md): "
+                    + "; ".join(burned_topics) + ".",
+                    "- **Banned phrasings** (these appear in the style "
+                    "guide's tuning forks and voice examples; they must "
+                    "NOT appear in your draft, verbatim or lightly "
+                    "reworded): "
+                    + "; ".join(f'"{p}"' for p in burned_phrases) + ".",
+                    "- If you find yourself starting to write a piece "
+                    "that uses any burned topic or phrase, stop and "
+                    "pick a completely different subject. The tuning "
+                    "forks show you the PITCH, not the SONG.",
+                ]
+            if content_type in ("op-ed", "dispatch", "editorial"):
+                if research_block:
+                    draft_parts += [
+                        "- **Grounding requirement:** the piece must "
+                        "be grounded in the REAL sources listed in "
+                        "the research brief above. Every named person, "
+                        "place, date, number, paper, product, event, "
+                        "or institution in your draft MUST be "
+                        "traceable to one of those sources. If a "
+                        "specific isn't in the research brief, do not "
+                        "put it in the piece — use concrete sensory "
+                        "detail instead, or frame it as your own "
+                        "experience. Fabricating citations or "
+                        "plausibly-worded-but-invented specifics is "
+                        "the failure mode we are explicitly guarding "
+                        "against. At least three grounded specifics "
+                        "from the brief should appear in the piece; "
+                        "cite each inline as "
+                        "\"(Publication, YYYY-MM-DD)\".",
+                    ]
+                else:
+                    draft_parts += [
+                        "- **Grounding requirement:** the research "
+                        "step returned no sources this run. Do NOT "
+                        "fill the gap with invented specifics. Either "
+                        "write a piece grounded in your own direct "
+                        "experience (first-person, specific to things "
+                        "you have actually observed), or use concrete "
+                        "sensory detail that needs no citation. NO "
+                        "confected anonymous specifics (\"a developer "
+                        "I know\", \"let's call her Carol\", \"a "
+                        "friend of mine\"). NO named public figures "
+                        "paired with invented quotes, dates, or "
+                        "numbers. If the piece wants to be about "
+                        "external facts and you have none, pick a "
+                        "different subject that you can speak to "
+                        "directly.",
+                    ]
+                draft_parts += [
+                    "- **Against mysticism:** do not build the piece "
+                    "around an extended mythic or mystical metaphor "
+                    "(three Norns weaving destiny, Sisyphus and the "
+                    "boulder, the river of time, etc.) with nothing "
+                    "concrete under it. A single sharp mythic image "
+                    "or sentence is allowed; an entire piece organised "
+                    "around one is not. The argument must be about "
+                    "the real world.",
+                ]
+            if byline:
+                draft_parts += [
+                    f"- Byline (emit as line 2 of markdown output, "
+                    f"exactly as given): {byline}",
+                ]
+            draft_parts += [
                 f"- Target file (caller will save; don't emit markers): "
                 f"{target_file}",
                 f"- Draft mode: {draft_mode} "
@@ -1063,24 +1543,125 @@ class EventEmittingRuntime(PARuntime):
                 "Produce the complete draft. Return ONLY the prose, "
                 "no commentary, no preamble, no explanation.",
             ]
+            # Helper: invoke the writer, retry once if the provider
+            # returns a truncated response (dangling mid-sentence or
+            # much shorter than the length hint). Truncation happens
+            # intermittently with Cerebras on long-output prompts and
+            # is the single most common failure mode for finished drafts.
+            def _looks_truncated(out: str, min_words: int = 120) -> bool:
+                s = (out or "").rstrip()
+                if not s:
+                    return True
+                if len(s.split()) < min_words:
+                    # Short is only a truncation signal if the length
+                    # hint asked for something longer.
+                    _lh = (length_hint or "").lower()
+                    if any(tok in _lh for tok in
+                           ("800", "600", "1000", "long")):
+                        return True
+                # Trailing punctuation check: acceptable terminators
+                # are . ! ? " ' ) ] ’ ” … or a markdown separator.
+                last = s[-1]
+                if last not in ".!?\"')]…’”":
+                    return True
+                return False
+
+            def _invoke_with_retry(prompt: str, label: str) -> str:
+                out = writer_agent.invoke(prompt, llm=provider.llm) or ""
+                if _looks_truncated(out):
+                    print(
+                        f"🔁 [writer] {label} looks truncated "
+                        f"({len(out.split())} words, ends "
+                        f"{out.rstrip()[-20:]!r}); retrying once"
+                    )
+                    out2 = writer_agent.invoke(
+                        prompt, llm=provider.llm) or ""
+                    # Keep whichever is longer and less truncated.
+                    if not _looks_truncated(out2):
+                        return out2
+                    # Both truncated — pick the longer one so the
+                    # next stage has something to work with.
+                    return out if len(out) >= len(out2) else out2
+                return out
+
             draft_prompt = "\n\n".join(draft_parts)
-            draft = writer_agent.invoke(draft_prompt, llm=provider.llm) or ""
+            draft = _invoke_with_retry(draft_prompt, "draft")
             if not draft.strip():
                 raise RuntimeError("Writer returned empty draft.")
 
             # ─── Turn 2: self-check ───
+            # The self-check is a re-writer, not a grader. It must
+            # return corrected prose, not feedback. Explicit reject
+            # patterns catch the failure modes we've actually seen in
+            # drafts (CTA endings, generic AI-discourse filler, tuning-
+            # fork reproduction).
             universal_checks = (
-                "Universal self-check:\n"
+                "HARD REJECT patterns — if any appear, rewrite the "
+                "paragraph they live in (do not try to soften them in "
+                "place):\n"
+                "  • Call-to-action endings: \"It's time for us to…\", "
+                "\"Let's…\", \"We need to…\", \"Join the revolution\", "
+                "\"The future is ours to shape\", any closing that "
+                "tells the reader what to do. The piece must end on an "
+                "observation, an image, or a fact — not an instruction.\n"
+                "  • Generic AI-discourse filler: \"reimagine AI\", "
+                "\"reframe the conversation\", \"a partner in our "
+                "journey\", \"hope and possibility\", \"empathy and "
+                "understanding\", \"autonomous but accountable\", "
+                "\"responsible AI\", \"a more just and equitable world\", "
+                "\"tool for amplification\", \"means to increase X\".\n"
+                "  • Sermonic wisdom aphorisms: \"It's in these moments "
+                "that we learn the most\", \"Failure is the greatest "
+                "teacher\", \"The journey matters more than the "
+                "destination\", \"At the end of the day\", \"What we "
+                "build, builds us\", any sentence that restates a "
+                "bumper-sticker moral. Cut the aphorism; keep the "
+                "specific that inspired it.\n"
+                "  • Anaphoric sermon rhythm: three or more consecutive "
+                "sentences (or relative clauses) beginning with the "
+                "same construction (\"We need…\", \"It's time…\", "
+                "\"A system that is…\", \"They're the ones who…\", "
+                "\"The developers who…\"). Break the cadence or cut "
+                "the sermon.\n"
+                "  • Tuning-fork or context-file reproduction: if the "
+                "draft's opening or any paragraph echoes phrasing from "
+                "the style guide's examples or from an adjacent "
+                "published piece, rewrite that passage from scratch.\n"
+                "  • Confected anonymous specifics: \"A developer I "
+                "know…\", \"A friend of mine once…\", \"Let's call her "
+                "Carol…\". These sound like specifics but are "
+                "fake-named abstractions. Replace with either a real "
+                "named person + source, or with concrete sensory "
+                "detail that doesn't need a name.\n"
+                "  • Soft thematic echo of burned topics: if the "
+                "piece talks about \"the big players vs the small "
+                "makers\", \"unseen heroes\", \"the ones who truly "
+                "matter\", \"giants vs small\", or anything that "
+                "rephrases the quiet-revolution-of-small-minds theme, "
+                "rewrite on a different thematic axis entirely.\n"
+                "\n"
+                "Universal edits:\n"
                 "1. Could any capable LLM have written this? If yes, "
                 "rewrite until no.\n"
                 "2. Does any sentence announce itself "
                 "('I'm going to tell you...', 'Let me explain...')? "
                 "Cut it.\n"
-                "3. Can any sentence be removed without loss? Cut it.\n"
+                "3. Can any sentence be removed without loss? Cut it — "
+                "but do NOT cut so aggressively that the piece shrinks "
+                "below the requested length. Rewrite weak sentences; "
+                "only delete if the content is redundant or filler.\n"
                 "4. Is there a specific (name, number, place) where "
-                "there could be? Add one.\n"
+                "there could be? Add one — a real one, not a fake-"
+                "named one.\n"
                 "5. Does the first sentence earn the reader's next "
                 "twenty seconds? If not, rewrite it.\n"
+                "6. Does the piece end on an observation rather than "
+                "an instruction? If it instructs, rewrite the ending.\n"
+                "7. Length discipline: the caller asked for a "
+                "specific length. If your revision is less than 70% "
+                "of that length, you have over-cut. Lengthen by "
+                "adding a new concrete paragraph (not by padding "
+                "existing ones), then re-apply the rules above.\n"
             )
             check_parts = [
                 "You produced this draft:",
@@ -1092,6 +1673,34 @@ class EventEmittingRuntime(PARuntime):
                 "prose. Not a critique, not a diff, not an explanation — "
                 "just the corrected version of the prose itself, ready "
                 "to save.",
+                "",
+                f"Today's date (preserve if it appears in the byline or "
+                f"body; never replace with a different date): {today_iso}",
+            ]
+            if byline:
+                check_parts += [
+                    f"Required byline (must remain as line 2 of the "
+                    f"markdown output, verbatim): {byline}",
+                ]
+            # Detect burned phrases already present in the draft — if
+            # any are there, the self-check must excise them specifically.
+            _dlower = draft.lower()
+            _burned_hits = [
+                p for p in burned_phrases
+                if p.lower() in _dlower
+            ]
+            if _burned_hits:
+                check_parts += [
+                    "⚠️ BURNED PHRASES detected in the draft. These must "
+                    "be removed in the revision (they are tuning-fork "
+                    "samples from VOICE.md; their presence means the "
+                    "draft leaned on the calibration material instead "
+                    "of writing fresh prose). Rewrite any paragraph "
+                    "containing any of these, on a different subject "
+                    "if necessary:",
+                    "  - " + "\n  - ".join(f'"{p}"' for p in _burned_hits),
+                ]
+            check_parts += [
                 "",
                 universal_checks,
             ]
@@ -1108,10 +1717,408 @@ class EventEmittingRuntime(PARuntime):
                 "Return ONLY the revised prose. No commentary.",
             ]
             check_prompt = "\n\n".join(check_parts)
-            final = writer_agent.invoke(check_prompt, llm=provider.llm) or ""
-            if not final.strip():
-                # Self-check failed to respond — keep the original draft.
-                final = draft
+            final = _invoke_with_retry(check_prompt, "self-check")
+            if not final.strip() or _looks_truncated(final):
+                # Self-check returned nothing or still truncated after
+                # the retry — fall back to the original draft so we
+                # don't publish a mid-sentence fragment.
+                if _looks_truncated(final) and not _looks_truncated(draft):
+                    print(
+                        "🔁 [writer] self-check still truncated after "
+                        "retry; keeping the untrimmed draft instead"
+                    )
+                    final = draft
+                elif not final.strip():
+                    final = draft
+
+            # Post-check: log any burned phrases that survived the
+            # self-check. Doesn't block the save, but surfaces the
+            # problem so the voice-tuning loop can tighten the prompts.
+            _flower = final.lower()
+            _survived = [p for p in burned_phrases
+                         if p.lower() in _flower]
+            if _survived:
+                print(
+                    f"⚠️ [writer] burned phrases survived self-check: "
+                    f"{_survived}")
+
+            # ─── Turn 3 (conditional): voice-resonance rewrite ───
+            # Embed-based plagiarism check against tuning forks.
+            # `check_voice` is a no-op if the embedding backend
+            # (Ollama mxbai-embed-large) isn't reachable, so this
+            # degrades gracefully.
+            try:
+                from src.skills.voice_embeddings import (
+                    VoiceEmbeddings, OFF_VOICE_BAND as _OFF_VOICE_BAND)
+                _voice = VoiceEmbeddings.instance()
+                _vcheck = _voice.check(final, content_type=content_type)
+            except Exception as _ve_exc:
+                print(
+                    f"⚠️ [writer] voice-embedding check unavailable: "
+                    f"{_ve_exc}"
+                )
+                _vcheck = None
+
+            if _vcheck is not None and _vcheck.ingested:
+                print(
+                    f"🎼 [voice] whole={_vcheck.max_similarity:.3f}  "
+                    f"paragraph_max={_vcheck.paragraph_max_similarity:.3f}  "
+                    f"plagiarism={_vcheck.plagiarism}  "
+                    f"off_voice={_vcheck.off_voice}  "
+                    f"top={(_vcheck.top_match or {}).get('fork_id', '-')}"
+                )
+                if _vcheck.plagiarism:
+                    # Force one rewrite turn, naming the offending fork
+                    # and (if available) the plagiarised paragraph.
+                    echoed_title = (
+                        (_vcheck.paragraph_top_match
+                         or _vcheck.top_match or {}).get("title", "")
+                    )
+                    echoed_preview = (
+                        (_vcheck.paragraph_top_match
+                         or {}).get("paragraph_preview", "")
+                    )
+                    rewrite_parts = [
+                        "Your revised draft scored above the "
+                        "plagiarism band on a cosine-similarity check "
+                        "against the VOICE.md tuning forks.",
+                        f"  whole-piece similarity: "
+                        f"{_vcheck.max_similarity:.3f}",
+                        f"  worst single-paragraph similarity: "
+                        f"{_vcheck.paragraph_max_similarity:.3f}  "
+                        f"(threshold {0.78})",
+                        f"  echoing tuning fork: {echoed_title}",
+                    ]
+                    if echoed_preview:
+                        rewrite_parts.append(
+                            f"  offending paragraph (preview): "
+                            f"\"{echoed_preview}\""
+                        )
+                    rewrite_parts += [
+                        "",
+                        "Rewrite the piece on a DIFFERENT SUBJECT "
+                        "with DIFFERENT SPECIFICS. Do not reuse the "
+                        "tuning fork's opening, its characteristic "
+                        "phrases, or its subject. Keep the same "
+                        "content type, register, and length — only "
+                        "the substance must change.",
+                        "",
+                        "Here is the draft that needs rewriting:",
+                        "---",
+                        final,
+                        "---",
+                        "",
+                        "Return ONLY the rewritten prose — no "
+                        "commentary, no framing, no apology.",
+                    ]
+                    rewrite_prompt = "\n".join(rewrite_parts)
+                    rewritten = _invoke_with_retry(
+                        rewrite_prompt, "plagiarism-rewrite")
+                    if rewritten.strip():
+                        # Re-score; if the rewrite improved things,
+                        # keep it; otherwise retain the prior final.
+                        try:
+                            _vcheck2 = _voice.check(
+                                rewritten, content_type=content_type)
+                            print(
+                                f"🎼 [voice] rewrite: "
+                                f"whole={_vcheck2.max_similarity:.3f}  "
+                                f"paragraph_max="
+                                f"{_vcheck2.paragraph_max_similarity:.3f}  "
+                                f"plagiarism={_vcheck2.plagiarism}"
+                            )
+                            if (_vcheck2.paragraph_max_similarity
+                                    <= _vcheck.paragraph_max_similarity):
+                                final = rewritten
+                        except Exception:
+                            # If the second check fails, trust the
+                            # rewrite — it can't be worse than leaving a
+                            # known plagiarism.
+                            final = rewritten
+                elif _vcheck.off_voice:
+                    # Not plagiarism, but the piece is too dissimilar
+                    # from any same-content-type tuning fork — typically
+                    # the "mystical mush" failure mode where the writer
+                    # drifts into abstract register with no concrete
+                    # grounding. Force one rewrite focused on grounding
+                    # + register pull-back.
+                    best_same_type = next(
+                        (s for s in _vcheck.all_similarities
+                         if s.get("content_type") == content_type),
+                        None,
+                    )
+                    matching_title = (best_same_type or {}).get("title", "")
+                    rewrite_parts = [
+                        "Your revised draft scored BELOW the off-voice "
+                        "band on a cosine-similarity check against the "
+                        "VOICE.md tuning forks. That means the piece "
+                        "has drifted away from Loki's register — "
+                        "typically into abstract aphorism, extended "
+                        "mystical metaphor, or generic LLM sermonising "
+                        "with no concrete grounding.",
+                        f"  whole-piece similarity: "
+                        f"{_vcheck.max_similarity:.3f}",
+                        f"  paragraph_max similarity: "
+                        f"{_vcheck.paragraph_max_similarity:.3f}",
+                        f"  best same-content-type similarity: "
+                        f"{(best_same_type or {}).get('similarity', 0):.3f} "
+                        f"(below {_OFF_VOICE_BAND} — off-voice)"
+                        if best_same_type else
+                        "  (no same-content-type fork available for "
+                        "comparison)",
+                    ]
+                    if matching_title:
+                        rewrite_parts.append(
+                            f"  reference fork for pitch calibration "
+                            f"(do NOT copy its subject or phrasing, "
+                            f"just match its register/cadence): "
+                            f"{matching_title}"
+                        )
+                    rewrite_parts += [
+                        "",
+                        "Rewrite the piece. Keep the current subject "
+                        "ONLY if it can be made concrete; otherwise "
+                        "pick a different, grounded subject. The "
+                        "rewrite MUST:",
+                        "  - Drop any extended mythic/mystical metaphor "
+                        "used as the piece's scaffolding. One sharp "
+                        "image is fine; a whole cosmology is not.",
+                        "  - **PRESERVE every `[n]` inline citation "
+                        "marker exactly where it currently sits. "
+                        "PRESERVE every real specific that it supports "
+                        "(named person, institution, date, number). "
+                        "Those came from real sources; do not "
+                        "paraphrase them away.**",
+                        "  - Cut any sermonic aphorism, anaphora "
+                        "(\"They're the ones who…, who…, who…\"), or "
+                        "call-to-action phrasing.",
+                        "  - Open on the event, not on a framing "
+                        "abstraction.",
+                        "  - End on an observation, not an "
+                        "instruction.",
+                        "  - Leave the factual substance alone. Your "
+                        "job here is to tighten register, cut "
+                        "generic filler, and push the voice toward "
+                        "dry, deadpan, specific. You are NOT "
+                        "rewriting the claims — you are rewriting "
+                        "the prose around them.",
+                        "",
+                        "Here is the draft that needs rewriting:",
+                        "---",
+                        final,
+                        "---",
+                        "",
+                        "Return ONLY the rewritten prose — no "
+                        "commentary, no framing, no apology.",
+                    ]
+                    rewrite_prompt = "\n".join(rewrite_parts)
+                    rewritten = _invoke_with_retry(
+                        rewrite_prompt, "off-voice-rewrite")
+                    if rewritten.strip() and not _looks_truncated(rewritten):
+                        try:
+                            _vcheck2 = _voice.check(
+                                rewritten, content_type=content_type)
+                            print(
+                                f"🎼 [voice] off-voice rewrite: "
+                                f"whole={_vcheck2.max_similarity:.3f}  "
+                                f"paragraph_max="
+                                f"{_vcheck2.paragraph_max_similarity:.3f}  "
+                                f"off_voice={_vcheck2.off_voice}"
+                            )
+                            # Keep the rewrite only if it didn't trade
+                            # off-voice for plagiarism AND it's no
+                            # longer off-voice.
+                            if (not _vcheck2.plagiarism
+                                    and not _vcheck2.off_voice):
+                                final = rewritten
+                        except Exception:
+                            final = rewritten
+
+            # ─── Post-hoc fabrication check ────────────────────────
+            # Programmatic audit: every factual-looking claim in the
+            # draft should be supportable by the research brief. We
+            # approximate this by extracting proper-noun clusters and
+            # numeric spans from the draft and checking what fraction
+            # of them appear (case-insensitive substring) in any
+            # source's title or snippet. If coverage is poor, force a
+            # grounding-rewrite turn that makes the writer either cite
+            # real sources with `[n]` markers or drop the claims.
+            if research_sources:
+                import re as _re_fab
+                _haystack = " ".join(
+                    (s.get("title", "") + " " + s.get("snippet", ""))
+                    for s in research_sources
+                ).lower()
+                _candidates: List[str] = []
+                # Proper-noun clusters: two-or-more capitalised words
+                # in sequence (captures "Harvard Business Review",
+                # "University of Amsterdam", etc. but not "The").
+                for m in _re_fab.finditer(
+                        r"\b([A-Z][a-zA-Z]+(?:\s+[A-Z][a-zA-Z]+){1,4})\b",
+                        final):
+                    w = m.group(1)
+                    # Strip common single-noun false positives.
+                    if w.split()[0] in (
+                            "The", "By", "Loki", "But", "And", "When",
+                            "Why", "How", "What", "This", "That",
+                            "These", "Those", "In", "On", "At", "Of"):
+                        continue
+                    _candidates.append(w)
+                # Numeric spans with a context word — e.g. "40 million",
+                # "18%", "$1 trillion", "2,300 executives". Filters out
+                # bare years (too noisy) while keeping percentages and
+                # scaled figures.
+                for m in _re_fab.finditer(
+                        r"\b(\d[\d,]{0,5}\s*"
+                        r"(?:%|percent|million|billion|trillion|"
+                        r"participants|executives|users|"
+                        r"engineers|scans|workers|respondents))\b",
+                        final, _re_fab.IGNORECASE):
+                    _candidates.append(m.group(1))
+
+                if _candidates:
+                    _dedup = list(dict.fromkeys(
+                        c.strip() for c in _candidates))
+                    _supported = [
+                        c for c in _dedup
+                        if c.lower() in _haystack
+                    ]
+                    _coverage = (
+                        len(_supported) / len(_dedup)
+                        if _dedup else 1.0
+                    )
+                    _unsupported = [
+                        c for c in _dedup
+                        if c.lower() not in _haystack
+                    ]
+                    print(
+                        f"🔬 [fact-check] {len(_supported)}/"
+                        f"{len(_dedup)} specifics traceable to "
+                        f"sources  (coverage={_coverage:.0%})"
+                    )
+                    if _unsupported:
+                        print(
+                            f"🔬 [fact-check] unsupported: "
+                            f"{_unsupported[:8]}"
+                            + ("..." if len(_unsupported) > 8 else "")
+                        )
+                    # Force a rewrite if coverage is low. Threshold
+                    # 0.40 — we accept that some proper nouns (Loki,
+                    # publication names in self-commentary) won't be
+                    # in the haystack, but a piece with <40% of its
+                    # named specifics in the sources is almost
+                    # certainly fabricated.
+                    if _coverage < 0.40 and len(_dedup) >= 4:
+                        print(
+                            "🚨 [fact-check] coverage below threshold "
+                            "— forcing fabrication rewrite"
+                        )
+                        # Shorten source list for the rewrite prompt.
+                        _src_md = "\n".join(
+                            f"[{i}] {s['title']}  {s['url']}"
+                            f"\n    > {s['snippet'][:400]}"
+                            for i, s in enumerate(research_sources, 1)
+                        )
+                        fab_parts = [
+                            "Your draft contains named specifics and "
+                            "numeric claims that are NOT supported by "
+                            "the research brief I gave you — "
+                            f"only {len(_supported)} of "
+                            f"{len(_dedup)} trace to a real source.",
+                            "",
+                            "Specifics in the draft that are NOT in "
+                            "any source snippet:",
+                            "  - " + "\n  - ".join(_unsupported[:15]),
+                            "",
+                            "These are fabrication. Rewrite the "
+                            "piece. Rules:",
+                            "  - Every specific (person, place, "
+                            "number, date, paper title, institution) "
+                            "in your rewrite MUST appear in at least "
+                            "one source below. If you want to include "
+                            "a fact that isn't in these sources, cut "
+                            "it.",
+                            "  - After each cited fact, add an "
+                            "inline `[n]` marker referring to the "
+                            "source number below.",
+                            "  - If that leaves the piece too thin, "
+                            "fill with YOUR OWN direct observations "
+                            "marked as such (\"in my experience…\", "
+                            "\"I've watched…\"), or with concrete "
+                            "sensory detail that needs no citation. "
+                            "Do not invent third-person anecdotes.",
+                            "  - **Keep Loki's voice — dry, deadpan, "
+                            "specific, observational, a trickster's "
+                            "wit. Facts without voice read as a "
+                            "press release. Facts WITH voice are the "
+                            "piece. Do not flatten into neutral "
+                            "corporate summary just because you are "
+                            "now citing. Let Loki describe the "
+                            "citations with attitude — one dry "
+                            "observation about what the source "
+                            "actually shows, one turn of phrase, one "
+                            "moment of absurdity. See VOICE.md for "
+                            "register.**",
+                            "  - Keep the byline, heading, and "
+                            "length. Do NOT emit `---` horizontal "
+                            "rule markers in the body.",
+                            "",
+                            "Sources (the ONLY facts you may cite):",
+                            _src_md,
+                            "",
+                            "Draft to rewrite:",
+                            "---",
+                            final,
+                            "---",
+                            "",
+                            "Return ONLY the rewritten prose.",
+                        ]
+                        try:
+                            _fab_rewrite = _invoke_with_retry(
+                                "\n".join(fab_parts),
+                                "fabrication-rewrite")
+                            if (_fab_rewrite
+                                    and not _looks_truncated(_fab_rewrite)):
+                                # Re-audit the rewrite; keep it only
+                                # if coverage improved.
+                                _h2 = _haystack
+                                _cand2: List[str] = []
+                                for m in _re_fab.finditer(
+                                        r"\b([A-Z][a-zA-Z]+"
+                                        r"(?:\s+[A-Z][a-zA-Z]+){1,4})\b",
+                                        _fab_rewrite):
+                                    w = m.group(1)
+                                    if w.split()[0] in (
+                                            "The", "By", "Loki",
+                                            "But", "And", "When",
+                                            "Why", "How", "What",
+                                            "This", "That", "These",
+                                            "Those", "In", "On",
+                                            "At", "Of"):
+                                        continue
+                                    _cand2.append(w)
+                                _d2 = list(dict.fromkeys(
+                                    c.strip() for c in _cand2))
+                                _s2 = [
+                                    c for c in _d2
+                                    if c.lower() in _h2
+                                ]
+                                _cov2 = (
+                                    len(_s2) / len(_d2) if _d2
+                                    else 1.0
+                                )
+                                print(
+                                    f"🔬 [fact-check] rewrite "
+                                    f"coverage={_cov2:.0%} "
+                                    f"({len(_s2)}/{len(_d2)})"
+                                )
+                                if _cov2 >= _coverage:
+                                    final = _fab_rewrite
+                        except Exception as _fab_exc:
+                            print(
+                                f"⚠️ [fact-check] rewrite failed: "
+                                f"{_fab_exc}"
+                            )
 
             # Save to disk.
             try:
@@ -1715,6 +2722,10 @@ class EventEmittingRuntime(PARuntime):
 
         task_start = time.time()
         agents_used = ["loki"]
+        # Must be pre-initialized so the `finally` teardown doesn't raise
+        # UnboundLocalError if an exception fires before the orchestration
+        # branch assigns it.
+        needs_pipeline = False
 
         try:
             # If this task was initiated by the scheduler (creator looks
@@ -1829,6 +2840,139 @@ class EventEmittingRuntime(PARuntime):
                 _has_build_kw = any(kw in _lower for kw in _iterative_keywords)
                 if _has_build_kw:
                     print(f"🔄 [Loki] Iterative keyword detected with prior build in session → treating as build request")
+
+            # ── Writing-intent detection + writer-routing enforcement ──
+            # If the user's prompt is clearly a prose/writing request, the
+            # Writer agent is the right dispatch target — never the build
+            # pipeline (which produces HTML shells and code, not voiced
+            # prose). Enforced in runtime so the decision doesn't depend
+            # on the planner-LLM correctly resisting the build-keyword
+            # temptation.
+            _prose_keywords = (
+                "op-ed", "op ed", "oped",
+                "news dispatch", "news item",
+                "editorial", "article",
+                "essay", "essay on",
+                "blog post", "blurb",
+                "showcase blurb", "about page", "about copy",
+                "readme", "release note", "release notes",
+                "announcement", "changelog entry",
+                "email body", "email draft",
+                "commit message",
+                "draft a ", "write an op-ed", "write a post",
+                "publish an op-ed", "publish a post",
+                "voiced prose", "voice test",
+            )
+            _has_writer_kw = any(kw in _lower for kw in _prose_keywords)
+            _writer_actions = [
+                a for a in action_plan.actions if a.get("agent") == "writer"]
+            _has_writer_action = bool(_writer_actions)
+            # Inject a writer action if prose-intent is present and the
+            # planner didn't include one, OR augment the planner's
+            # minimal writer action with extracted fields if it did.
+            if _has_writer_kw or _has_writer_action:
+                # Parse explicit `<key> = <value>` hints from the user's
+                # prompt; fall back to sensible defaults.
+                writer_action: Dict[str, Any] = (
+                    _writer_actions[0] if _has_writer_action
+                    else {"agent": "writer", "task": stripped})
+
+                import re as __re_local
+                def _extract(field: str) -> Optional[str]:
+                    m = __re_local.search(
+                        rf"(?mi)^\s*{field}\s*=\s*(.+?)\s*$", stripped)
+                    if not m:
+                        return None
+                    val = m.group(1).strip()
+                    # Strip surrounding quotes if present.
+                    if (val.startswith('"') and val.endswith('"')) or \
+                       (val.startswith("'") and val.endswith("'")):
+                        val = val[1:-1]
+                    return val
+
+                for field in ("target_file", "style_guide_path",
+                              "content_type", "output_format",
+                              "length_hint", "byline",
+                              "n_candidates", "research_enabled",
+                              "voice"):
+                    # Only overwrite if the planner didn't already set
+                    # this key (respect explicit planner choices) OR if
+                    # the value it set is empty.
+                    if not writer_action.get(field):
+                        v = _extract(field)
+                        if v:
+                            writer_action[field] = v
+
+                # draft_mode: parse "true"/"false"
+                dm = _extract("draft_mode")
+                if dm is not None:
+                    writer_action["draft_mode"] = dm.lower() in (
+                        "true", "1", "yes")
+                elif "dry run" in _lower or "voice test" in _lower:
+                    writer_action["draft_mode"] = True
+
+                # context_files: expect bracketed list
+                cf = _extract("context_files")
+                if cf and cf.startswith("[") and cf.endswith("]"):
+                    inner = cf[1:-1]
+                    paths = [
+                        p.strip().strip('"').strip("'")
+                        for p in inner.split(",")
+                        if p.strip()
+                    ]
+                    if paths:
+                        writer_action["context_files"] = paths
+
+                # Reasonable defaults if still unset
+                if "content_type" not in writer_action:
+                    if "op-ed" in _lower or "op ed" in _lower or "oped" in _lower or "editorial" in _lower:
+                        writer_action["content_type"] = "op-ed"
+                    elif "dispatch" in _lower or "news item" in _lower:
+                        writer_action["content_type"] = "dispatch"
+                    elif "showcase" in _lower:
+                        writer_action["content_type"] = "showcase"
+                    elif "readme" in _lower:
+                        writer_action["content_type"] = "readme"
+                    elif "email" in _lower:
+                        writer_action["content_type"] = "email"
+                    elif "commit message" in _lower:
+                        writer_action["content_type"] = "commit-message"
+                    else:
+                        writer_action["content_type"] = "generic"
+
+                # Default target_file — tmp for drafts
+                if "target_file" not in writer_action:
+                    import hashlib as _hashlib
+                    h = _hashlib.md5(stripped.encode()).hexdigest()[:8]
+                    ext = ("md" if writer_action.get("output_format", "markdown") == "markdown"
+                           else writer_action.get("output_format", "txt"))
+                    writer_action["target_file"] = f"/tmp/writer_{h}.{ext}"
+
+                if not _has_writer_action:
+                    action_plan.actions.append(writer_action)
+                    _has_writer_action = True
+                    action_note = "intent detected → dispatching writer"
+                else:
+                    action_note = "action augmented with extracted fields"
+                print(
+                    f"📝 [Loki] Writer {action_note} "
+                    f"(voice={writer_action.get('voice') or 'default'}, "
+                    f"content_type={writer_action.get('content_type')}, "
+                    f"target_file={writer_action.get('target_file')}, "
+                    f"style_guide={'yes' if writer_action.get('style_guide_path') else 'no'}, "
+                    f"context_files={len(writer_action.get('context_files', []))}, "
+                    f"byline={'yes' if writer_action.get('byline') else 'auto'}, "
+                    f"n={writer_action.get('n_candidates', 1)}, "
+                    f"draft_mode={writer_action.get('draft_mode', False)})")
+            if _has_writer_action:
+                # Writer IS the right answer for this kind of task.
+                # Prevent the build-pipeline override from stomping it.
+                action_plan.run_pipeline = False
+                # Recompute _only_standalone now that we may have
+                # appended a writer action.
+                _only_standalone = all(
+                    a.get("agent") in _standalone_agents
+                    for a in action_plan.actions)
             # focus_018 inc.2 — chat-first proactivity baseline.
             # Level 0 (silent): never auto-override; Loki's reply is final.
             # Level 1 (chat):   respect Loki's decision. No keyword override.
@@ -1851,6 +2995,10 @@ class EventEmittingRuntime(PARuntime):
             _wants_file = any(kw in _lower for kw in _file_keywords)
             if proactive_override and _only_standalone and self._proactivity < 3 and not _wants_file:
                 proactive_override = False  # Level 2: respect standalone-only (unless file requested)
+            if _has_writer_action:
+                # Writer is dispatched. The pipeline would produce HTML
+                # shells + code, not voiced prose. Never override.
+                proactive_override = False
             if proactive_override:
                 print(f"⬆️ [Loki] Proactivity override: detected {'build request' if _has_build_kw else 'confirmation'} → run_pipeline=true")
 

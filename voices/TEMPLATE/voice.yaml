@@ -1,0 +1,52 @@
+# voices/<your-voice>/voice.yaml
+#
+# Copy this directory to voices/<your-voice>/ and edit.
+
+# `name` should match the directory slug. `display_name` is the
+# human-readable name that appears in bylines.
+name: template
+display_name: Template Voice
+
+# One-line description, shown in logs and listings.
+description: >
+  A skeleton voice. Replace with a 1-2 sentence hook describing
+  the persona this voice embodies.
+
+# Identity files are injected into the writer's draft prompt as the
+# voice's self-description. Use any text format (yaml / markdown /
+# plain) — the writer reads them as text. List one or more.
+identity_files:
+  - voices/TEMPLATE/identity.md
+
+# Style guide is injected too — operational rules for this voice's
+# writing. Principles, register table, never-list.
+style_guide_path: voices/TEMPLATE/STYLE.md
+
+# Tuning forks are NEVER injected. They're embedded once and used to
+# detect plagiarism (similarity too high) or off-voice drift (too
+# low) in drafts.
+tuning_forks_path: voices/TEMPLATE/TUNING_FORKS.md
+
+# Byline template. Available fields: {display_name}, {date}.
+byline_template: "By {display_name} · {date}"
+
+# Content types that get a byline by default.
+bylined_types: [op-ed, editorial, dispatch]
+
+# Content types that get the research-grounding step (web search →
+# real sources → citation enforcement). Leave empty if this voice
+# shouldn't use research at all.
+factual_types: [op-ed, editorial, dispatch]
+
+# Zero-cost first-line defense against the writer literally copying
+# phrases out of the style guide / identity / tuning forks. Start
+# empty; add entries as you notice the model reproducing them.
+burned_phrases: []
+
+# Thematic echoes — subjects the writer slips into when it can't
+# find the exact tuning-fork phrasing. Told to the writer as
+# DO-NOT-write-about-this topics in the draft prompt.
+burned_topics: []
+
+# Optional: force a specific provider/model. Null = system default.
+model_hint: null

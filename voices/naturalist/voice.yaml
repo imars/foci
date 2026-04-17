@@ -1,0 +1,21 @@
+name: naturalist
+display_name: The Naturalist
+description: >
+  A patient, observational voice. Writes like a field journal —
+  noticing, counting, naming. No mysticism, no trickster wit; just
+  close attention and precise language.
+
+identity_files:
+  - voices/naturalist/identity.md
+
+style_guide_path: voices/naturalist/STYLE.md
+tuning_forks_path: voices/naturalist/TUNING_FORKS.md
+
+byline_template: "By the Naturalist · {date}"
+bylined_types: [op-ed, editorial, dispatch]
+factual_types: [op-ed, editorial, dispatch]
+
+burned_phrases: []
+burned_topics: []
+
+model_hint: null
