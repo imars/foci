@@ -26,6 +26,14 @@ github:
 # pre-increment. Flip `enabled: true` to opt into LLM-written rolling
 # summaries. On any summariser failure the operation is a safe no-op;
 # messages are never dropped by compaction.
+# Isolated subagent — Researcher (focus_012 increment 3).
+# Default disabled — downstream agents see the full research report, as today.
+# Flip `isolated: true` to have researcher_node re-enter AgentState with a
+# bounded summary only (drops sources + raw_content; caps key_findings).
+# The full report is still persisted to VectorMemory + DbSkill.
+research:
+  isolated: false
+
 memory:
   compaction:
     enabled: false
