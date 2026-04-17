@@ -62,7 +62,11 @@ class TestMatchDomains:
 class TestGetBuildSteps:
     def test_rubik_steps(self):
         steps = get_build_steps("build a playable rubik's cube")
-        assert len(steps) > 10  # threejs.yaml has 13 rubik steps
+        # threejs.yaml's rubik path was consolidated from 13 → 7 steps by
+        # commit 15c4008 ('make ALL build steps skip_llm templates for
+        # deterministic output'). Keep the regression net by asserting a
+        # reasonable floor rather than a hardcoded count.
+        assert len(steps) >= 5
         assert all("step" in s and "test" in s for s in steps)
 
     def test_counter_steps(self):
