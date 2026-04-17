@@ -3,7 +3,7 @@
 Two layers:
 
   External probe
-    Scans `ps` for running `./arc.py` processes and extracts pid, command
+    Scans `ps` for running `./tools/arc/arc.py` processes and extracts pid, command
     line, wall time, CPU time, RSS memory. Works on any running process,
     no instrumentation required.
 
@@ -388,7 +388,7 @@ def _append_stale_heartbeat_note(lines: List[str]) -> None:
     if stale:
         lines.append(
             f"note: {len(stale)} stale heartbeat file(s) — run "
-            f"`./arc.py probe --clean-stale` to remove them.")
+            f"`./tools/arc/arc.py probe --clean-stale` to remove them.")
 
 
 def clean_stale_heartbeats() -> int:

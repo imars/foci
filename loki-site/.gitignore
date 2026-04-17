@@ -1,2 +1,10 @@
 node_modules/
 .DS_Store
+
+# Heavy media assets — kept on disk locally, never tracked.
+# Source-of-truth lives outside this repo (deployment pipeline
+# fetches them separately).
+assets/video/
+*.mp4
+*.mov
+*.webm

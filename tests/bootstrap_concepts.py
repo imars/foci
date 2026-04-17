@@ -105,7 +105,7 @@ def main():
     else:
         ids_file = Path("data/arc_training_ids.json")
         if not ids_file.exists():
-            print("Run ./arc.py setup first to cache puzzle IDs.")
+            print("Run ./tools/arc/arc.py setup first to cache puzzle IDs.")
             return 1
         with open(ids_file) as f:
             all_ids = json.load(f)
