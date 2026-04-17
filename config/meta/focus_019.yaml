@@ -1,0 +1,73 @@
+name: focus_019
+version: "0.1.0"
+codename: token_accounting
+last_updated: "2026-04-17"
+author: systems_architect
+
+purpose: |
+  Surface LLM token usage in the UI so the user sees cost/budget in real
+  time. Foci's llm_stats dict has had a total_tokens key since bootstrap
+  but it has always been 0 — provider responses are never inspected for
+  usage metadata and the field is never accumulated. This focus wires
+  that extraction, pipes it into the existing StatusLine, and adds a
+  compact budget indicator keyed off known per-provider context
+  windows. Matches Claude Code's "context 12% / 180k" style surface.
+
+inputs:
+  - name: increment
+    type: integer
+    description: "1..3 — each independently releasable."
+
+outputs:
+  - name: token_extractor
+    type: module
+    description: "Helper that pulls prompt/completion/total counts from a provider response object."
+  - name: status_line_tokens
+    type: ui_delta
+    description: "Tokens + budget-fill rendered in the existing StatusLine."
+
+workflow:
+  - increment_1_extractor_and_accumulator:
+      goal: "Walk provider response shapes (Anthropic usage_metadata, LangChain response_metadata, OpenAI-style usage) and accumulate prompt/completion/total tokens into llm_stats."
+      touches:
+        - src/utils/llm_utils.py (new extract_token_usage helper)
+        - src/runtime/pa_runtime.py (_update_llm_stats picks up the delta)
+      ship_criteria:
+        - "extract_token_usage handles the 3 observed response shapes without raising."
+        - "Unknown shape → returns zeros; never breaks the pipeline."
+        - "_update_llm_stats accumulates into total_tokens; prior calls keep their counts."
+        - "Tests cover all three shapes + the unknown-shape fallback."
+
+  - increment_2_emit_token_events:
+      goal: "Emit a PipelineEvent carrying per-turn token delta so the frontend can update in near-real time."
+      touches:
+        - src/api/runtime_wrapper.py
+      ship_criteria:
+        - "Event type 'token_usage' fires after each agent_message with {prompt, completion, total, cumulative_total}."
+        - "Old sessions without token_usage events render unchanged."
+        - "Events never block the pipeline; emission is best-effort."
+
+  - increment_3_status_line_display:
+      goal: "StatusLine shows cumulative tokens + percent-fill against the current provider's context window."
+      touches:
+        - ui/src/lib/stores.js (statusLine projection adds token fields)
+        - ui/src/components/StatusLine.svelte
+      ship_criteria:
+        - "Compact format: `12.3k · 6% of 200k` when provider window known; `12.3k` alone when not."
+        - "Color tier: green <50%, amber 50-85%, red >85%."
+        - "Zero render when no tokens have accumulated (statusLine already gates on activity)."
+        - "Known windows table covers the top providers Foci ships: Anthropic 200k, Groq llama 128k, Gemini 1M, OpenRouter varies, Ollama local = N/A."
+
+safety_constraints:
+  - "Token extraction must never raise — unknown shapes degrade to zeros."
+  - "No token field is written to config.yaml or anywhere user-owned; accumulation lives in SimpleMemory."
+  - "Budget meter is informational; never blocks or throttles a pipeline."
+
+metrics:
+  - "Token extractor overhead: <1ms per call on the fixture shapes."
+  - "StatusLine update latency: same 500ms SSE budget as the existing fields."
+  - "Zero regression in tests/test_concurrent_sessions.py or tests/test_flag_on_soak.py."
+
+dependencies:
+  - focus_010
+  - focus_011  # reuses the StatusLine surface

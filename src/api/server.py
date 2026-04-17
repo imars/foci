@@ -1345,11 +1345,29 @@ async def get_memory_stats():
     except Exception:
         pass
 
+    # focus_019 inc.3 — surface the cumulative token counter + context
+    # window so the StatusLine can render a compact budget meter.
+    llm_stats = memory.get("llm_stats", {}) or {}
+    model_name = llm_stats.get("model", "")
+    try:
+        from src.utils.llm_utils import context_window_for
+        window = context_window_for(model_name)
+    except Exception:
+        window = 0
+
     return {
         "conversations": len(loki_history) // 2,  # Each turn is 2 entries (human + assistant)
         "loki_notes": len(loki_notes),
         "vector_entries": vector_entries,
         "last_result": last_result,
+        "tokens": {
+            "total": int(llm_stats.get("total_tokens") or 0),
+            "last_prompt": int(llm_stats.get("last_prompt_tokens") or 0),
+            "last_completion": int(llm_stats.get("last_completion_tokens") or 0),
+            "calls": int(llm_stats.get("calls") or 0),
+            "model": model_name,
+            "context_window": window,
+        },
     }
 
 

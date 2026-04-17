@@ -3,6 +3,118 @@
 import concurrent.futures
 
 
+def extract_token_usage(response) -> dict:
+    """Pull token usage from a provider response object (focus_019 inc.1).
+
+    Walks the three shapes Foci's provider fleet returns:
+
+      - Anthropic LangChain wrappers expose `.usage_metadata` =
+        {input_tokens, output_tokens, total_tokens}.
+      - OpenAI / Groq / Cerebras wrappers expose `response_metadata.
+        token_usage` = {prompt_tokens, completion_tokens, total_tokens}.
+      - Some providers (Ollama, mock) expose neither; fall back to
+        zeros rather than raising.
+
+    Returns {prompt, completion, total}. Never raises — an unknown
+    shape degrades to zeros so the accumulator path can't break the
+    pipeline.
+    """
+    if response is None:
+        return {"prompt": 0, "completion": 0, "total": 0}
+    # 1) LangChain AIMessage.usage_metadata
+    usage = getattr(response, "usage_metadata", None)
+    if isinstance(usage, dict) and usage:
+        p = int(usage.get("input_tokens") or 0)
+        c = int(usage.get("output_tokens") or 0)
+        t = int(usage.get("total_tokens") or (p + c))
+        return {"prompt": p, "completion": c, "total": t}
+    # 2) response_metadata.token_usage (OpenAI-style wrappers)
+    meta = getattr(response, "response_metadata", None)
+    if isinstance(meta, dict):
+        tu = meta.get("token_usage") or meta.get("usage") or {}
+        if isinstance(tu, dict) and tu:
+            p = int(tu.get("prompt_tokens") or tu.get("input_tokens") or 0)
+            c = int(tu.get("completion_tokens") or tu.get("output_tokens") or 0)
+            t = int(tu.get("total_tokens") or (p + c))
+            return {"prompt": p, "completion": c, "total": t}
+    # 3) Direct usage dict on dict-typed responses
+    if isinstance(response, dict):
+        tu = response.get("usage") or response.get("token_usage") or {}
+        if isinstance(tu, dict) and tu:
+            p = int(tu.get("prompt_tokens") or tu.get("input_tokens") or 0)
+            c = int(tu.get("completion_tokens") or tu.get("output_tokens") or 0)
+            t = int(tu.get("total_tokens") or (p + c))
+            return {"prompt": p, "completion": c, "total": t}
+    return {"prompt": 0, "completion": 0, "total": 0}
+
+
+# Known context windows by provider/model family (focus_019 inc.3 budget
+# meter). Unknown → no percent-fill shown; raw token count only.
+KNOWN_CONTEXT_WINDOWS = {
+    # Anthropic Claude
+    "claude-sonnet-4": 200_000,
+    "claude-3-5-sonnet": 200_000,
+    "claude-3-opus": 200_000,
+    "claude-3-haiku": 200_000,
+    # Groq
+    "llama-3.3-70b-versatile": 128_000,
+    "llama-3.1-70b": 128_000,
+    # Cerebras
+    "llama3.3-70b": 128_000,
+    # Google
+    "gemini-1.5-pro": 1_000_000,
+    "gemini-1.5-flash": 1_000_000,
+    "gemini-2.0-flash": 1_000_000,
+    # OpenRouter passes through — pick a sensible default
+    "deepseek": 64_000,
+    "qwen3": 32_000,
+    # Ollama (local) — effectively the model default; varies widely
+}
+
+
+def accumulate_token_usage(response, model_name: str = "") -> dict:
+    """Extract + accumulate token counts from `response` into SimpleMemory.
+
+    Returns the usage dict for the caller's telemetry / events. Never
+    raises. If SimpleMemory is unreachable the call is a no-op — the
+    caller's pipeline must not depend on this working.
+    """
+    usage = extract_token_usage(response)
+    if not usage.get("total"):
+        return usage
+    try:
+        from src.memory.simple_memory import get_memory
+        mem = get_memory()
+        current = mem.get("llm_stats", {}) or {}
+        prev_total = int(current.get("total_tokens") or 0)
+        new_stats = {
+            "calls": int(current.get("calls") or 0) + 1,
+            "model": model_name or current.get("model", ""),
+            "total_tokens": prev_total + int(usage["total"]),
+            "last_prompt_tokens": int(usage.get("prompt") or 0),
+            "last_completion_tokens": int(usage.get("completion") or 0),
+        }
+        mem.set("llm_stats", new_stats)
+    except Exception:
+        pass
+    return usage
+
+
+def context_window_for(model_name: str) -> int:
+    """Return the known context window for a model, or 0 when unknown.
+
+    Matches on substring to tolerate versioned names like
+    'claude-sonnet-4-20250514'.
+    """
+    if not model_name:
+        return 0
+    name = model_name.lower()
+    for key, window in KNOWN_CONTEXT_WINDOWS.items():
+        if key in name:
+            return window
+    return 0
+
+
 def estimate_tokens(messages) -> int:
     """Rough token estimate: ~4 chars per token for English text.
     Works with LangChain message lists, plain strings, or any iterable."""
