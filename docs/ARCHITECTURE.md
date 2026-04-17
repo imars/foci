@@ -15,7 +15,19 @@ Coordination
   LangGraph state machine (PARuntime) + conditional routing + HybridLLMRouter
 
 Agent Runtime
-  YAML-driven agents + centralised skills (10 skills including Email, MCP, Browser, WebSearch)
+  YAML-driven agents + centralised skills (11+ skills including Editing, Email, MCP, Browser, WebSearch, Permissions)
+
+Control & Safety
+  Pipeline hooks dispatcher + knowledge-YAML validator + plan-approval gate + per-skill permission matrix (ASK/ALLOW/DENY)
+
+User Surfaces
+  Slash commands + spawn-task chips (Analyst-proposed, auto-completing)
+
+Context Economy
+  Deferred skill schemas (SkillRegistry) + semantic compaction (rolling summary) + isolated researcher subagent
+
+Training Outsourcing
+  src/training/ (cache + consumption + router) — LocalProvider live; Lightning/Kaggle/GitHubActions pending credentials
 
 LLM Providers
   Parallel racing across 7 providers (OpenRouter, Cerebras, Mistral, Google, NVIDIA, DeepInfra, Cloudflare) + Ollama local
@@ -38,7 +50,8 @@ Reflection & Learning
   LearnerAgent for autonomous knowledge discovery (symbolic YAML extraction + neural transformer training)
 
 Observability
-  Analyst agent, DbSkill logs, vector snapshots, memory inspector, versioned output folders, agent status API
+  Analyst agent, DbSkill logs, vector snapshots, memory inspector, versioned output folders, agent status API,
+  StatusLine (with live token accounting + budget meter), TodoTracker, chapter markers
 ```
 
 ## Agents
@@ -115,6 +128,10 @@ Agent I/O is centralised through skills in `src/skills/`:
 | GitSkill | `git_skill.py` | Commits, branches, focus branch creation |
 | DbSkill | `db_skill.py` | SQLite facts, vector snapshots, research logging |
 | EmailSkill | `email_skill.py` | IMAP/SMTP email (provider-agnostic: Zoho, Migadu, Fastmail, Gmail); zero external deps |
+| EditingSkill | `editing_skill.py` | Read/Edit/Grep/Glob primitives for surgical multi-file edits (focus_016) |
+| Permissions | `permissions.py` | Per-skill ALLOW/ASK/DENY policy resolver with persisted decision cache |
+| SchedulerSkill | `scheduler_skill.py` | Cron-style scheduled agent triggers |
+| SkillRegistry | `registry.py` | Deferred tool-schema lookup — advertises skills by name, fetches full schema on demand |
 | WebSearchSkill | `web_search_skill.py` | Per-engine health tracking, dynamic priority routing, rolling performance metrics |
 | BrowserSkill | `browser_skill.py` | Browser automation (navigation, clicks, form filling, screenshots) |
 | GitHubSkill | `github_skill.py` | Issue creation from signals, PR management |
@@ -182,11 +199,11 @@ Loki operates at four proactivity levels:
 | Level | Name | Behavior |
 |-------|------|----------|
 | 0 | Reactive | Skip execution, respond only when asked |
-| 1 | Suggestive | Run pipeline and report results |
+| 1 | Conversational | Chat-first via `loki_planner.plan()`; dispatches full pipeline only when the prompt needs agent work |
 | 2 | Active | Auto-execute builds (requires long-press to enable, danger glow) |
 | 3 | Root | Autonomous analysis + intervention via Analyst agent |
 
-Level 2 requires a deliberate long-press gesture to prevent accidental activation. Level 3 enables the Analyst agent for continuous health monitoring and autonomous system intervention.
+Level 1 was realigned in focus_018 (`conversation_baseline`): `runtime_wrapper` routes prompts through [loki_planner.plan](src/api/loki_planner.py) first, which returns a `LokiActionPlan` — either a direct chat reply or a dispatch instruction. This mirrors the Claude Code chat loop and reserves expensive pipeline runs for prompts that actually need agent work. Level 2 requires a deliberate long-press gesture to prevent accidental activation. Level 3 enables the Analyst agent for continuous health monitoring and autonomous system intervention.
 
 ## Session Management
 
@@ -221,6 +238,132 @@ Test suites covering the core systems:
 - `tests/test_email_skill.py` -- EmailSkill send/receive and provider fallback
 - `tests/test_learner.py` -- LearnerAgent symbolic and neural learning pathways
 
+## Claude Code Parity (focus_010)
+
+`focus_010` is an umbrella focus that absorbed the strongest abstractions from Claude Code into Foci without breaking the existing pipeline. Every sub-focus is additive or opt-in behind a feature flag, so the LangGraph routing contract keeps working at every step. Landed across [focus_011..019](config/meta/):
+
+### Observability Surfaces (focus_011)
+
+Three additive UI layers over the SSE stream:
+
+- **StatusLine** -- Running per-agent status strip showing task counts, current provider, and (via focus_019) live token usage + a budget-fill bar keyed off per-provider context windows.
+- **TodoTracker** -- In-UI todo list mirrored from agent-emitted `TodoWrite` events; makes plan-then-execute decomposition visible in real time.
+- **Chapter Markers** -- Session-level dividers emitted when work shifts phase (exploration → implementation → verification), rendered as a floating ToC.
+
+### Context Economy (focus_012)
+
+Three opt-in surfaces that shrink prompt budget through the pipeline:
+
+1. **Deferred Skill Schemas** -- [SkillRegistry](src/skills/registry.py) advertises skills by name only; full tool schemas are fetched on demand via a ToolSearch-style lookup. Keeps resident system prompts compact.
+2. **Semantic Compaction** -- SimpleMemory maintains a rolling conversational summary that supplants verbatim history beyond configured thresholds (focus_012 inc.2). Automatic triggers landed in focus_015 inc.5.
+3. **Isolated Researcher Subagent** -- ResearcherAgent runs in its own context window so deep research does not bloat the parent Planner/Architect state.
+
+### Control & Safety (focus_013 + focus_017)
+
+Operator guardrails stacked lightest-to-heaviest:
+
+1. **Pipeline Hooks Dispatcher** -- Lifecycle hooks (before/after agent events); no-op by default, registerable via `settings.json`.
+2. **Knowledge-YAML Validator** -- Architect runs a read-only schema/lint pass over `config/knowledge/*.yaml` before load, surfacing issues instead of crashing mid-pipeline.
+3. **Plan-Approval Gate** -- Pauses the pipeline after Planner for human review when enabled; resumes on approval event.
+4. **Per-Skill Permission Matrix** -- [permissions.py](src/skills/permissions.py) resolves ALLOW / ASK / DENY per skill method (file, github, email, editing). ASK drives the interactive permissions UI round-trip (focus_017), and decisions persist to disk (focus_015 inc.6) so returning users see "always-allow" cache hits.
+
+### User Surfaces (focus_014 + focus_015)
+
+- **Slash Commands** -- Curated skills invoked by name without a full Planner→Coder pipeline. Registered commands: `/research`, `/email`, `/arc-solve` (see [src/api/commands.py](src/api/commands.py)).
+- **Spawn-Task Chips** -- Analyst auto-proposes out-of-scope work as clickable chips (focus_015 inc.3). One click spawns an isolated worktree session; the current turn continues uninterrupted. Chips auto-transition to completed state when their backing task finishes (focus_015 inc.4).
+
+### Editing Primitives (focus_016)
+
+[EditingSkill](src/skills/editing_skill.py) gives CoderAgent structured code-editing tool calls — `Read`, `Edit`, `Grep`, `Glob` — alongside the existing full-file and diff-splice paths. Unlocks surgical multi-file edits that previously required whole-file regeneration. CoderAgent auto-selects tool mode when the task touches known files and the target LLM supports tool calling; falls back to diff-splice for small models on single-file tasks. `file_edit` events stream to the PipelineLog.
+
+The diff-based splice engine remains the canonical path for small-model multi-step coding; EditingSkill is additive.
+
+### Token Accounting (focus_019 + focus_024)
+
+[LLMProvider](src/runtime/llm_provider.py) responses are inspected for prompt/completion/total token counts and accumulated into the long-standing `llm_stats.total_tokens` counter. The StatusLine renders live token usage plus a budget-fill bar computed against known per-provider context windows — the Claude-Code-style "context 12% / 180k" surface. Read-only observability; provider selection and routing are never gated on accumulated usage.
+
+focus_024 inc.1 wired `accumulate_token_usage` at every agent LLM chokepoint Foci ships today — Planner, Architect, Coder, Tester, Researcher, Analyst, and `loki_planner` — so the meter reflects fleet-wide usage, not just the conversational layer.
+
+## Post-Parity Follow-ups (focus_020..024)
+
+Five focuses that shore up the surfaces landed by focus_010..019:
+
+### Structured Errors (focus_020)
+
+Agent failures now surface as a typed `AgentError` with a small vocabulary of kinds: `llm_timeout`, `tool_error`, `validation`, `permission_denied`, `resource_exhausted`, `internal`. Carried via a dedicated `agent_error` PipelineEvent and a `structured_errors` field on `AgentSignal`. Downstream consumers (Loki, planner, reflection engine) branch on `kind` instead of pattern-matching on message strings. The classifier lives in [src/types/agent_error.py](src/types/agent_error.py).
+
+### Remote Triggers (focus_021)
+
+External systems can spawn a session and submit a prompt without a human at the keyboard:
+
+- `POST /api/triggers/inbound` — accepts a payload with optional HMAC signature verification; spawns a fresh session.
+- `GET /api/triggers` — recent trigger list for audit.
+- IMAP poller — background task that converts new inbox messages into trigger events when credentials are configured.
+
+A Dash surface shows recent triggers. Every trigger spawns a fresh session — a trigger never mutates an existing interactive session.
+
+### Agents as Markdown (focus_022 + focus_024 inc.2)
+
+The lowest-floor surface for authoring new agent roles: a `.md` file in `config/agents/` with YAML frontmatter (`name`, `role`, `model hint`, `skills` allowlist, `description`) followed by a prose system prompt. The loader parses it into a `MarkdownAgent` that conforms to the minimum agent protocol (`invoke`, `name`, `description`). `PARuntime.__init__` auto-registers any `config/agents/*.md` at boot (focus_024 inc.2). Mirrors Claude Code's subagent markdown specs.
+
+### Tool-Use Streaming (focus_023 + focus_024 inc.3)
+
+A new `partial_message` PipelineEvent carries `{seq, delta, done, stream_id}`; the PipelineLog appends deltas into a live message bubble keyed by stream_id and coalesces high-frequency deltas for smooth rendering. Streaming is opt-in per call via a `runtime_wrapper` helper; non-opting call sites keep emitting atomic `agent_message` events unchanged. `loki_planner.plan` opts into `llm.stream()` when the provider supports it (focus_024 inc.3). Every stream terminates with a final `agent_message` carrying the coalesced text, so clients that ignore partials still see the complete output.
+
+## Focus Catalog
+
+There are 24 focus blueprints in [config/meta/](config/meta/):
+
+| # | Codename | Role |
+|---|----------|------|
+| 001 | foci_master_blueprint | Canonical spec enabling any compliant agent to bootstrap Foci |
+| 002 | architect_specialist | Architect agent — specification intelligence + decomposition |
+| 003 | yaml_parser_validator | Schema validation + linting for focus/knowledge YAML |
+| 004 | persistence_layer | Hybrid persistence + SessionStore + VectorMemory recovery |
+| 005 | execution_runtime | Sandboxed REPL + tool registry + FastAPI SSE backend |
+| 006 | comms_layer | chatroom_send + SSE streaming + SignalBus pub/sub |
+| 007 | lifecycle_manager | Focus lifecycle states and priority arbitration |
+| 008 | testing_harness | Unit/integration/E2E testing + knowledge-driven test patterns |
+| 009 | reflection_and_observability | Cross-session pattern detection + Analyst agent |
+| 010 | claude_code_parity | Umbrella for Claude-Code abstractions |
+| 011 | observability_surfaces | StatusLine + TodoTracker + chapter markers |
+| 012 | context_economy | Deferred skill schemas + semantic compaction + isolated researcher |
+| 013 | control_and_safety | Hooks + knowledge validator + plan gate + permission matrix |
+| 014 | user_surfaces | Slash commands + spawn-task chips |
+| 015 | parity_consolidation | Wires 010 flags/triggers end-to-end without hand-editing |
+| 016 | editing_primitives | EditingSkill (Read/Edit/Grep/Glob) + tool-mode CoderAgent |
+| 017 | interactive_permissions | PermissionRequest queue + ASK UI round-trip + persisted decisions |
+| 018 | conversation_baseline | Chat-first level-1 via loki_planner.plan |
+| 019 | token_accounting | Live token extraction + budget meter in StatusLine |
+| 020 | structured_errors | Typed AgentError with kind vocabulary on agent_error events |
+| 021 | remote_triggers | POST /api/triggers/inbound + optional IMAP poller |
+| 022 | agents_as_markdown | MarkdownAgent loader (config/agents/*.md with frontmatter) |
+| 023 | tool_use_streaming | partial_message events with live token coalescing |
+| 024 | deferred_followups | Fleet-wide token accounting + markdown boot + streaming opt-in |
+
+See [docs/project.yaml](docs/project.yaml) `focus_catalog` for one-line summaries.
+
+## Training Outsourcing (src/training/)
+
+Foundation for offloading LearnerAgent training to external compute without embedding provider-specific glue in the core pipeline:
+
+- `cache.py` -- Content-addressed artifact cache
+- `consumption.py` -- Run accounting
+- `router.py` -- Provider selection skeleton
+- `providers/` -- LocalProvider live; Lightning, Kaggle, and GitHubActions providers wired (GitHubActions is live; Lightning/Kaggle pending credentials). Colab and Modal were explicitly rejected during scoping.
+
+The `setup-corpus` CLI primes the cache. LearnerAgent never talks to a provider SDK directly — it goes through `router.py`.
+
+## ARC Rule Executors
+
+In addition to the symbolic + neural LearnerAgent pathways, the ARC solver carries a small library of object-level rule executors that solve puzzle families at zero LLM iterations:
+
+- `split_merge` -- Split-and-recombine patterns
+- `periodic_fill` -- Periodic pattern completion
+- `keep` / `crop_to_largest_component` -- Component-selection rules
+
+The `dsl_program_to_concept_tokens` helper + `bootstrap-symbolic` CLI generate training tokens from solved DSL programs for the neural pathway.
+
 ## Focus Protocol
 
 A Focus is a versioned goal with:
@@ -236,7 +379,7 @@ Focuses are immutable once published. Updates create new versions in the lineage
 - `config/config.yaml` -- Primary inference engine and model
 - `config/model_priority.yaml` -- Model priority lists per provider
 - `config/model_selector.yaml` -- Task complexity → model tier mapping
-- `config/meta/focus_*.yaml` -- Focus specifications (001-009)
+- `config/meta/focus_*.yaml` -- Focus specifications (001-024); focus_001..009 baseline, focus_010..019 parity, focus_020..024 post-parity follow-ups
 - `config/knowledge/*.yaml` -- Domain rules and build steps
 
 See `docs/project.yaml` for the complete protocol definition.

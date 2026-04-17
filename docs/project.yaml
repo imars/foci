@@ -1,14 +1,20 @@
 codename: Loki
 final_product_name: Foci
-version: "2.4.0"
+version: "2.6.0"
 format: yaml
 document_date: "2026-02-21"
-last_updated: "2026-04-13"
+last_updated: "2026-04-17"
 status: living_protocol_definition
 maintained_by: meta_foci_agent (with systems_architect oversight)
 license: MIT
 
 changelog:
+  - version: "2.6.0"
+    date: "2026-04-17"
+    summary: "Post-parity follow-ups (focus_020..024): structured_errors (typed AgentError with kind vocabulary on a dedicated PipelineEvent), remote_triggers (POST /api/triggers/inbound with HMAC + optional IMAP poller so external systems can spawn sessions), agents_as_markdown (config/agents/*.md with YAML frontmatter → MarkdownAgent, auto-registered at boot), tool_use_streaming (partial_message PipelineEvents with live token coalescing in PipelineLog), and deferred_followups (fleet-wide token accounting at every agent LLM chokepoint, loki_planner streaming opt-in). Full focus catalog (001–024) added to this document. ARC solver: 6 new symbolic solves + deterministic eval_mode + split_merge marker-line dividers. Root-tree tidy (#277) untracks stale outputs and heavy assets. All focus_*.yaml versions bumped."
+  - version: "2.5.0"
+    date: "2026-04-17"
+    summary: "claude_code_parity umbrella (focus_010) landed across focus_011..019: live observability surfaces (StatusLine, TodoTracker, chapter markers), context economy (deferred skill schemas via SkillRegistry, semantic compaction with rolling summary, isolated researcher subagent), control & safety (pipeline hooks dispatcher, knowledge-YAML validator in Architect, plan-approval gate, per-skill permission matrix with interactive ASK round-trip and persisted decisions), user surfaces (slash commands, spawn-task chips), editing primitives (EditingSkill: Read/Edit/Grep/Glob — unlocks surgical multi-file edits alongside the diff-splice path), conversation_baseline (level-1 Loki is chat-first, routes through loki_planner before dispatching pipeline), and token_accounting (provider usage extracted, accumulated, and rendered as budget meter in StatusLine). Training outsourcing foundation (cache + consumption + router skeleton with LocalProvider + Lightning/Kaggle/GitHubActions providers). ARC object-level rule executors (split_merge, periodic_fill, keep/crop_to_largest_component) and dsl_program_to_concept_tokens bootstrap CLI. Ingest/workspace hardening: SHA-based change detection, per-workspace isolated ChromaDB, incremental indexing, direct-Ollama embed path, OpenRouter batch embedding. All focus_*.yaml versions bumped."
   - version: "2.4.0"
     date: "2026-04-13"
     summary: "EmailSkill with Loki integration (Resend provider, loki@foqi.org), MCP client layer with health-based search engine prioritization and 10 wired services, LearnerAgent for autonomous domain knowledge discovery (symbolic + neural pathways), ARC puzzle solver with swarm coordination and 20/20 batch test pass rate, iterative multi-turn refinement within sessions, Loki soul files (Loki.yaml identity + önd.yaml spirit), provider health monitoring with automatic failover, task-aware model routing for API-submitted tasks, weighted round-robin provider rotation with connection modes. All focus_*.yaml versions bumped."
@@ -239,6 +245,66 @@ emergent_primitives:
     description: |
       Includes CoderAgent safety_net (guaranteed write) with retry and automatic model escalation on repeated failures, multiple loop-breakers (consecutive_routing counters in Planner and PARuntime), Tester forced progression (HTML doctype/closing tag validation, Python parseable check, max 5 iterations), smart build-step routing (tester validates before invoking coder on step advance), Architect TPD/static fallbacks with simple-task skip for researcher, VectorMemory auto-recovery from corrupt ChromaDB (fresh directory strategy), memory auto-prune after every research run, smart gating on all DB/vector writes, server-side task cancellation, and confirmation-to-task resolution from conversation history.
     invariant: "The system must never enter infinite loops and must always produce an artifact (even under rate limits or mock mode)."
+  observability_surfaces:
+    description: |
+      Live pipeline observability layered additively over the SSE stream (focus_011). Three surfaces:
+      (1) StatusLine — running per-agent status strip with task counts, provider, and (since focus_019) live token usage + budget-fill keyed off per-provider context windows.
+      (2) TodoTracker — in-UI todo list mirrored from agent-emitted TodoWrite events; lets users see plan-then-execute decomposition in real time.
+      (3) Chapter markers — session-level dividers emitted when work shifts phase (exploration → implementation → verification), rendered as a floating ToC for jumping between chapters.
+    invariant: "All observability surfaces are additive — zero impact on LangGraph routing or agent control flow when disabled."
+  context_economy:
+    description: |
+      Three opt-in surfaces that shrink and manage the prompt budget carried through the pipeline (focus_012):
+      (1) Deferred skill schemas via SkillRegistry — tool schemas are advertised by name only and fetched on demand via a ToolSearch-style lookup, keeping the resident system prompt compact.
+      (2) Semantic compaction with rolling summary — SimpleMemory maintains a running conversational summary that supplants verbatim history beyond configured thresholds, with automatic triggers (focus_015 inc.5).
+      (3) Isolated researcher subagent — ResearcherAgent runs with its own context window so that deep research does not bloat the parent Planner/Architect state.
+    invariant: "Coder system-prompt token count on a trivial task drops >=30% after focus_012 when all three surfaces are enabled."
+  control_and_safety:
+    description: |
+      Operator-facing guardrails stacked lightest-to-heaviest (focus_013 + focus_017 + focus_015 inc.6):
+      (1) Pipeline hooks dispatcher — no-op by default; user can register lifecycle hooks (before/after agent events) via settings.
+      (2) Knowledge-YAML validator in Architect — read-only schema/lint pass over config/knowledge/*.yaml before load; surfaces issues instead of crashing mid-pipeline.
+      (3) Plan-approval gate — pauses the pipeline after Planner for human review when enabled; resumes on approval event.
+      (4) Per-skill permission matrix — ALLOW / ASK / DENY policy resolver over all skill methods (file, github, email, editing). ASK triggers the interactive permissions UI round-trip (focus_017) and decisions persist to disk (focus_015 inc.6) so returning users see "always-allow" cache hits.
+    invariant: "Every gate is either default-off behind a feature flag or behaviorally a no-op when unconfigured."
+  user_surfaces:
+    description: |
+      User-initiated work surfaces on top of the parity machinery (focus_014):
+      (1) Slash commands — curated skills invoked by name without a full Planner→Coder pipeline. Currently registered: /research, /email, /arc-solve.
+      (2) Spawn-task chips — Analyst auto-proposes out-of-scope work as clickable chips (focus_015 inc.3); one click spawns an isolated worktree session, current turn continues uninterrupted. Chips auto-transition to completed state when their backing task finishes (focus_015 inc.4).
+    invariant: "Slash commands and chips dispatch through the same task-spawning surface as ordinary prompts — no side channel."
+  editing_primitives:
+    description: |
+      EditingSkill gives CoderAgent structured code-editing tool calls — Read, Edit, Grep, Glob — alongside the existing full-file / diff-splice paths (focus_016). Unlocks surgical multi-file edits that previously required whole-file regeneration. The CoderAgent auto-selects tool mode when the task touches known files and the target LLM supports tool calling; falls back to diff-splice for small models on single-file tasks. file_edit events stream to the PipelineLog.
+    invariant: "The diff-based splice engine (src/runtime/knowledge.py) remains the canonical path for small-model multi-step coding; EditingSkill is additive."
+  conversation_baseline:
+    description: |
+      Level-1 Loki ("Suggestive") is now chat-first (focus_018): runtime_wrapper routes prompts through src.api.loki_planner.plan() first, which returns a LokiActionPlan — either a direct chat reply or a dispatch instruction for the full Planner→Architect→Coder→Tester pipeline. This mirrors the Claude Code chat loop and reserves expensive pipeline runs for prompts that actually need agent work. Levels 0, 2, and 3 are unchanged.
+    invariant: "Level-1 must never silently skip a dispatch the user asked for; the planner's chat/dispatch decision is auditable in the SSE stream."
+  token_accounting:
+    description: |
+      LLMProvider responses are inspected for prompt/completion/total token usage and accumulated into the long-standing llm_stats.total_tokens counter (focus_019). The StatusLine renders live token count plus a budget-fill bar computed against known per-provider context windows — the Claude-Code-style "context 12% / 180k" surface.
+    invariant: "Token accounting is read-only observability; provider selection and routing are never gated on accumulated usage."
+  training_outsourcing:
+    description: |
+      Foundation for offloading LearnerAgent training to external compute without embedding provider-specific glue in the core pipeline. src/training/ provides: cache.py (content-addressed artifact cache), consumption.py (run accounting), router.py (provider selection skeleton), and providers/ (LocalProvider live; Lightning/Kaggle/GitHubActions stubs pending credentials). Colab and Modal were explicitly rejected during scoping. The setup-corpus CLI primes the cache.
+    invariant: "Training provider is pluggable; the LearnerAgent never talks to a provider SDK directly — it goes through router.py."
+  structured_errors:
+    description: |
+      Agent failures surface as a typed AgentError shape (focus_020) with a small vocabulary of kinds: llm_timeout, tool_error, validation, permission_denied, resource_exhausted, internal. Carried via a dedicated 'agent_error' PipelineEvent plus a structured_errors field on AgentSignal. Downstream consumers (Loki, planner, reflection engine) branch on kind instead of pattern-matching message strings.
+    invariant: "Retry policy, reflection category assignment, and UI severity rendering all read AgentError.kind — never the human-readable message."
+  remote_triggers:
+    description: |
+      Event-driven entry points that let external systems spawn a session + submit a prompt without a human at the keyboard (focus_021). POST /api/triggers/inbound accepts a payload with optional HMAC signature verification; an optional IMAP poller converts new messages into trigger events when credentials are configured. A Dash surface shows recent triggers for audit.
+    invariant: "Every trigger spawns a fresh session — a trigger never mutates an existing interactive session."
+  agents_as_markdown:
+    description: |
+      Lowest-floor agent authoring surface (focus_022): a .md file in config/agents/ with YAML frontmatter (name, role, model hint, skills allowlist, description) plus a prose system prompt is parsed into a MarkdownAgent at boot and auto-registered in minimal_registry. Mirrors Claude Code's subagent markdown specs. Adds new agent roles without a code round-trip.
+    invariant: "MarkdownAgent conforms to the same minimum agent protocol (invoke/name/description) as Python agents; skills allowlist is enforced by the permission matrix."
+  tool_use_streaming:
+    description: |
+      Inline token streaming from LLM responses (focus_023). A new 'partial_message' PipelineEvent carries {seq, delta, done, stream_id}; the UI appends deltas into a live message bubble keyed by stream_id and coalesces high-frequency deltas. Streaming is opt-in per call via a runtime_wrapper helper; non-opting call sites keep emitting atomic agent_message events unchanged.
+    invariant: "Every partial_message stream terminates with a final agent_message carrying the coalesced text — clients that ignore partials still see the complete output."
 
 foci_architecture:
   master_blueprint: focus_001.yaml
@@ -284,6 +350,90 @@ protocol_evolution_rules:
     - Hybrid persistence and hybrid LLM routing are now canonical (v2.1.0+)
     - Versioned output and knowledge base are canonical (v2.2.0)
     - Diff-based generation, model preference threading, and knowledge-driven decomposition are canonical (v2.3.0)
+    - claude_code_parity surfaces are canonical (v2.5.0): observability (StatusLine/TodoTracker/chapter markers), context economy (deferred schemas + semantic compaction + isolated researcher), control & safety (hooks + knowledge validator + plan gate + permission matrix with interactive ASK), user surfaces (slash commands + spawn-task chips), editing primitives (EditingSkill), conversation baseline (chat-first level-1), token accounting (budget meter)
+    - Post-parity surfaces are canonical (v2.6.0): structured AgentError vocabulary, remote triggers (HMAC + IMAP), MarkdownAgent loader, tool-use streaming with partial_message events, fleet-wide token accounting
+
+focus_catalog:
+  description: |
+    Canonical list of all focus_*.yaml blueprints in config/meta/ with codename and one-line purpose.
+    focus_001..009 are the Foci baseline (blueprint + pipeline plumbing + reflection).
+    focus_010 is the Claude Code parity umbrella; focus_011..015 are its direct sub-focuses.
+    focus_016..019 extend parity (editing, interactive permissions, conversation baseline, token accounting).
+    focus_020..024 are post-parity follow-ups that shore up errors, eventing, authoring, and streaming.
+  total: 24
+  entries:
+    - id: focus_001
+      codename: foci_master_blueprint
+      summary: "Canonical specification that enables any compliant meta_foci_agent (or human executor) to bootstrap the entire Foci system — runtime, parser, lifecycle, persistence, interfaces, testing, and self-improvement loop."
+    - id: focus_002
+      codename: architect_specialist
+      summary: "Owns the Architect agent role: specification intelligence, blueprint reading, upscaling, decomposition. Delegates deep research to ResearcherAgent and carries static fallbacks for TPD resilience."
+    - id: focus_003
+      codename: yaml_parser_validator
+      summary: "Parsing, schema validation, and linting for all focus_*.yaml + project.yaml + config/knowledge/*.yaml. Provides FociLinter and content-addressable ID generation."
+    - id: focus_004
+      codename: persistence_layer
+      summary: "Hybrid persistence (SimpleMemory + VectorMemory + DbSkill), focus/artifact registries, SessionStore multi-session isolation, VectorMemory auto-recovery from corrupt ChromaDB."
+    - id: focus_005
+      codename: execution_runtime
+      summary: "Sandboxed Python 3.12+ REPL + tool registry. Hosts the FastAPI SSE backend (task submission, event streaming, cancellation, output serving, REST API for agents/sessions/analyst)."
+    - id: focus_006
+      codename: comms_layer
+      summary: "Inter-agent communication primitives (chatroom_send, wait, team messaging). SSE streaming for real-time pipeline events. SignalBus pub/sub feeding the reflection engine."
+    - id: focus_007
+      codename: lifecycle_manager
+      summary: "Focus lifecycle states (defined → bootstrapped → active → suspended → archived/deprecated), activation, suspension, priority arbitration, retirement."
+    - id: focus_008
+      codename: testing_harness
+      summary: "Unit/integration/E2E testing. Tester validates HTML + Python, enforces max-5-iteration cap, loads knowledge-driven test patterns, and runs the decomposition/Rubik/reflection test suites."
+    - id: focus_009
+      codename: reflection_and_observability
+      summary: "Cross-session heuristic pattern detection with 7-day TTL, plus the Analyst agent for read-only system analysis powering proactivity level 3."
+    - id: focus_010
+      codename: claude_code_parity
+      summary: "Umbrella focus absorbing the strongest abstractions from Claude Code — observability, context economy, control & safety, user surfaces — without breaking the existing pipeline. Decomposed into focus_011..014."
+    - id: focus_011
+      codename: observability_surfaces
+      summary: "Additive observability over the SSE pipeline: StatusLine (per-session live indicator), TodoTracker (per-session task list), chapter markers (phase-shift events + ToC)."
+    - id: focus_012
+      codename: context_economy
+      summary: "Shrink/manage context budget: deferred skill schemas via SkillRegistry (lazy-load tool schemas), semantic compaction with rolling summary, isolated researcher subagent."
+    - id: focus_013
+      codename: control_and_safety
+      summary: "Operator guardrails lightest-to-heaviest: pipeline hooks dispatcher, knowledge-YAML validator in Architect, plan-approval gate, per-skill ALLOW/ASK/DENY permission matrix."
+    - id: focus_014
+      codename: user_surfaces
+      summary: "User-initiated work surfaces: slash commands (/research, /email, /arc-solve) and Analyst-proposed spawn-task chips that spin isolated worktree sessions on accept."
+    - id: focus_015
+      codename: parity_consolidation
+      summary: "Wires the focus_010 flags/triggers so users get the benefit without hand-editing config: flag-on soak fixture, skill permission wraps, Analyst auto-proposes chips, chip auto-completion, semantic compaction triggers, persisted ASK decisions."
+    - id: focus_016
+      codename: editing_primitives
+      summary: "EditingSkill exposes Read/Edit/Grep/Glob as tool calls; adds 'tool' as a fourth CoderAgent mode alongside tool-call / text-extraction / diff-based. Unlocks surgical multi-file edits."
+    - id: focus_017
+      codename: interactive_permissions
+      summary: "Closes the ASK permission loop: PermissionRequest queue on TaskContext, live API endpoints, PermissionPrompt Svelte banner, session-scoped allow/deny persistence (always-allow)."
+    - id: focus_018
+      codename: conversation_baseline
+      summary: "Realigns proactivity level 1 to chat-first via loki_planner.plan() — Loki dispatches the full pipeline only when the prompt needs agent work, mirroring the Claude Code chat loop."
+    - id: focus_019
+      codename: token_accounting
+      summary: "Extracts prompt/completion/total token counts from provider responses, accumulates into llm_stats, renders live tokens + budget-fill bar in the StatusLine (context-percent surface)."
+    - id: focus_020
+      codename: structured_errors
+      summary: "Typed AgentError with kind vocabulary (llm_timeout, tool_error, validation, permission_denied, resource_exhausted, internal) on a dedicated agent_error PipelineEvent — consumers branch on kind, not message text."
+    - id: focus_021
+      codename: remote_triggers
+      summary: "Event-driven entry points: POST /api/triggers/inbound with optional HMAC verification, optional IMAP poller, Dash surface of recent triggers. Each trigger spawns a fresh session."
+    - id: focus_022
+      codename: agents_as_markdown
+      summary: "Markdown authoring surface for agents: config/agents/*.md with YAML frontmatter (name, role, model hint, skills allowlist) parsed into MarkdownAgent + auto-registered at boot."
+    - id: focus_023
+      codename: tool_use_streaming
+      summary: "Inline token streaming via partial_message PipelineEvents ({seq, delta, done, stream_id}); PipelineLog coalesces deltas into a live bubble. Opt-in per call."
+    - id: focus_024
+      codename: deferred_followups
+      summary: "Small wiring items deferred from 019/022/023: fleet-wide token accumulation at every agent LLM chokepoint, PARuntime auto-registers config/agents/*.md at boot, loki_planner opts into llm.stream() when supported."
 
 focus_manifest_schema:
   description: minimal schema

@@ -18,7 +18,7 @@ Foci enables groups of AI agents to form temporary, tightly scoped swarms that w
 - **Diff-Based Generation** -- Core breakthrough: small models (1.7B-8B) complete tasks that previously required 70B+, by generating only changed snippets per step
 - **Model Preference Threading** -- User picks model in Loki, preference persists through full pipeline
 - **Cross-Session Reflection** -- Heuristic pattern detection across sessions with TTL-based insights
-- **Proactivity Levels** -- Four levels (reactive, suggestive, active, root) with Analyst-driven autonomous monitoring
+- **Proactivity Levels** -- Four levels (reactive, conversational, active, root); level 1 is chat-first via `loki_planner` and dispatches the full pipeline only when needed
 - **Multi-Session Management** -- Concurrent isolated sessions with per-session activity indicators
 - **Self-Improving** -- FociAgent v2.0 meta-focus cycle with feedback accumulation
 - **MCP Integration** -- Model Context Protocol layer with 7+ external tool servers (search, docs, browser, git)
@@ -28,6 +28,16 @@ Foci enables groups of AI agents to form temporary, tightly scoped swarms that w
 - **Iterative Refinement** -- Multi-turn refinement within sessions for progressive improvement
 - **Loki Identity** -- Soul files (Loki.yaml + önd.yaml) for persistent personality and identity
 - **Provider Health** -- Automatic failover, weighted round-robin rotation, per-provider metrics
+- **Claude Code Parity** -- Observability surfaces (StatusLine, TodoTracker, chapter markers), context economy (deferred skill schemas, semantic compaction, isolated researcher), control & safety (pipeline hooks, plan-approval gate, per-skill permission matrix with interactive ASK)
+- **Editing Primitives** -- EditingSkill adds Read/Edit/Grep/Glob tool calls for surgical multi-file edits alongside the diff-splice path
+- **Slash Commands & Spawn-Task Chips** -- Curated skills invoked by name (`/research`, `/email`, `/arc-solve`); Analyst auto-proposes out-of-scope work as clickable chips that spawn isolated worktree sessions
+- **Token Accounting** -- Live prompt/completion/total token usage extracted from provider responses, rendered as a context budget meter in the StatusLine
+- **Training Outsourcing** -- Pluggable training providers (Local, GitHub Actions live; Lightning/Kaggle stubs) via `src/training/` cache + consumption + router
+- **ARC Rule Executors** -- Object-level executors (split_merge, periodic_fill, keep/crop_to_largest_component) solve puzzle families at zero LLM iterations
+- **Structured Errors** -- Typed `AgentError` with kind vocabulary (`llm_timeout`, `tool_error`, `validation`, `permission_denied`, `resource_exhausted`, `internal`) on a dedicated `agent_error` PipelineEvent
+- **Remote Triggers** -- `POST /api/triggers/inbound` with HMAC verification + optional IMAP poller so external systems can spawn sessions unattended
+- **Agents as Markdown** -- Author new agent roles as `config/agents/*.md` files with YAML frontmatter; auto-registered at boot with no code round-trip
+- **Tool-Use Streaming** -- `partial_message` PipelineEvents stream LLM tokens inline with live coalescing in the PipelineLog
 
 ## Quick Start
 
@@ -61,7 +71,7 @@ See [docs/QUICKSTART.md](docs/QUICKSTART.md) for detailed setup.
 - [Quick Start](docs/QUICKSTART.md) -- Installation and first run
 - [Architecture](docs/ARCHITECTURE.md) -- System design and agent pipeline
 - [CLI Reference](docs/CLI.md) -- All modes, flags, and endpoints
-- [Protocol Definition](docs/project.yaml) -- Complete living protocol (v2.4.0)
+- [Protocol Definition](docs/project.yaml) -- Complete living protocol (v2.6.0), including the 24-focus catalog
 
 ## License
 
