@@ -158,19 +158,15 @@ build_steps:
 
 # --- real project knowledge dir: no regressions beyond known items ---
 
-def test_real_project_knowledge_files_mostly_clean():
-    """Regression net for the shipped knowledge YAMLs. Today exactly one
-    known issue exists (pdf.yaml uses diff_hint: py); anything beyond that
-    count fails the test so future edits don't silently sneak drift in."""
+def test_real_project_knowledge_files_are_clean():
+    """Regression net for the shipped knowledge YAMLs. The only stale ref
+    the validator originally caught (pdf.yaml:216 diff_hint: py) was
+    fixed on 2026-04-17, so the expected count is zero going forward."""
     from src.runtime.knowledge import validate_knowledge_files
     warns = validate_knowledge_files()  # real config/knowledge
-    # Exact known warning: diff_hint: py on pdf.yaml
-    problems = [w for w in warns if not (
-        w.file.endswith("pdf.yaml") and "diff_hint" in w.field
-    )]
-    assert problems == [], (
+    assert warns == [], (
         "Unexpected knowledge warnings:\n" +
-        "\n".join(w.format() for w in problems)
+        "\n".join(w.format() for w in warns)
     )
 
 
