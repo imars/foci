@@ -27,7 +27,7 @@ from __future__ import annotations
 import threading
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Callable, Dict, Optional
 
 import yaml
 
@@ -182,6 +182,26 @@ def set_thread_session(session_id: Optional[str]) -> None:
         pass
 
 
+# focus_017 inc.1: interactive-prompt configuration. When set, ASK
+# without a pre-ack or cached decision enqueues a PermissionRequest
+# onto the current task's context and blocks on its Event.
+_prompt_provider: Optional[Callable[[str, str, int], Optional[str]]] = None
+
+
+def set_prompt_provider(provider: Optional[Callable]) -> None:
+    """Install the function used to prompt the user.
+
+    Signature:
+        provider(skill: str, action: str, proactivity: int) -> 'allow' | 'deny' | None
+
+    None means the provider timed out or couldn't decide; enforce() then
+    falls back to DENY. The runtime installs this during server startup
+    to wire the TaskContext permission_queue path.
+    """
+    global _prompt_provider
+    _prompt_provider = provider
+
+
 def _cached_session_decision(skill: str, action: str) -> Optional[str]:
     """Return an 'allow' or 'deny' if the current session has persisted
     one for (skill, action); None otherwise."""
@@ -287,6 +307,29 @@ def enforce(skill: str, action: str, proactivity: int,
         if consume_ack(skill, action):
             _audit("permission_allow", skill, action, "allow(acked)", proactivity)
             return
+        # focus_017 inc.1: interactive prompt path. When a provider is
+        # installed, ask the user (API round-trip) and honour the reply;
+        # otherwise fall through to the deny-on-unacked behaviour.
+        if _prompt_provider is not None:
+            _audit("permission_ask", skill, action, policy, proactivity)
+            try:
+                reply = _prompt_provider(skill, action, proactivity)
+            except Exception:
+                reply = None
+            if reply == ALLOW:
+                _audit("permission_allow", skill, action, "allow(prompted)",
+                        proactivity)
+                return
+            if reply == DENY:
+                _audit("permission_deny", skill, action, "deny(prompted)",
+                        proactivity)
+                raise PermissionDenied(
+                    skill, action,
+                    reason="denied by user via interactive prompt")
+            # None → timeout / no response → fall through to default deny.
+            raise PermissionDenied(
+                skill, action,
+                reason="interactive prompt timed out; default deny")
         _audit("permission_ask", skill, action, policy, proactivity)
         raise PermissionDenied(skill, action, reason=(
             "ASK policy — no pre-ack present; inc.4 treats unacked asks "
