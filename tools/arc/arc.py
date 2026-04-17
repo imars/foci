@@ -821,10 +821,12 @@ def cmd_solve_iter_batch(args):
         puzzle_ids = random.sample(all_ids, args.n)
 
     use_seq2seq = not getattr(args, "no_seq2seq_hint", False)
+    eval_mode = not getattr(args, "no_eval_mode", False)
     tag = getattr(args, "tag", None)
     hint_label = "seq2seq=on" if use_seq2seq else "seq2seq=OFF"
+    eval_label = "eval_mode=ON" if eval_mode else "eval_mode=off(learning)"
     print(f"=== solve-iter batch: {len(puzzle_ids)} random puzzles "
-          f"(seed={args.seed}, {hint_label}) ===\n")
+          f"(seed={args.seed}, {hint_label}, {eval_label}) ===\n")
 
     from src.runtime.llm_provider import LLMProvider, get_llm
     from src.runtime.signal_bus import get_signal_bus
@@ -858,6 +860,7 @@ def cmd_solve_iter_batch(args):
         "seed": args.seed,
         "max_iterations": args.max_iterations,
         "use_seq2seq_hint": use_seq2seq,
+        "eval_mode": eval_mode,
     }
     heartbeat.phase = "running"
     write_heartbeat(heartbeat)
@@ -877,6 +880,7 @@ def cmd_solve_iter_batch(args):
                     score_threshold=args.score_threshold,
                     diversity_window=args.diversity_window,
                     use_seq2seq_hint=use_seq2seq,
+                    eval_mode=eval_mode,
                 )
                 icon = {"correct": "✅", "wrong": "❌",
                         "parse_error": "⚠️", "error": "💥"
@@ -951,6 +955,7 @@ def cmd_solve_iter_batch(args):
             "n_puzzles": total,
             "correct": correct,
             "use_seq2seq_hint": use_seq2seq,
+            "eval_mode": eval_mode,
             "tag": tag,
             "results": [{k: v for k, v in r.items() if k != "iterations"}
                         for r in results],
@@ -999,6 +1004,7 @@ def cmd_solve_iter(args):
         parallel_candidates=args.parallel_candidates,
         score_threshold=args.score_threshold,
         diversity_window=args.diversity_window,
+        eval_mode=getattr(args, "eval_mode", False),
     )
 
     # Summary
@@ -1437,6 +1443,11 @@ def build_parser():
                        type=float, default=0.95)
     p_si.add_argument("--diversity-window", dest="diversity_window",
                        type=int, default=2)
+    p_si.add_argument("--eval-mode", dest="eval_mode",
+                       action="store_true",
+                       help="Disable in-place concept + validator feedback "
+                            "writes so the run is reproducible (default: "
+                            "learning enabled)")
     p_si.set_defaults(func=cmd_solve_iter)
 
     # solve-iter-batch
@@ -1456,6 +1467,11 @@ def build_parser():
                         action="store_true",
                         help="Disable the ConceptSeq2Seq DSL hint in the "
                              "iterative prompt (for ablation runs)")
+    p_sib.add_argument("--no-eval-mode", dest="no_eval_mode",
+                        action="store_true",
+                        help="Re-enable in-place feedback writes during the "
+                             "batch (default: eval_mode ON, writes disabled "
+                             "for reproducibility)")
     p_sib.add_argument("--tag", dest="tag", type=str, default=None,
                         help="Tag appended to the results JSON filename")
     p_sib.set_defaults(func=cmd_solve_iter_batch)

@@ -813,7 +813,8 @@ class LearnerAgent:
                             consistency_weight: float = 0.8,
                             llm_validator_floor: float = 0.80,
                             llm_override=None,
-                            use_seq2seq_hint: bool = True) -> Dict[str, Any]:
+                            use_seq2seq_hint: bool = True,
+                            eval_mode: bool = False) -> Dict[str, Any]:
         """Solve an ARC puzzle via an LLM↔transformer conversation loop.
 
         The LLM proposes candidate rules + output grids. The transformer scores
@@ -1566,34 +1567,40 @@ class LearnerAgent:
 
         result["elapsed_s"] = round(time.time() - start, 1)
 
-        if result["status"] == "correct" and profile and best_rule:
-            try:
-                self._record_concept_example(
-                    profile, test_input, best_rule)
-            except Exception:
-                pass
+        # eval_mode disables in-place feedback writes so a batch run is
+        # reproducible — the concept dataset and per-puzzle-type validator
+        # weights shift results on subsequent runs otherwise.
+        if eval_mode:
+            print("  🔒 [eval_mode] skipping concept + validator feedback writes")
+        else:
+            if result["status"] == "correct" and profile and best_rule:
+                try:
+                    self._record_concept_example(
+                        profile, test_input, best_rule)
+                except Exception:
+                    pass
 
-        # Feedback-driven validator weight learning.
-        # Record the outcome so future runs on this puzzle type can use
-        # learned weights from the observed correct/wrong feature patterns.
-        try:
-            from src.transformers.validators import (
-                record_solve_outcome, SelfConsistencyValidator,
-            )
-            if best_pred is not None and profile:
-                pt_info = profile.get("puzzle_type_classifier", {})
-                ptype = (pt_info.get("class") if isinstance(pt_info, dict)
-                         else None) or "unknown"
-                v = SelfConsistencyValidator(puzzle_type=ptype)
-                _, breakdown = v.score_with_breakdown(
-                    best_pred, train_examples, test_input)
-                record_solve_outcome(
-                    ptype,
-                    correct=(result["status"] == "correct"),
-                    best_breakdown=breakdown,
+            # Feedback-driven validator weight learning.
+            # Record the outcome so future runs on this puzzle type can use
+            # learned weights from the observed correct/wrong feature patterns.
+            try:
+                from src.transformers.validators import (
+                    record_solve_outcome, SelfConsistencyValidator,
                 )
-        except Exception as e:
-            print(f"  ⚠️ [Feedback] failed to record: {e}")
+                if best_pred is not None and profile:
+                    pt_info = profile.get("puzzle_type_classifier", {})
+                    ptype = (pt_info.get("class") if isinstance(pt_info, dict)
+                             else None) or "unknown"
+                    v = SelfConsistencyValidator(puzzle_type=ptype)
+                    _, breakdown = v.score_with_breakdown(
+                        best_pred, train_examples, test_input)
+                    record_solve_outcome(
+                        ptype,
+                        correct=(result["status"] == "correct"),
+                        best_breakdown=breakdown,
+                    )
+            except Exception as e:
+                print(f"  ⚠️ [Feedback] failed to record: {e}")
 
         if result["status"] != "correct" and self.signal_bus:
             self._emit_arc_signal(result)
