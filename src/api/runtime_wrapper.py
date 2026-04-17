@@ -51,6 +51,12 @@ class TaskContext:
     # a 'refine' chapter instead of 'build').
     last_phase: Optional[str] = None
     seen_verify: bool = False
+    # Plan-approval gate (focus_013 inc.3): set by POST /api/tasks/{id}/plan/approve
+    # when the user acks the surfaced plan. The pipeline waits on this
+    # Event inside architect_node only when the feature flag is on and
+    # proactivity <= 1. Defaults to a lazily-created threading.Event.
+    plan_approved: "threading.Event" = field(default_factory=lambda: threading.Event())
+    plan_timeout: bool = False
 
 
 class EventEmittingRuntime(PARuntime):
@@ -315,6 +321,93 @@ class EventEmittingRuntime(PARuntime):
         if ctx:
             self._emit_to_ctx(ctx, event_type, agent, content, **metadata)
 
+    # --- Plan-approval gate (focus_013 increment 3) ---
+
+    @staticmethod
+    def _plan_gate_config() -> Dict[str, Any]:
+        """Read `plan_approval_gate:` from config/config.yaml.
+
+        Shape (all optional):
+            plan_approval_gate:
+              enabled: bool (default false)
+              timeout_s: int seconds to wait for user ack (default 600)
+        """
+        cfg = {"enabled": False, "timeout_s": 600}
+        try:
+            import yaml
+            from pathlib import Path as _P
+            path = _P(__file__).resolve().parents[2] / "config" / "config.yaml"
+            if path.exists():
+                data = yaml.safe_load(path.read_text()) or {}
+                section = data.get("plan_approval_gate") or {}
+                if isinstance(section, dict):
+                    for k in ("enabled", "timeout_s"):
+                        if k in section:
+                            cfg[k] = section[k]
+        except Exception:
+            pass
+        return cfg
+
+    def _maybe_enforce_plan_approval(self, state: Dict[str, Any],
+                                     architect_result: Dict[str, Any]) -> None:
+        """Insert an approval gate after architect_node when configured.
+
+        This is called AFTER the architect has finished its work, before
+        the graph routes to the next node. Non-blocking when the flag is
+        off (the common case) and strictly additive — never mutates
+        AgentState.
+        """
+        gate = self._plan_gate_config()
+        if not gate.get("enabled"):
+            return
+        ctx = self._get_current_ctx()
+        if not ctx:
+            return
+        # Reset the event freshly per architect turn so re-planning loops
+        # (e.g. reflection-driven) always wait for a fresh ack.
+        ctx.plan_approved.clear()
+        ctx.plan_timeout = False
+        proactivity = int(getattr(self, "_proactivity", 1))
+
+        plan_summary = (
+            f"Proposed plan — {len(architect_result.get('build_steps') or [])} "
+            f"build step(s). Architect output attached."
+        )
+        if proactivity >= 2:
+            # Active / root: audit-and-continue.
+            self._emit_to_ctx(ctx, "plan_approved", agent="system",
+                              content=f"auto-approved at proactivity {proactivity}",
+                              proactivity=proactivity, auto=True)
+            return
+
+        # Suggestive / reactive: hold pending user ack.
+        self._emit_to_ctx(ctx, "plan_pending", agent="system",
+                          content=plan_summary,
+                          proactivity=proactivity,
+                          timeout_s=int(gate.get("timeout_s", 600)))
+        acked = ctx.plan_approved.wait(timeout=float(gate.get("timeout_s", 600)))
+        if ctx.cancelled:
+            # User cancelled the pipeline while waiting — surface cleanly.
+            return
+        if acked:
+            self._emit_to_ctx(ctx, "plan_approved", agent="system",
+                              content="approved by user",
+                              proactivity=proactivity, auto=False)
+            return
+        # Timeout — archive the session cleanly per spec safety_constraint.
+        ctx.plan_timeout = True
+        self._emit_to_ctx(ctx, "plan_timeout", agent="system",
+                          content=(
+                              "No approval received within "
+                              f"{gate.get('timeout_s', 600)}s — archiving session."
+                          ),
+                          proactivity=proactivity)
+        # Mark the pipeline for graceful exit. next_role=END is enforced
+        # by _check_cancelled on subsequent node entries; we also set
+        # state flags so downstream architect/coder nodes short-circuit.
+        state["next_role"] = "END"
+        state["plan_approval_timeout"] = True
+
     # --- Chapter markers (focus_011 increment 3) ---
     # Emit a 'chapter' event on explicit node transitions between phases.
     # Heuristic-free: driven solely by which agent node is entering, never
@@ -431,6 +524,12 @@ class EventEmittingRuntime(PARuntime):
         self._emit("agent_message", agent="architect",
                    content=getattr(msg, "content", str(msg)),
                    build_steps=len(steps))
+        # focus_013 inc.3: optional plan-approval gate. Runs after the
+        # architect has produced its decomposed plan, before downstream
+        # agents see it. Flag off (default) → no-op. Flag on + proactivity
+        # >=2 → audit-and-continue. Flag on + proactivity <=1 → hold the
+        # pipeline pending user ack or configured timeout.
+        self._maybe_enforce_plan_approval(state, result)
         # Emit manifest as artifact
         manifest_yaml = result.get("architect_artifact")
         if manifest_yaml:

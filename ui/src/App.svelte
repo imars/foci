@@ -7,6 +7,7 @@
   import WorkspacePicker from './components/WorkspacePicker.svelte';
   import StatusLine from './components/StatusLine.svelte';
   import ChapterToC from './components/ChapterToC.svelte';
+  import PlanApprovalBanner from './components/PlanApprovalBanner.svelte';
   import { submitTask, streamEvents, cancelTask, sendMessage, fetchWorkspaces, fetchProactivity } from './lib/api.js';
   import { events, currentTaskId, isRunning, latestOutput, sidebarOpen, proactivityLevel, activeSessionId, sessions, sessionStates, activeWorkspace, workspaces, workspacePickerOpen, workspaceIndexStatus } from './lib/stores.js';
   import { initSessions, autoTitle, setSseCloseCallback, setSseReconnectCallback, updateSessionState } from './lib/sessionManager.js';
@@ -312,6 +313,9 @@
 
     <!-- Chapter ToC (focus_011 increment 3; empty when no chapter events) -->
     <ChapterToC />
+
+    <!-- Plan-approval gate banner (focus_013 inc.3; silent when gate off) -->
+    <PlanApprovalBanner />
 
     <!-- Pipeline log -->
     <PipelineLog />
