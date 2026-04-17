@@ -90,8 +90,45 @@ class SimpleMemory:
             messages.append(msg_dict)
             self.set("messages", messages)
             print(f"💾 [SimpleMemory] Added 1 message (total now: {len(messages)})")
+            # focus_015 inc.5: every-N trigger. Fires maybe_compact() off
+            # the main thread so the add_message caller never blocks on
+            # an LLM summarise call. Strictly best-effort — any failure
+            # is logged and the message is already persisted above.
+            self._maybe_trigger_every_n(len(messages))
         except Exception as e:
             print(f"❌ [SimpleMemory] add_message failed: {e}")
+
+    def _maybe_trigger_every_n(self, total_msg_count: int) -> None:
+        """Fire compaction on every-N crossings when configured."""
+        cfg = self._compaction_config()
+        if not cfg.get("enabled"):
+            return
+        n = int(cfg.get("every_n_messages") or 0)
+        if n <= 0:
+            return
+        if total_msg_count % n != 0:
+            return
+        import threading as _t
+        _t.Thread(
+            target=self.maybe_compact, daemon=True,
+            name="simple-memory-compact-every-n",
+        ).start()
+
+    def trigger_on_session_stop(self) -> None:
+        """focus_015 inc.5: fire compaction on session-close when configured.
+
+        Session store / runtime_wrapper call this when a session is closed
+        or cancelled. Runs on a background thread so the caller never
+        blocks on an LLM summariser.
+        """
+        cfg = self._compaction_config()
+        if not cfg.get("enabled") or not cfg.get("on_session_stop"):
+            return
+        import threading as _t
+        _t.Thread(
+            target=self.maybe_compact, daemon=True,
+            name="simple-memory-compact-on-stop",
+        ).start()
 
     def prune_duplicates(self):
         """Remove exact duplicate messages (keep newest copy). Called automatically after every research run."""
@@ -129,6 +166,10 @@ class SimpleMemory:
         "threshold_n": 50,      # compact once messages exceeds this count
         "keep_recent_n": 20,    # always keep this many most-recent verbatim
         "min_summarise_n": 10,  # don't bother if fewer than this get summarised
+        # focus_015 inc.5 triggers — all default off / silent so flipping
+        # `enabled` alone doesn't suddenly start firing compactions.
+        "on_session_stop": False,    # fire maybe_compact() on session close
+        "every_n_messages": 0,       # fire every N add_message() calls; 0 disables
     }
 
     def _compaction_config(self) -> dict:

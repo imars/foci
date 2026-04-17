@@ -122,6 +122,13 @@ class SessionStore:
             data["archived_sessions"] = {}
         data["archived_sessions"][session_id] = session
         self._save(data)
+        # focus_015 inc.5: fire compaction on session-stop when configured.
+        # Best-effort + background-threaded; never blocks the delete.
+        try:
+            from src.memory.simple_memory import get_memory
+            get_memory().trigger_on_session_stop()
+        except Exception:
+            pass
         return True
 
     def append_events(self, session_id, events):
