@@ -143,6 +143,28 @@ class PARuntime:
         self.max_cycles = _BOOTSTRAP["config"].get("max_cycles", 6)
         self.vector_threshold = _BOOTSTRAP.get("heuristic_routing", {}).get("vector_threshold", 0.65)
         print(f"[PARuntime] Configured default output filename → {self.default_filename} (project: {self.project_name})")
+        # focus_024 inc.2 — auto-register markdown agents from
+        # config/agents/*.md. Silent no-op when the dir is missing
+        # or empty (focus_022 loader already tolerates both).
+        self.markdown_agents: Dict[str, Any] = {}
+        try:
+            from src.agents.markdown_loader import load_markdown_agents
+            for agent in load_markdown_agents("config/agents"):
+                # Respect focus_022's Python-agent-wins rule: only add
+                # when no attribute of the same name already exists on
+                # the runtime (planner/coder/tester/researcher/architect/
+                # executor are all reserved).
+                if hasattr(self, agent.name):
+                    print(f"⚠️ [PARuntime] markdown agent '{agent.name}' "
+                          f"collides with a core attribute; skipping")
+                    continue
+                self.markdown_agents[agent.name] = agent
+            if self.markdown_agents:
+                names = ", ".join(sorted(self.markdown_agents))
+                print(f"📝 [PARuntime] registered {len(self.markdown_agents)} "
+                      f"markdown agent(s): {names}")
+        except Exception as exc:  # noqa: BLE001
+            print(f"⚠️ [PARuntime] markdown agent loader skipped: {exc}")
         print(f"✅ [PARuntime] Initialized in {mode.upper()} mode with REAL ChromaDB + hybrid semantic routing")
 
     def _infer_extension(self, text: str) -> str:

@@ -1,0 +1,77 @@
+name: focus_024
+version: "0.1.0"
+codename: deferred_followups
+last_updated: "2026-04-17"
+author: systems_architect
+
+purpose: |
+  Picks up the three small wiring items deferred from focus_019, 022,
+  023. Each would be a one-line change in a follow-up PR; bundling
+  them here keeps the review surface small + the diff locally coherent.
+  Every item is additive — no gates to flip, no routing changes.
+
+inputs:
+  - name: increment
+    type: integer
+    description: "1..3 — each independently releasable."
+
+outputs:
+  - name: token_wiring
+    type: surface
+    description: "accumulate_token_usage called at every agent LLM chokepoint Foci ships today."
+  - name: markdown_boot
+    type: surface
+    description: "PARuntime.__init__ auto-registers config/agents/*.md at boot."
+  - name: streaming_wiring
+    type: surface
+    description: "loki_planner.plan opts into llm.stream() when the provider supports it."
+
+workflow:
+  - increment_1_token_accounting_fleetwide:
+      goal: "Accumulate token usage from every agent LLM call, not just loki_planner."
+      touches:
+        - src/agents/planner.py
+        - src/agents/architect.py
+        - src/agents/coder.py (executor entry point)
+        - src/agents/tester.py
+        - src/agents/researcher.py
+      ship_criteria:
+        - "Each agent's LLM call point wraps the response through accumulate_token_usage."
+        - "Failures in extraction stay silent — agent path is unchanged on unknown response shapes."
+        - "Test covers a multi-agent synthetic run: cumulative total reflects ALL agents' calls."
+
+  - increment_2_markdown_auto_registration:
+      goal: "PARuntime registers config/agents/*.md at boot via the focus_022 loader."
+      touches:
+        - src/runtime/pa_runtime.py
+      ship_criteria:
+        - "Runtime init calls register_markdown_agents(minimal_agent_registry, 'config/agents')."
+        - "Missing config/agents dir → silent no-op (already covered by loader)."
+        - "Python agents win name collisions (loader already enforces this)."
+        - "Test verifies the shipped summariser.md is discoverable after boot."
+
+  - increment_3_loki_streaming_optin:
+      goal: "loki_planner.plan uses llm.stream() when the provider supports it; falls back to llm.invoke() otherwise."
+      touches:
+        - src/api/loki_planner.py
+        - src/api/runtime_wrapper.py (call the _emit_partial_tokens helper)
+      ship_criteria:
+        - "When streaming.enabled + llm has .stream → use stream path; atomic agent_message still fires for consumers."
+        - "When streaming.enabled + llm lacks .stream → fallback to invoke; no crash."
+        - "When streaming.enabled is false (default) → invoke unchanged."
+        - "Test covers all 3 branches with stub providers."
+
+safety_constraints:
+  - "No existing agent behaviour changes when flag is off (streaming) or when the wrap is transparent (token accounting, markdown boot)."
+  - "accumulate_token_usage must continue to never raise — already proven in focus_019 tests."
+  - "Streaming must degrade to non-streaming cleanly on provider mismatch; no silent hang."
+
+metrics:
+  - "Token accounting covers >=5 agent call sites (up from 1 in focus_019)."
+  - "At least one markdown agent registered at boot when config/agents/ is populated."
+  - "Streaming opt-in path tested on 3 provider variants (has-stream / lacks-stream / flag-off)."
+
+dependencies:
+  - focus_019
+  - focus_022
+  - focus_023

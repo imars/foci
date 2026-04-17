@@ -135,14 +135,42 @@ def safe_invoke(invocable, input_arg, timeout_seconds: int = 60):
 
     Each call creates its own ThreadPoolExecutor (thread-safe for concurrent pipelines).
     Returns the response or raises TimeoutError.
+
+    focus_024 inc.1 — every successful invocation is threaded through
+    accumulate_token_usage so cumulative token totals reflect ALL agent
+    LLM calls, not just loki_planner. Extraction failures are silent
+    no-ops (proven safe in focus_019 tests).
     """
     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
         future = pool.submit(invocable.invoke, input_arg)
         try:
-            return future.result(timeout=timeout_seconds)
+            response = future.result(timeout=timeout_seconds)
         except concurrent.futures.TimeoutError:
             future.cancel()
             raise TimeoutError(f"LLM invoke timed out after {timeout_seconds}s")
+    try:
+        # For chains, .invoke() returns a dict whose keys depend on the
+        # chain's output shape — scan for a plausible response object.
+        candidate = response
+        if isinstance(candidate, dict):
+            for key in ("response", "output", "result", "text", "message"):
+                v = candidate.get(key)
+                if v is not None and (
+                    hasattr(v, "usage_metadata")
+                    or hasattr(v, "response_metadata")
+                ):
+                    candidate = v
+                    break
+        model_name = (
+            getattr(invocable, "model_name", "")
+            or getattr(invocable, "model", "")
+            or getattr(getattr(invocable, "llm", None), "model_name", "")
+            or ""
+        )
+        accumulate_token_usage(candidate, model_name=str(model_name))
+    except Exception:
+        pass
+    return response
 
 
 _EXTENSION_PROMPT = """What SOURCE CODE file extension should be used for this programming task?

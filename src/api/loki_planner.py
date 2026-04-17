@@ -227,11 +227,26 @@ def _parse_plan(text: str) -> LokiActionPlan:
     return LokiActionPlan(reply=text.strip() or "I'm here to help! What would you like to do?")
 
 
+def _streaming_enabled() -> bool:
+    """Read streaming.enabled from config.yaml. Default False."""
+    try:
+        import yaml
+        from pathlib import Path
+        p = Path(__file__).resolve().parents[2] / "config" / "config.yaml"
+        if not p.exists():
+            return False
+        data = yaml.safe_load(p.read_text()) or {}
+        return bool((data.get("streaming") or {}).get("enabled", False))
+    except Exception:
+        return False
+
+
 def plan(user_prompt: str, conversation_history: List[Dict],
          notes: List[str], deferred: List[Dict],
          proactivity: int, llm, last_result: Optional[str] = None,
          scheduled_jobs: Optional[List[Dict]] = None,
-         last_error: Optional[Dict] = None) -> LokiActionPlan:
+         last_error: Optional[Dict] = None,
+         stream_fn=None) -> LokiActionPlan:
     """Generate a Loki action plan for the given user prompt."""
     # Run reflection analysis (heuristic, no LLM, fast)
     reflections_text = ""
@@ -250,6 +265,27 @@ def plan(user_prompt: str, conversation_history: List[Dict],
     prompt = f"{system}\n\nUser: {user_prompt}"
 
     try:
+        # focus_024 inc.3 — opt-in streaming path. When the caller
+        # supplied a stream_fn AND streaming.enabled AND the provider
+        # supports .stream(), collect tokens live via the helper
+        # (which emits partial_message events + the atomic final).
+        # Otherwise fall through to the classic invoke path.
+        streamed_text = None
+        if stream_fn is not None and _streaming_enabled() \
+                and hasattr(llm, "stream"):
+            try:
+                streamed_text = stream_fn(llm.stream(prompt))
+            except Exception as exc:
+                print(f"⚠️ [Loki Planner] streaming failed, falling back: {exc}")
+                streamed_text = None
+
+        if streamed_text is not None:
+            # Token accounting from streaming path is not straightforward
+            # (chunks don't always carry usage_metadata); the atomic
+            # agent_message emitted downstream is what consumers rely on.
+            text = streamed_text.strip()
+            return _parse_plan(text)
+
         response = llm.invoke(prompt)
         # focus_019 inc.1 — accumulate token usage into llm_stats
         try:
