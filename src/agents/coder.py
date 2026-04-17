@@ -29,7 +29,37 @@ BOOTSTRAP_PATH = Path(__file__).parent / "coder.yaml"
 with open(BOOTSTRAP_PATH, encoding="utf-8") as f:
     _BOOTSTRAP = yaml.safe_load(f)
 
-CODER_SYSTEM_PROMPT = _BOOTSTRAP["system_prompt"]
+
+def _resolve_system_prompt(raw: str, cfg: dict) -> str:
+    """Apply the deferred-skill-schema transform (focus_012 increment 1).
+
+    Default behaviour (`skills.eager_load=true`) returns the prompt
+    unchanged, so the existing pipeline path is byte-identical. With
+    `skills.eager_load=false` the verbose "MCP LAYER" boilerplate is
+    stripped and replaced with the compact skill registry index —
+    agents fetch full skill schemas on demand via
+    `SkillRegistry.schema_text(names=[...])`.
+    """
+    skills_cfg = (cfg.get("skills") or {})
+    if skills_cfg.get("eager_load", True):
+        return raw
+    stripped = re.sub(
+        r"\n\s*MCP LAYER:.*?(?=\n\s*CRITICAL)",
+        "\n",
+        raw,
+        flags=re.DOTALL,
+    )
+    try:
+        from src.skills.registry import get_skill_registry
+        index = get_skill_registry().index_text()
+    except Exception:  # noqa: BLE001 — deferred loading must never break boot
+        index = ""
+    if index:
+        stripped = stripped.rstrip() + "\n\n" + index + "\n"
+    return stripped
+
+
+CODER_SYSTEM_PROMPT = _resolve_system_prompt(_BOOTSTRAP["system_prompt"], _BOOTSTRAP)
 TEXT_EXTRACTION_PROMPT = _BOOTSTRAP.get("text_extraction_prompt", "Write the complete code. Output ONLY code, no explanations.")
 INCREMENTAL_PROMPT = _BOOTSTRAP.get("incremental_prompt", "")
 
