@@ -1,0 +1,61 @@
+# voices/loki/voice.yaml
+# The in-house trickster voice Foci ships with. All content files
+# live where they've always lived — this config just points at them.
+
+name: loki
+display_name: Loki
+description: >
+  Norse trickster archetype. Dry, specific, deadpan; mythic in one
+  sharp image per piece. Writes news dispatches, op-eds, and showcase
+  blurbs for loki.foqi.org.
+
+# Identity files are injected into the writer's draft prompt as the
+# voice's self-description. Loki uses yaml — any text format works.
+identity_files:
+  - src/agents/assistant/Loki.yaml
+  - src/agents/assistant/önd.yaml
+
+# Style guide is also injected — operational rules for this voice's
+# writing (principles, register table, never-list). Short enough to
+# inject every draft without bloating the prompt.
+style_guide_path: loki-site/VOICE.md
+
+# Tuning forks are NEVER injected. They're embedded once at ingest,
+# then used post-draft to detect plagiarism (high similarity) or
+# off-voice drift (low similarity to same-content-type fork).
+tuning_forks_path: loki-site/VOICE_TUNING_FORKS.md
+
+byline_template: "By {display_name} · {date}"
+bylined_types: [op-ed, editorial, dispatch]
+factual_types: [op-ed, editorial, dispatch]   # use research step
+
+# Zero-cost first-line string-match defense. These are phrases the
+# writer has historically reproduced verbatim from the tuning forks
+# / identity files. The embedding check catches paraphrases; this
+# catches exact echoes without an extra embedding call.
+burned_phrases:
+  - The giants stomp around
+  - hands too small and too many
+  - the sound of a lock turning
+  - the quiet revolution
+  - Quiet Revolution of Small Minds
+  - a graduate student in Utrecht
+  - Nairobi hobbyist
+  - Northumberland
+  - seven versions before I was satisfied
+  - ARC puzzle 42
+  - Rubik's cube
+
+# Thematic echoes — patterns the writer slips into when it can't
+# find the tuning-fork phrasing but still wants to write "the sort
+# of thing" Loki writes. Named in the draft prompt as DO-NOT topics.
+burned_topics:
+  - capability vs reach (or reach vs capability)
+  - giants vs small makers / many hands
+  - the quiet/unseen revolution of small minds
+  - the meta-topic of how AI coverage misses the floor
+
+# Optional: model_hint can force a specific provider/model if the
+# voice is picky about which LLM embodies it best. Null = use the
+# system default.
+model_hint: null
