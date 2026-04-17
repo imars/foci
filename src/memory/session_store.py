@@ -346,6 +346,44 @@ class SessionStore:
             return None
         return session.get("parent_chip_ref")
 
+    # --- Persisted permission decisions (focus_015 inc.6) ---
+    # Scoped strictly per-session so a "remember" never leaks across
+    # sessions. Stored as: session["permission_decisions"] = {
+    #   "skill.action": "allow" | "deny",
+    # }.
+
+    def set_permission_decision(self, session_id, skill, action, decision):
+        # type: (str, str, str, str) -> bool
+        data = self._load()
+        session = data["sessions"].get(session_id)
+        if not session:
+            return False
+        decisions = session.setdefault("permission_decisions", {})
+        decisions[f"{skill}.{action}"] = decision
+        session["updated_at"] = time.time()
+        self._save(data)
+        return True
+
+    def get_permission_decision(self, session_id, skill, action):
+        # type: (str, str, str) -> Optional[str]
+        data = self._load()
+        session = data["sessions"].get(session_id)
+        if not session:
+            return None
+        decisions = session.get("permission_decisions") or {}
+        return decisions.get(f"{skill}.{action}")
+
+    def clear_permission_decisions(self, session_id):
+        # type: (str) -> bool
+        data = self._load()
+        session = data["sessions"].get(session_id)
+        if not session:
+            return False
+        session["permission_decisions"] = {}
+        session["updated_at"] = time.time()
+        self._save(data)
+        return True
+
 
 _store_instance = None  # type: Optional[SessionStore]
 

@@ -124,18 +124,75 @@ class PermissionConfig:
 _ackd = threading.local()
 
 
-def ack(skill: str, action: str) -> None:
+def ack(skill: str, action: str, *, remember: bool = False,
+        session_id: Optional[str] = None) -> None:
     """Record an ack for the current thread that covers (skill, action).
 
     The ack is cleared automatically by `consume_ack()` when enforce()
     honours it, so a single ack allows a single call — no implicit
     blanket permission.
+
+    focus_015 inc.6: when `remember=True`, also persist the decision
+    as `allow` in the current session's permission_decisions cache so
+    subsequent calls bypass ASK without a new ack. Session scope means
+    a different session starts fresh. `session_id` defaults to the
+    current proactivity setting's session context.
     """
     acks = getattr(_ackd, "set", None)
     if acks is None:
         acks = set()
         _ackd.set = acks
     acks.add((skill, action))
+    if remember:
+        try:
+            from src.memory.session_store import get_session_store
+            store = get_session_store()
+            sid = session_id or _current_session_id()
+            if sid:
+                store.set_permission_decision(sid, skill, action, ALLOW)
+        except Exception:
+            pass
+
+
+def _current_session_id() -> Optional[str]:
+    """Best-effort current session lookup.
+
+    Today this is a placeholder — a true 'current session' requires
+    thread-local propagation from the API layer to skill call sites,
+    which lands alongside focus_017. For now we return None when we
+    can't determine it, and the remember=True ack is still recorded
+    as a thread-local one-shot. Callers who need persistence can pass
+    session_id explicitly.
+    """
+    try:
+        acks = getattr(_ackd, "session_id", None)
+        if isinstance(acks, str) and acks:
+            return acks
+    except Exception:
+        pass
+    return None
+
+
+def set_thread_session(session_id: Optional[str]) -> None:
+    """Optional: set the thread's active session_id so remember=True
+    persistence can find the right session without an explicit arg."""
+    try:
+        _ackd.session_id = session_id
+    except Exception:
+        pass
+
+
+def _cached_session_decision(skill: str, action: str) -> Optional[str]:
+    """Return an 'allow' or 'deny' if the current session has persisted
+    one for (skill, action); None otherwise."""
+    sid = _current_session_id()
+    if not sid:
+        return None
+    try:
+        from src.memory.session_store import get_session_store
+        return get_session_store().get_permission_decision(sid, skill, action)
+    except Exception:
+        return None
 
 
 def consume_ack(skill: str, action: str) -> bool:
@@ -204,11 +261,29 @@ def enforce(skill: str, action: str, proactivity: int,
     cfg = config or PermissionConfig.load()
     if not cfg.enabled:
         return  # flag off → legacy proactivity path untouched
+
+    # focus_015 inc.6: cached session-scoped DENY is final — overrides
+    # even a root-level ALLOW preset. A remembered 'deny' decision must
+    # not be overridden without an explicit user 'clear' action. ALLOW
+    # decisions from the cache only upgrade ASK (they do not re-enable
+    # a DENY that the preset itself produced).
+    remembered = _cached_session_decision(skill, action)
+    if remembered == DENY:
+        _audit("permission_deny", skill, action, "deny(remembered)",
+                proactivity)
+        raise PermissionDenied(
+            skill, action,
+            reason="session-cached 'deny' decision")
+
     policy = resolve_policy(skill, action, proactivity, cfg, category)
     if policy == ALLOW:
         _audit("permission_allow", skill, action, policy, proactivity)
         return
     if policy == ASK:
+        if remembered == ALLOW:
+            _audit("permission_allow", skill, action, "allow(remembered)",
+                    proactivity)
+            return
         if consume_ack(skill, action):
             _audit("permission_allow", skill, action, "allow(acked)", proactivity)
             return
