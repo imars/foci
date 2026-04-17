@@ -2918,6 +2918,72 @@ class LearnerAgent:
                 if cand and cand.get("_training_match"):
                     return cand
 
+        # -- Depth-3 F-first search (F_A → F_B → D) -------------------------
+        # Restrict to a smaller first-op lib for the outer layer to
+        # keep cost bounded. Geometric+crop are the highest-ROI
+        # shape-changers / value-preservers and compose cleanly.
+        depth3_outer_lib: List[Dict[str, Any]] = [
+            {"op": "flip_h"},
+            {"op": "flip_v"},
+            {"op": "rot90"},
+            {"op": "rot180"},
+            {"op": "rot270"},
+            {"op": "transpose"},
+            {"op": "crop_bbox_nonzero"},
+            {"op": "crop_bbox_rarest"},
+        ]
+        for outer_op in depth3_outer_lib:
+            try:
+                outer_test = dsl_apply([outer_op], test_input)
+                outer_train = [
+                    {"input": dsl_apply([outer_op], ex["input"]),
+                     "output": ex["output"]}
+                    for ex in train_examples
+                ]
+            except Exception:
+                continue
+
+            for second_op in first_op_lib:
+                # Skip identity/redundant outer+second pairs to keep
+                # the depth-3 search from re-discovering depth-2 hits
+                # (those are caught earlier, cheaper).
+                if (outer_op.get("op") == second_op.get("op")
+                        and outer_op.get("params") == second_op.get("params")):
+                    continue
+                try:
+                    second_test = dsl_apply([second_op], outer_test)
+                    second_train = [
+                        {"input": dsl_apply([second_op], ex["input"]),
+                         "output": ex["output"]}
+                        for ex in outer_train
+                    ]
+                except Exception:
+                    continue
+
+                for detector in inner_detectors:
+                    try:
+                        inner_cand = detector(second_test, second_train)
+                    except Exception:
+                        continue
+                    if not inner_cand or not inner_cand.get("_training_match"):
+                        continue
+                    inner_program = inner_cand.get("_program")
+                    if not inner_program:
+                        continue
+                    composed = [outer_op, second_op] + list(inner_program)
+                    cand = self._candidate_from_program(
+                        composed, test_input, train_examples,
+                        source="composition_rule_executor_depth3",
+                        extras={
+                            "_variant": "first-first-inner",
+                            "_outer_op": outer_op.get("op"),
+                            "_second_op": second_op.get("op"),
+                            "_inner_source": inner_cand.get("_source"),
+                        },
+                    )
+                    if cand and cand.get("_training_match"):
+                        return cand
+
         return None
 
     def _compute_recursion_partial(self,
