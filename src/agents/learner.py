@@ -1088,6 +1088,38 @@ class LearnerAgent:
                     result["elapsed_s"] = round(time.time() - start, 1)
                     return result
 
+            # Block-corner-ray rule executor: each solid block of a
+            # known color shoots a diagonal ray of that color from
+            # one of its corners to the grid edge. Catches "shapes
+            # extend diagonals" (5c0a986e).
+            corner_ray_candidate = self._solve_block_corner_ray_puzzle(
+                test_input, train_examples)
+            if corner_ray_candidate is not None:
+                shape = (
+                    f"{len(corner_ray_candidate['predicted_output'])}x"
+                    f"{len(corner_ray_candidate['predicted_output'][0])}")
+                match = corner_ray_candidate.get("_training_match", False)
+                em = corner_ray_candidate.get("_emissions", {})
+                print(f"  🧪 [RuleExecutor] block_corner_ray candidate "
+                      f"ready emissions={em} ({shape}, "
+                      f"training_match={match})")
+                if match:
+                    print(f"  🎯 [RuleExecutor] block_corner_ray "
+                          f"training_match=True — short-circuiting")
+                    pred = corner_ray_candidate["predicted_output"]
+                    result["predicted"] = pred
+                    result["rule_description"] = corner_ray_candidate["rule"]
+                    result["best_score"] = 1.0
+                    result["best_iteration"] = -1
+                    result["iterations"] = []
+                    result["model_used"] = "block_corner_ray_rule_executor"
+                    if expected and self._grids_equal(pred, expected):
+                        result["status"] = "correct"
+                    else:
+                        result["status"] = "wrong"
+                    result["elapsed_s"] = round(time.time() - start, 1)
+                    return result
+
             # Periodic-fill rule executor: output is a periodic tile
             # pattern; input is the same pattern with some cells
             # zeroed; task is to fill the zeros from the periodic
@@ -1567,10 +1599,12 @@ class LearnerAgent:
 
         result["elapsed_s"] = round(time.time() - start, 1)
 
-        # Feedback-driven learning (concept-transformer examples +
-        # validator-weight updates). Skipped in eval_mode so benchmark
-        # runs are deterministic and don't drift learner state.
-        if not eval_mode:
+        # eval_mode disables in-place feedback writes so a batch run is
+        # reproducible — the concept dataset and per-puzzle-type validator
+        # weights shift results on subsequent runs otherwise.
+        if eval_mode:
+            print("  🔒 [eval_mode] skipping concept + validator feedback writes")
+        else:
             if result["status"] == "correct" and profile and best_rule:
                 try:
                     self._record_concept_example(
@@ -1579,18 +1613,16 @@ class LearnerAgent:
                     pass
 
             # Feedback-driven validator weight learning.
-            # Record the outcome so future runs on this puzzle type can
-            # use learned weights from the observed correct/wrong feature
-            # patterns.
+            # Record the outcome so future runs on this puzzle type can use
+            # learned weights from the observed correct/wrong feature patterns.
             try:
                 from src.transformers.validators import (
                     record_solve_outcome, SelfConsistencyValidator,
                 )
                 if best_pred is not None and profile:
                     pt_info = profile.get("puzzle_type_classifier", {})
-                    ptype = (pt_info.get("class")
-                             if isinstance(pt_info, dict) else None
-                             ) or "unknown"
+                    ptype = (pt_info.get("class") if isinstance(pt_info, dict)
+                             else None) or "unknown"
                     v = SelfConsistencyValidator(puzzle_type=ptype)
                     _, breakdown = v.score_with_breakdown(
                         best_pred, train_examples, test_input)
@@ -2383,6 +2415,25 @@ class LearnerAgent:
                 )
                 if cand and cand.get("_training_match"):
                     return cand
+
+        # shape_match_recolor: in a grid with a "background" color
+        # appearing in many components plus "template" colors, each
+        # background-color component whose normalized shape equals a
+        # template's shape is recolored to that template's color
+        # (776ffc46).
+        for conn in (4, 8):
+            program = [{
+                "op": "shape_match_recolor",
+                "params": {"connectivity": conn},
+            }]
+            cand = self._candidate_from_program(
+                program, test_input, train_examples,
+                source="object_level_rule_executor",
+                extras={"_op": "shape_match_recolor",
+                         "_connectivity": conn},
+            )
+            if cand and cand.get("_training_match"):
+                return cand
         return None
 
     def _solve_periodic_fill_puzzle(self,
@@ -2433,6 +2484,151 @@ class LearnerAgent:
             source="periodic_fill_rule_executor",
             extras={"_auto_period": True},
         )
+
+    def _solve_block_corner_ray_puzzle(self,
+                                         test_input: List[List[int]],
+                                         train_examples: List[dict]
+                                         ) -> Optional[Dict[str, Any]]:
+        """Rule executor for "each solid block emits a diagonal ray"
+        puzzles (5c0a986e).
+
+        Shape contract: output has the same shape as input. Each
+        solid (bh × bw) block of one color in the input gets a
+        diagonal ray emitted from one of its corners to the grid
+        edge; the ray cells are the block's color.
+
+        Detector: for each candidate (bh, bw), scan training inputs
+        for solid blocks. For each block, inspect the output and
+        match its color's new cells to one of four (corner, (dy, dx))
+        patterns. Require a consistent color → (corner, dy, dx)
+        mapping across every training pair, then feed that mapping
+        to block_corner_ray and check the DSL produces an exact
+        output.
+        """
+        import numpy as np
+
+        if not train_examples or not test_input or not test_input[0]:
+            return None
+
+        # Try a few block sizes; most puzzles in this family use 2×2,
+        # but allow 1×1 (single-pixel seed) and 3×3 (larger block).
+        for bh, bw in ((2, 2), (1, 1), (3, 3), (2, 1), (1, 2)):
+            mapping = self._infer_corner_ray_mapping(
+                train_examples, bh, bw)
+            if mapping is None:
+                continue
+            program = [{
+                "op": "block_corner_ray",
+                "params": {
+                    "block_h": bh, "block_w": bw,
+                    "emissions": mapping,
+                },
+            }]
+            cand = self._candidate_from_program(
+                program, test_input, train_examples,
+                source="block_corner_ray_rule_executor",
+                extras={"_block_h": bh, "_block_w": bw,
+                         "_emissions": mapping},
+            )
+            if cand and cand.get("_training_match"):
+                return cand
+        return None
+
+    def _infer_corner_ray_mapping(self,
+                                    train_examples: list,
+                                    bh: int, bw: int) -> Optional[dict]:
+        """Derive color → (corner, dy, dx) from training.
+
+        For each training input: find all solid bh×bw blocks of some
+        color. For each block, identify the cells of that color in
+        the output that are NOT in the input (the "ray cells"). Find
+        the corner of the block adjacent to the first ray cell and
+        the (dy, dx) step that reproduces the rest of the ray.
+        Aggregate across all training pairs; require a single
+        consistent mapping.
+        """
+        import numpy as np
+
+        mapping: Dict[int, Any] = {}
+        corners = {
+            "tl": (0, 0),
+            "tr": (0, bw - 1),
+            "bl": (bh - 1, 0),
+            "br": (bh - 1, bw - 1),
+        }
+        for ex in train_examples:
+            inp = np.array(ex["input"], dtype=np.int64)
+            out = np.array(ex["output"], dtype=np.int64)
+            if inp.shape != out.shape:
+                return None
+            h, w = inp.shape
+            # Solid blocks per color
+            blocks_found: List[Tuple[int, int, int]] = []  # (color, y, x)
+            for y in range(h - bh + 1):
+                for x in range(w - bw + 1):
+                    patch = inp[y:y + bh, x:x + bw]
+                    if int(patch.min()) != 0 and (patch == patch[0, 0]).all():
+                        # Avoid overlapping blocks of the same color:
+                        # take the first-found top-left only.
+                        c = int(patch[0, 0])
+                        overlap = False
+                        for (cc, yy, xx) in blocks_found:
+                            if cc == c and abs(y - yy) < bh and abs(x - xx) < bw:
+                                overlap = True
+                                break
+                        if not overlap:
+                            blocks_found.append((c, y, x))
+            if not blocks_found:
+                return None
+            for color, by, bx in blocks_found:
+                # Ray cells: color cells in output not inside the block
+                block_cells = {(by + dy, bx + dx)
+                               for dy in range(bh) for dx in range(bw)}
+                ray_cells = [(r, c) for (r, c) in zip(
+                    *np.where(out == color))
+                    if (r, c) not in block_cells
+                    and (r, c) not in {(bj, bj2) for cc2, bj, bj2 in
+                                        blocks_found if cc2 == color}]
+                # Only keep ray cells adjacent to THIS block (not to
+                # another same-color block elsewhere).
+                if not ray_cells:
+                    # No ray for this block → skip; but mapping must
+                    # explain every ray, so that's fine.
+                    continue
+                # Find the adjacent-to-block cell in ray_cells
+                best = None
+                for corner_name, (cy, cx) in corners.items():
+                    anchor_y, anchor_x = by + cy, bx + cx
+                    for dy in (-1, 1):
+                        for dx in (-1, 1):
+                            first = (anchor_y + dy, anchor_x + dx)
+                            if first not in ray_cells:
+                                continue
+                            # Validate: ray_cells should be exactly
+                            # {(anchor_y + k*dy, anchor_x + k*dx)
+                            #  for k in 1..max_k where in-bounds}
+                            expected = []
+                            k = 1
+                            while True:
+                                ry, rx = anchor_y + k * dy, anchor_x + k * dx
+                                if not (0 <= ry < inp.shape[0]
+                                         and 0 <= rx < inp.shape[1]):
+                                    break
+                                expected.append((ry, rx))
+                                k += 1
+                            if set(ray_cells) == set(expected):
+                                best = (corner_name, dy, dx)
+                                break
+                        if best:
+                            break
+                    if best:
+                        break
+                if best is None:
+                    return None
+                if color in mapping and mapping[color] != list(best):
+                    return None
+                mapping[color] = list(best)
+        return mapping if mapping else None
 
     def _solve_split_merge_puzzle(self,
                                     test_input: List[List[int]],
@@ -2721,6 +2917,72 @@ class LearnerAgent:
                 )
                 if cand and cand.get("_training_match"):
                     return cand
+
+        # -- Depth-3 F-first search (F_A → F_B → D) -------------------------
+        # Restrict to a smaller first-op lib for the outer layer to
+        # keep cost bounded. Geometric+crop are the highest-ROI
+        # shape-changers / value-preservers and compose cleanly.
+        depth3_outer_lib: List[Dict[str, Any]] = [
+            {"op": "flip_h"},
+            {"op": "flip_v"},
+            {"op": "rot90"},
+            {"op": "rot180"},
+            {"op": "rot270"},
+            {"op": "transpose"},
+            {"op": "crop_bbox_nonzero"},
+            {"op": "crop_bbox_rarest"},
+        ]
+        for outer_op in depth3_outer_lib:
+            try:
+                outer_test = dsl_apply([outer_op], test_input)
+                outer_train = [
+                    {"input": dsl_apply([outer_op], ex["input"]),
+                     "output": ex["output"]}
+                    for ex in train_examples
+                ]
+            except Exception:
+                continue
+
+            for second_op in first_op_lib:
+                # Skip identity/redundant outer+second pairs to keep
+                # the depth-3 search from re-discovering depth-2 hits
+                # (those are caught earlier, cheaper).
+                if (outer_op.get("op") == second_op.get("op")
+                        and outer_op.get("params") == second_op.get("params")):
+                    continue
+                try:
+                    second_test = dsl_apply([second_op], outer_test)
+                    second_train = [
+                        {"input": dsl_apply([second_op], ex["input"]),
+                         "output": ex["output"]}
+                        for ex in outer_train
+                    ]
+                except Exception:
+                    continue
+
+                for detector in inner_detectors:
+                    try:
+                        inner_cand = detector(second_test, second_train)
+                    except Exception:
+                        continue
+                    if not inner_cand or not inner_cand.get("_training_match"):
+                        continue
+                    inner_program = inner_cand.get("_program")
+                    if not inner_program:
+                        continue
+                    composed = [outer_op, second_op] + list(inner_program)
+                    cand = self._candidate_from_program(
+                        composed, test_input, train_examples,
+                        source="composition_rule_executor_depth3",
+                        extras={
+                            "_variant": "first-first-inner",
+                            "_outer_op": outer_op.get("op"),
+                            "_second_op": second_op.get("op"),
+                            "_inner_source": inner_cand.get("_source"),
+                        },
+                    )
+                    if cand and cand.get("_training_match"):
+                        return cand
 
         return None
 

@@ -1,6 +1,6 @@
 <script>
   import { isRunning, sessions, activeSessionId, sessionSidebarState, panelMode, sidebarOpen, activeWorkspace, workspacePickerOpen, workspaceIndexStatus } from '../lib/stores.js';
-  import { createSession, getGreekLetter } from '../lib/sessionManager.js';
+  import { createSession, getRuneLetter } from '../lib/sessionManager.js';
   import { fetchWorkspaceUpstream, fetchWorkspaceIssues, fetchWorkspacePRs, fetchWorkspaceIndexStatus, reindexWorkspace, deleteWorkspaceIndex, transcribeAudio, invokeSlashCommand } from '../lib/api.js';
   import { events } from '../lib/stores.js';
   import DetailSlider from './DetailSlider.svelte';
@@ -288,7 +288,7 @@
     const list = $sessions;
     const id = $activeSessionId;
     const session = list.find(s => s.id === id);
-    return session ? getGreekLetter(session.index) : 'α';
+    return session ? getRuneLetter(session.index) : 'ᚠ';
   });
 
   // Slash commands (focus_014 inc.1): /research, /email, /arc-solve.
@@ -386,7 +386,7 @@
 </script>
 
 <div
-  class="border-t border-[var(--border)] bg-[var(--bg-secondary)] px-4 py-3"
+  class="absolute bottom-0 inset-x-0 z-10 border-t border-[var(--border)] bg-[var(--bg-secondary)]/70 backdrop-blur-md px-4 py-3"
   ondblclick={handleDblClick}
 >
   <!-- Expandable tray — slides up above input row -->
@@ -500,34 +500,6 @@
       title="Sessions (hold for new)"
     >{currentLetter()}</button>
 
-    <!-- View / Dash toggle (click: toggle mode + open thumbnail if closed; long-press: open full) -->
-    <button
-      onpointerdown={handlePanelPointerDown}
-      onpointerup={handlePanelPointerUp}
-      onpointerleave={handlePanelPointerLeave}
-      class="w-9 h-9 shrink-0 flex items-center justify-center rounded-lg bg-[var(--bg-tertiary)] text-[10px] font-bold transition-colors select-none cursor-pointer"
-      style="color: {$panelMode === 'dash' ? 'var(--warning)' : 'var(--text-muted)'}"
-      title="{$panelMode === 'dash' ? 'Switch to View' : 'Switch to Dash'} (hold to expand)"
-    >{$panelMode === 'dash' ? 'D' : 'V'}</button>
-
-    <div class="flex-1 relative">
-      <textarea
-        bind:this={textareaEl}
-        bind:value={inputValue}
-        onkeydown={handleKeydown}
-        oninput={autoResize}
-        placeholder={$isRunning ? 'Message Loki while agents work...' : 'What can I help with?'}
-        rows="1"
-        class="w-full bg-[var(--bg-input)] text-[var(--text-primary)] border border-[var(--border)] rounded-lg px-4 py-2.5 text-sm font-[var(--font-mono)] placeholder-[var(--text-muted)] focus:outline-none focus:border-[var(--accent)] transition-colors resize-none overflow-y-auto"
-        style="max-height: 200px;"
-      ></textarea>
-      {#if $isRunning}
-        <div class="absolute right-3 top-1/2 -translate-y-1/2">
-          <div class="w-4 h-4 border-2 border-[var(--accent)] border-t-transparent rounded-full animate-spin"></div>
-        </div>
-      {/if}
-    </div>
-
     <!-- Mic button (MediaRecorder → Whisper) — hidden if browser doesn't support it -->
     {#if micSupported}
       <div class="relative shrink-0">
@@ -555,12 +527,30 @@
           {/if}
         </button>
         {#if micError}
-          <div class="absolute bottom-full mb-2 right-0 bg-[var(--bg-tertiary)] border border-[var(--warning)] text-[var(--warning)] text-xs rounded-lg px-3 py-1.5 whitespace-nowrap shadow-lg z-20">
+          <div class="absolute bottom-full mb-2 left-0 bg-[var(--bg-tertiary)] border border-[var(--warning)] text-[var(--warning)] text-xs rounded-lg px-3 py-1.5 whitespace-nowrap shadow-lg z-20">
             {micError}
           </div>
         {/if}
       </div>
     {/if}
+
+    <div class="flex-1 relative">
+      <textarea
+        bind:this={textareaEl}
+        bind:value={inputValue}
+        onkeydown={handleKeydown}
+        oninput={autoResize}
+        placeholder={$isRunning ? 'Message Loki while agents work...' : 'What can I help with?'}
+        rows="1"
+        class="w-full bg-[var(--bg-input)] text-[var(--text-primary)] border border-[var(--border)] rounded-lg px-4 py-2.5 text-sm font-[var(--font-mono)] placeholder-[var(--text-muted)] placeholder:opacity-25 focus:outline-none focus:border-[var(--accent)] transition-colors resize-none overflow-y-auto"
+        style="max-height: 200px;"
+      ></textarea>
+      {#if $isRunning}
+        <div class="absolute right-3 top-1/2 -translate-y-1/2">
+          <div class="w-4 h-4 border-2 border-[var(--accent)] border-t-transparent rounded-full animate-spin"></div>
+        </div>
+      {/if}
+    </div>
 
     {#if $isRunning}
       <button
@@ -585,6 +575,16 @@
         Run
       </button>
     {/if}
+
+    <!-- View / Dash toggle (click: toggle mode + open thumbnail if closed; long-press: open full) -->
+    <button
+      onpointerdown={handlePanelPointerDown}
+      onpointerup={handlePanelPointerUp}
+      onpointerleave={handlePanelPointerLeave}
+      class="w-8 h-8 shrink-0 flex items-center justify-center rounded-lg bg-[var(--bg-tertiary)] text-[10px] font-bold transition-colors select-none cursor-pointer"
+      style="color: {$panelMode === 'dash' ? 'var(--warning)' : 'var(--text-muted)'}"
+      title="{$panelMode === 'dash' ? 'Switch to View' : 'Switch to Dash'} (hold to expand)"
+    >{$panelMode === 'dash' ? 'D' : 'V'}</button>
   </div>
 </div>
 

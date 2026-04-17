@@ -91,7 +91,11 @@ import random
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent
+# arc.py used to live at the repo root; PR #277 relocated it to
+# tools/arc/. ROOT must still point at the repo root so `import src...`
+# resolves AND so data-file paths ("data/arc_*.json") stay at the
+# project-root locations they had before the move.
+ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT))
 
 USAGE = __doc__
@@ -821,10 +825,12 @@ def cmd_solve_iter_batch(args):
         puzzle_ids = random.sample(all_ids, args.n)
 
     use_seq2seq = not getattr(args, "no_seq2seq_hint", False)
+    eval_mode = not getattr(args, "no_eval_mode", False)
     tag = getattr(args, "tag", None)
     hint_label = "seq2seq=on" if use_seq2seq else "seq2seq=OFF"
+    eval_label = "eval_mode=ON" if eval_mode else "eval_mode=off(learning)"
     print(f"=== solve-iter batch: {len(puzzle_ids)} random puzzles "
-          f"(seed={args.seed}, {hint_label}) ===\n")
+          f"(seed={args.seed}, {hint_label}, {eval_label}) ===\n")
 
     from src.runtime.llm_provider import LLMProvider, get_llm
     from src.runtime.signal_bus import get_signal_bus
@@ -858,6 +864,7 @@ def cmd_solve_iter_batch(args):
         "seed": args.seed,
         "max_iterations": args.max_iterations,
         "use_seq2seq_hint": use_seq2seq,
+        "eval_mode": eval_mode,
     }
     heartbeat.phase = "running"
     write_heartbeat(heartbeat)
@@ -877,7 +884,7 @@ def cmd_solve_iter_batch(args):
                     score_threshold=args.score_threshold,
                     diversity_window=args.diversity_window,
                     use_seq2seq_hint=use_seq2seq,
-                    eval_mode=not args.learn_in_batch,
+                    eval_mode=eval_mode,
                 )
                 icon = {"correct": "✅", "wrong": "❌",
                         "parse_error": "⚠️", "error": "💥"
@@ -952,6 +959,7 @@ def cmd_solve_iter_batch(args):
             "n_puzzles": total,
             "correct": correct,
             "use_seq2seq_hint": use_seq2seq,
+            "eval_mode": eval_mode,
             "tag": tag,
             "results": [{k: v for k, v in r.items() if k != "iterations"}
                         for r in results],
@@ -1000,6 +1008,7 @@ def cmd_solve_iter(args):
         parallel_candidates=args.parallel_candidates,
         score_threshold=args.score_threshold,
         diversity_window=args.diversity_window,
+        eval_mode=getattr(args, "eval_mode", False),
     )
 
     # Summary
@@ -1032,6 +1041,58 @@ def cmd_probe(args):
         stale_threshold_s=args.stale_threshold,
     ))
     return 0
+
+
+def cmd_state(args):
+    """Snapshot / restore / list the learner's mutable state files."""
+    from src.runtime.state_snapshot import (
+        snapshot, restore, list_snapshots, delete_snapshot,
+    )
+    action = args.action
+    if action == "snapshot":
+        m = snapshot(args.label, note=args.note)
+        n_present = sum(1 for e in m["entries"] if e.get("present"))
+        n_total = len(m["entries"])
+        print(f"✅ snapshot '{args.label}' — {n_present}/{n_total} state "
+              f"files captured")
+        for e in m["entries"]:
+            if e.get("present"):
+                print(f"   {e['source']} — {e['size_bytes']} bytes, "
+                      f"sha256 {e['sha256'][:12]}…")
+            else:
+                print(f"   {e['source']} — (absent on disk)")
+        return 0
+    if action == "restore":
+        result = restore(args.label)
+        print(f"✅ restored snapshot '{args.label}' — "
+              f"{len(result['restored'])} files")
+        for p in result["restored"]:
+            print(f"   {p}")
+        if result["missing_in_snapshot"]:
+            print("⚠ files absent in snapshot (live versions untouched):")
+            for p in result["missing_in_snapshot"]:
+                print(f"   {p}")
+        return 0
+    if action == "list":
+        snaps = list_snapshots()
+        if not snaps:
+            print("(no snapshots)")
+            return 0
+        import datetime as _dt
+        for s in snaps:
+            ts = _dt.datetime.fromtimestamp(
+                s["created_at"]).strftime("%Y-%m-%d %H:%M")
+            note = f" — {s['note']}" if s["note"] else ""
+            print(f"  {s['label']:<30} {ts}  "
+                  f"{s['files']} files, "
+                  f"{s['total_bytes']:,} bytes{note}")
+        return 0
+    if action == "delete":
+        delete_snapshot(args.label)
+        print(f"✅ deleted snapshot '{args.label}'")
+        return 0
+    print(f"unknown state action: {action}")
+    return 2
 
 
 def cmd_data(args):
@@ -1438,6 +1499,11 @@ def build_parser():
                        type=float, default=0.95)
     p_si.add_argument("--diversity-window", dest="diversity_window",
                        type=int, default=2)
+    p_si.add_argument("--eval-mode", dest="eval_mode",
+                       action="store_true",
+                       help="Disable in-place concept + validator feedback "
+                            "writes so the run is reproducible (default: "
+                            "learning enabled)")
     p_si.set_defaults(func=cmd_solve_iter)
 
     # solve-iter-batch
@@ -1457,15 +1523,13 @@ def build_parser():
                         action="store_true",
                         help="Disable the ConceptSeq2Seq DSL hint in the "
                              "iterative prompt (for ablation runs)")
+    p_sib.add_argument("--no-eval-mode", dest="no_eval_mode",
+                        action="store_true",
+                        help="Re-enable in-place feedback writes during the "
+                             "batch (default: eval_mode ON, writes disabled "
+                             "for reproducibility)")
     p_sib.add_argument("--tag", dest="tag", type=str, default=None,
                         help="Tag appended to the results JSON filename")
-    p_sib.add_argument("--learn-in-batch", dest="learn_in_batch",
-                        action="store_true",
-                        help="Enable feedback writes (concept-transformer "
-                             "examples + validator weights) during the "
-                             "batch. Default off: batches are for eval, "
-                             "and writes would drift learner state between "
-                             "runs of the same seed.")
     p_sib.set_defaults(func=cmd_solve_iter_batch)
 
     # probe
@@ -1486,6 +1550,21 @@ def build_parser():
     p_probe.set_defaults(func=cmd_probe)
 
     # data
+    # state: snapshot/restore the learner's mutable state
+    p_state = sub.add_parser(
+        "state",
+        help="Snapshot/restore learner state (concept dataset, "
+             "validator weights). See `state -h` for actions.")
+    p_state.add_argument(
+        "action",
+        choices=["snapshot", "restore", "list", "delete"])
+    p_state.add_argument("label", nargs="?", default=None,
+                          help="snapshot label (required for "
+                               "snapshot/restore/delete)")
+    p_state.add_argument("--note", default=None,
+                          help="optional free-text note on snapshot")
+    p_state.set_defaults(func=cmd_state)
+
     p_data = sub.add_parser("data",
                              help="Inspect/manage the ArcDataStore cache")
     p_data.add_argument("action", nargs="?", default="stats",

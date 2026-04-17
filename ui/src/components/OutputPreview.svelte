@@ -271,7 +271,7 @@
   onpointerdown={handleBadgePointerDown}
   onpointerup={handleBadgePointerUp}
   onpointerleave={handleBadgePointerLeave}
-  class="fixed top-0 right-0 z-10 flex items-center min-h-[41px] px-4 py-2 bg-[var(--bg-secondary)] border-b border-[var(--border)] cursor-pointer transition-opacity duration-200 hover:opacity-100 box-border"
+  class="fixed top-0 right-0 z-10 flex items-center min-h-[32px] px-3 py-1 bg-[var(--bg-secondary)] border-b border-[var(--border)] cursor-pointer transition-opacity duration-200 hover:opacity-100 box-border"
   style="color: var(--text-muted); opacity: {badgeOpacity}"
   title="{$sidebarOpen === 'closed' ? 'Show thumbnails' : $sidebarOpen === 'thumbnail' ? 'Expand panel' : 'Close panel'} (hold to switch mode)"
 >
@@ -286,7 +286,7 @@
       v{$latestOutput.version} &#8599;
     </a>
   {/if}
-  <span class="text-base font-bold whitespace-nowrap leading-none">{$panelMode === 'dash' ? 'Dash' : 'View'}</span>
+  <span class="text-sm font-bold whitespace-nowrap leading-none">{$panelMode === 'dash' ? 'Dash' : 'View'}</span>
   {#if $sidebarOpen === 'open' && $panelMode === 'view' && $latestOutput}
     {#if hasTexSource}
       <div class="ml-2 inline-flex items-center rounded overflow-hidden border border-[var(--border)]"
@@ -339,7 +339,7 @@
   style="width: {currentWidth}px; border-color: var(--border)"
 >
   <!-- Header spacer to align with 41px header row -->
-  <div class="min-h-[41px] shrink-0 border-b border-[var(--border)] bg-[var(--bg-secondary)]"></div>
+  <div class="min-h-[32px] shrink-0 border-b border-[var(--border)] bg-[var(--bg-secondary)]"></div>
 
   <!-- Resize handle (open state only) -->
   {#if $sidebarOpen === 'open'}

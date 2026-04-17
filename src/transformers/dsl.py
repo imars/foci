@@ -305,6 +305,139 @@ def _op_components_frequency_rank(grid: np.ndarray,
         f"components_frequency_rank: unknown orientation {orientation!r}")
 
 
+def _normalized_shape(cells):
+    """Return a hashable canonical shape: cells shifted so (0,0) is
+    the top-left corner of the bounding box."""
+    y0 = min(y for y, _ in cells)
+    x0 = min(x for _, x in cells)
+    return frozenset((y - y0, x - x0) for y, x in cells)
+
+
+def _op_block_corner_ray(grid: np.ndarray,
+                           params: Dict[str, Any]) -> np.ndarray:
+    """Each solid rectangular block of a known color emits a diagonal
+    ray of that color from one of its corners.
+
+    params:
+      block_h: block height (default 2)
+      block_w: block width (default 2)
+      emissions: dict mapping color (int) to [corner, dy, dx] where
+        - corner ∈ {"tl", "tr", "bl", "br"} — which block corner the
+          ray starts from
+        - dy ∈ {-1, +1} — row step per ray cell
+        - dx ∈ {-1, +1} — column step per ray cell
+      The ray extends until it leaves the grid (exclusive of the
+      block itself).
+
+    Each solid (block_h × block_w) block of one of the listed colors
+    gets its ray drawn; the original block is preserved. Other cells
+    are untouched.
+    """
+    bh = int(params.get("block_h", 2))
+    bw = int(params.get("block_w", 2))
+    emissions = params.get("emissions") or {}
+    if not emissions:
+        raise ValueError("block_corner_ray: empty emissions mapping")
+    h, w = grid.shape
+    out = grid.copy()
+    # Find solid bh×bw blocks for each color in emissions
+    for color_key, spec in emissions.items():
+        color = int(color_key)
+        corner, dy, dx = spec
+        # Scan every top-left position (y, x)
+        for y in range(h - bh + 1):
+            for x in range(w - bw + 1):
+                patch = grid[y:y + bh, x:x + bw]
+                if not (patch == color).all():
+                    continue
+                # Determine launch cell
+                if corner == "tl":
+                    start_y, start_x = y, x
+                elif corner == "tr":
+                    start_y, start_x = y, x + bw - 1
+                elif corner == "bl":
+                    start_y, start_x = y + bh - 1, x
+                elif corner == "br":
+                    start_y, start_x = y + bh - 1, x + bw - 1
+                else:
+                    raise ValueError(
+                        f"block_corner_ray: unknown corner {corner!r}")
+                # Walk the ray from the cell ADJACENT to the launch
+                # corner (exclusive of the block itself).
+                ry, rx = start_y + dy, start_x + dx
+                while 0 <= ry < h and 0 <= rx < w:
+                    out[ry, rx] = color
+                    ry += dy
+                    rx += dx
+    return out
+
+
+def _op_shape_match_recolor(grid: np.ndarray,
+                              params: Dict[str, Any]) -> np.ndarray:
+    """Recolor background-color components that shape-match a template.
+
+    Setup: one color in the grid has many components (the
+    "background"); other colors are "templates" (usually unique).
+    Each background-color component whose normalized shape equals a
+    template's normalized shape is recolored to that template's
+    color. Components that don't match any template are kept.
+
+    params:
+      connectivity: 4 (default) or 8
+      background_color: (optional) int — the color to treat as
+        default/background. If absent, inferred as the color with
+        the most components.
+
+    Raises ValueError if no unique background can be inferred or if
+    there are no templates.
+    """
+    conn = int(params.get("connectivity", 4))
+    comps = _connected_components(grid, connectivity=conn)
+    if not comps:
+        raise ValueError("shape_match_recolor: no components")
+
+    from collections import Counter
+    counts = Counter(c["color"] for c in comps)
+
+    bg = params.get("background_color")
+    if bg is None:
+        max_count = max(counts.values())
+        top = [c for c, n in counts.items() if n == max_count]
+        if len(top) != 1:
+            raise ValueError(
+                f"shape_match_recolor: multiple colors tied for "
+                f"most components ({sorted(top)} with {max_count} each)")
+        bg = top[0]
+    bg = int(bg)
+
+    template_shapes = {}  # normalized_shape → template_color
+    for c in comps:
+        if c["color"] == bg:
+            continue
+        shape = _normalized_shape(c["cells"])
+        if shape in template_shapes and template_shapes[shape] != c["color"]:
+            # Two templates share a shape but are different colors —
+            # ambiguous; refuse rather than pick arbitrarily.
+            raise ValueError(
+                f"shape_match_recolor: ambiguous templates — "
+                f"shape shared by colors "
+                f"{template_shapes[shape]} and {c['color']}")
+        template_shapes[shape] = c["color"]
+    if not template_shapes:
+        raise ValueError("shape_match_recolor: no templates")
+
+    out = grid.copy()
+    for c in comps:
+        if c["color"] != bg:
+            continue
+        shape = _normalized_shape(c["cells"])
+        if shape in template_shapes:
+            new_color = int(template_shapes[shape])
+            for (r, col) in c["cells"]:
+                out[r, col] = new_color
+    return out
+
+
 def _op_crop_to_marker_adjacent(grid: np.ndarray,
                                   params: Dict[str, Any]) -> np.ndarray:
     """Crop to the bounding box of the component adjacent to a marker.
@@ -725,6 +858,8 @@ OPS: Dict[str, Callable[[np.ndarray, Dict[str, Any]], np.ndarray]] = {
     "components_frequency_rank": _op_components_frequency_rank,
     "seed_recolor": _op_seed_recolor,
     "crop_to_marker_adjacent": _op_crop_to_marker_adjacent,
+    "shape_match_recolor": _op_shape_match_recolor,
+    "block_corner_ray": _op_block_corner_ray,
 }
 
 
@@ -831,6 +966,21 @@ def _op_tokens(op: DslOp) -> List[str]:
             f"marker={params.get('marker_color')}",
             f"conn={params.get('connectivity', 4)}",
         ]
+    if name == "shape_match_recolor":
+        return [
+            name,
+            f"conn={params.get('connectivity', 4)}",
+        ]
+    if name == "block_corner_ray":
+        emissions = params.get("emissions") or {}
+        tokens = [
+            name,
+            f"block={params.get('block_h', 2)}x{params.get('block_w', 2)}",
+        ]
+        for color in sorted(emissions):
+            corner, dy, dx = emissions[color]
+            tokens.append(f"{color}:{corner}({dy:+},{dx:+})")
+        return tokens
     # geometric ops are self-describing
     return [name]
 
@@ -913,6 +1063,21 @@ def program_rule_text(program: DslProgram) -> str:
                 f"crop to the bounding box of the component sitting "
                 f"next to a marker cell of color "
                 f"{params.get('marker_color')}")
+        elif name == "shape_match_recolor":
+            parts.append(
+                "recolor each background-color component whose shape "
+                "matches a template component (of another color) to "
+                "that template's color")
+        elif name == "block_corner_ray":
+            emissions = params.get("emissions") or {}
+            bh = params.get("block_h", 2)
+            bw = params.get("block_w", 2)
+            legend = ", ".join(
+                f"{c}:{e[0]}→({e[1]:+},{e[2]:+})"
+                for c, e in sorted(emissions.items()))
+            parts.append(
+                f"each {bh}×{bw} solid-color block emits a diagonal ray "
+                f"to the edge ({legend})")
         elif name == "flip_h":
             parts.append("flip horizontally (left-right mirror)")
         elif name == "flip_v":
