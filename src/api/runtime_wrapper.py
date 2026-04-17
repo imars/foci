@@ -314,6 +314,32 @@ class EventEmittingRuntime(PARuntime):
             )
         except Exception:  # noqa: BLE001
             pass
+        # Chip completion auto-transition (focus_015 inc.4). When a
+        # spawned session's pipeline reports task_complete, consult its
+        # parent_chip_ref and transition the parent chip to completed
+        # (or failed on non-success). Never blocks — pure best-effort.
+        if event_type == "task_complete" and ctx.session_id:
+            try:
+                self._maybe_transition_parent_chip(ctx.session_id, metadata)
+            except Exception:
+                pass
+
+    def _maybe_transition_parent_chip(self, spawned_session_id: str,
+                                       metadata: Dict[str, Any]) -> None:
+        from src.memory.session_store import get_session_store
+        store = get_session_store()
+        ref = store.get_parent_chip_ref(spawned_session_id)
+        if not ref:
+            return
+        parent_sid = ref.get("session_id")
+        chip_id = ref.get("chip_id")
+        if not parent_sid or not chip_id:
+            return
+        succeeded = bool(metadata.get("success", True))
+        if succeeded:
+            store.mark_chip_completed(parent_sid, chip_id)
+        else:
+            store.mark_chip_failed(parent_sid, chip_id)
 
     def _emit(self, event_type: str, agent: str = "", content: str = "", **metadata) -> None:
         """Emit to current thread's task bus (backward compat for node overrides)."""
