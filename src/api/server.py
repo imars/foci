@@ -133,6 +133,26 @@ async def send_message(task_id: str, body: MessageBody):
     return {"reply": reply}
 
 
+# --- Slash commands (focus_014 increment 1) ---
+
+@app.get("/api/commands")
+async def list_slash_commands():
+    """Return the user-invokable command manifest (name + args schema)."""
+    from src.api.commands import list_commands
+    return {"commands": list_commands()}
+
+
+@app.post("/api/commands/{name}")
+async def invoke_slash_command(name: str, body: dict | None = None):
+    """Invoke a curated skill command without booting the full pipeline."""
+    from src.api.commands import invoke, unknown_command_help
+    try:
+        result = invoke(name, body or {})
+    except KeyError:
+        raise HTTPException(status_code=404, detail=unknown_command_help(name))
+    return result
+
+
 @app.post("/api/tasks/{task_id}/plan/approve")
 async def approve_plan(task_id: str):
     """Ack the plan-approval gate (focus_013 inc.3).
