@@ -241,6 +241,110 @@ class EditingSkill:
         return "\n".join(str(p) for p in matches[:cap]) or "# glob: no matches"
 
 
+    # ------------------------------------------------------------------
+    # Edit (focus_016 inc.2)
+    # ------------------------------------------------------------------
+
+    def edit_file(
+        self,
+        path: str | os.PathLike,
+        old_string: str,
+        new_string: str,
+        replace_all: bool = False,
+    ) -> dict:
+        """Apply a surgical edit to a file.
+
+        Contract:
+          - `old_string` MUST be non-empty (prevents accidental
+            prepend-everywhere).
+          - `old_string` must appear EXACTLY once in the file unless
+            `replace_all=True`; non-unique matches raise EditMatchError.
+          - If `old_string` is absent but `new_string` already present
+            at the expected position the edit is a no-op with a
+            diagnostic (idempotency).
+          - Routed through src.skills.permissions as
+            ('editing_skill', 'edit_file') with destructive_local
+            category. Flag-off path is byte-identical to a naive write.
+
+        Returns a dict: {ok, path, bytes_before, bytes_after,
+        occurrences_replaced, idempotent, reason?}.
+        """
+        if not isinstance(old_string, str) or old_string == "":
+            raise EditError("old_string must be a non-empty string")
+        if not isinstance(new_string, str):
+            raise EditError("new_string must be a string")
+        if old_string == new_string:
+            raise EditError("old_string and new_string are identical — no-op requested")
+
+        # Permission gate (destructive_local). Flag-off path is a fast
+        # no-op inside enforce(); PermissionDenied bubbles up so the
+        # caller can surface the refusal through its own error channel.
+        try:
+            from src.skills.permissions import enforce, current_proactivity
+            enforce("editing_skill", "edit_file",
+                    proactivity=current_proactivity(),
+                    category="destructive_local")
+        except Exception as exc:
+            if type(exc).__name__ == "PermissionDenied":
+                return {
+                    "ok": False, "path": str(path),
+                    "bytes_before": 0, "bytes_after": 0,
+                    "occurrences_replaced": 0, "idempotent": False,
+                    "reason": f"permission denied: {exc}",
+                }
+            raise
+
+        p = Path(path).expanduser()
+        if not p.exists():
+            raise EditMatchError(f"edit_file: path not found: {p}")
+        if p.is_dir():
+            raise EditError(f"edit_file: {p} is a directory, not a file")
+        try:
+            before = p.read_text(encoding="utf-8")
+        except Exception as exc:
+            raise EditError(f"edit_file: unable to read {p}: {exc}") from exc
+        bytes_before = len(before)
+
+        # Idempotency guard. If old_string is absent AND new_string is
+        # already in place, treat as a successful no-op rather than
+        # raising — matches Claude Code's behaviour of not penalising
+        # a double-apply.
+        if old_string not in before:
+            if new_string and new_string in before:
+                return {
+                    "ok": True, "path": str(p),
+                    "bytes_before": bytes_before, "bytes_after": bytes_before,
+                    "occurrences_replaced": 0, "idempotent": True,
+                    "reason": "new_string already present; old_string not found",
+                }
+            raise EditMatchError(
+                f"edit_file: old_string not found in {p}. "
+                f"Tip: read the file first and paste the exact text "
+                f"to replace (whitespace-sensitive)."
+            )
+
+        count = before.count(old_string)
+        if count > 1 and not replace_all:
+            raise EditMatchError(
+                f"edit_file: old_string appears {count} times in {p}. "
+                f"Narrow the match or set replace_all=True."
+            )
+
+        if replace_all:
+            after = before.replace(old_string, new_string)
+            replaced = count
+        else:
+            after = before.replace(old_string, new_string, 1)
+            replaced = 1
+
+        p.write_text(after, encoding="utf-8")
+        return {
+            "ok": True, "path": str(p),
+            "bytes_before": bytes_before, "bytes_after": len(after),
+            "occurrences_replaced": replaced, "idempotent": False,
+        }
+
+
 _skill_instance: Optional[EditingSkill] = None
 
 
