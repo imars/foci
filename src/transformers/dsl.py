@@ -225,33 +225,52 @@ def _connected_components(grid: np.ndarray,
     return components
 
 
+def _pick_component(comps: List[Dict[str, Any]],
+                     which: str) -> Dict[str, Any]:
+    """Select one component by size. Ties broken by (y0, x0) of the bbox
+    so selection is deterministic and independent of traversal order."""
+    if which == "largest":
+        return max(comps, key=lambda c: (c["size"], -c["bbox"][0], -c["bbox"][2]))
+    if which == "smallest":
+        return min(comps, key=lambda c: (c["size"], c["bbox"][0], c["bbox"][2]))
+    raise ValueError(f"component selector: unknown which={which!r}")
+
+
 def _op_keep_largest_component(grid: np.ndarray,
                                  params: Dict[str, Any]) -> np.ndarray:
-    """Keep only the largest connected non-zero component; zero the rest.
+    """Keep only one connected non-zero component; zero the rest.
 
     params:
       connectivity: 4 (default) or 8
+      which: "largest" (default) | "smallest" — which CC to keep
     """
     conn = int(params.get("connectivity", 4))
+    which = params.get("which", "largest")
     comps = _connected_components(grid, connectivity=conn)
     if not comps:
         return grid.copy()
-    largest = max(comps, key=lambda c: c["size"])
+    chosen = _pick_component(comps, which)
     out = np.zeros_like(grid)
-    for (r, c) in largest["cells"]:
-        out[r, c] = largest["color"]
+    for (r, c) in chosen["cells"]:
+        out[r, c] = chosen["color"]
     return out
 
 
 def _op_crop_to_largest_component(grid: np.ndarray,
                                     params: Dict[str, Any]) -> np.ndarray:
-    """Crop to the bounding box of the largest connected component."""
+    """Crop to the bounding box of one connected component.
+
+    params:
+      connectivity: 4 (default) or 8
+      which: "largest" (default) | "smallest" — which CC to crop to
+    """
     conn = int(params.get("connectivity", 4))
+    which = params.get("which", "largest")
     comps = _connected_components(grid, connectivity=conn)
     if not comps:
-        raise ValueError("crop_to_largest_component: no components")
-    largest = max(comps, key=lambda c: c["size"])
-    y0, y1, x0, x1 = largest["bbox"]
+        raise ValueError(f"crop_to_{which}_component: no components")
+    chosen = _pick_component(comps, which)
+    y0, y1, x0, x1 = chosen["bbox"]
     return grid[y0:y1 + 1, x0:x1 + 1].copy()
 
 
@@ -565,7 +584,11 @@ def _op_tokens(op: DslOp) -> List[str]:
             f"pw={params.get('period_w')}",
         ]
     if name in ("keep_largest_component", "crop_to_largest_component"):
-        return [name, f"conn={params.get('connectivity', 4)}"]
+        return [
+            name,
+            f"conn={params.get('connectivity', 4)}",
+            f"which={params.get('which', 'largest')}",
+        ]
     # geometric ops are self-describing
     return [name]
 
@@ -620,11 +643,13 @@ def program_rule_text(program: DslProgram) -> str:
                 f"fill zeros from periodic pattern "
                 f"({params.get('period_h')}x{params.get('period_w')})")
         elif name == "keep_largest_component":
+            w = params.get("which", "largest")
             parts.append(
-                "keep only the largest connected non-zero component")
+                f"keep only the {w} connected non-zero component")
         elif name == "crop_to_largest_component":
+            w = params.get("which", "largest")
             parts.append(
-                "crop to the bounding box of the largest "
+                f"crop to the bounding box of the {w} "
                 "connected component")
         elif name == "flip_h":
             parts.append("flip horizontally (left-right mirror)")

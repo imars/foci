@@ -2278,18 +2278,21 @@ class LearnerAgent:
 
         for op_name in ("keep_largest_component",
                          "crop_to_largest_component"):
-            for conn in (4, 8):
-                program = [{
-                    "op": op_name,
-                    "params": {"connectivity": conn},
-                }]
-                cand = self._candidate_from_program(
-                    program, test_input, train_examples,
-                    source="object_level_rule_executor",
-                    extras={"_op": op_name, "_connectivity": conn},
-                )
-                if cand and cand.get("_training_match"):
-                    return cand
+            for which in ("largest", "smallest"):
+                for conn in (4, 8):
+                    program = [{
+                        "op": op_name,
+                        "params": {"connectivity": conn, "which": which},
+                    }]
+                    cand = self._candidate_from_program(
+                        program, test_input, train_examples,
+                        source="object_level_rule_executor",
+                        extras={"_op": op_name,
+                                 "_connectivity": conn,
+                                 "_which": which},
+                    )
+                    if cand and cand.get("_training_match"):
+                        return cand
         return None
 
     def _solve_periodic_fill_puzzle(self,
@@ -2511,6 +2514,10 @@ class LearnerAgent:
             {"op": "gravity", "params": {"direction": "right"}},
             {"op": "crop_bbox_nonzero"},
             {"op": "crop_bbox_rarest"},
+            {"op": "crop_to_largest_component",
+             "params": {"which": "largest"}},
+            {"op": "crop_to_largest_component",
+             "params": {"which": "smallest"}},
         ]
 
         # Last-op library for F-last search. Each entry pairs an op
