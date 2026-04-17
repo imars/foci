@@ -116,11 +116,24 @@ def _get_environment_summary() -> str:
 def _build_context(conversation_history: List[Dict], notes: List[str],
                    deferred: List[Dict], last_result: Optional[str] = None,
                    reflections_text: str = "",
-                   scheduled_jobs: Optional[List[Dict]] = None) -> str:
+                   scheduled_jobs: Optional[List[Dict]] = None,
+                   last_error: Optional[Dict] = None) -> str:
     parts = []
     env_summary = _get_environment_summary()
     if env_summary:
         parts.append(env_summary)
+    # focus_020 inc.4 — surface the last structured AgentError so Loki
+    # can branch on .kind without grepping content. Only the most recent
+    # error is shown; cleared once a subsequent non-error turn lands.
+    if last_error:
+        kind = last_error.get("kind", "unknown")
+        agent = last_error.get("agent", "?")
+        msg = str(last_error.get("message", ""))[:300]
+        retriable = last_error.get("retriable", False)
+        parts.append(
+            f"Last failure (structured):\n  kind={kind} agent={agent} "
+            f"retriable={retriable}\n  {msg}"
+        )
     if conversation_history:
         recent = conversation_history[-12:]  # Last 6 turns
         lines = []
@@ -217,7 +230,8 @@ def _parse_plan(text: str) -> LokiActionPlan:
 def plan(user_prompt: str, conversation_history: List[Dict],
          notes: List[str], deferred: List[Dict],
          proactivity: int, llm, last_result: Optional[str] = None,
-         scheduled_jobs: Optional[List[Dict]] = None) -> LokiActionPlan:
+         scheduled_jobs: Optional[List[Dict]] = None,
+         last_error: Optional[Dict] = None) -> LokiActionPlan:
     """Generate a Loki action plan for the given user prompt."""
     # Run reflection analysis (heuristic, no LLM, fast)
     reflections_text = ""
@@ -230,7 +244,8 @@ def plan(user_prompt: str, conversation_history: List[Dict],
 
     context = _build_context(conversation_history, notes, deferred, last_result,
                              reflections_text=reflections_text,
-                             scheduled_jobs=scheduled_jobs)
+                             scheduled_jobs=scheduled_jobs,
+                             last_error=last_error)
     system = SYSTEM_PROMPT.format(proactivity=proactivity, context=context)
     prompt = f"{system}\n\nUser: {user_prompt}"
 
@@ -247,6 +262,25 @@ def plan(user_prompt: str, conversation_history: List[Dict],
         return _parse_plan(text)
     except Exception as e:
         print(f"⚠️ [Loki Planner] LLM call failed: {type(e).__name__}: {e}")
+        # focus_020 inc.2 — surface the failure as a structured AgentError
+        # so downstream consumers (Analyst, reflection engine) can react
+        # without content-matching the reply string.
+        try:
+            from src.types.agent_error import classify_exception
+            from src.runtime.signal_bus import get_signal_bus
+            from src.types.signals import AgentSignal
+            err = classify_exception(e, agent="loki",
+                                       context={"phase": "plan"})
+            get_signal_bus().emit(AgentSignal(
+                signal_type="agent_error",
+                severity="high" if not err.retriable else "medium",
+                source_agent="loki",
+                title=f"loki planner {err.kind}: {err.message[:80]}",
+                description=err.message,
+                context={**err.to_event_metadata(), "phase": "plan"},
+            ))
+        except Exception:
+            pass
         return LokiActionPlan(
             reply="I'm here — what can I help you with?",
         )

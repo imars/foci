@@ -59,6 +59,7 @@
     if (item.type === 'agent_group' && item.agent === 'planner') return 4; // planner only at verbose
     if (item.type === 'agent_group') return 3;
     if (item.type === 'file_edit') return 2; // surgical edits — prominent alongside outputs
+    if (item.type === 'agent_error') return 1; // always-prominent failure signal
     const t = item.event?.event_type;
     const agent = item.event?.agent || '';
     if (t === 'error' || t === 'task_complete') return 1;
@@ -86,6 +87,22 @@
           message: event.content,
           timestamp: event.timestamp,
           key: `user-${i}`,
+        });
+        continue;
+      }
+
+      // focus_020 inc.3 — structured errors are always-prominent and
+      // render with their own row. Keep this branch ABOVE the Loki-turn
+      // grouping below so a loki-origin agent_error (e.g. planner LLM
+      // timeout) isn't silently absorbed into the turn summary.
+      if (event.event_type === 'agent_error') {
+        const kind = event.metadata?.kind || 'unknown';
+        items.push({
+          type: 'agent_error',
+          key: `agent_error-${event.timestamp}-${kind}-${i}`,
+          event,
+          kind,
+          retriable: !!event.metadata?.retriable,
         });
         continue;
       }
@@ -323,7 +340,7 @@
   {#if $events.length === 0}
     <div class="flex items-center justify-center h-full text-[var(--text-muted)]">
       <div class="text-center space-y-3">
-        <div class="text-4xl opacity-30">&#9670;</div>
+        <div class="text-4xl opacity-30">ᛚᛟᚲᛁ</div>
         <p class="text-sm">Ask Loki anything</p>
       </div>
     </div>
@@ -674,6 +691,37 @@
             {/if}
           </div>
         {/if}
+
+      {:else if item.type === 'agent_error'}
+        <!-- focus_020 inc.3: structured error row with kind chip -->
+        {@const kindColor = {
+          validation: 'var(--warning, #d29922)',
+          llm_timeout: 'var(--warning, #d29922)',
+          tool_error: 'var(--accent, #f0883e)',
+          permission_denied: 'var(--error, #f85149)',
+          resource_exhausted: 'var(--error, #f85149)',
+          internal: 'var(--error, #f85149)',
+          unknown: 'var(--text-muted, #8b949e)',
+        }[item.kind] || 'var(--text-muted, #8b949e)'}
+        <div class="agent-error-row flex items-center gap-2 px-2 py-0.5 text-[10px]"
+             title={item.event.content || ''}>
+          <span class="text-[var(--text-muted)] uppercase tracking-wider">
+            agent_err
+          </span>
+          <span
+            class="kind-chip px-1.5 py-[1px] rounded-full border font-mono text-[9px] uppercase tracking-wider"
+            style="color: {kindColor}; border-color: {kindColor}80"
+          >{item.kind}</span>
+          {#if !item.retriable}
+            <span class="text-[9px] text-[var(--text-muted)]">· terminal</span>
+          {/if}
+          <span class="flex-1 truncate text-[var(--text-secondary)]">
+            {item.event.content}
+          </span>
+          <span class="text-[var(--text-muted)] tabular-nums">
+            {formatTime(item.event.timestamp)}
+          </span>
+        </div>
 
       {:else if item.type === 'file_edit'}
         <!-- focus_016 inc.5: surgical file-edit strip -->
