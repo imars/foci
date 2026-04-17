@@ -489,6 +489,74 @@ class EventEmittingRuntime(PARuntime):
         except Exception:  # noqa: BLE001 — never compound
             pass
 
+    # --- Token streaming (focus_023 inc.1) ---
+
+    def _emit_partial_tokens(
+        self,
+        chunk_iter,
+        *,
+        agent: str = "system",
+        stream_id: Optional[str] = None,
+        chunk_text=lambda c: getattr(c, "content", None) or str(c),
+    ) -> str:
+        """Consume a chunk iterator and emit per-chunk partial_message events
+        plus one final atomic agent_message with the concatenated text.
+
+        Design points:
+          - Per-chunk emission is synchronous within this call; use on a
+            worker thread if the caller is on the event loop.
+          - `stream_id` groups deltas into one UI bubble; a random id is
+            generated when not supplied.
+          - Exhaustion of the iterator closes the stream with done=true.
+          - Any iterator exception emits a synthetic done=true + error
+            so the UI never hangs on an incomplete bubble.
+
+        Returns the concatenated text (empty string on any error).
+        """
+        import uuid as _uuid
+        sid = stream_id or _uuid.uuid4().hex[:8]
+        ctx = self._get_current_ctx()
+        if ctx is None:
+            return ""
+        buffer: List[str] = []
+        seq = 0
+        err_msg: Optional[str] = None
+        try:
+            for chunk in chunk_iter:
+                try:
+                    delta = str(chunk_text(chunk) or "")
+                except Exception:
+                    delta = str(chunk or "")
+                if not delta:
+                    continue
+                buffer.append(delta)
+                self._emit_to_ctx(
+                    ctx, "partial_message", agent=agent,
+                    content=delta,
+                    stream_id=sid, seq=seq, done=False,
+                )
+                seq += 1
+        except Exception as exc:
+            err_msg = str(exc)[:400]
+        # Always close the stream so a live UI bubble doesn't hang.
+        self._emit_to_ctx(
+            ctx, "partial_message", agent=agent,
+            content="",
+            stream_id=sid, seq=seq, done=True,
+            error=err_msg or "",
+        )
+        # Fire the atomic agent_message so consumers that don't read
+        # partials (session persistence, existing renderers, non-streaming
+        # SSE clients) still see a complete message.
+        full = "".join(buffer).strip()
+        if full or err_msg:
+            self._emit_to_ctx(
+                ctx, "agent_message", agent=agent,
+                content=full or f"[stream error: {err_msg}]",
+                stream_id=sid, streamed=True,
+            )
+        return full
+
     # --- Token accounting (focus_019 inc.2) ---
 
     def _emit_token_event(self, response, model_name: str = "") -> None:
