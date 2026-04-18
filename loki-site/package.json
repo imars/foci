@@ -4,7 +4,8 @@
   "private": true,
   "description": "Promotional site for Loki, an agent built on Foci.",
   "scripts": {
-    "build": "tailwindcss -i ./src/input.css -o ./dist/site.css --minify",
+    "build": "node scripts/assemble.mjs && tailwindcss -i ./src/input.css -o ./dist/site.css --minify",
+    "assemble": "node scripts/assemble.mjs",
     "dev": "tailwindcss -i ./src/input.css -o ./dist/site.css --watch"
   },
   "devDependencies": {
