@@ -104,6 +104,11 @@ class ProviderHealthRegistry:
             "deepinfra":  15_000,   # 30K TPM
             "cloudflare": 5_000,    # 10K TPM
             "hf":         15_000,   # 30K TPM
+            "sambanova":  10_000,   # 20K TPM est, 10-30 RPM
+            "github":     3_000,    # 50-150 req/day, very tight
+            "deepseek":   50_000,   # No hard TPM limit, budget-gated
+            "cohere":     2_000,    # 1K req/month, extremely tight — reserve for specific tasks
+            "xai":        10_000,   # $25 credits, moderate burn rate
         }
 
     def _get_or_create(self, name: str) -> ProviderStatus:

@@ -60,6 +60,21 @@ if MODEL_PRIORITY_PATH.exists():
     elif engine == "cloudflare":
         model = priority_data.get("priority_cloudflare", [model])[0]
         print(f"   → Overrode model to priority_cloudflare[0]: {model}")
+    elif engine == "sambanova":
+        model = priority_data.get("priority_sambanova", [model])[0]
+        print(f"   → Overrode model to priority_sambanova[0]: {model}")
+    elif engine == "github":
+        model = priority_data.get("priority_github", [model])[0]
+        print(f"   → Overrode model to priority_github[0]: {model}")
+    elif engine == "deepseek":
+        model = priority_data.get("priority_deepseek", [model])[0]
+        print(f"   → Overrode model to priority_deepseek[0]: {model}")
+    elif engine == "cohere":
+        model = priority_data.get("priority_cohere", [model])[0]
+        print(f"   → Overrode model to priority_cohere[0]: {model}")
+    elif engine == "xai":
+        model = priority_data.get("priority_xai", [model])[0]
+        print(f"   → Overrode model to priority_xai[0]: {model}")
     elif engine == "ollama" or "ollama" in str(base_url).lower():
         model = priority_data.get("priority_ollama", [model])[0]
         print(f"   → Overrode model to priority_ollama[0]: {model}")
@@ -108,6 +123,26 @@ elif engine == "cloudflare":
     base_url = f"https://api.cloudflare.com/client/v4/accounts/{cf_account}/ai/v1"
     api_key = os.getenv("CLOUDFLARE_API_KEY") or api_key
     print(f"🚀 CLOUDFLARE ENGINE — using {model}")
+elif engine == "sambanova":
+    base_url = "https://api.sambanova.ai/v1"
+    api_key = os.getenv("SAMBANOVA_API_KEY") or api_key
+    print(f"🚀 SAMBANOVA ENGINE — using {model}")
+elif engine == "github":
+    base_url = "https://models.github.ai/inference"
+    api_key = os.getenv("GITHUB_MODELS_TOKEN") or api_key
+    print(f"🚀 GITHUB MODELS ENGINE — using {model}")
+elif engine == "deepseek":
+    base_url = "https://api.deepseek.com/v1"
+    api_key = os.getenv("DEEPSEEK_API_KEY") or api_key
+    print(f"🚀 DEEPSEEK ENGINE — using {model}")
+elif engine == "cohere":
+    base_url = "https://api.cohere.ai/compatibility/v1"
+    api_key = os.getenv("COHERE_API_KEY") or api_key
+    print(f"🚀 COHERE ENGINE — using {model}")
+elif engine == "xai":
+    base_url = "https://api.x.ai/v1"
+    api_key = os.getenv("XAI_API_KEY") or api_key
+    print(f"🚀 XAI GROK ENGINE — using {model}")
 
 # ── MODEL SANITY CHECK ───────────────────────────────────────────
 print("\n" + "="*80)
@@ -117,7 +152,7 @@ print(f"   Model  : {model}")
 print(f"   API Key length : {len(api_key)} chars (Groq/OpenRouter)")
 print("="*80 + "\n")
 
-_openai_compat_engines = ('groq', 'openrouter', 'ollama', 'cerebras', 'mistral', 'google', 'nvidia', 'deepinfra', 'cloudflare')
+_openai_compat_engines = ('groq', 'openrouter', 'ollama', 'cerebras', 'mistral', 'google', 'nvidia', 'deepinfra', 'cloudflare', 'sambanova', 'github', 'deepseek', 'cohere', 'xai')
 if base_url and engine in _openai_compat_engines:
     os.environ['OPENAI_BASE_URL'] = base_url
     os.environ['OPENAI_API_KEY'] = api_key
@@ -240,6 +275,51 @@ def _try_cloudflare(m, temperature):
     print(f"✅ REAL LLM: ChatOpenAI/Cloudflare ({m})")
     return ChatOpenAI(model=m, openai_api_base=f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1", openai_api_key=key, temperature=temperature, max_tokens=2048)
 
+def _try_sambanova(m, temperature):
+    """Try SambaNova backend (OpenAI-compatible, fast 70B inference)."""
+    from langchain_openai import ChatOpenAI
+    key = os.getenv("SAMBANOVA_API_KEY", "").strip()
+    if not key:
+        return None
+    print(f"✅ REAL LLM: ChatOpenAI/SambaNova ({m})")
+    return ChatOpenAI(model=m, openai_api_base="https://api.sambanova.ai/v1", openai_api_key=key, temperature=temperature, max_tokens=4096)
+
+def _try_github(m, temperature):
+    """Try GitHub Models backend (OpenAI-compatible, GPT-4o / o3 / Grok-3 access)."""
+    from langchain_openai import ChatOpenAI
+    key = os.getenv("GITHUB_MODELS_TOKEN", "").strip()
+    if not key:
+        return None
+    print(f"✅ REAL LLM: ChatOpenAI/GitHub Models ({m})")
+    return ChatOpenAI(model=m, openai_api_base="https://models.github.ai/inference", openai_api_key=key, temperature=temperature, max_tokens=4096)
+
+def _try_deepseek(m, temperature):
+    """Try DeepSeek direct backend (OpenAI-compatible, 5M free tokens)."""
+    from langchain_openai import ChatOpenAI
+    key = os.getenv("DEEPSEEK_API_KEY", "").strip()
+    if not key:
+        return None
+    print(f"✅ REAL LLM: ChatOpenAI/DeepSeek ({m})")
+    return ChatOpenAI(model=m, openai_api_base="https://api.deepseek.com/v1", openai_api_key=key, temperature=temperature, max_tokens=4096)
+
+def _try_cohere(m, temperature):
+    """Try Cohere backend via OpenAI-compat endpoint (Command R+, 1K req/month)."""
+    from langchain_openai import ChatOpenAI
+    key = os.getenv("COHERE_API_KEY", "").strip()
+    if not key:
+        return None
+    print(f"✅ REAL LLM: ChatOpenAI/Cohere ({m})")
+    return ChatOpenAI(model=m, openai_api_base="https://api.cohere.ai/compatibility/v1", openai_api_key=key, temperature=temperature, max_tokens=4096)
+
+def _try_xai(m, temperature):
+    """Try xAI/Grok backend (OpenAI-compatible, $25 signup credits)."""
+    from langchain_openai import ChatOpenAI
+    key = os.getenv("XAI_API_KEY", "").strip()
+    if not key:
+        return None
+    print(f"✅ REAL LLM: ChatOpenAI/xAI Grok ({m})")
+    return ChatOpenAI(model=m, openai_api_base="https://api.x.ai/v1", openai_api_key=key, temperature=temperature, max_tokens=4096)
+
 def _try_ollama(m, temperature, url=None):
     """Try local Ollama backend. Cycles through fallback_local models if the requested model isn't available."""
     from langchain_ollama import ChatOllama
@@ -279,6 +359,11 @@ _FALLBACK_CHAIN = [
     ("mistral",     _try_mistral,     "mistral-small-latest"),
     ("google",      _try_google,      "gemini-2.5-flash"),
     ("nvidia",      _try_nvidia,      "nvidia/llama-3.3-70b-instruct"),
+    ("sambanova",   _try_sambanova,   "Meta-Llama-3.3-70B-Instruct"),
+    ("deepseek",    _try_deepseek,    "deepseek-chat"),
+    ("xai",         _try_xai,         "grok-4-fast-non-reasoning"),
+    ("github",      _try_github,      "openai/gpt-4o"),
+    ("cohere",      _try_cohere,      "command-r-plus-08-2024"),
     ("openrouter",  _try_openrouter,  "nvidia/nemotron-nano-9b-v2:free"),
     ("deepinfra",   _try_deepinfra,   "meta-llama/Llama-3.3-70B-Instruct"),
     ("huggingface", _try_huggingface, "meta-llama/Llama-3.3-70B-Instruct"),
