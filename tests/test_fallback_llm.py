@@ -6,7 +6,13 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from src.utils.fallback_llm import FallbackLLM, _is_rate_limit_error
+from src.utils.fallback_llm import (
+    FallbackLLM,
+    _extract_rate_limit_info,
+    _format_rate_limit_info,
+    _headers_from,
+    _is_rate_limit_error,
+)
 
 
 # ---------- rate-limit-error detection ----------
@@ -217,6 +223,191 @@ def test_non_rate_limit_error_records_generic_failure():
     with pytest.raises(ValueError):
         fb.invoke("x")
     assert ("primary", "error") in reg.failures
+
+
+# ---------- Rate-limit header extraction ----------
+
+
+def _exc_with_headers(msg, headers):
+    """Build a mock exception that carries headers the way openai /
+    anthropic clients expose them: exc.response.headers."""
+    exc = RuntimeError(msg)
+    response = MagicMock()
+    response.headers = headers
+    exc.response = response
+    return exc
+
+
+def _exc_with_direct_headers(msg, headers):
+    """Some libraries put headers directly on the exception."""
+    exc = RuntimeError(msg)
+    exc.headers = headers
+    return exc
+
+
+def test_headers_from_response_path():
+    exc = _exc_with_headers("429 rate limit", {"retry-after": "60"})
+    h = _headers_from(exc)
+    assert h == {"retry-after": "60"}
+
+
+def test_headers_from_direct_path():
+    exc = _exc_with_direct_headers("rate limit", {"Retry-After": "30"})
+    h = _headers_from(exc)
+    # Keys are lowercased
+    assert h == {"retry-after": "30"}
+
+
+def test_headers_from_no_headers():
+    # Ollama-style: just a string message, no response or headers attrs
+    assert _headers_from(Exception("weekly usage limit")) is None
+
+
+def test_extract_rate_limit_info_picks_known_keys():
+    exc = _exc_with_headers("429", {
+        "retry-after": "3600",
+        "x-ratelimit-remaining": "0",
+        "x-ratelimit-limit": "1000",
+        "content-type": "application/json",   # noise — should be filtered
+        "date": "Tue, 01 Jan 2030 00:00:00 GMT",
+    })
+    info = _extract_rate_limit_info(exc)
+    assert info is not None
+    assert info["retry-after"] == "3600"
+    assert info["x-ratelimit-remaining"] == "0"
+    assert info["x-ratelimit-limit"] == "1000"
+    # Noise headers are filtered out
+    assert "content-type" not in info
+    assert "date" not in info
+
+
+def test_extract_rate_limit_info_no_headers_returns_none():
+    assert _extract_rate_limit_info(Exception("weekly usage limit")) is None
+
+
+def test_extract_rate_limit_info_unknown_headers_only_returns_none():
+    exc = _exc_with_headers("429", {"x-custom-stuff": "zzz"})
+    # None of the keys match our known list
+    assert _extract_rate_limit_info(exc) is None
+
+
+def test_extract_rate_limit_info_anthropic_headers():
+    exc = _exc_with_headers("429", {
+        "anthropic-ratelimit-requests-remaining": "0",
+        "anthropic-ratelimit-requests-reset": "2030-01-01T00:00:00Z",
+    })
+    info = _extract_rate_limit_info(exc)
+    assert info is not None
+    assert info["anthropic-ratelimit-requests-remaining"] == "0"
+
+
+def test_format_rate_limit_info_retry_after_enriches():
+    """retry-after in seconds gets a reset-time appendix."""
+    info = {"retry-after": "3600"}
+    s = _format_rate_limit_info(info)
+    # Has the raw value + a reset hint
+    assert "retry-after=3600" in s
+    assert "reset at" in s
+    assert "UTC" in s
+
+
+def test_format_rate_limit_info_reset_epoch_enriches():
+    """x-ratelimit-reset as unix epoch (past year 2001) gets enriched."""
+    # 1893456000 = 2030-01-01T00:00:00 UTC
+    info = {"x-ratelimit-reset": "1893456000"}
+    s = _format_rate_limit_info(info)
+    assert "1893456000" in s
+    assert "reset at 00:00:00 UTC" in s
+    assert "2030-01-01" in s
+
+
+def test_format_rate_limit_info_reset_delta_enriches():
+    """x-ratelimit-reset as seconds-from-now (small value) also enriched."""
+    info = {"x-ratelimit-reset": "30"}
+    s = _format_rate_limit_info(info)
+    assert "x-ratelimit-reset=30" in s
+    assert "reset at" in s
+
+
+def test_format_rate_limit_info_non_numeric_graceful():
+    """Non-numeric values don't break formatting."""
+    info = {"retry-after": "Sun, 06 Apr 2031 00:00:00 GMT"}
+    s = _format_rate_limit_info(info)
+    # Raw value preserved; no crash even though we can't parse it
+    assert "retry-after=" in s
+
+
+# ---------- Integration: invoke surfaces rate-limit info ----------
+
+
+def test_invoke_captures_last_rate_limit_info_even_when_fallback_succeeds():
+    """Primary 429 → fallback succeeds → info from the 429 is stashed."""
+    p = MagicMock()
+    p.model = "p-model"
+    p.invoke.side_effect = _exc_with_headers(
+        "429 rate limit", {"retry-after": "90"})
+    s = MagicMock()
+    s.model = "s-model"
+    s_ai = MagicMock(); s_ai.content = "ok"
+    s.invoke.return_value = s_ai
+    fb = FallbackLLM([("primary", p), ("secondary", s)])
+    fb.invoke("x")
+    info = fb.last_rate_limit_info()
+    assert info is not None
+    assert info["provider"] == "primary"
+    assert info["info"] == {"retry-after": "90"}
+    assert "at" in info
+
+
+def test_invoke_last_rate_limit_info_updates_on_subsequent_429():
+    p = MagicMock()
+    p.model = "p"
+    p.invoke.side_effect = [
+        _exc_with_headers("429", {"retry-after": "10"}),
+        _exc_with_headers("429", {"retry-after": "20"}),
+    ]
+    s = MagicMock()
+    s.model = "s"
+    ai1 = MagicMock(); ai1.content = "ok1"
+    ai2 = MagicMock(); ai2.content = "ok2"
+    s.invoke.side_effect = [ai1, ai2]
+    fb = FallbackLLM([("primary", p), ("secondary", s)])
+    fb.invoke("first")
+    # After first call, stash reflects primary 429
+    info1 = fb.last_rate_limit_info()
+    assert info1["info"]["retry-after"] == "10"
+    # Force another primary attempt by resetting active_idx back
+    fb._active_idx = 0
+    fb.invoke("second")
+    info2 = fb.last_rate_limit_info()
+    assert info2["info"]["retry-after"] == "20"
+    assert info2["at"] >= info1["at"]
+
+
+def test_invoke_last_rate_limit_info_none_before_any_429():
+    p = MagicMock(); p.model = "p"
+    ai = MagicMock(); ai.content = "ok"
+    p.invoke.return_value = ai
+    fb = FallbackLLM([("primary", p)])
+    fb.invoke("x")
+    assert fb.last_rate_limit_info() is None
+
+
+def test_invoke_ollama_style_429_without_headers():
+    """An Ollama-style 429 (just a message, no headers) still records
+    the event — info is None but the provider name + timestamp land."""
+    p = MagicMock(); p.model = "p"
+    p.invoke.side_effect = Exception(
+        "you (x) have reached your weekly usage limit (status code: 429)")
+    s = MagicMock(); s.model = "s"
+    ai = MagicMock(); ai.content = "ok"
+    s.invoke.return_value = ai
+    fb = FallbackLLM([("primary", p), ("secondary", s)])
+    fb.invoke("x")
+    info = fb.last_rate_limit_info()
+    assert info is not None
+    assert info["provider"] == "primary"
+    assert info["info"] is None  # no headers to extract
 
 
 def test_registry_exceptions_dont_break_invoke():

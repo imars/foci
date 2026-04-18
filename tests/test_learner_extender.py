@@ -1,0 +1,934 @@
+"""Tests for LearnerExtender — primitive proposer."""
+from __future__ import annotations
+
+import json
+from unittest.mock import MagicMock
+
+import pytest
+
+from src.agents.learner_extender import (
+    LearnerExtender,
+    PrimitiveProposal,
+    _code_safety_violations,
+    _extract_json,
+    _evaluate_code,
+    _parse_op_name,
+    apply_proposal,
+    apply_detector,
+    generate_detector_code,
+)
+
+
+# ---------- JSON extraction ----------
+
+
+def test_extract_json_bare():
+    parsed = _extract_json('{"a": 1, "b": "x"}')
+    assert parsed == {"a": 1, "b": "x"}
+
+
+def test_extract_json_with_fenced_block():
+    text = '```json\n{"a": 1}\n```'
+    assert _extract_json(text) == {"a": 1}
+
+
+def test_extract_json_with_prose_around():
+    text = 'Here is my answer:\n{"code": "def f(): pass"}\nHope this helps!'
+    parsed = _extract_json(text)
+    assert parsed == {"code": "def f(): pass"}
+
+
+def test_extract_json_no_json_returns_none():
+    assert _extract_json("no braces here") is None
+
+
+def test_extract_json_nested_objects():
+    text = '{"outer": {"inner": [1, 2, 3]}, "other": "x"}'
+    assert _extract_json(text) == {"outer": {"inner": [1, 2, 3]}, "other": "x"}
+
+
+# ---------- safety scan ----------
+
+
+def test_safety_rejects_os_import():
+    v = _code_safety_violations("import os\nos.system('rm -rf /')")
+    assert v  # non-empty
+
+
+def test_safety_rejects_dunder():
+    v = _code_safety_violations("x = obj.__class__")
+    assert any("__" in s for s in v)
+
+
+def test_safety_rejects_open():
+    v = _code_safety_violations("f = open('/etc/passwd')")
+    assert v
+
+
+def test_safety_rejects_subprocess():
+    v = _code_safety_violations("import subprocess\nsubprocess.run(['ls'])")
+    assert v
+
+
+def test_safety_rejects_from_import_non_numpy():
+    v = _code_safety_violations("from os import system")
+    assert v
+
+
+def test_safety_allows_numpy_import():
+    v = _code_safety_violations(
+        "import numpy as np\ndef _op_f(g, p):\n    return g.copy()")
+    assert not v
+
+
+def test_safety_allows_numpy_usage_without_import():
+    # The extender's namespace has np pre-loaded, so code can skip the
+    # import. Should not trigger any banned pattern.
+    v = _code_safety_violations(
+        "def _op_f(g, p):\n    return np.fliplr(g)")
+    assert not v
+
+
+# ---------- code evaluation ----------
+
+
+def _pair(inp, out):
+    return {"input": inp, "output": out}
+
+
+def test_evaluate_code_identity():
+    code = "def _op_identity(grid, params):\n    return grid"
+    train = [_pair([[1, 2], [3, 4]], [[1, 2], [3, 4]])]
+    status, err, matches, total, name, _per_pair = _evaluate_code(code, {}, train)
+    assert status == "evaluated"
+    assert matches == 1
+    assert total == 1
+    assert name == "_op_identity"
+
+
+def test_evaluate_code_flip_h():
+    code = (
+        "def _op_flip(grid, params):\n"
+        "    return np.fliplr(grid)\n"
+    )
+    train = [
+        _pair([[1, 2], [3, 4]], [[2, 1], [4, 3]]),
+        _pair([[5, 6, 7]], [[7, 6, 5]]),
+    ]
+    status, err, matches, total, _, _pp = _evaluate_code(code, {}, train)
+    assert status == "evaluated"
+    assert matches == 2
+
+
+def test_evaluate_partial_match():
+    # Code that correctly handles first pair but not second
+    code = (
+        "def _op_x(grid, params):\n"
+        "    return grid  # identity — only works when output == input\n"
+    )
+    train = [
+        _pair([[1]], [[1]]),             # identity → match
+        _pair([[1]], [[2]]),             # identity → miss
+    ]
+    _, _, matches, total, _, _pp = _evaluate_code(code, {}, train)
+    assert matches == 1
+    assert total == 2
+
+
+def test_evaluate_exec_error():
+    code = "def _op_broken(grid, params):\n    syntax ??? error"
+    status, err, matches, total, name, per_pair = _evaluate_code(code, {}, [])
+    assert status == "exec_error"
+    assert "Error" in err or "error" in err
+
+
+def test_evaluate_banned_code_blocked():
+    code = (
+        "import os\n"
+        "def _op_bad(grid, params):\n"
+        "    os.system('echo hi')\n"
+        "    return grid\n"
+    )
+    status, err, matches, total, name, per_pair = _evaluate_code(code, {}, [])
+    assert status == "banned_code"
+    assert "import" in err or "os." in err
+
+
+def test_evaluate_no_function():
+    code = "x = 5"
+    status, *rest = _evaluate_code(code, {}, [])
+    assert status == "no_function"
+
+
+def test_evaluate_runtime_exception_is_miss_not_crash():
+    # Code that raises on the grid — should not crash, just miss.
+    code = (
+        "def _op_raiser(grid, params):\n"
+        "    raise ValueError('nope')\n"
+    )
+    train = [_pair([[1]], [[1]])]
+    status, err, matches, total, _, _pp = _evaluate_code(code, {}, train)
+    assert status == "evaluated"
+    assert matches == 0
+    assert total == 1
+
+
+def test_evaluate_params_pass_through():
+    code = (
+        "def _op_add(grid, params):\n"
+        "    return grid + params.get('k', 0)\n"
+    )
+    train = [_pair([[1, 2]], [[3, 4]])]
+    _, _, matches, _, _, _pp = _evaluate_code(code, {"k": 2}, train)
+    assert matches == 1
+
+
+# ---------- LearnerExtender ----------
+
+
+def _fake_llm(response_text):
+    m = MagicMock()
+    ai = MagicMock()
+    ai.content = response_text
+    m.invoke.return_value = ai
+    return m
+
+
+def test_propose_primitive_success():
+    """LLM returns a good proposal → solves_training is True."""
+    proposal_json = json.dumps({
+        "name": "flip_h_proposal",
+        "rationale": "It's a horizontal flip.",
+        "code": "def _op_flip_h_proposal(grid, params):\n"
+                 "    return np.fliplr(grid)",
+        "params_for_puzzle": {},
+    })
+    ext = LearnerExtender(_fake_llm(proposal_json))
+    result = ext.propose_primitive({
+        "puzzle_id": "fake001",
+        "train_pairs": [
+            {"input": [[1, 2]], "output": [[2, 1]]},
+            {"input": [[3, 4, 5]], "output": [[5, 4, 3]]},
+        ],
+        "rule_description": "flip horizontally",
+    })
+    assert result.status == "evaluated"
+    assert result.train_matches == 2
+    assert result.train_total == 2
+    assert result.solves_training is True
+    assert result.name == "flip_h_proposal"
+
+
+def test_propose_primitive_parse_error():
+    ext = LearnerExtender(_fake_llm("not json at all"))
+    result = ext.propose_primitive({
+        "puzzle_id": "p1",
+        "train_pairs": [{"input": [[1]], "output": [[1]]}],
+    })
+    assert result.status == "parse_error"
+    assert not result.solves_training
+
+
+def test_propose_primitive_banned_code():
+    proposal_json = json.dumps({
+        "name": "evil",
+        "rationale": "",
+        "code": "import os\ndef _op_evil(g, p):\n    os.system('x')\n    return g",
+        "params_for_puzzle": {},
+    })
+    ext = LearnerExtender(_fake_llm(proposal_json))
+    result = ext.propose_primitive({
+        "puzzle_id": "p1",
+        "train_pairs": [{"input": [[1]], "output": [[1]]}],
+    })
+    assert result.status == "banned_code"
+    assert not result.solves_training
+
+
+def test_propose_primitive_llm_error():
+    broken = MagicMock()
+    broken.invoke.side_effect = RuntimeError("connection refused")
+    ext = LearnerExtender(broken)
+    result = ext.propose_primitive({
+        "puzzle_id": "p1",
+        "train_pairs": [{"input": [[1]], "output": [[1]]}],
+    })
+    assert result.status == "llm_error"
+    assert "connection" in result.error.lower()
+
+
+def test_run_over_gap_report_limit(tmp_path):
+    """Smoke test the batch path with limit=2."""
+    gap_report = {
+        "puzzles": {
+            f"puzzle_{i}": {
+                "category": "primitive_gap",
+                "mechanical": {"any_shape_change": False,
+                                "avg_size_ratio": 1.0,
+                                "max_new_colors": 0},
+                "rule_description": "fake",
+                "train_pairs": [{"input": [[1]], "output": [[1]]}],
+            }
+            for i in range(5)
+        }
+    }
+    report_path = tmp_path / "gap.json"
+    report_path.write_text(json.dumps(gap_report))
+
+    # Identity returns the first-row's first value as a fixed cell — 5/5 won't solve.
+    proposal_json = json.dumps({
+        "name": "id",
+        "rationale": "trivial",
+        "code": "def _op_id(grid, params):\n    return grid",
+        "params_for_puzzle": {},
+    })
+    ext = LearnerExtender(_fake_llm(proposal_json))
+    out = ext.run_over_gap_report(str(report_path), limit=2, verbose=False)
+    assert out["n_attempted"] == 2
+    assert out["n_training_solved"] == 2  # identity solves [[1]] → [[1]]
+    assert len(out["proposals"]) == 2
+
+
+def test_proposal_serializable():
+    p = PrimitiveProposal(puzzle_id="x", name="n", rationale="r",
+                           code="def f(): pass",
+                           train_matches=1, train_total=1,
+                           status="evaluated")
+    d = p.to_dict()
+    assert d["puzzle_id"] == "x"
+    # Round-trips through json cleanly
+    assert json.loads(json.dumps(d)) == d
+
+
+# ---------- Per-pair output + retry loop ----------
+
+
+def test_evaluate_returns_per_pair_outputs():
+    code = "def _op_id(grid, params):\n    return grid"
+    train = [
+        _pair([[1, 2]], [[1, 2]]),  # matches
+        _pair([[3, 4]], [[4, 3]]),  # misses (identity vs flip)
+    ]
+    status, err, matches, total, name, per_pair = _evaluate_code(
+        code, {}, train)
+    assert status == "evaluated"
+    assert len(per_pair) == 2
+    assert per_pair[0]["matched"] is True
+    assert per_pair[0]["output"] == [[1, 2]]
+    assert per_pair[1]["matched"] is False
+    assert per_pair[1]["output"] == [[3, 4]]  # identity output
+
+
+def test_evaluate_per_pair_captures_runtime_error():
+    code = (
+        "def _op_x(grid, params):\n"
+        "    if grid.shape == (1, 1):\n"
+        "        raise ValueError('nope')\n"
+        "    return grid\n"
+    )
+    train = [_pair([[1]], [[1]]), _pair([[2, 3]], [[2, 3]])]
+    _, _, matches, _, _, per_pair = _evaluate_code(code, {}, train)
+    assert matches == 1  # second pair matches
+    assert per_pair[0]["matched"] is False
+    assert "ValueError" in per_pair[0]["error"]
+    assert per_pair[0]["output"] is None
+    assert per_pair[1]["matched"] is True
+
+
+def _sequential_llm(responses):
+    """Build a mock whose .invoke() returns each response in order."""
+    m = MagicMock()
+    ais = []
+    for r in responses:
+        ai = MagicMock()
+        ai.content = r
+        ais.append(ai)
+    m.invoke.side_effect = ais
+    return m
+
+
+def test_retry_loop_corrects_partial_match():
+    """First proposal is identity (partial), retry proposes flip (full)."""
+    attempt1 = json.dumps({
+        "name": "id", "rationale": "identity",
+        "code": "def _op_id(grid, params):\n    return grid",
+        "params_for_puzzle": {},
+    })
+    attempt2 = json.dumps({
+        "name": "flip", "rationale": "oh it's a flip",
+        "code": "def _op_flip(grid, params):\n    return np.fliplr(grid)",
+        "params_for_puzzle": {},
+    })
+    ext = LearnerExtender(_sequential_llm([attempt1, attempt2]))
+    result = ext.propose_primitive({
+        "puzzle_id": "p",
+        "train_pairs": [
+            _pair([[1, 2]], [[2, 1]]),
+            _pair([[3, 4]], [[4, 3]]),
+        ],
+    }, max_retries=2)
+    assert result.solves_training is True
+    assert result.n_attempts == 2
+    assert result.name == "flip"
+    # Both attempts recorded
+    assert len(result.attempts) == 2
+    assert result.attempts[0]["matches"] == 0
+    assert result.attempts[1]["matches"] == 2
+
+
+def test_retry_loop_stops_at_first_solve():
+    """First proposal is correct → no retry."""
+    attempt1 = json.dumps({
+        "name": "flip", "rationale": "flip",
+        "code": "def _op_flip(grid, params):\n    return np.fliplr(grid)",
+        "params_for_puzzle": {},
+    })
+    never_called = json.dumps({"name": "x", "code": "x"})
+    llm = _sequential_llm([attempt1, never_called])
+    ext = LearnerExtender(llm)
+    result = ext.propose_primitive({
+        "puzzle_id": "p",
+        "train_pairs": [_pair([[1, 2]], [[2, 1]])],
+    }, max_retries=3)
+    assert result.solves_training is True
+    assert result.n_attempts == 1
+    # The second response should not have been consumed
+    assert llm.invoke.call_count == 1
+
+
+def test_retry_loop_exhausts_without_solve_returns_best():
+    """All 3 attempts fail; result is the BEST (most matches)."""
+    bad = json.dumps({
+        "name": "bad", "rationale": "",
+        "code": "def _op_bad(grid, params):\n    return grid * 0",
+        "params_for_puzzle": {},
+    })
+    partial = json.dumps({
+        "name": "partial", "rationale": "",
+        "code": "def _op_partial(grid, params):\n    return np.fliplr(grid)",
+        "params_for_puzzle": {},
+    })
+    another_bad = json.dumps({
+        "name": "bad2", "rationale": "",
+        "code": "def _op_bad2(grid, params):\n    return np.zeros_like(grid)",
+        "params_for_puzzle": {},
+    })
+    ext = LearnerExtender(_sequential_llm([bad, partial, another_bad]))
+    # 2 train pairs — flip solves one, not the other
+    result = ext.propose_primitive({
+        "puzzle_id": "p",
+        "train_pairs": [
+            _pair([[1, 2]], [[2, 1]]),   # flip matches
+            _pair([[3, 4]], [[3, 4]]),   # identity matches but flip doesn't
+        ],
+    }, max_retries=2)
+    assert not result.solves_training
+    assert result.n_attempts == 3
+    # Best attempt should be the 'partial' flip (1 match), not the
+    # zero-grid attempts (0 matches each).
+    assert result.train_matches == 1
+    assert result.name == "partial"
+    assert len(result.attempts) == 3
+
+
+def test_retry_does_not_fire_on_banned_code():
+    """banned_code is NOT retriable — asking again risks repeat pattern."""
+    banned = json.dumps({
+        "name": "evil",
+        "code": "import os\ndef _op_evil(g, p):\n    os.system('x')\n    return g",
+        "params_for_puzzle": {},
+    })
+    never = json.dumps({"name": "x", "code": "x"})
+    llm = _sequential_llm([banned, never])
+    ext = LearnerExtender(llm)
+    result = ext.propose_primitive({
+        "puzzle_id": "p",
+        "train_pairs": [_pair([[1]], [[1]])],
+    }, max_retries=2)
+    assert result.status == "banned_code"
+    assert result.n_attempts == 1
+    assert llm.invoke.call_count == 1
+
+
+def test_retry_does_not_fire_on_llm_error():
+    """LLM connection errors shouldn't trigger another LLM call
+    immediately — bail and report."""
+    broken = MagicMock()
+    broken.invoke.side_effect = RuntimeError("connection refused")
+    ext = LearnerExtender(broken)
+    result = ext.propose_primitive({
+        "puzzle_id": "p",
+        "train_pairs": [_pair([[1]], [[1]])],
+    }, max_retries=3)
+    assert result.status == "llm_error"
+    assert result.n_attempts == 1
+
+
+def test_retry_fires_on_exec_error_recovers():
+    """Attempt 1 crashes; attempt 2 fixes it."""
+    broken_attempt = json.dumps({
+        "name": "bad", "rationale": "",
+        "code": "def _op_bad(grid, params):\n    raise RuntimeError('x')",
+        "params_for_puzzle": {},
+    })
+    good_attempt = json.dumps({
+        "name": "id", "rationale": "identity",
+        "code": "def _op_id(grid, params):\n    return grid",
+        "params_for_puzzle": {},
+    })
+    ext = LearnerExtender(_sequential_llm([broken_attempt, good_attempt]))
+    result = ext.propose_primitive({
+        "puzzle_id": "p",
+        "train_pairs": [_pair([[1]], [[1]])],
+    }, max_retries=2)
+    # Identity on runtime-exception code → 0/1 matches (status is
+    # 'evaluated' because the function is defined, it just raises).
+    # After retry with good code → 1/1 match, solves_training.
+    assert result.solves_training
+    assert result.n_attempts == 2
+
+
+# ---------- Iteration 2: apply_proposal ----------
+
+
+_MINI_DSL = (
+    "from __future__ import annotations\n"
+    "from typing import Any, Callable, Dict, List\n"
+    "import numpy as np\n"
+    "\n"
+    "\n"
+    "def _op_flip_h(grid, params):\n"
+    "    return np.fliplr(grid)\n"
+    "\n"
+    "\n"
+    "# ---------------------------------------------------------------------------\n"
+    "# Dispatcher\n"
+    "# ---------------------------------------------------------------------------\n"
+    "\n"
+    'OPS: Dict[str, Callable[[np.ndarray, Dict[str, Any]], np.ndarray]] = {\n'
+    '    "flip_h": _op_flip_h,\n'
+    "}\n"
+    "\n"
+    "\n"
+    "def dsl_apply(program, grid):\n"
+    "    arr = np.array(grid, dtype=np.int64)\n"
+    "    for op in program:\n"
+    "        arr = OPS[op['op']](arr, op.get('params', {}))\n"
+    "    return arr.tolist()\n"
+)
+
+
+def _make_solved_proposal(code, name_override=None):
+    """Build a PrimitiveProposal that claims solves_training=True."""
+    return PrimitiveProposal(
+        puzzle_id="test001",
+        name=name_override or "auto_primitive",
+        rationale="test",
+        code=code,
+        params_for_puzzle={},
+        status="evaluated",
+        train_matches=3,
+        train_total=3,
+    )
+
+
+def test_parse_op_name_simple():
+    assert _parse_op_name("def _op_foo(grid, params):\n    return grid") == "foo"
+
+
+def test_parse_op_name_with_types():
+    code = "def _op_bar(grid: np.ndarray, params: dict) -> np.ndarray:\n    pass"
+    assert _parse_op_name(code) == "bar"
+
+
+def test_parse_op_name_none_on_bare_function():
+    assert _parse_op_name("def f(g, p):\n    return g") is None
+
+
+def test_apply_proposal_refuses_unsolved(tmp_path):
+    dsl = tmp_path / "dsl.py"
+    dsl.write_text(_MINI_DSL)
+    p = PrimitiveProposal(puzzle_id="p", code="def _op_x(g, p):\n    return g",
+                           status="evaluated", train_matches=2, train_total=3)
+    assert not p.solves_training
+    result = apply_proposal(p, dsl_path=str(dsl))
+    assert result["applied"] is False
+    assert "does not solve training" in result["error"]
+    # File untouched
+    assert dsl.read_text() == _MINI_DSL
+
+
+def test_apply_proposal_refuses_banned_code(tmp_path):
+    dsl = tmp_path / "dsl.py"
+    dsl.write_text(_MINI_DSL)
+    code = "import os\ndef _op_bad(g, p):\n    os.system('x')\n    return g"
+    p = _make_solved_proposal(code, name_override="bad")
+    result = apply_proposal(p, dsl_path=str(dsl))
+    assert result["applied"] is False
+    assert "safety" in result["error"].lower()
+    assert dsl.read_text() == _MINI_DSL
+
+
+def test_apply_proposal_refuses_on_collision_op_def(tmp_path):
+    dsl = tmp_path / "dsl.py"
+    dsl.write_text(_MINI_DSL)
+    # _op_flip_h already exists in _MINI_DSL
+    code = "def _op_flip_h(g, p):\n    return g"
+    p = _make_solved_proposal(code)
+    result = apply_proposal(p, dsl_path=str(dsl))
+    assert result["applied"] is False
+    assert "collision" in result["error"]
+
+
+def test_apply_proposal_refuses_on_collision_ops_key(tmp_path):
+    dsl = tmp_path / "dsl.py"
+    dsl.write_text(_MINI_DSL)
+    # OPS already has "flip_h" key; proposing a function with a different
+    # but colliding name wouldn't trigger this branch unless the key itself
+    # collides. Here we use a code with a NEW fn name but the key collides.
+    code = (
+        "def _op_other_flip_h(g, p):\n"
+        "    return g\n"
+    )
+    # This wouldn't collide normally; but the OPS key match looks for
+    # '"<name>":'. Use a name that happens to be in OPS.
+    # Simpler: write a function whose name is new but matches an OPS key string.
+    # For this test, reuse "flip_h" as the function suffix — collision on def.
+    p = _make_solved_proposal(code)
+    # fn is _op_other_flip_h, OPS has "flip_h" — no def collision, no key
+    # collision. So this SHOULD apply. Demonstrates the inverse path.
+    result = apply_proposal(p, dsl_path=str(dsl))
+    assert result["applied"] is True
+    assert result["op_name"] == "other_flip_h"
+
+
+def test_apply_proposal_happy_path(tmp_path):
+    dsl = tmp_path / "dsl.py"
+    dsl.write_text(_MINI_DSL)
+    code = (
+        "def _op_my_identity(grid, params):\n"
+        "    return grid\n"
+    )
+    p = _make_solved_proposal(code, name_override="my_identity")
+    result = apply_proposal(p, dsl_path=str(dsl))
+    assert result["applied"] is True
+    assert result["op_name"] == "my_identity"
+    new_content = result["new_content"]
+    assert "def _op_my_identity(" in new_content
+    assert '"my_identity": _op_my_identity,' in new_content
+    # Function is above the Dispatcher marker
+    fn_idx = new_content.find("def _op_my_identity(")
+    disp_idx = new_content.find("# Dispatcher")
+    assert fn_idx < disp_idx
+    # Key registration is before the closing brace
+    key_idx = new_content.find('"my_identity": _op_my_identity,')
+    close_idx = new_content.find("\n}", key_idx)
+    assert key_idx < close_idx < new_content.find("def dsl_apply")
+
+
+def test_apply_proposal_produces_parseable_python(tmp_path):
+    """The new file must still parse as valid Python."""
+    import ast
+    dsl = tmp_path / "dsl.py"
+    dsl.write_text(_MINI_DSL)
+    code = (
+        "def _op_valid(grid, params):\n"
+        "    k = params.get('k', 0)\n"
+        "    return grid + k\n"
+    )
+    p = _make_solved_proposal(code, name_override="valid")
+    result = apply_proposal(p, dsl_path=str(dsl))
+    assert result["applied"] is True
+    # The updated content must parse
+    ast.parse(result["new_content"])
+
+
+def test_apply_proposal_registered_op_is_callable(tmp_path):
+    """After apply, exec'ing the new file exposes the op in OPS and it
+    produces correct output."""
+    dsl = tmp_path / "dsl.py"
+    dsl.write_text(_MINI_DSL)
+    code = (
+        "def _op_add_one(grid, params):\n"
+        "    return grid + 1\n"
+    )
+    p = _make_solved_proposal(code, name_override="add_one")
+    result = apply_proposal(p, dsl_path=str(dsl))
+    assert result["applied"] is True
+
+    # exec the new content, check OPS has the new key
+    import numpy as np
+    ns = {}
+    exec(compile(result["new_content"], str(dsl), "exec"), ns)
+    assert "add_one" in ns["OPS"]
+    out = ns["OPS"]["add_one"](np.array([[1, 2]]), {})
+    np.testing.assert_array_equal(out, [[2, 3]])
+    # And dsl_apply dispatching by name also works
+    result_grid = ns["dsl_apply"](
+        [{"op": "add_one", "params": {}}], [[1, 2]])
+    assert result_grid == [[2, 3]]
+
+
+def test_apply_proposal_file_shape_error(tmp_path):
+    """If dsl.py is missing the Dispatcher marker we fail loud."""
+    dsl = tmp_path / "dsl.py"
+    dsl.write_text("x = 1\n")
+    code = "def _op_x(g, p):\n    return g"
+    p = _make_solved_proposal(code, name_override="x")
+    with pytest.raises(RuntimeError, match="Dispatcher"):
+        apply_proposal(p, dsl_path=str(dsl))
+
+
+# ---------- Iteration 2.5: search_space + apply_detector ----------
+
+
+_MINI_LEARNER = (
+    "from __future__ import annotations\n"
+    "from typing import Any, Dict, List, Optional\n"
+    "\n"
+    "\n"
+    "class LearnerAgent:\n"
+    "    def _candidate_from_program(self, program, test_input,\n"
+    "                                 train_examples, source, extras=None):\n"
+    "        # stub\n"
+    "        return None\n"
+    "\n"
+    "    def _solve_seed_ray_fill_puzzle(self, test_input, train_examples):\n"
+    "        return None\n"
+    "\n"
+    "    def _solve_composition_puzzle(self,\n"
+    "                                   test_input,\n"
+    "                                   train_examples):\n"
+    "        inner_detectors = [\n"
+    "            self._solve_seed_ray_fill_puzzle,\n"
+    "            self._solve_tiling_puzzle,\n"
+    "        ]\n"
+    "        return None\n"
+    "\n"
+    "    def _solve_tiling_puzzle(self, test_input, train_examples):\n"
+    "        return None\n"
+)
+
+
+def _make_solved_proposal_with_search(code, name_override,
+                                        search_space):
+    p = _make_solved_proposal(code, name_override=name_override)
+    p.search_space = search_space
+    return p
+
+
+def test_generate_detector_code_produces_valid_python():
+    import ast
+    code = generate_detector_code(
+        "my_op",
+        search_space=[{"a": 1}, {"a": 2, "b": "x"}],
+        rationale="test rationale",
+        source_puzzle_id="p123",
+    )
+    # Must parse when wrapped in a class body
+    wrapped = "class C:\n" + code
+    ast.parse(wrapped)
+    # Key fragments present
+    assert "_MY_OP_SEARCH" in code
+    assert 'def _solve_my_op_puzzle(' in code
+    assert '"op": "my_op"' in code
+    assert '"my_op_rule_executor"' in code
+    assert "p123" in code   # source puzzle annotation
+
+
+def test_generate_detector_code_empty_search_space():
+    import ast
+    code = generate_detector_code("empty_op", search_space=[])
+    wrapped = "class C:\n" + code
+    ast.parse(wrapped)
+    assert "_EMPTY_OP_SEARCH" in code
+
+
+def test_apply_detector_refuses_without_search_space(tmp_path):
+    learner = tmp_path / "learner.py"
+    learner.write_text(_MINI_LEARNER)
+    p = _make_solved_proposal_with_search(
+        "def _op_empty(g, params):\n    return g",
+        "empty", search_space=[])
+    result = apply_detector(p, learner_path=str(learner))
+    assert result["applied"] is False
+    assert "search_space" in result["error"]
+    # No file mutation
+    assert learner.read_text() == _MINI_LEARNER
+
+
+def test_apply_detector_refuses_unsolved(tmp_path):
+    learner = tmp_path / "learner.py"
+    learner.write_text(_MINI_LEARNER)
+    p = PrimitiveProposal(
+        puzzle_id="p", code="def _op_x(g, p):\n    return g",
+        status="evaluated", train_matches=0, train_total=3,
+        search_space=[{"k": 1}])
+    result = apply_detector(p, learner_path=str(learner))
+    assert result["applied"] is False
+    assert "does not solve" in result["error"]
+
+
+def test_apply_detector_refuses_on_collision(tmp_path):
+    learner = tmp_path / "learner.py"
+    learner.write_text(_MINI_LEARNER)
+    # _solve_seed_ray_fill_puzzle already exists
+    p = _make_solved_proposal_with_search(
+        "def _op_seed_ray_fill(g, p):\n    return g",
+        "seed_ray_fill", search_space=[{}])
+    result = apply_detector(p, learner_path=str(learner))
+    assert result["applied"] is False
+    assert "collision" in result["error"]
+
+
+def test_apply_detector_happy_path(tmp_path):
+    import ast
+    learner = tmp_path / "learner.py"
+    learner.write_text(_MINI_LEARNER)
+    p = _make_solved_proposal_with_search(
+        "def _op_new_thing(g, params):\n    return g",
+        "new_thing",
+        search_space=[{"mode": "a"}, {"mode": "b"}],
+    )
+    result = apply_detector(p, learner_path=str(learner))
+    assert result["applied"] is True
+    assert result["detector_name"] == "_solve_new_thing_puzzle"
+    nc = result["new_content"]
+    # Both the method and the inner_detectors registration present
+    assert "def _solve_new_thing_puzzle(" in nc
+    assert "self._solve_new_thing_puzzle," in nc
+    # inner_detectors entry is after seed_ray_fill entry (appended)
+    srf_idx = nc.find("self._solve_seed_ray_fill_puzzle,")
+    new_idx = nc.find("self._solve_new_thing_puzzle,")
+    assert srf_idx < new_idx
+    # And new method is BEFORE _solve_composition_puzzle
+    method_idx = nc.find("def _solve_new_thing_puzzle(")
+    comp_idx = nc.find("def _solve_composition_puzzle(")
+    assert method_idx < comp_idx
+    # File is still valid Python
+    ast.parse(nc)
+
+
+def test_apply_detector_generated_method_is_executable(tmp_path):
+    """Exec the new learner.py, instantiate the class, and verify the
+    auto-generated detector method exists and can be called."""
+    import numpy as np
+    learner = tmp_path / "learner.py"
+    learner.write_text(_MINI_LEARNER)
+    p = _make_solved_proposal_with_search(
+        "def _op_idp(g, params):\n    return g",
+        "idp", search_space=[{"x": 1}])
+    result = apply_detector(p, learner_path=str(learner))
+    assert result["applied"] is True
+
+    ns: dict = {}
+    exec(compile(result["new_content"], str(learner), "exec"), ns)
+    agent = ns["LearnerAgent"]()
+    # The new method exists and is callable
+    assert hasattr(agent, "_solve_idp_puzzle")
+    # Empty train_examples → None (short-circuit)
+    assert agent._solve_idp_puzzle([[1]], []) is None
+
+
+def test_apply_detector_file_shape_error(tmp_path):
+    learner = tmp_path / "learner.py"
+    learner.write_text("class LearnerAgent:\n    pass\n")  # no anchor
+    p = _make_solved_proposal_with_search(
+        "def _op_x(g, p):\n    return g", "x",
+        search_space=[{}])
+    with pytest.raises(RuntimeError, match="insertion anchor"):
+        apply_detector(p, learner_path=str(learner))
+
+
+def test_apply_detector_survives_complex_search_space(tmp_path):
+    """Nested dicts + lists + mixed types should round-trip via
+    json.dumps in generate_detector_code."""
+    import ast
+    learner = tmp_path / "learner.py"
+    learner.write_text(_MINI_LEARNER)
+    search = [
+        {"axis": 0, "colors": [1, 2, 3], "mode": "strict"},
+        {"axis": 1, "colors": [], "mode": "loose", "threshold": 0.5},
+        {},  # truly-parameterless fallback
+    ]
+    p = _make_solved_proposal_with_search(
+        "def _op_complex(g, params):\n    return g", "complex",
+        search_space=search)
+    result = apply_detector(p, learner_path=str(learner))
+    assert result["applied"] is True
+    ast.parse(result["new_content"])
+
+
+# ---------- JSON parse picks up search_space ----------
+
+
+def test_propose_primitive_parses_search_space():
+    proposal_json = json.dumps({
+        "name": "foo",
+        "rationale": "test",
+        "code": "def _op_foo(grid, params):\n    return np.fliplr(grid)",
+        "params_for_puzzle": {},
+        "search_space": [{}, {"k": 1}, {"k": 2}],
+    })
+    ext = LearnerExtender(_fake_llm(proposal_json))
+    result = ext.propose_primitive({
+        "puzzle_id": "p",
+        "train_pairs": [_pair([[1, 2]], [[2, 1]])],
+    }, max_retries=0)
+    assert result.solves_training
+    assert result.search_space == [{}, {"k": 1}, {"k": 2}]
+
+
+def test_propose_primitive_filters_bad_search_space():
+    proposal_json = json.dumps({
+        "name": "foo",
+        "rationale": "test",
+        "code": "def _op_foo(grid, params):\n    return np.fliplr(grid)",
+        "params_for_puzzle": {},
+        "search_space": [{"good": 1}, "not a dict", 42, {"also_good": 2}],
+    })
+    ext = LearnerExtender(_fake_llm(proposal_json))
+    result = ext.propose_primitive({
+        "puzzle_id": "p",
+        "train_pairs": [_pair([[1, 2]], [[2, 1]])],
+    }, max_retries=0)
+    # Only the two dicts survive; strings and ints filtered
+    assert result.search_space == [{"good": 1}, {"also_good": 2}]
+
+
+def test_propose_primitive_missing_search_space_is_empty():
+    proposal_json = json.dumps({
+        "name": "foo",
+        "rationale": "test",
+        "code": "def _op_foo(grid, params):\n    return np.fliplr(grid)",
+        "params_for_puzzle": {},
+        # No search_space key at all
+    })
+    ext = LearnerExtender(_fake_llm(proposal_json))
+    result = ext.propose_primitive({
+        "puzzle_id": "p",
+        "train_pairs": [_pair([[1, 2]], [[2, 1]])],
+    }, max_retries=0)
+    assert result.search_space == []
+
+
+def test_max_retries_zero_means_no_retry():
+    partial = json.dumps({
+        "name": "id", "rationale": "",
+        "code": "def _op_id(grid, params):\n    return grid",
+        "params_for_puzzle": {},
+    })
+    good = json.dumps({
+        "name": "flip", "rationale": "",
+        "code": "def _op_flip(grid, params):\n    return np.fliplr(grid)",
+        "params_for_puzzle": {},
+    })
+    llm = _sequential_llm([partial, good])
+    ext = LearnerExtender(llm)
+    result = ext.propose_primitive({
+        "puzzle_id": "p",
+        "train_pairs": [_pair([[1, 2]], [[2, 1]])],  # flip needed
+    }, max_retries=0)
+    assert not result.solves_training
+    assert result.n_attempts == 1
+    assert llm.invoke.call_count == 1

@@ -841,6 +841,74 @@ def cmd_train_seq2seq(args):
     return 0
 
 
+def cmd_extend_learner(args):
+    """Run the LearnerExtender primitive proposer on a gap report."""
+    from src.agents.learner_extender import LearnerExtender
+
+    if not Path(args.gap_report).exists():
+        print(f"❌ Gap report not found: {args.gap_report}")
+        print("   Run scripts/mine_gaps.py first to produce one.")
+        return 1
+
+    model_name = args.llm_model or "deepseek-v3.1:671b-cloud"
+    llm = _build_solver_llm(verbose=True, model_name=model_name)
+
+    extender = LearnerExtender(llm)
+    report = extender.run_over_gap_report(
+        args.gap_report, limit=args.limit,
+        max_retries=args.max_retries, verbose=True)
+
+    Path(args.output).write_text(json.dumps(report, indent=2))
+
+    print("\n" + "=" * 60)
+    print("EXTENDER SUMMARY")
+    print("=" * 60)
+    print(f"  attempted:        {report['n_attempted']}")
+    print(f"  solved training:  {report['n_training_solved']}")
+    print(f"  correct on test:  {report['n_test_correct']}")
+    print(f"  status counts:    {report['status_counts']}")
+    print(f"\nReport written to {args.output}")
+
+    # Iteration 2: optionally auto-apply the first fully-solving proposal.
+    if args.apply:
+        from src.agents.learner_extender import (
+            commit_proposal_to_branch, PrimitiveProposal,
+        )
+        # Find the first proposal that solves training AND (if a test
+        # pair is available) passes the held-out test.
+        chosen = None
+        for p_dict in report.get("proposals", []):
+            # Accept strictly solved training; prefer test_correct=True,
+            # accept test_correct=None (no held-out available), skip False.
+            if (p_dict.get("status") == "evaluated"
+                    and p_dict.get("train_total", 0) > 0
+                    and p_dict.get("train_matches") == p_dict.get(
+                        "train_total")
+                    and p_dict.get("test_input_correct") is not False):
+                chosen = p_dict
+                break
+        if chosen is None:
+            print("\n--apply: no proposal solved training fully; nothing "
+                  "to apply.")
+            return 0
+        print(f"\n--apply: committing {chosen['name']!r} for "
+              f"{chosen['puzzle_id']}")
+        proposal = PrimitiveProposal(**{
+            k: v for k, v in chosen.items()
+            if k in PrimitiveProposal.__dataclass_fields__
+        })
+        result = commit_proposal_to_branch(
+            proposal, branch_name=args.apply_branch, verbose=True)
+        if result.get("applied"):
+            print(f"  branch: {result['branch']}")
+            print(f"  commit: {result['commit_sha']}")
+            print("  push with: git push -u origin " + result["branch"])
+        else:
+            print(f"  ❌ apply failed: {result.get('error', '(unknown)')}")
+            return 1
+    return 0
+
+
 def cmd_sweep(args):
     """Run a sweep of ConceptSeq2Seq configurations and log all results."""
     from src.transformers.concept_seq2seq import (
@@ -1869,6 +1937,42 @@ def build_parser():
                                             "train_loss_final", "train_time_s"],
                        default="exact_match")
     p_exp.set_defaults(func=cmd_experiments)
+
+    # extend-learner — LLM primitive proposer for primitive_gap puzzles
+    p_ext = sub.add_parser(
+        "extend-learner",
+        help="Propose new DSL primitives for primitive_gap puzzles "
+             "(Iteration 1: proposer only, no codebase mutation)")
+    p_ext.add_argument("--gap-report", type=str,
+                        default="/tmp/gap_report_full.json",
+                        help="Path to a gap report JSON produced by "
+                             "scripts/mine_gaps.py")
+    p_ext.add_argument("--limit", type=int, default=5,
+                        help="Max number of primitive_gap puzzles to "
+                             "propose for (default: 5)")
+    p_ext.add_argument("--output", type=str,
+                        default="/tmp/extender_report.json",
+                        help="Where to write the structured proposal report")
+    p_ext.add_argument("--llm-model", dest="llm_model", type=str,
+                        default=None,
+                        help="Override the Ollama primary model "
+                             "(fallback chain still applies)")
+    p_ext.add_argument("--max-retries", dest="max_retries", type=int,
+                        default=2,
+                        help="Max retry-with-feedback attempts per "
+                             "puzzle after the first try (default: 2, "
+                             "so up to 3 total LLM calls per puzzle)")
+    p_ext.add_argument("--apply", action="store_true",
+                        help="Apply the first proposal that fully "
+                             "solves training (and passes held-out "
+                             "test if provided) to src/transformers/"
+                             "dsl.py + commit on a feature branch. "
+                             "Never pushes.")
+    p_ext.add_argument("--apply-branch", dest="apply_branch", type=str,
+                        default=None,
+                        help="Override the auto-generated branch "
+                             "name (default: extender/<pid>-<op_name>)")
+    p_ext.set_defaults(func=cmd_extend_learner)
 
     # help
     p_help = sub.add_parser("help", help="Show detailed help")
