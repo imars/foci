@@ -2459,8 +2459,14 @@ class EventEmittingRuntime(PARuntime):
 
     # === Loki thinking (extracted for reuse) ===
 
-    async def _loki_think(self, user_prompt: str, session_id: Optional[str] = None) -> LokiActionPlan:
-        """Run Loki's LLM planning — fast, non-blocking."""
+    async def _loki_think(self, user_prompt: str, session_id: Optional[str] = None,
+                          ctx: Optional[TaskContext] = None) -> LokiActionPlan:
+        """Run Loki's LLM planning — fast, non-blocking.
+
+        When `ctx` is provided, the planner's lookup-progress callback
+        is wired so the user sees "🔎 Looking at: ..." messages between
+        tool-use rounds (focus_018+ inc.4).
+        """
         history, notes, deferred, last_result = self._load_context(session_id)
         # Surface this session's already-active scheduled jobs so Loki
         # can reference them and avoid creating duplicates.
@@ -2502,10 +2508,30 @@ class EventEmittingRuntime(PARuntime):
             return self._emit_partial_tokens(
                 chunk_iter, agent="loki",
             )
+
+        # focus_018+ inc.4 — emit a one-line summary to the chat before
+        # each lookup round runs. Without this, the user stares at silence
+        # while reads/greps execute (typically 100-500ms total).
+        on_lookup_round = None
+        if ctx is not None:
+            from src.api.loki_tools import describe_lookup
+
+            def _on_lookup_round(lookups: List[Dict[str, Any]]) -> None:
+                if not lookups:
+                    return
+                summary = ", ".join(describe_lookup(lk) for lk in lookups)
+                self._emit_to_ctx(
+                    ctx, "agent_message", agent="loki",
+                    content=f"🔎 Looking at: {summary}",
+                    is_lookup_progress=True,
+                )
+
+            on_lookup_round = _on_lookup_round
+
         return await asyncio.to_thread(
             loki_plan, user_prompt, history, notes, deferred,
             self._proactivity, llm, last_result, scheduled_jobs,
-            last_error, _stream_fn,
+            last_error, _stream_fn, on_lookup_round,
         )
 
     # === Message interjection (user sends while pipeline runs) ===
@@ -2550,7 +2576,7 @@ class EventEmittingRuntime(PARuntime):
                 return reply
 
             # Loki processes the interjection in parallel
-            action_plan = await self._loki_think(message, session_id=ctx.session_id)
+            action_plan = await self._loki_think(message, session_id=ctx.session_id, ctx=ctx)
             self._emit_to_ctx(ctx, "agent_message", agent="loki",
                               content=action_plan.reply)
             return action_plan.reply
@@ -2756,7 +2782,7 @@ class EventEmittingRuntime(PARuntime):
 
             # Loki thinks (fast LLM call)
             history, notes, deferred, last_result = self._load_context(session_id)
-            action_plan = await self._loki_think(stripped, session_id=session_id)
+            action_plan = await self._loki_think(stripped, session_id=session_id, ctx=ctx)
 
             # Apply proactivity change if requested
             if action_plan.set_proactivity is not None:
