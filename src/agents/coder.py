@@ -742,7 +742,14 @@ class CoderAgent:
                     except Exception:
                         pass
             if tool_executed:
-                git_commit(f"{self.config['commit_message_prefix']} {target_filename}")
+                _ts = state.get("task_slug") or ""
+                if _ts:
+                    git_commit(
+                        f"{self.config['commit_message_prefix']} {target_filename}",
+                        paths=[f"out/{_ts}/"],
+                    )
+                else:
+                    print(f"⚠️ [CoderAgent] Tool-calling mode has no task_slug — skipping commit to avoid sweeping unrelated edits")
                 print(f"✅ [CoderAgent] Tool-calling mode wrote {target_filename}")
                 return {
                     "messages": state.get("messages", []) + [AIMessage(content=f"Handoff to tester: wrote {target_filename} via tools.")],
@@ -1198,7 +1205,13 @@ class CoderAgent:
                     if art_link.is_symlink() or art_link.exists():
                         art_link.unlink()
                     art_link.symlink_to(art_target)
-            git_commit(f"{self.config['commit_message_prefix']} {target_filename}")
+            if task_slug:
+                git_commit(
+                    f"{self.config['commit_message_prefix']} {target_filename}",
+                    paths=[f"out/{task_slug}/"],
+                )
+            else:
+                print(f"⚠️ [CoderAgent] Sandbox write has no task_slug — skipping commit to avoid sweeping unrelated edits")
             artifact_names = [Path(a).name for a in exec_artifacts]
             artifacts_msg = f" → produced: {', '.join(artifact_names)}" if artifact_names else ""
             exec_error_msg = ""
