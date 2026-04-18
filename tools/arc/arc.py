@@ -697,8 +697,12 @@ def cmd_train_seq2seq(args):
         epochs=args.epochs,
         batch_size=args.batch_size,
         learning_rate=args.lr,
+        encoder_type=args.encoder_type,
     )
 
+    # Reload examples with the right encoder shape — training_data_count()
+    # above was encoder-agnostic, but the tensors must match the model.
+    examples = load_training_data(encoder_type=config.encoder_type)
     print(f"\nConfig: {config.to_dict()}\n")
     record = run_experiment(config, examples, notes=args.notes or "")
     return 0
@@ -1475,6 +1479,10 @@ def build_parser():
     p_s2s.add_argument("--epochs", type=int, default=50)
     p_s2s.add_argument("--batch-size", dest="batch_size", type=int, default=16)
     p_s2s.add_argument("--lr", type=float, default=1e-3)
+    p_s2s.add_argument("--encoder-type", dest="encoder_type",
+                        choices=["row", "cell2d"], default="row",
+                        help="Encoder architecture (row: legacy, "
+                             "cell2d: per-cell tokens with 2D PE)")
     p_s2s.add_argument("--notes", type=str, default="")
     p_s2s.set_defaults(func=cmd_train_seq2seq)
 

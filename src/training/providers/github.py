@@ -164,6 +164,7 @@ class GitHubActionsProvider(TrainingProvider):
             ("learning_rate", str(c.get("learning_rate", 1e-3))),
             ("max_seq_len", str(c.get("max_seq_len", 16))),
             ("dropout", str(c.get("dropout", 0.1))),
+            ("encoder_type", str(c.get("encoder_type", "row"))),
         ]
         out = []
         for k, v in pairs:

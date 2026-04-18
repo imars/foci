@@ -1255,7 +1255,7 @@ class LearnerAgent:
                 if use_seq2seq_hint:
                     try:
                         from src.transformers.concept_seq2seq import (
-                            get_latest_seq2seq, build_encoder_input,
+                            get_latest_seq2seq,
                         )
                         from src.transformers.screeners import (
                             encode_screener_profile,
@@ -1263,7 +1263,9 @@ class LearnerAgent:
                         s2s = get_latest_seq2seq()
                         if s2s is not None and profile:
                             profile_vec = encode_screener_profile(profile)
-                            enc_input = build_encoder_input(
+                            # build_input picks the right encoder shape
+                            # (row vs cell2d) based on the loaded config
+                            enc_input = s2s.build_input(
                                 profile_vec, test_input)
                             seq2seq_tokens = s2s.predict_sequence(enc_input)
                     except Exception:
