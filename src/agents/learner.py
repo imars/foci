@@ -197,9 +197,72 @@ Use "unsure" if you can't tell (ambiguous rule, unfamiliar pattern).
 
 
 _ARC_ITERATIVE_SYSTEM = """\
-You are solving an ARC-AGI puzzle iteratively, with validator tools that
-score your proposals. You refine based on quantitative feedback until the
-validators confirm a match.
+You are solving an ARC-AGI puzzle iteratively. On each turn you either
+(A) RUN A TEST against the training pairs using a DSL program, or
+(B) COMMIT candidates for the test input. Use A whenever a rule could
+be expressed as a short DSL program — it's far cheaper to verify a
+program than to guess a grid.
+
+🚨 HARD REQUIREMENT 🚨  If ANY of the valid DSL op names listed below
+(e.g. flip_h, rot90, ray_fill, color_map, gravity, ...) could plausibly
+express the rule you're considering, you MUST emit a ```test block
+FIRST to verify. Skipping straight to `candidates` when a DSL op is in
+reach — especially when your `dsl_tokens` would include one of those
+op names — wastes iterations. Test first; commit only after the test
+passes or you've exhausted the DSL.
+
+═══════════════════════════════════════════════════════════════════
+MODE A — ```test block  (use this FIRST when possible)
+
+To execute a candidate DSL program against ALL training pairs, output
+ONLY a fenced block of the form:
+
+```test
+{"program": [{"op": "flip_h", "params": {}}, {"op": "rot180", "params": {}}]}
+```
+
+Output NOTHING ELSE on a test turn — no prose, no `candidates` block.
+The system will run the program on every training input and reply
+with a per-pair report (match? shape mismatch? cell mismatch count +
+first few diffs + actual grid). You can then emit another ```test
+block, or commit candidates.
+
+Concrete example:
+  Turn 1 (you): ```test\\n{"program": [{"op":"rot90","params":{}}]}\\n```
+  Turn 2 (system): ❌ 0/3 train pairs match; shape mismatch on every pair.
+  Turn 3 (you): ```test\\n{"program": [{"op":"flip_h","params":{}}]}\\n```
+  Turn 4 (system): ✅ all train pairs match.
+  Turn 5 (you): JSON candidates block, status="committed",
+                predicted_output = flip_h applied to test input.
+
+Rules for ```test blocks:
+- `program` is a list of DSL ops. Each op is `{"op": name, "params": {...}}`.
+  Valid op names: flip_h, flip_v, rot90, rot180, rot270, transpose,
+  anti_transpose, gravity, ray_fill, color_map, crop_fixed,
+  crop_bbox_nonzero, crop_bbox_color, crop_bbox_rarest, tile_map,
+  split_merge, periodic_fill, keep_largest_component,
+  crop_to_largest_component, components_serialize,
+  components_frequency_rank, seed_recolor, crop_to_marker_adjacent,
+  shape_match_recolor, block_corner_ray.
+
+  ray_fill hint: projects each non-zero cell's color along one or more
+  directions until it hits another non-zero cell (or the boundary).
+  Params: {"directions": ["down"], "stop_on": "nonzero"}. Use for
+  "extend colored cells along rows/columns/diagonals" puzzles. Available
+  directions: up, down, left, right, up_left, up_right, down_left,
+  down_right. Optional: "seed_colors": [int,...] to restrict which
+  colors emit rays, "paint_color": int to paint a different color than
+  the seed, "stop_on": "boundary" to run all the way to the edge.
+- Unknown ops return an error in the report — that's fine, just try
+  another program.
+- Small budget (a handful of tests per iteration). When the budget is
+  exhausted the system will tell you — then switch to mode B.
+- If a program matches ALL training pairs, stop testing and commit it
+  (mode B, status="committed") with the output applied to the test
+  input.
+- If the rule cannot be expressed in these ops (e.g., requires
+  reasoning not captured by the DSL), skip mode A entirely and go
+  straight to mode B.
 
 ═══════════════════════════════════════════════════════════════════
 HOW SCORING WORKS
@@ -233,9 +296,9 @@ Diagnostic rules:
   both low                           → start over with a fresh hypothesis.
 
 ═══════════════════════════════════════════════════════════════════
-OUTPUT SCHEMA
+MODE B — OUTPUT SCHEMA for the candidates block
 
-Return a JSON object:
+When you are NOT emitting a ```test block, return a JSON object:
 {
   "candidates": [
     {
@@ -259,7 +322,9 @@ Rules:
   at least one of your new candidates should be a REFINEMENT of it (same
   rule family, minor tweaks). This prevents losing progress by abandoning
   a good answer. Only abandon the best if its score is below 0.5.
-- Output ONLY the JSON object, no prose."""
+- On a candidates turn, output ONLY the JSON object, no prose.
+- On a test turn, output ONLY the ```test block, no prose.
+- Never mix modes in one turn."""
 
 
 _ARC_FAILURE_ANALYSIS_SYSTEM = """\
@@ -814,6 +879,7 @@ class LearnerAgent:
                             llm_validator_floor: float = 0.80,
                             llm_override=None,
                             use_seq2seq_hint: bool = True,
+                            test_tool_budget: int = 6,
                             eval_mode: bool = False) -> Dict[str, Any]:
         """Solve an ARC puzzle via an LLM↔transformer conversation loop.
 
@@ -826,6 +892,9 @@ class LearnerAgent:
             parallel_candidates: number of diverse candidates per iteration.
             score_threshold: early-stop when best validator score exceeds this.
             diversity_window: look back this many iterations to detect stagnation.
+            test_tool_budget: max ```test blocks the LLM may execute per
+                iteration. After exhaustion the LLM is forced to commit
+                candidates. 0 disables the TEST protocol entirely.
         """
         import numpy as np
         from src.runtime.arc_data_store import get_store
@@ -1332,14 +1401,34 @@ class LearnerAgent:
                     recursion_partial=recursion_partial,
                 )
 
-                full_prompt = f"{_ARC_ITERATIVE_SYSTEM}\n\n{user_msg}"
-
-                # Invoke LLM (cached per distinct prompt)
+                # Invoke LLM with inline TEST protocol: the LLM may emit
+                # ```test blocks containing a DSL program, and we'll run
+                # it against the training pairs and feed results back in
+                # a follow-up turn before it commits candidates.
                 try:
-                    response_text = store.llm_call(llm, full_prompt).strip()
+                    if test_tool_budget > 0:
+                        response_text, tests_run = (
+                            self._llm_call_with_test_tool(
+                                llm, store,
+                                system_prompt=_ARC_ITERATIVE_SYSTEM,
+                                user_msg=user_msg,
+                                train_examples=train_examples,
+                                max_test_rounds=test_tool_budget,
+                            )
+                        )
+                    else:
+                        full_prompt = (
+                            f"{_ARC_ITERATIVE_SYSTEM}\n\n{user_msg}")
+                        response_text = store.llm_call(
+                            llm, full_prompt).strip()
+                        tests_run = 0
                 except Exception as e:
                     print(f"  ❌ [Iter {iteration}] LLM error: {e}")
                     break
+
+                if tests_run:
+                    print(f"    🧪 [Iter {iteration}] "
+                          f"ran {tests_run} test(s) via TEST protocol")
 
                 # Parse candidates
                 parsed = self._parse_iterative_response(response_text)
@@ -1725,6 +1814,31 @@ class LearnerAgent:
                     f"  i{h['iteration']}: {h['best_score']:.2f}{sub_str} "
                     f"[{tokens}]"
                 )
+
+            # TEST NUDGE: if any prior attempt named a real DSL op in its
+            # dsl_tokens but the score never hit 1.0, push the LLM to
+            # actually TEST that op next time instead of re-guessing.
+            try:
+                from src.transformers.dsl import OPS as _DSL_OPS
+                op_names = set(_DSL_OPS.keys())
+                named_ops = []
+                for h in history[-5:]:
+                    for tok in h.get("dsl_tokens", []) or []:
+                        if tok in op_names and tok not in named_ops:
+                            named_ops.append(tok)
+                hist_top = max(
+                    (h.get("best_score", 0.0) or 0.0) for h in history)
+                if named_ops and hist_top < 0.99:
+                    parts.append(
+                        f"\n🧪 TEST NUDGE: prior attempts named DSL ops "
+                        f"({', '.join(named_ops[:4])}) but no test has "
+                        "been run yet. Emit a ```test block with one of "
+                        "those ops (plus a params guess) BEFORE trying "
+                        "to guess the output grid again — the test "
+                        "report will tell you which params actually match."
+                    )
+            except Exception:
+                pass
 
         if diversity_nudge:
             parts.append(diversity_nudge)
@@ -3122,6 +3236,134 @@ class LearnerAgent:
             off = abs(train_avg - pred_val) > tol
             out[key] = (train_avg, pred_val, off)
         return out
+
+    def _parse_test_blocks(self, text: str) -> List[List[Dict[str, Any]]]:
+        """Extract DSL programs from ```test fenced blocks.
+
+        Returns a list of programs (each a list of op dicts). Blocks that
+        fail to parse as JSON or don't contain a valid `program` list are
+        skipped silently — the wrapper treats an empty list as "no test
+        turn requested." Accepts either `{"program": [...]}` or a bare
+        list as the block body.
+        """
+        if not text:
+            return []
+        programs: List[List[Dict[str, Any]]] = []
+        pattern = re.compile(r"```test\s*\n(.*?)\n```", re.DOTALL)
+        for match in pattern.finditer(text):
+            body = match.group(1).strip()
+            try:
+                parsed = json.loads(body)
+            except json.JSONDecodeError:
+                balanced = self._extract_balanced_json(body)
+                if balanced is None:
+                    continue
+                try:
+                    parsed = json.loads(balanced)
+                except json.JSONDecodeError:
+                    continue
+            program: Any = None
+            if isinstance(parsed, dict) and isinstance(parsed.get("program"),
+                                                         list):
+                program = parsed["program"]
+            elif isinstance(parsed, list):
+                program = parsed
+            if not isinstance(program, list):
+                continue
+            # Each op must be a dict with an `op` key
+            if not all(isinstance(o, dict) and "op" in o for o in program):
+                continue
+            programs.append(program)
+        return programs
+
+    def _llm_call_with_test_tool(self, llm, store,
+                                   system_prompt: str,
+                                   user_msg: str,
+                                   train_examples: List[dict],
+                                   max_test_rounds: int = 6,
+                                   ) -> tuple:
+        """Invoke the LLM with an inline TEST protocol.
+
+        The LLM can emit ```test blocks containing a DSL program; we run
+        each against the training pairs and feed a structured report
+        back as a follow-up turn. Loop exits when the LLM emits no test
+        blocks (i.e., presumably candidates) OR after the test budget
+        is exhausted AND the LLM has been forced to commit.
+
+        Returns (final_response_text, tests_run).
+        """
+        from src.transformers.dsl import (
+            run_program_on_examples, format_test_report,
+        )
+
+        conversation = user_msg
+        tests_run = 0
+        forced = False
+        last_response = ""
+
+        # Safety bound: at most max_test_rounds + 1 LLM calls (one extra
+        # for the forced-commit turn if needed). Plus one more safety cap.
+        for turn in range(max_test_rounds + 3):
+            full_prompt = f"{system_prompt}\n\n{conversation}"
+            response = store.llm_call(llm, full_prompt).strip()
+            last_response = response
+
+            test_programs = self._parse_test_blocks(response)
+
+            if not test_programs:
+                # LLM either committed candidates or produced garbage —
+                # outer parser handles both.
+                return response, tests_run
+
+            if forced:
+                # We already told the LLM tests are exhausted and it
+                # still emitted a test block. Return so the outer
+                # parser can log a parse error.
+                return response, tests_run
+
+            # Execute each test block (cap per-round to keep prompts tight)
+            obs_lines = []
+            for i, prog in enumerate(test_programs[:3]):
+                report = run_program_on_examples(prog, train_examples)
+                tests_run += 1
+                obs_lines.append(
+                    f"Test #{tests_run}:\n"
+                    f"{format_test_report(report)}"
+                )
+                if report.get("all_match"):
+                    obs_lines.append(
+                        "  → this program matches ALL training pairs. "
+                        "Use it on the test input and emit it as a "
+                        "committed candidate."
+                    )
+
+            observation = "\n\n".join(obs_lines)
+
+            if tests_run >= max_test_rounds:
+                continue_instruction = (
+                    f"⚠️  Test budget exhausted ({tests_run}/"
+                    f"{max_test_rounds}). You MUST now emit the final "
+                    "JSON object with 'candidates' — further ```test "
+                    "blocks will NOT be executed."
+                )
+                forced = True
+            else:
+                continue_instruction = (
+                    f"Tests run this iteration: {tests_run}/"
+                    f"{max_test_rounds}. Either emit another ```test "
+                    "block to try a different program, or emit the "
+                    "final JSON object with 'candidates' as specified."
+                )
+
+            conversation = (
+                f"{conversation}\n\n"
+                f"YOUR LAST RESPONSE:\n{response}\n\n"
+                f"TEST RESULTS:\n{observation}\n\n"
+                f"{continue_instruction}"
+            )
+
+        # Hit the hard safety cap — return whatever we have.
+        return last_response, tests_run
 
     def _parse_iterative_response(self, text: str) -> Optional[Dict[str, Any]]:
         """Parse LLM response into a candidates dict.

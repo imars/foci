@@ -1,0 +1,122 @@
+name: Solve ARC Batch (Remote LLM)
+
+# Manually dispatched ARC solve. Runs the iterative solver on a list of
+# puzzles using a remote LLM provider (Anthropic / OpenAI / OpenRouter /
+# Groq) so the work doesn't need the local Ollama box — and so the
+# DeepSeek cloud weekly rate limit is sidestepped.
+#
+# Artifacts:
+#   - data/solve_iter_batch_results_*.json  (per-puzzle status + scores)
+#   - data/arc_iterations.jsonl              (per-iteration trace with
+#                                              dsl_tokens, test events)
+
+on:
+  workflow_dispatch:
+    inputs:
+      puzzles:
+        description: "Comma-separated puzzle IDs, OR 'batch:<n>:<seed>'"
+        required: true
+        default: "batch:20:42"
+      provider:
+        description: "LLM provider"
+        required: true
+        default: "anthropic"
+        type: choice
+        options: [anthropic, openai, openrouter, groq]
+      model:
+        description: "Model name (e.g. claude-sonnet-4-5-20250929, gpt-4o, x-ai/grok-2)"
+        required: true
+        default: "claude-sonnet-4-5-20250929"
+      max_iterations:
+        description: "Max LLM iterations per puzzle"
+        required: false
+        default: "4"
+      test_tool_budget:
+        description: "Max ```test blocks per iteration (0 disables)"
+        required: false
+        default: "6"
+      tag:
+        description: "Tag appended to the results JSON filename"
+        required: false
+        default: "gha"
+
+run-name: "solve-${{ inputs.provider }}-${{ inputs.model }}-${{ inputs.tag }}"
+
+jobs:
+  solve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330  # ~5.5h headroom under 6h hosted-runner cap
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          # CPU torch is required by the screeners even when we don't
+          # run them (import-time checks), but it's small.
+          pip install --index-url https://download.pytorch.org/whl/cpu torch
+          pip install "numpy<2" pyyaml langchain-core
+          # Provider-specific langchain packages — install only what we need
+          case "${{ inputs.provider }}" in
+            anthropic)  pip install langchain-anthropic ;;
+            openai)     pip install langchain-openai ;;
+            openrouter) pip install langchain-openai ;;  # OpenAI-compatible
+            groq)       pip install langchain-groq ;;
+          esac
+
+      - name: Fetch ARC puzzles into ArcDataStore
+        run: python tools/arc/arc.py setup-corpus
+        timeout-minutes: 15
+
+      - name: Resolve puzzle list
+        id: resolve
+        run: |
+          python - <<'PY'
+          import json, os, random, pathlib
+          spec = os.environ["PUZZLES"]
+          if spec.startswith("batch:"):
+              _, n, seed = spec.split(":")
+              ids = json.loads(pathlib.Path("data/arc_training_ids.json").read_text())
+              random.seed(int(seed))
+              picks = random.sample(ids, int(n)) if int(n) < len(ids) else ids
+          else:
+              picks = [x.strip() for x in spec.split(",") if x.strip()]
+          pathlib.Path("puzzle_list.txt").write_text("\n".join(picks))
+          print(f"Resolved {len(picks)} puzzles")
+          PY
+        env:
+          PUZZLES: ${{ inputs.puzzles }}
+
+      - name: Solve
+        env:
+          # Only the secret for the chosen provider is exercised; the
+          # others may be empty without breaking anything.
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+        run: |
+          python tools/arc/arc.py solve-iter-remote \
+            --puzzle-list puzzle_list.txt \
+            --llm-provider "${{ inputs.provider }}" \
+            --llm-model "${{ inputs.model }}" \
+            --max-iterations ${{ inputs.max_iterations }} \
+            --test-tool-budget ${{ inputs.test_tool_budget }} \
+            --tag "${{ inputs.tag }}"
+
+      - name: Upload solver results
+        uses: actions/upload-artifact@v4
+        with:
+          name: solve-results-${{ inputs.tag }}
+          path: |
+            data/solve_iter_batch_results_*.json
+            data/arc_iterations.jsonl
+          retention-days: 14
+          if-no-files-found: error

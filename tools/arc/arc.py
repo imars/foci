@@ -974,6 +974,148 @@ def cmd_solve_iter_batch(args):
     return 0 if correct > 0 else 1
 
 
+def _build_remote_llm(provider: str, model: str):
+    """Construct a LangChain chat model for a remote provider.
+
+    Called by cmd_solve_iter_remote (GitHub Actions entrypoint).
+    Keeps the provider fan-out in one place so new providers are a
+    one-line addition. Reads the relevant API key from the environment.
+    """
+    import os
+    provider = provider.lower()
+    if provider == "anthropic":
+        from langchain_anthropic import ChatAnthropic
+        return ChatAnthropic(
+            model=model,
+            api_key=os.environ["ANTHROPIC_API_KEY"],
+            temperature=0.3, timeout=300, max_tokens=8192,
+        )
+    if provider == "openai":
+        from langchain_openai import ChatOpenAI
+        return ChatOpenAI(
+            model=model,
+            api_key=os.environ["OPENAI_API_KEY"],
+            temperature=0.3, timeout=300, max_tokens=8192,
+        )
+    if provider == "openrouter":
+        from langchain_openai import ChatOpenAI
+        return ChatOpenAI(
+            model=model,
+            api_key=os.environ["OPENROUTER_API_KEY"],
+            base_url="https://openrouter.ai/api/v1",
+            temperature=0.3, timeout=300, max_tokens=8192,
+        )
+    if provider == "groq":
+        from langchain_groq import ChatGroq
+        return ChatGroq(
+            model=model,
+            api_key=os.environ["GROQ_API_KEY"],
+            temperature=0.3, timeout=300, max_tokens=8192,
+        )
+    raise ValueError(
+        f"Unknown provider {provider!r}; expected one of "
+        "anthropic, openai, openrouter, groq")
+
+
+def cmd_solve_iter_remote(args):
+    """Run the iterative solver against a remote LLM on a list of puzzles.
+
+    This is the GitHub Actions entrypoint (see solve-remote.yml). It
+    expects a plain-text file with one puzzle ID per line and a
+    provider/model choice, and writes results to
+    data/solve_iter_batch_results_<tag>.json.
+    """
+    from pathlib import Path
+    import time as _t
+
+    puzzle_list_path = Path(args.puzzle_list)
+    if not puzzle_list_path.exists():
+        print(f"❌ puzzle list not found: {puzzle_list_path}")
+        return 1
+    puzzle_ids = [
+        line.strip() for line in puzzle_list_path.read_text().splitlines()
+        if line.strip() and not line.startswith("#")
+    ]
+    if not puzzle_ids:
+        print("❌ puzzle list is empty")
+        return 1
+
+    print(f"=== solve-iter-remote: {len(puzzle_ids)} puzzles via "
+          f"{args.llm_provider} / {args.llm_model} ===\n")
+
+    from src.runtime.signal_bus import get_signal_bus
+    from src.agents.learner import LearnerAgent
+
+    try:
+        llm = _build_remote_llm(args.llm_provider, args.llm_model)
+    except KeyError as e:
+        print(f"❌ missing API key env var: {e}")
+        return 2
+    except Exception as e:
+        print(f"❌ could not build LLM: {e}")
+        return 2
+
+    learner = LearnerAgent(llm=llm, signal_bus=get_signal_bus())
+
+    results = []
+    for i, pid in enumerate(puzzle_ids):
+        print(f"\n──── [{i+1}/{len(puzzle_ids)}] {pid} ────")
+        t0 = _t.time()
+        try:
+            r = learner.solve_arc_iterative(
+                pid,
+                max_iterations=args.max_iterations,
+                test_tool_budget=args.test_tool_budget,
+                eval_mode=True,  # GHA runs are reproducible; no feedback writes
+            )
+            icon = {"correct": "✅", "wrong": "❌",
+                    "parse_error": "⚠️", "error": "💥"
+                    }.get(r["status"], "?")
+            print(f"  {icon} {r['status']} "
+                  f"(best={r.get('best_score', 0):.3f}, "
+                  f"iters={len(r.get('iterations', []))}, "
+                  f"{r.get('elapsed_s', _t.time() - t0):.1f}s)")
+            results.append(r)
+        except Exception as e:
+            print(f"  💥 exception: {e}")
+            results.append({
+                "puzzle_id": pid, "status": "error", "error": str(e),
+                "elapsed_s": _t.time() - t0,
+            })
+
+    total = len(results)
+    correct = sum(1 for r in results if r.get("status") == "correct")
+    wrong = sum(1 for r in results if r.get("status") == "wrong")
+    errors = sum(1 for r in results
+                  if r.get("status") in ("error", "parse_error"))
+    print(f"\n{'='*60}\nBATCH RESULTS\n{'='*60}")
+    print(f"  correct: {correct}/{total} "
+          f"({correct / max(total, 1) * 100:.0f}%)")
+    print(f"  wrong:   {wrong}")
+    print(f"  errors:  {errors}")
+
+    tag = getattr(args, "tag", None) or "remote"
+    out_path = ROOT / "data" / f"solve_iter_batch_results_{tag}.json"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(out_path, "w") as f:
+        json.dump({
+            "timestamp": _t.time(),
+            "provider": args.llm_provider,
+            "model": args.llm_model,
+            "max_iterations": args.max_iterations,
+            "test_tool_budget": args.test_tool_budget,
+            "n_puzzles": total,
+            "correct": correct,
+            "tag": tag,
+            "results": [
+                {k: v for k, v in r.items() if k != "iterations"}
+                for r in results
+            ],
+        }, f, indent=2, default=str)
+    print(f"\nSaved to {out_path}")
+    return 0 if correct > 0 else 1
+
+
 def cmd_solve_iter(args):
     """Solve a puzzle using the iterative LLM↔transformer conversation loop."""
     pid = _resolve_puzzle(args.id)
@@ -988,14 +1130,22 @@ def cmd_solve_iter(args):
     from src.agents.analyst import AnalystAgent
 
     signal_bus = get_signal_bus()
+    model_name = getattr(args, "llm_model", None) or "deepseek-v3.1:671b-cloud"
+    # Local models generate at ~1-3 tok/s on CPU; cap num_predict so a
+    # turn finishes in minutes instead of hours. Cloud models keep the
+    # larger budget.
+    is_local = "cloud" not in model_name
+    num_predict = 1024 if is_local else 16384
+    req_timeout = 300 if is_local else 600
     try:
         from langchain_ollama import ChatOllama
         llm = ChatOllama(
-            model="deepseek-v3.1:671b-cloud",
+            model=model_name,
             base_url="http://localhost:11434",
-            temperature=0.3, timeout=600, num_predict=16384,
+            temperature=0.3, timeout=req_timeout, num_predict=num_predict,
         )
-        print("Using DeepSeek V3.1 (671B cloud)")
+        print(f"Using Ollama model: {model_name} "
+              f"(num_predict={num_predict})")
     except Exception:
         llm = get_llm(remote=True)
 
@@ -1504,6 +1654,9 @@ def build_parser():
                        help="Disable in-place concept + validator feedback "
                             "writes so the run is reproducible (default: "
                             "learning enabled)")
+    p_si.add_argument("--llm-model", dest="llm_model", type=str, default=None,
+                       help="Ollama model to use (e.g. qwen3:4b). "
+                            "Default: deepseek-v3.1:671b-cloud.")
     p_si.set_defaults(func=cmd_solve_iter)
 
     # solve-iter-batch
@@ -1531,6 +1684,27 @@ def build_parser():
     p_sib.add_argument("--tag", dest="tag", type=str, default=None,
                         help="Tag appended to the results JSON filename")
     p_sib.set_defaults(func=cmd_solve_iter_batch)
+
+    # solve-iter-remote — GitHub Actions entry point
+    p_sir = sub.add_parser(
+        "solve-iter-remote",
+        help="Iterative solver against a remote LLM (Anthropic/OpenAI/"
+             "OpenRouter/Groq). Used by .github/workflows/solve-remote.yml.")
+    p_sir.add_argument("--puzzle-list", dest="puzzle_list", required=True,
+                        help="Path to a text file, one puzzle ID per line.")
+    p_sir.add_argument("--llm-provider", dest="llm_provider", required=True,
+                        choices=["anthropic", "openai", "openrouter", "groq"])
+    p_sir.add_argument("--llm-model", dest="llm_model", required=True,
+                        help="Model name for the chosen provider.")
+    p_sir.add_argument("--max-iterations", dest="max_iterations",
+                        type=int, default=4)
+    p_sir.add_argument("--test-tool-budget", dest="test_tool_budget",
+                        type=int, default=6,
+                        help="Max ```test blocks the LLM may execute per "
+                             "iteration. 0 disables the TEST protocol.")
+    p_sir.add_argument("--tag", dest="tag", type=str, default=None,
+                        help="Tag appended to the results JSON filename")
+    p_sir.set_defaults(func=cmd_solve_iter_remote)
 
     # probe
     p_probe = sub.add_parser(
