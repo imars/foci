@@ -87,9 +87,11 @@ REQUIREMENTS:
 """
 import argparse
 import json
+import os
 import random
 import sys
 from pathlib import Path
+from typing import Any, List, Tuple
 
 # arc.py used to live at the repo root; PR #277 relocated it to
 # tools/arc/. ROOT must still point at the repo root so `import src...`
@@ -106,6 +108,127 @@ LAST_RUN_FILE = ROOT / "data/arc_last_run.json"
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+def _build_solver_llm(verbose: bool = True):
+    """Build the LLM for the iterative solver.
+
+    Returns a FallbackLLM whose primary is DeepSeek V3.1 (Ollama
+    cloud) and fallback is Anthropic claude-sonnet-4-20250514 when
+    ANTHROPIC_API_KEY is present. If Anthropic isn't configured, the
+    return is just the DeepSeek client (still compatible with the
+    caller — same .invoke() surface). If DeepSeek can't be built, we
+    fall through to get_llm(remote=True).
+
+    This exists so solve / solve-iter / solve-iter-batch all share a
+    single LLM-construction recipe. Previously each had its own
+    ChatOllama constructor with no runtime fallback — a rate-limit
+    on the primary turned every puzzle into parse_error.
+    """
+    # Load .env so provider keys are visible when arc.py is invoked
+    # without the shell env being pre-populated.
+    try:
+        from dotenv import load_dotenv
+        load_dotenv()
+    except ImportError:
+        pass
+
+    primary = None
+    try:
+        from langchain_ollama import ChatOllama
+        primary = ChatOllama(
+            model="deepseek-v3.1:671b-cloud",
+            base_url="http://localhost:11434",
+            temperature=0.3, timeout=600, num_predict=16384,
+        )
+        if verbose:
+            print("Using DeepSeek V3.1 (671B cloud)")
+    except Exception as e:
+        if verbose:
+            print(f"Ollama fallback: {e}")
+        from src.utils.llm_utils import get_llm
+        return get_llm(remote=True)
+
+    # Build fallback chain from the pre-warmed provider pool that the
+    # rest of the pipeline uses (single source of truth — see
+    # src/runtime/llm_provider.py::_get_provider_pool).
+    providers: List[Tuple[str, Any]] = [
+        ("ollama_deepseek_v3.1", primary),
+    ]
+    try:
+        from src.runtime.llm_provider import _get_provider_pool
+        pool = _get_provider_pool()
+
+        # Groq and Anthropic aren't in the OpenAI-compatible
+        # _REMOTE_PROVIDERS pool (they use their own langchain
+        # packages). Construct them separately when keys exist —
+        # Groq for fast 70B inference, Anthropic for strong reasoning.
+        import yaml
+        cfg: dict = {}
+        mp = ROOT / "config/model_priority.yaml"
+        if mp.exists():
+            try:
+                with open(mp) as f:
+                    cfg = yaml.safe_load(f) or {}
+            except Exception:
+                pass
+
+        groq_key = os.getenv("GROQ_API_KEY", "").strip()
+        if groq_key:
+            try:
+                from langchain_groq import ChatGroq
+                groq_model = (cfg.get("priority_groq") or
+                                ["llama-3.3-70b-versatile"])[0]
+                providers.append(("groq", ChatGroq(
+                    model=groq_model, temperature=0.3, max_tokens=4096,
+                )))
+                if verbose:
+                    print(f"Fallback ready: groq {groq_model}")
+            except Exception as e:
+                if verbose:
+                    print(f"Fallback skipped (groq): {e}")
+
+        anth_key = os.getenv("ANTHROPIC_API_KEY", "").strip()
+        if anth_key:
+            try:
+                from langchain_anthropic import ChatAnthropic
+                anth_model = (cfg.get("priority_anthropic") or
+                                ["claude-sonnet-4-20250514"])[0]
+                providers.append(("anthropic", ChatAnthropic(
+                    model=anth_model, api_key=anth_key,
+                    temperature=0.3, max_tokens=4096,
+                )))
+                if verbose:
+                    print(f"Fallback ready: anthropic {anth_model}")
+            except Exception as e:
+                if verbose:
+                    print(f"Fallback skipped (anthropic): {e}")
+
+        for pname, llm in pool.items():
+            providers.append((pname, llm))
+            if verbose:
+                model = getattr(llm, "model", "?")
+                print(f"Fallback ready: {pname} ({model})")
+    except Exception as e:
+        if verbose:
+            print(f"Provider pool unavailable ({e}); primary only")
+
+    if len(providers) == 1:
+        if verbose:
+            print("⚠️ No fallback providers configured (no API keys). "
+                  "Primary 429s will surface as parse_error.")
+        return primary
+
+    # Wire in the shared health registry so rate-limit events feed
+    # the circuit-breaker / load-spread logic used elsewhere.
+    try:
+        from src.runtime.provider_health import ProviderHealthRegistry
+        registry = ProviderHealthRegistry.get_instance()
+    except Exception:
+        registry = None
+
+    from src.utils.fallback_llm import FallbackLLM
+    return FallbackLLM(providers, health_registry=registry)
 
 def _load_all_ids():
     """Load the cached 400 ARC training puzzle IDs."""
@@ -842,15 +965,7 @@ def cmd_solve_iter_batch(args):
     from src.agents.analyst import AnalystAgent
 
     signal_bus = get_signal_bus()
-    try:
-        from langchain_ollama import ChatOllama
-        llm = ChatOllama(
-            model="deepseek-v3.1:671b-cloud",
-            base_url="http://localhost:11434",
-            temperature=0.3, timeout=600, num_predict=16384,
-        )
-    except Exception:
-        llm = get_llm(remote=True)
+    llm = _build_solver_llm(verbose=True)
 
     learner = LearnerAgent(llm=llm, signal_bus=signal_bus)
 
@@ -992,16 +1107,7 @@ def cmd_solve_iter(args):
     from src.agents.analyst import AnalystAgent
 
     signal_bus = get_signal_bus()
-    try:
-        from langchain_ollama import ChatOllama
-        llm = ChatOllama(
-            model="deepseek-v3.1:671b-cloud",
-            base_url="http://localhost:11434",
-            temperature=0.3, timeout=600, num_predict=16384,
-        )
-        print("Using DeepSeek V3.1 (671B cloud)")
-    except Exception:
-        llm = get_llm(remote=True)
+    llm = _build_solver_llm(verbose=True)
 
     learner = LearnerAgent(llm=llm, signal_bus=signal_bus)
     analyst = AnalystAgent(signal_bus=signal_bus, llm=llm)
@@ -1277,15 +1383,10 @@ def _run_solver(ids=None, puzzles=5, start=0, attempts=1,
     model_pool = None
 
     try:
-        from langchain_ollama import ChatOllama
-        llm = ChatOllama(
-            model="deepseek-v3.1:671b-cloud",
-            base_url="http://localhost:11434",
-            temperature=0.3, timeout=600, num_predict=16384,
-        )
-        print("Using DeepSeek V3.1 (671B cloud)")
+        llm = _build_solver_llm(verbose=True)
 
         if parallel:
+            from langchain_ollama import ChatOllama
             model_pool = [("deepseek-v3.1:671b-cloud", llm)]
             for name in ["qwen3:4b", "llama3.2:latest"]:
                 try:
