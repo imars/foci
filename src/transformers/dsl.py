@@ -372,6 +372,105 @@ def _op_block_corner_ray(grid: np.ndarray,
     return out
 
 
+def _op_seed_ray_fill(grid: np.ndarray,
+                        params: Dict[str, Any]) -> np.ndarray:
+    """Each selected seed cell emits rays of its color in given
+    directions until a stop condition.
+
+    Generalization of block_corner_ray to single cells:
+      - block_corner_ray requires rectangular solid blocks; here a
+        "seed" is any single cell satisfying the selector below.
+      - rays are (dy, dx) vectors; cardinal and diagonal both work.
+        Multiple rays fire simultaneously from each seed.
+      - propagation stops at grid boundary, or (optionally) when the
+        ray hits another non-zero cell in the ORIGINAL input.
+
+    params:
+      rays: list of [dy, dx] pairs. Each pair is applied from every
+        seed as (y + k*dy, x + k*dx) for k=1,2,... until stop.
+      seeds: "all_nonzero" (default) | "singletons" | "color:<int>"
+        - all_nonzero: every cell with value != 0 is a seed
+        - singletons: only size-1 connected components are seeds
+          (4-connectivity)
+        - color:N: only cells with value == N are seeds
+      stop_at: "boundary" (default) | "nonzero"
+        - boundary: ray walks until it leaves the grid
+        - nonzero: ray stops one step before a non-zero cell in the
+          original input (excluding other seeds to avoid self-stop)
+      preserve_seeds: bool (default True) — keep original seed cells
+        in the output. False lets ray-fill overwrite the seeds (rare;
+        useful when the seed is encoded differently than the rays).
+
+    Shape contract: same-shape input → output. Ops with overlapping
+    rays from different-colored seeds have first-write-wins behavior
+    (deterministic iteration order).
+
+    Raises ValueError on unknown selector/stop string or empty rays.
+    """
+    rays = params.get("rays") or []
+    if not rays:
+        raise ValueError("seed_ray_fill: empty rays list")
+    seeds_mode = params.get("seeds", "all_nonzero")
+    stop_at = params.get("stop_at", "boundary")
+    preserve_seeds = bool(params.get("preserve_seeds", True))
+
+    h, w = grid.shape
+    # Resolve seed cells -> list of (y, x) in a stable order
+    if seeds_mode == "all_nonzero":
+        ys, xs = np.where(grid != 0)
+        seed_cells = list(zip(ys.tolist(), xs.tolist()))
+    elif seeds_mode == "singletons":
+        comps = _connected_components(grid, connectivity=4)
+        seed_cells = [c["cells"][0] for c in comps if c["size"] == 1]
+    elif isinstance(seeds_mode, str) and seeds_mode.startswith("color:"):
+        try:
+            target = int(seeds_mode.split(":", 1)[1])
+        except (ValueError, IndexError):
+            raise ValueError(
+                f"seed_ray_fill: bad seeds selector {seeds_mode!r}")
+        ys, xs = np.where(grid == target)
+        seed_cells = list(zip(ys.tolist(), xs.tolist()))
+    else:
+        raise ValueError(
+            f"seed_ray_fill: unknown seeds selector {seeds_mode!r}")
+
+    if stop_at not in ("boundary", "nonzero"):
+        raise ValueError(
+            f"seed_ray_fill: unknown stop_at {stop_at!r}")
+
+    out = grid.copy()
+    # Pre-compute a mask of "original non-zero cells excluding seeds"
+    # so nonzero-stop doesn't bounce off the seeds themselves.
+    if stop_at == "nonzero":
+        nonseed_mask = (grid != 0)
+        for (sy, sx) in seed_cells:
+            nonseed_mask[sy, sx] = False
+
+    for (sy, sx) in seed_cells:
+        color = int(grid[sy, sx])
+        for ray in rays:
+            if len(ray) != 2:
+                raise ValueError(
+                    f"seed_ray_fill: ray {ray!r} must be [dy, dx]")
+            dy, dx = int(ray[0]), int(ray[1])
+            if dy == 0 and dx == 0:
+                raise ValueError(
+                    "seed_ray_fill: [0, 0] ray has no direction")
+            ry, rx = sy + dy, sx + dx
+            while 0 <= ry < h and 0 <= rx < w:
+                if stop_at == "nonzero" and nonseed_mask[ry, rx]:
+                    break
+                out[ry, rx] = color
+                ry += dy
+                rx += dx
+
+    if not preserve_seeds:
+        for (sy, sx) in seed_cells:
+            out[sy, sx] = 0
+
+    return out
+
+
 def _op_shape_match_recolor(grid: np.ndarray,
                               params: Dict[str, Any]) -> np.ndarray:
     """Recolor background-color components that shape-match a template.
@@ -860,6 +959,7 @@ OPS: Dict[str, Callable[[np.ndarray, Dict[str, Any]], np.ndarray]] = {
     "crop_to_marker_adjacent": _op_crop_to_marker_adjacent,
     "shape_match_recolor": _op_shape_match_recolor,
     "block_corner_ray": _op_block_corner_ray,
+    "seed_ray_fill": _op_seed_ray_fill,
 }
 
 
@@ -953,6 +1053,15 @@ def _op_tokens(op: DslOp) -> List[str]:
         return [
             name,
             f"conn={params.get('connectivity', 4)}",
+        ]
+    if name == "seed_ray_fill":
+        rays = params.get("rays") or []
+        ray_tok = ",".join(f"{r[0]},{r[1]}" for r in rays)
+        return [
+            name,
+            f"rays=[{ray_tok}]",
+            f"seeds={params.get('seeds', 'all_nonzero')}",
+            f"stop={params.get('stop_at', 'boundary')}",
         ]
     if name == "components_frequency_rank":
         return [

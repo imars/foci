@@ -1120,6 +1120,41 @@ class LearnerAgent:
                     result["elapsed_s"] = round(time.time() - start, 1)
                     return result
 
+            # Seed-ray-fill rule executor: each selected seed cell
+            # emits rays of its color in a fixed local pattern
+            # (column, row, cross, X, …). Generalizes
+            # block_corner_ray to 1×1 seeds. Catches d037b0a7
+            # (column replicate), b190f7f5 (plus patterns), etc.
+            seed_ray_candidate = self._solve_seed_ray_fill_puzzle(
+                test_input, train_examples)
+            if seed_ray_candidate is not None:
+                shape = (
+                    f"{len(seed_ray_candidate['predicted_output'])}x"
+                    f"{len(seed_ray_candidate['predicted_output'][0])}")
+                match = seed_ray_candidate.get("_training_match", False)
+                pat = seed_ray_candidate.get("_ray_pattern", "?")
+                seeds = seed_ray_candidate.get("_seeds", "?")
+                stop = seed_ray_candidate.get("_stop_at", "?")
+                print(f"  🧪 [RuleExecutor] seed_ray_fill candidate "
+                      f"ready pattern={pat} seeds={seeds} stop={stop} "
+                      f"({shape}, training_match={match})")
+                if match:
+                    print(f"  🎯 [RuleExecutor] seed_ray_fill "
+                          f"training_match=True — short-circuiting")
+                    pred = seed_ray_candidate["predicted_output"]
+                    result["predicted"] = pred
+                    result["rule_description"] = seed_ray_candidate["rule"]
+                    result["best_score"] = 1.0
+                    result["best_iteration"] = -1
+                    result["iterations"] = []
+                    result["model_used"] = "seed_ray_fill_rule_executor"
+                    if expected and self._grids_equal(pred, expected):
+                        result["status"] = "correct"
+                    else:
+                        result["status"] = "wrong"
+                    result["elapsed_s"] = round(time.time() - start, 1)
+                    return result
+
             # Periodic-fill rule executor: output is a periodic tile
             # pattern; input is the same pattern with some cells
             # zeroed; task is to fill the zeros from the periodic
@@ -2632,6 +2667,77 @@ class LearnerAgent:
                 mapping[color] = list(best)
         return mapping if mapping else None
 
+    # Candidate patterns for seed_ray_fill. Enumerated as data so a
+    # future auto-wiring layer can extend coverage by appending without
+    # refactoring control flow — see project_learner_self_sustainment.md.
+    _SEED_RAY_FILL_SEARCH = [
+        # (label, rays)
+        ("down",           [[1, 0]]),
+        ("up",             [[-1, 0]]),
+        ("right",          [[0, 1]]),
+        ("left",           [[0, -1]]),
+        ("vertical",       [[1, 0], [-1, 0]]),
+        ("horizontal",     [[0, 1], [0, -1]]),
+        ("cross",          [[1, 0], [-1, 0], [0, 1], [0, -1]]),
+        ("diag_dr",        [[1, 1]]),
+        ("diag_dl",        [[1, -1]]),
+        ("diag_ur",        [[-1, 1]]),
+        ("diag_ul",        [[-1, -1]]),
+        ("x",              [[1, 1], [1, -1], [-1, 1], [-1, -1]]),
+        ("star8",          [[1, 0], [-1, 0], [0, 1], [0, -1],
+                              [1, 1], [1, -1], [-1, 1], [-1, -1]]),
+    ]
+    _SEED_RAY_FILL_SELECTORS = ("all_nonzero", "singletons")
+    _SEED_RAY_FILL_STOPS = ("boundary", "nonzero")
+
+    def _solve_seed_ray_fill_puzzle(self,
+                                      test_input: List[List[int]],
+                                      train_examples: List[dict]
+                                      ) -> Optional[Dict[str, Any]]:
+        """Rule executor for "each seed emits rays of its color in a
+        fixed local pattern" puzzles (d037b0a7 column replicate,
+        b190f7f5 plus patterns, etc.).
+
+        Shape contract: same-shape input → output.
+
+        Detector: grid-search over {ray pattern} × {seed selector} ×
+        {stop condition}. Small enumeration (~13 × 2 × 2 = 52) and the
+        candidate helper verifies training_match for us, so the first
+        combination that reproduces every training pair exactly wins.
+        Return that program wrapped as a candidate; return None if no
+        combination covers all training pairs.
+        """
+        if not train_examples or not test_input or not test_input[0]:
+            return None
+
+        # Same-shape-only check — cheaper than running the DSL 52 times.
+        for ex in train_examples:
+            if (len(ex["input"]) != len(ex["output"])
+                    or len(ex["input"][0]) != len(ex["output"][0])):
+                return None
+
+        for label, rays in self._SEED_RAY_FILL_SEARCH:
+            for seeds in self._SEED_RAY_FILL_SELECTORS:
+                for stop_at in self._SEED_RAY_FILL_STOPS:
+                    program = [{
+                        "op": "seed_ray_fill",
+                        "params": {
+                            "rays": rays,
+                            "seeds": seeds,
+                            "stop_at": stop_at,
+                        },
+                    }]
+                    cand = self._candidate_from_program(
+                        program, test_input, train_examples,
+                        source="seed_ray_fill_rule_executor",
+                        extras={"_ray_pattern": label,
+                                 "_seeds": seeds,
+                                 "_stop_at": stop_at},
+                    )
+                    if cand and cand.get("_training_match"):
+                        return cand
+        return None
+
     def _solve_split_merge_puzzle(self,
                                     test_input: List[List[int]],
                                     train_examples: List[dict]
@@ -2833,6 +2939,7 @@ class LearnerAgent:
             self._solve_object_level_puzzle,
             self._solve_split_merge_puzzle,
             self._solve_periodic_fill_puzzle,
+            self._solve_seed_ray_fill_puzzle,
             self._solve_tiling_puzzle,
         ]
 
