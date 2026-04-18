@@ -41,7 +41,23 @@ class ModelSelector:
         self.tier_config = _CONFIG.get("tiers", {})
         self.escalation_threshold = _CONFIG.get("escalation_threshold", 2)
         self._models_cache: list[dict] | None = None
+        # Models/sentinels marked unavailable for this session (e.g. 429
+        # weekly-quota). Checked by escalate() and _usable_models() so
+        # the rest of the session stops picking dead targets.
+        self._disabled_models: set[str] = set()
         print(f"✅ [ModelSelector] Initialized (ollama: {self.ollama_host})")
+
+    def mark_unavailable(self, model_name: str) -> None:
+        """Exclude a model/sentinel from future selection and escalation
+        for the lifetime of this ModelSelector (session)."""
+        if not model_name:
+            return
+        if model_name not in self._disabled_models:
+            self._disabled_models.add(model_name)
+            print(f"🚫 [ModelSelector] {model_name} marked unavailable for this session")
+
+    def is_model_available(self, model_name: str) -> bool:
+        return model_name not in self._disabled_models
 
     def discover_models(self) -> list[dict]:
         """Query Ollama API for installed models, sorted by parameter size ascending."""
@@ -97,18 +113,30 @@ class ModelSelector:
         return cfg.get("min_params_b", 0.0)
 
     def _usable_models(self) -> list[dict]:
-        """Return models suitable for code generation (excludes slow reasoning models)."""
-        return [m for m in self.discover_models() if not m.get("slow_reasoning", False)]
+        """Return models suitable for code generation (excludes slow reasoning
+        models and any this session has marked unavailable)."""
+        return [
+            m for m in self.discover_models()
+            if not m.get("slow_reasoning", False)
+            and m["name"] not in self._disabled_models
+        ]
 
     def get_model_params(self, model_name: str) -> float:
-        """Return parameter count in billions for a model. Cloud/remote → 100.0."""
+        """Return parameter count in billions for a model.
+
+        Prefer the real size from Ollama's /api/tags (e.g. 671B for
+        deepseek-v3.1:671b-cloud) so escalate() doesn't see the same
+        cloud model as simultaneously "smaller" (100.0) and "larger"
+        (671.0) than itself. Remote sentinels and unknown cloud models
+        fall back to 100.0 as a sensible "large" default.
+        """
         if model_name in ("__openrouter__", "__groq__", "__cerebras__"):
-            return 100.0
-        if "cloud" in model_name:
             return 100.0
         for m in self.discover_models():
             if m["name"] == model_name:
                 return m["params_b"]
+        if "cloud" in model_name:
+            return 100.0
         return 0.0
 
     def select_model(self, query: str, preference: str = None) -> str:
@@ -197,12 +225,20 @@ class ModelSelector:
 
     def escalate(self, current_model: str) -> Optional[str]:
         """Find the next larger model after current_model. Returns None if at the top.
+        Skips models marked unavailable via mark_unavailable() (e.g. after a 429),
+        and never returns current_model itself.
         Uses get_model_params() to handle cloud/remote sentinels (__openrouter__, __groq__, *cloud*)."""
         models = self._usable_models()
         current_params = self.get_model_params(current_model)
 
-        # Find the next usable model that's strictly larger
+        # Find the next usable model that's strictly larger, skipping the
+        # current model itself (guards against get_model_params / discover
+        # size mismatches) and anything marked unavailable this session.
         for m in models:
+            if m["name"] == current_model:
+                continue
+            if m["name"] in self._disabled_models:
+                continue
             if m["params_b"] > current_params:
                 print(f"⬆️ [ModelSelector] Escalating: {current_model} → {m['name']} ({m['params_b']}B)")
                 return m["name"]
@@ -215,6 +251,8 @@ class ModelSelector:
             ("__groq__", "GROQ_API_KEY", "Groq"),
         ]
         for sentinel, env_key, label in _remote_chain:
+            if sentinel in self._disabled_models:
+                continue
             if current_model != sentinel and os.getenv(env_key, "").strip():
                 print(f"⬆️ [ModelSelector] Escalating to {label} (remote)")
                 return sentinel

@@ -10,6 +10,7 @@ Builds files incrementally: reads existing output, extends/fixes based on tester
 """
 import asyncio
 from src.types.agent_state import AgentState
+from src.utils.fallback_llm import _is_rate_limit_error
 from src.utils.llm_utils import safe_invoke
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.language_models import BaseLanguageModel
@@ -923,17 +924,27 @@ class CoderAgent:
                     print(f"⚠️ [CoderAgent] Attempt {attempt + 1}/{max_gen_attempts}: no code extracted")
             except Exception as e:
                 print(f"⚠️ [CoderAgent] Attempt {attempt + 1}/{max_gen_attempts} failed: {e}")
+                # 429 / weekly-quota: exclude this model from further
+                # escalation in this session so we don't pick it again.
+                if self.model_selector and _is_rate_limit_error(e):
+                    print(f"🚫 [CoderAgent] {current_model} rate-limited (429) — excluding from escalation pool")
+                    self.model_selector.mark_unavailable(current_model)
 
             # Escalate to a larger model for the next attempt
             if self.model_selector and attempt < max_gen_attempts - 1:
                 next_model = self.model_selector.escalate(current_model)
-                if next_model:
+                if next_model and next_model != current_model:
                     try:
                         llm_for_generation = self.model_selector.get_llm(next_model)
                         current_model = next_model
                         print(f"⬆️ [CoderAgent] Escalating to {next_model} for retry")
                     except Exception as e:
                         print(f"⚠️ [CoderAgent] Escalation failed: {e}")
+                else:
+                    # No alternative available — retrying the same dead
+                    # model would just reproduce the failure.
+                    print(f"🛑 [CoderAgent] No alternative model available; stopping retries")
+                    break
 
         # All attempts exhausted — write best content if we have any (better than nothing)
         # But for Python files, don't overwrite valid code with syntax-broken code
