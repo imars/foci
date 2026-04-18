@@ -3072,6 +3072,29 @@ class EventEmittingRuntime(PARuntime):
                 print(f"🔍 [Loki] Analyst fallback: injected analyst for query: {stripped[:60]}")
 
             # Non-pipeline actions (researcher, analyst, triage standalone)
+            # Observability: print every action the planner emitted so
+            # silent no-ops and paraphrased-task-field failures are
+            # visible in the log. Without this, a planner that emits
+            # zero actions (reply-only) looks identical to one that
+            # dispatches correctly, and a planner that summarises a
+            # verbatim brief into a short description is invisible
+            # until the downstream agent hallucinates.
+            if action_plan.actions:
+                print(f"🎬 [Loki] planner emitted {len(action_plan.actions)} action(s) for task {task_id}:")
+                for _i, _a in enumerate(action_plan.actions):
+                    _task_str = str(_a.get("task", ""))
+                    _keys = sorted(k for k in _a.keys() if k != "task")
+                    print(
+                        f"   [{_i}] agent={_a.get('agent','?')} "
+                        f"task_len={len(_task_str)} "
+                        f"keys={_keys}"
+                    )
+                    if _task_str:
+                        _preview = _task_str.replace("\n", " ")[:200]
+                        print(f"       task_preview={_preview!r}")
+            else:
+                print(f"🎬 [Loki] planner emitted 0 actions for task {task_id} (reply-only)")
+
             for action in action_plan.actions:
                 agent_name = action.get("agent", "")
                 agent_task = action.get("task", stripped)
