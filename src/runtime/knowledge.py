@@ -140,6 +140,33 @@ def apply_template_step(step: dict) -> str:
     return template.replace("{CODE}", "").strip() + "\n"
 
 
+_DEDUPE_TAGS = ("form", "style")
+
+
+def _dedupe_wholesale_blocks(existing_code: str, snippet: str) -> str:
+    """Strip a top-level <form>/<style> block from existing_code when the
+    snippet contains a replacement for it.
+
+    Small-model diff-mode output often rebuilds a whole <form>...</form>
+    or <style>...</style> block as part of a "fix". The default splice
+    is additive, so that snippet piles a second form/style onto the
+    file → tester keeps failing → loop. This helper removes the
+    existing block so the splice lands cleanly.
+
+    Conservative: only acts when BOTH the existing file and the snippet
+    contain EXACTLY ONE matching block. Files with legitimately
+    multiple forms/styles are untouched.
+    """
+    result = existing_code
+    for tag in _DEDUPE_TAGS:
+        pat = re.compile(rf"<{tag}\b[^>]*>[\s\S]*?</{tag}>", re.IGNORECASE)
+        existing_matches = pat.findall(result)
+        snippet_matches = pat.findall(snippet)
+        if len(existing_matches) == 1 and len(snippet_matches) == 1:
+            result = pat.sub("", result, count=1)
+    return result
+
+
 def splice_step_output(existing_code: str, snippet: str, filename: str,
                        diff_hint: str = None) -> str:
     """Splice a code snippet into an existing file.
@@ -151,10 +178,20 @@ def splice_step_output(existing_code: str, snippet: str, filename: str,
       None    — auto-detect via regex (fallback)
 
     Non-HTML files: append to end.
+
+    For HTML files: if the snippet contains a full <form> or <style>
+    block and the existing file has exactly one matching block, the
+    existing one is removed first so the splice replaces instead of
+    duplicating. Other tags (<script>, <div>, etc.) are left alone —
+    they legitimately appear multiple times.
     """
     is_html = filename.endswith((".html", ".htm"))
     if not is_html:
         return existing_code.rstrip() + "\n\n" + snippet.strip() + "\n"
+
+    # Pre-pass: dedupe wholesale <form>/<style> replacements so they
+    # don't stack on repeated tester-feedback cycles.
+    existing_code = _dedupe_wholesale_blocks(existing_code, snippet)
 
     if diff_hint == "js" or (diff_hint is None and not _has_html_elements(snippet)):
         # JS snippet — insert before last </script>

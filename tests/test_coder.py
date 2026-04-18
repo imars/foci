@@ -269,6 +269,60 @@ class TestSpliceSnippet:
         assert "var original = true" in result
         assert "var added = true" in result
 
+    def test_splice_dedupes_form_wholesale_replacement(self, coder):
+        """When snippet contains a full <form> and existing has exactly one,
+        the old form is removed so the splice replaces instead of stacking."""
+        existing = (
+            '<!DOCTYPE html><html><body>'
+            '<form id="old"><input name="a"></form>'
+            '<script>var x=1;</script></body></html>'
+        )
+        snippet = '<form id="new"><input name="a"><input name="b"></form>'
+        result = coder._splice_snippet(existing, snippet, "page.html")
+        assert result.count("<form") == 1
+        assert 'id="new"' in result
+        assert 'id="old"' not in result
+
+    def test_splice_dedupes_style_wholesale_replacement(self, coder):
+        existing = (
+            '<!DOCTYPE html><html><head>'
+            '<style>body { color: red; }</style></head>'
+            '<body><script>var x=1;</script></body></html>'
+        )
+        snippet = '<style>body { color: blue; font-size: 16px; }</style>'
+        result = coder._splice_snippet(existing, snippet, "page.html")
+        assert result.count("<style") == 1
+        assert "color: blue" in result
+        assert "color: red" not in result
+
+    def test_splice_does_not_dedupe_when_multiple_forms_exist(self, coder):
+        """Files with multiple legitimate forms are left untouched — we
+        can't safely guess which one to replace."""
+        existing = (
+            '<!DOCTYPE html><html><body>'
+            '<form id="search"><input></form>'
+            '<form id="login"><input></form>'
+            '<script>var x=1;</script></body></html>'
+        )
+        snippet = '<form id="new"><input></form>'
+        result = coder._splice_snippet(existing, snippet, "page.html")
+        assert result.count("<form") == 3
+        assert 'id="search"' in result
+        assert 'id="login"' in result
+
+    def test_splice_does_not_dedupe_when_snippet_has_no_form(self, coder):
+        """Dedupe only activates when the snippet itself is offering a
+        replacement. A pure-JS snippet must never touch existing forms."""
+        existing = (
+            '<!DOCTYPE html><html><body>'
+            '<form id="keep"><input></form>'
+            '<script>var x=1;</script></body></html>'
+        )
+        snippet = 'function validate() { return true; }'
+        result = coder._splice_snippet(existing, snippet, "page.html")
+        assert 'id="keep"' in result
+        assert "validate" in result
+
 
 # ---------------------------------------------------------------------------
 # Diff-mode: _build_diff_prompt
@@ -320,3 +374,281 @@ class TestBuildDiffPrompt:
             "Missing getElementById", {"step": "Add JS", "test": "getElementById"}
         )
         assert "getElementById" in prompt
+
+
+# ---------------------------------------------------------------------------
+# Tool mode: _apply_edits_in_memory — surgical SEARCH/REPLACE edits
+# ---------------------------------------------------------------------------
+
+class TestApplyEditsInMemory:
+    """In-memory edit application: LLM returns JSON edits, we apply to a string."""
+
+    @pytest.fixture(autouse=True)
+    def _chdir(self, monkeypatch):
+        monkeypatch.chdir(Path(__file__).parent.parent)
+        import src.runtime.knowledge as k
+        k._cache = None
+
+    @pytest.fixture
+    def coder(self, mock_llm):
+        from unittest.mock import patch, MagicMock
+        from langchain_core.runnables import RunnableLambda
+
+        fake_llm = RunnableLambda(lambda x: MagicMock(content="fake", tool_calls=[]))
+        fake_llm.bind_tools = lambda tools: fake_llm
+
+        with patch("src.agents.coder.get_llm", return_value=fake_llm), \
+             patch("src.agents.coder.ALL_TOOLS", []):
+            agent = CoderAgent(llm=fake_llm, tools=[])
+        return agent
+
+    def _fake_llm(self, response_text):
+        """Build a stub LLM whose .invoke returns response_text as .content."""
+        from unittest.mock import MagicMock
+        class _Stub:
+            def invoke(self_inner, _prompt):
+                m = MagicMock()
+                m.content = response_text
+                return m
+        return _Stub()
+
+    def test_single_edit_applies(self, coder):
+        existing = '<form><button onclick="save()">Save</button></form>'
+        llm = self._fake_llm(
+            '{"edits": [{"old_string": "<button onclick=\\"save()\\">",'
+            ' "new_string": "<button type=\\"button\\" onclick=\\"save()\\">"}]}'
+        )
+        edited, applied, err = coder._apply_edits_in_memory(
+            existing, "page.html", "fix missing type=button", llm)
+        assert err is None
+        assert edited is not None
+        assert 'type="button"' in edited
+        assert len(applied) == 1
+
+    def test_fenced_json_tolerated(self, coder):
+        existing = "def foo():\n    return 1\n"
+        llm = self._fake_llm(
+            '```json\n{"edits": [{"old_string": "return 1", "new_string": "return 42"}]}\n```'
+        )
+        edited, applied, err = coder._apply_edits_in_memory(
+            existing, "app.py", "return 42 instead", llm)
+        assert err is None
+        assert "return 42" in edited
+        assert len(applied) == 1
+
+    def test_think_tags_stripped(self, coder):
+        existing = "hello world"
+        llm = self._fake_llm(
+            '<think>I should replace hello</think>'
+            '{"edits": [{"old_string": "hello", "new_string": "hi"}]}'
+        )
+        edited, _applied, err = coder._apply_edits_in_memory(
+            existing, "x.txt", "shorten", llm)
+        assert err is None
+        assert edited == "hi world"
+
+    def test_missing_old_string_rejected(self, coder):
+        existing = "alpha beta"
+        llm = self._fake_llm(
+            '{"edits": [{"old_string": "gamma", "new_string": "delta"}]}'
+        )
+        edited, _applied, err = coder._apply_edits_in_memory(
+            existing, "x.txt", "x", llm)
+        assert edited is None
+        assert err is not None
+        assert "not found" in err
+
+    def test_empty_old_string_rejected(self, coder):
+        existing = "alpha"
+        llm = self._fake_llm(
+            '{"edits": [{"old_string": "", "new_string": "beta"}]}'
+        )
+        edited, _applied, err = coder._apply_edits_in_memory(
+            existing, "x.txt", "x", llm)
+        assert edited is None
+        assert err is not None
+        assert "old_string" in err
+
+    def test_non_unique_without_replace_all_rejected(self, coder):
+        existing = "x x x"
+        llm = self._fake_llm(
+            '{"edits": [{"old_string": "x", "new_string": "y"}]}'
+        )
+        edited, _applied, err = coder._apply_edits_in_memory(
+            existing, "x.txt", "x", llm)
+        assert edited is None
+        assert "3 times" in err
+
+    def test_replace_all_applies_everywhere(self, coder):
+        existing = "x x x"
+        llm = self._fake_llm(
+            '{"edits": [{"old_string": "x", "new_string": "y", "replace_all": true}]}'
+        )
+        edited, applied, err = coder._apply_edits_in_memory(
+            existing, "x.txt", "x", llm)
+        assert err is None
+        assert edited == "y y y"
+        assert applied[0]["occurrences"] == 3
+
+    def test_identical_old_new_rejected(self, coder):
+        existing = "hello"
+        llm = self._fake_llm(
+            '{"edits": [{"old_string": "hello", "new_string": "hello"}]}'
+        )
+        edited, _applied, err = coder._apply_edits_in_memory(
+            existing, "x.txt", "x", llm)
+        assert edited is None
+        assert "identical" in err
+
+    def test_idempotent_when_new_already_present(self, coder):
+        existing = "def bar(): return 42\n"
+        llm = self._fake_llm(
+            '{"edits": [{"old_string": "return 1", "new_string": "return 42"}]}'
+        )
+        edited, applied, err = coder._apply_edits_in_memory(
+            existing, "app.py", "x", llm)
+        assert err is None
+        assert edited == existing
+        assert applied[0]["idempotent"] is True
+
+    def test_invalid_json_returns_error(self, coder):
+        existing = "hello"
+        llm = self._fake_llm("not json at all, sorry")
+        edited, _applied, err = coder._apply_edits_in_memory(
+            existing, "x.txt", "x", llm)
+        assert edited is None
+        assert "invalid JSON" in err
+
+    def test_multi_edit_applies_in_order(self, coder):
+        existing = "A\nB\nC\n"
+        llm = self._fake_llm(
+            '{"edits": ['
+            '{"old_string": "A", "new_string": "AA"},'
+            '{"old_string": "C", "new_string": "CC"}'
+            ']}'
+        )
+        edited, applied, err = coder._apply_edits_in_memory(
+            existing, "x.txt", "x", llm)
+        assert err is None
+        assert edited == "AA\nB\nCC\n"
+        assert len(applied) == 2
+
+    def test_max_edits_truncates(self, coder):
+        existing = "abcde"
+        llm = self._fake_llm(
+            '{"edits": ['
+            '{"old_string": "a", "new_string": "A"},'
+            '{"old_string": "b", "new_string": "B"},'
+            '{"old_string": "c", "new_string": "C"}'
+            ']}'
+        )
+        edited, applied, err = coder._apply_edits_in_memory(
+            existing, "x.txt", "x", llm, max_edits=2)
+        assert err is None
+        assert edited == "ABcde"
+        assert len(applied) == 2
+
+    def test_prior_error_injected_into_retry_prompt(self, coder):
+        """Retry path must include the prior_error so the model can correct."""
+        captured = {}
+
+        class _PromptCapturingLLM:
+            def invoke(self_inner, prompt):
+                captured["prompt"] = prompt
+                from unittest.mock import MagicMock
+                m = MagicMock()
+                m.content = '{"edits": [{"old_string": "a", "new_string": "b"}]}'
+                return m
+
+        llm = _PromptCapturingLLM()
+        coder._apply_edits_in_memory(
+            "a", "x.txt", "task", llm,
+            prior_error="old_string must be a non-empty string",
+        )
+        assert "previous attempt FAILED" in captured["prompt"]
+        assert "non-empty" in captured["prompt"]
+
+    def test_no_prior_error_no_retry_block(self, coder):
+        captured = {}
+
+        class _PromptCapturingLLM:
+            def invoke(self_inner, prompt):
+                captured["prompt"] = prompt
+                from unittest.mock import MagicMock
+                m = MagicMock()
+                m.content = '{"edits": [{"old_string": "a", "new_string": "b"}]}'
+                return m
+
+        llm = _PromptCapturingLLM()
+        coder._apply_edits_in_memory("a", "x.txt", "task", llm)
+        assert "previous attempt FAILED" not in captured["prompt"]
+
+
+# ---------------------------------------------------------------------------
+# Tool mode routing: _should_use_tool_mode
+# ---------------------------------------------------------------------------
+
+class TestShouldUseToolMode:
+    """Gate logic for tool-mode activation."""
+
+    @pytest.fixture(autouse=True)
+    def _chdir(self, monkeypatch):
+        monkeypatch.chdir(Path(__file__).parent.parent)
+        import src.runtime.knowledge as k
+        k._cache = None
+
+    def _coder_with_model_selector(self, model_params_b: float):
+        from unittest.mock import patch, MagicMock
+        from langchain_core.runnables import RunnableLambda
+
+        fake_llm = RunnableLambda(lambda x: MagicMock(content="fake", tool_calls=[]))
+        fake_llm.bind_tools = lambda tools: fake_llm
+
+        ms = MagicMock()
+        ms.get_model_params = lambda _name: model_params_b
+
+        with patch("src.agents.coder.get_llm", return_value=fake_llm), \
+             patch("src.agents.coder.ALL_TOOLS", []):
+            agent = CoderAgent(llm=fake_llm, tools=[], model_selector=ms)
+        return agent
+
+    def test_small_model_large_file_yes(self):
+        coder = self._coder_with_model_selector(4.0)
+        assert coder._should_use_tool_mode("qwen3:4b", 5000) is True
+
+    def test_tiny_file_no(self):
+        coder = self._coder_with_model_selector(4.0)
+        assert coder._should_use_tool_mode("qwen3:4b", 50) is False
+
+    def test_sub_3b_model_no(self):
+        """Very small models (1.7B) can't reliably emit SEARCH/REPLACE JSON."""
+        coder = self._coder_with_model_selector(1.7)
+        assert coder._should_use_tool_mode("qwen3:1.7b", 5000) is False
+
+    def test_exactly_3b_yes(self):
+        """Floor is inclusive at 3B (the default min)."""
+        coder = self._coder_with_model_selector(3.0)
+        assert coder._should_use_tool_mode("some-3b-model", 5000) is True
+
+    def test_cloud_model_no(self):
+        coder = self._coder_with_model_selector(671.0)
+        assert coder._should_use_tool_mode("deepseek-v3.1:671b-cloud", 5000) is False
+
+    def test_openrouter_sentinel_no(self):
+        coder = self._coder_with_model_selector(0)
+        assert coder._should_use_tool_mode("__openrouter__", 5000) is False
+
+    def test_oversized_local_model_no(self):
+        coder = self._coder_with_model_selector(70.0)
+        assert coder._should_use_tool_mode("qwen3:70b", 5000) is False
+
+    def test_no_model_selector_no(self):
+        from unittest.mock import patch, MagicMock
+        from langchain_core.runnables import RunnableLambda
+
+        fake_llm = RunnableLambda(lambda x: MagicMock(content="fake", tool_calls=[]))
+        fake_llm.bind_tools = lambda tools: fake_llm
+        with patch("src.agents.coder.get_llm", return_value=fake_llm), \
+             patch("src.agents.coder.ALL_TOOLS", []):
+            agent = CoderAgent(llm=fake_llm, tools=[])
+        assert agent._should_use_tool_mode("qwen3:4b", 5000) is False

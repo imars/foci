@@ -562,6 +562,161 @@ class CoderAgent:
             return False
         return True
 
+    def _should_use_tool_mode(self, model_name: str, existing_code_len: int) -> bool:
+        """Decide whether to use tool-mode (surgical SEARCH/REPLACE) editing.
+        Returns True when the model is small/medium and the file is large enough
+        to be worth a surgical edit. Caller must also verify tester_feedback
+        is present — tool mode only applies to the bug-fix path.
+
+        Skips models below min_model_params_b: very small models (~1.7B)
+        cannot reliably emit valid SEARCH/REPLACE JSON, so tool-mode
+        attempts waste a round-trip and fall through to diff mode anyway.
+        """
+        cfg = self.config.get("tool_mode", {})
+        if not cfg.get("enabled", False):
+            return False
+        if not self.model_selector or not model_name:
+            return False
+        # Cloud/remote models do fine with full-file rewrites
+        if model_name.startswith("__") or "cloud" in model_name:
+            return False
+        min_params = cfg.get("min_model_params_b", 3.0)
+        max_params = cfg.get("max_model_params_b", 32.0)
+        min_bytes = cfg.get("min_existing_bytes", 200)
+        params_b = self.model_selector.get_model_params(model_name)
+        if params_b <= 0 or params_b < min_params or params_b >= max_params:
+            return False
+        if existing_code_len < min_bytes:
+            return False
+        return True
+
+    # Extra guidance appended on the retry attempt after a parse/match
+    # failure. Small models tend to paraphrase or omit old_string; being
+    # blunt about the rules recovers a useful fraction of those failures.
+    TOOL_MODE_RETRY_PROMPT = (
+        "Your previous attempt FAILED with this error:\n  {prior_error}\n\n"
+        "Rules you MUST follow this time:\n"
+        "  1. old_string must be COPIED VERBATIM from the file above — "
+        "every space, tab, newline, and punctuation mark must match.\n"
+        "  2. old_string must be NON-EMPTY and must appear EXACTLY ONCE "
+        "in the file. If you need to change many occurrences, pick a "
+        "unique snippet or use replace_all=true.\n"
+        "  3. Output ONLY the JSON object. No prose, no markdown fences, "
+        "no <think> blocks.\n"
+        "  4. If you cannot construct a valid edit, return "
+        '{{"edits": []}} — do not guess.\n'
+    )
+
+    def _apply_edits_in_memory(
+        self, existing_code: str, target_filename: str, instruction: str,
+        llm, max_edits: int = 10, prior_error: str | None = None,
+    ) -> tuple[str | None, list[dict], str | None]:
+        """Ask the LLM for SEARCH/REPLACE edits as JSON and apply them to
+        an in-memory copy of existing_code. Does NOT touch disk — the
+        caller is responsible for passing the result through the usual
+        versioned write path.
+
+        JSON contract (same as run_tool_mode):
+            {"edits": [
+                {"old_string": "...", "new_string": "..."},
+                {"old_string": "...", "new_string": "...", "replace_all": true}
+            ]}
+
+        When prior_error is set the prompt includes explicit retry
+        guidance (TOOL_MODE_RETRY_PROMPT) so the model can correct a
+        paraphrased/non-unique/empty old_string from the first attempt.
+
+        Returns (edited_code | None, applied_edits, error_or_None).
+        Edits are rejected if old_string is empty, absent from the file,
+        or non-unique (unless replace_all=true). A rejected edit aborts
+        the whole batch rather than applying a partial fix.
+        """
+        import json as _json
+
+        # Build a cat -n style view so the model can see line numbers
+        # when reasoning about which region to edit.
+        numbered = "\n".join(
+            f"{i + 1}\t{line}" for i, line in enumerate(existing_code.splitlines())
+        )
+        retry_block = ""
+        if prior_error:
+            retry_block = "\n" + self.TOOL_MODE_RETRY_PROMPT.format(
+                prior_error=prior_error[:300]) + "\n"
+        prompt = (
+            f"{self.TOOL_MODE_SYSTEM_PROMPT}\n\n"
+            f"TARGET FILE: {target_filename}\n"
+            f"FILE CONTENTS (cat -n style, {len(existing_code)} bytes):\n{numbered}\n"
+            f"{retry_block}\n"
+            f"INSTRUCTION:\n{instruction}\n\n"
+            f"Respond with JSON only."
+        )
+        try:
+            response = _safe_invoke(llm, prompt)
+        except Exception as exc:  # noqa: BLE001
+            return None, [], f"LLM call failed: {exc}"
+
+        text = getattr(response, "content", None) or str(response)
+        # Strip <think> blocks that some local models emit
+        text = re.sub(r"<think>[\s\S]*?</think>", "", text).strip()
+        # Tolerate fenced JSON blocks
+        if "```" in text:
+            m = re.search(r"```(?:json)?\s*(\{[\s\S]*?\})\s*```", text)
+            if m:
+                text = m.group(1)
+        # Last-chance: grab the outermost {...} if there's surrounding prose
+        if not text.lstrip().startswith("{"):
+            m = re.search(r"(\{[\s\S]*\})", text)
+            if m:
+                text = m.group(1)
+        try:
+            spec = _json.loads(text)
+        except Exception as exc:
+            return None, [], f"invalid JSON from LLM: {exc}"
+
+        edits = spec.get("edits")
+        if not isinstance(edits, list) or not edits:
+            return None, [], "'edits' must be a non-empty list"
+        edits = edits[: int(max_edits)]
+
+        code = existing_code
+        applied: list[dict] = []
+        for ed in edits:
+            if not isinstance(ed, dict):
+                continue
+            old = ed.get("old_string", "")
+            new = ed.get("new_string", "")
+            replace_all = bool(ed.get("replace_all", False))
+            if not isinstance(old, str) or old == "":
+                return None, applied, "old_string must be a non-empty string"
+            if not isinstance(new, str):
+                return None, applied, "new_string must be a string"
+            if old == new:
+                return None, applied, "old_string and new_string are identical"
+            if old not in code:
+                # Idempotency: if new_string already present, treat as no-op
+                if new and new in code:
+                    applied.append({"old": old[:40], "new": new[:40],
+                                    "occurrences": 0, "idempotent": True})
+                    continue
+                return None, applied, f"old_string not found in file: {old[:80]!r}"
+            count = code.count(old)
+            if count > 1 and not replace_all:
+                return None, applied, (
+                    f"old_string appears {count} times — narrow the match "
+                    f"or set replace_all=true: {old[:80]!r}"
+                )
+            if replace_all:
+                code = code.replace(old, new)
+            else:
+                code = code.replace(old, new, 1)
+            applied.append({"old": old[:40], "new": new[:40],
+                            "occurrences": count if replace_all else 1,
+                            "idempotent": False})
+
+        if not applied:
+            return None, [], "no edits applied"
+        return code, applied, None
+
     def _build_diff_prompt(self, user_request: str, target_filename: str,
                            existing_code_len: int, tester_feedback: str,
                            current_step: dict = None,
@@ -856,6 +1011,71 @@ class CoderAgent:
                     content = template_content
                 print(f"📋 [CoderAgent] skip_llm: applied template directly ({len(template_content)}B template → {len(content)}B total)")
                 return self._write_and_return(state, target_filename, content, current_model)
+
+        # === MODE 3a: Tool mode — surgical SEARCH/REPLACE for bug fixes ===
+        # Diff mode is additive-only (splice_step_output only inserts),
+        # so when the tester flags a buggy existing line, diff mode
+        # generates another snippet that leaves the bug in place → loop.
+        # Tool mode asks the LLM for minimal old→new edits and applies
+        # them to the in-memory file, then passes the result through
+        # the normal versioned write path.
+        use_tool = (
+            is_incremental and bool(tester_feedback) and bool(existing_code)
+            and (
+                coding_mode == "tool"
+                or self._should_use_tool_mode(current_model, len(existing_code or ""))
+            )
+        )
+        if use_tool:
+            tool_cfg = self.config.get("tool_mode", {})
+            max_edits = int(tool_cfg.get("max_edits", 10))
+            max_tool_attempts = int(tool_cfg.get("max_attempts", 2))
+            print(
+                f"🛠️ [CoderAgent] TOOL MODE: surgical edits for {target_filename} "
+                f"(model={current_model}, file={len(existing_code)}B)"
+            )
+            instruction = (
+                f"Apply the minimum edits needed to satisfy this tester feedback:\n"
+                f"{tester_feedback}\n\n"
+                f"Original task: {user_request}"
+            )
+            prior_tool_err: str | None = None
+            tool_succeeded = False
+            for tool_attempt in range(max_tool_attempts):
+                edited, applied, tool_err = self._apply_edits_in_memory(
+                    existing_code, target_filename, instruction,
+                    llm_for_generation, max_edits=max_edits,
+                    prior_error=prior_tool_err,
+                )
+                if edited and applied:
+                    is_valid, validation_fb = _validate_content(
+                        edited, target_filename, self.config)
+                    if is_valid:
+                        print(
+                            f"✅ [CoderAgent] Tool mode succeeded: "
+                            f"{len(applied)} edit(s), "
+                            f"{len(existing_code)}B → {len(edited)}B"
+                            f"{' (after retry)' if tool_attempt > 0 else ''}"
+                        )
+                        tool_succeeded = True
+                        return self._write_and_return(
+                            state, target_filename, edited, current_model)
+                    prior_tool_err = f"produced invalid output: {validation_fb}"
+                    print(
+                        f"⚠️ [CoderAgent] Tool mode attempt {tool_attempt + 1}/"
+                        f"{max_tool_attempts} invalid: {validation_fb}"
+                    )
+                elif tool_err:
+                    prior_tool_err = tool_err
+                    print(
+                        f"⚠️ [CoderAgent] Tool mode attempt {tool_attempt + 1}/"
+                        f"{max_tool_attempts} failed: {tool_err}"
+                    )
+            if not tool_succeeded:
+                print(
+                    f"⚠️ [CoderAgent] Tool mode exhausted {max_tool_attempts} "
+                    f"attempts — falling through"
+                )
 
         # === MODE 3: Diff-based generation (small local models or user-requested) ===
         use_diff = (is_incremental and current_step and
