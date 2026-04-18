@@ -106,6 +106,117 @@ def _op_gravity(grid: np.ndarray, params: Dict[str, Any]) -> np.ndarray:
 
 
 # ---------------------------------------------------------------------------
+# Primitives — ray fill (project seed colors along a direction)
+# ---------------------------------------------------------------------------
+
+# Named directions → unit (dy, dx) steps. Accepts orthogonal and diagonal.
+_RAY_DIRS: Dict[str, tuple] = {
+    "up":         (-1,  0),
+    "down":       ( 1,  0),
+    "left":       ( 0, -1),
+    "right":      ( 0,  1),
+    "up_left":    (-1, -1),
+    "up_right":   (-1,  1),
+    "down_left":  ( 1, -1),
+    "down_right": ( 1,  1),
+}
+
+
+def _op_ray_fill(grid: np.ndarray, params: Dict[str, Any]) -> np.ndarray:
+    """Project seed cells' colors along `directions` until a barrier.
+
+    For every cell matching `seed_colors` (default: every non-zero cell)
+    and every direction in `directions`, step outward from the seed and
+    paint each visited cell. The seed cell keeps its own color.
+
+    params:
+      directions:  list[str]   — names from {up, down, left, right,
+                                up_left, up_right, down_left, down_right}.
+                                Required.
+      seed_colors: list[int] | None — if given, only these colors emit
+                                rays; other cells are inert. Default: all
+                                non-zero cells are seeds.
+      stop_on:     "nonzero" (default) — the ray stops BEFORE any cell
+                                whose current color is non-zero (so it
+                                only fills zeros and never overwrites);
+                   "boundary"         — the ray runs to the grid edge,
+                                overwriting whatever it passes through.
+      paint_color: int | None — if given, use this color for every
+                                painted cell instead of the seed's color.
+      max_steps:   int | None — cap on hops per ray. None = no cap.
+
+    Under "nonzero", barriers are read from the ORIGINAL grid — two
+    seeds' rays never block each other mid-paint, so the result is
+    order-independent. Under "boundary", later rays may overwrite
+    earlier ones; we iterate seeds in row-major order for determinism.
+    """
+    directions = params.get("directions")
+    if not directions:
+        raise ValueError("ray_fill: directions required (non-empty list)")
+    if not isinstance(directions, list):
+        raise ValueError(
+            f"ray_fill: directions must be a list, got {type(directions).__name__}")
+    steps: List[tuple] = []
+    for d in directions:
+        if d not in _RAY_DIRS:
+            raise ValueError(
+                f"ray_fill: unknown direction {d!r}; valid: "
+                f"{sorted(_RAY_DIRS)}")
+        steps.append(_RAY_DIRS[d])
+
+    seed_colors = params.get("seed_colors")
+    if seed_colors is not None:
+        seed_colors = {int(c) for c in seed_colors}
+
+    stop_on = params.get("stop_on", "nonzero")
+    if stop_on not in ("nonzero", "boundary"):
+        raise ValueError(
+            f"ray_fill: stop_on must be 'nonzero' or 'boundary', "
+            f"got {stop_on!r}")
+
+    paint_color = params.get("paint_color")
+    if paint_color is not None:
+        paint_color = int(paint_color)
+
+    max_steps = params.get("max_steps")
+    if max_steps is not None:
+        max_steps = int(max_steps)
+
+    h, w = grid.shape
+    out = grid.copy()
+
+    # Collect seed cells up-front (row-major). Using the ORIGINAL grid so
+    # newly painted cells don't become seeds themselves.
+    seeds: List[tuple] = []
+    for y in range(h):
+        for x in range(w):
+            v = int(grid[y, x])
+            if v == 0:
+                continue
+            if seed_colors is not None and v not in seed_colors:
+                continue
+            seeds.append((y, x, v))
+
+    for y0, x0, color in seeds:
+        for dy, dx in steps:
+            y, x = y0 + dy, x0 + dx
+            n = 0
+            while 0 <= y < h and 0 <= x < w:
+                if max_steps is not None and n >= max_steps:
+                    break
+                # Barrier check reads from the ORIGINAL grid so other
+                # seeds' paints don't block this ray — keeps the op
+                # order-independent under stop_on=nonzero.
+                if stop_on == "nonzero" and int(grid[y, x]) != 0:
+                    break
+                out[y, x] = color if paint_color is None else paint_color
+                y += dy
+                x += dx
+                n += 1
+    return out
+
+
+# ---------------------------------------------------------------------------
 # Primitives — color map
 # ---------------------------------------------------------------------------
 
@@ -838,6 +949,7 @@ OPS: Dict[str, Callable[[np.ndarray, Dict[str, Any]], np.ndarray]] = {
     "anti_transpose": _op_anti_transpose,
     # movement
     "gravity": _op_gravity,
+    "ray_fill": _op_ray_fill,
     # color
     "color_map": _op_color_map,
     # crops
@@ -1075,6 +1187,18 @@ def _op_tokens(op: DslOp) -> List[str]:
     params = op.get("params", {}) or {}
     if name == "gravity":
         return ["gravity", str(params.get("direction", "?"))]
+    if name == "ray_fill":
+        tokens = ["ray_fill"]
+        for d in params.get("directions", []) or []:
+            tokens.append(str(d))
+        stop = params.get("stop_on", "nonzero")
+        tokens.append(f"stop={stop}")
+        if params.get("seed_colors"):
+            tokens.append("seeds=" + ",".join(
+                str(int(c)) for c in params["seed_colors"]))
+        if params.get("paint_color") is not None:
+            tokens.append(f"paint={int(params['paint_color'])}")
+        return tokens
     if name == "color_map":
         mapping = params.get("mapping", {}) or {}
         if not mapping:
@@ -1184,6 +1308,18 @@ def program_rule_text(program: DslProgram) -> str:
         params = op.get("params", {}) or {}
         if name == "gravity":
             parts.append(f"gravity pulls non-zero cells {params.get('direction')}")
+        elif name == "ray_fill":
+            dirs = ", ".join(params.get("directions", []) or []) or "?"
+            stop = params.get("stop_on", "nonzero")
+            seeds = params.get("seed_colors")
+            seed_desc = (
+                f"color{{{','.join(str(c) for c in seeds)}}}"
+                if seeds else "every non-zero cell")
+            stop_desc = ("until hitting a non-zero cell" if stop == "nonzero"
+                          else "all the way to the grid edge")
+            parts.append(
+                f"ray-fill: {seed_desc} projects its color along "
+                f"[{dirs}] {stop_desc}")
         elif name == "color_map":
             mapping = params.get("mapping", {}) or {}
             changes = ",".join(
