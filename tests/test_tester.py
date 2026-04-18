@@ -78,6 +78,51 @@ class TestJsSyntaxChecks:
 
 
 # ---------------------------------------------------------------------------
+# Form-button type check (regression: tip-calculator form-submit defect,
+# 2026-04-18 — <button> inside <form> without type="button" defaults to
+# type="submit", so clicking reloads the page and wipes JS state.)
+# ---------------------------------------------------------------------------
+
+class TestFormButtonTypeChecks:
+    def test_flags_untyped_button_inside_form(self, tester):
+        html = (
+            '<!DOCTYPE html><html><body>'
+            '<form id="tc">'
+            '<input type="number" id="bill">'
+            '<button id="tip-18">18%</button>'
+            '</form>'
+            '<script>/*noop*/noop();</script>'
+            '</body></html>'
+        )
+        issues = tester._check_structural(html, "tip.html", "tip calculator")
+        assert any("type=\"button\"" in i for i in issues), issues
+
+    def test_explicit_type_button_is_fine(self, tester):
+        html = (
+            '<!DOCTYPE html><html><body>'
+            '<form id="tc">'
+            '<button type="button" id="tip-18">18%</button>'
+            '<button type="submit">Save</button>'
+            '</form>'
+            '<script>/*noop*/noop();</script>'
+            '</body></html>'
+        )
+        issues = tester._check_structural(html, "tip.html", "tip calculator")
+        assert not any("type=\"button\"" in i for i in issues), issues
+
+    def test_button_outside_form_is_fine(self, tester):
+        # Top-level buttons (no enclosing form) don't submit anything.
+        html = (
+            '<!DOCTYPE html><html><body>'
+            '<button id="go">Click</button>'
+            '<script>/*noop*/noop();</script>'
+            '</body></html>'
+        )
+        issues = tester._check_structural(html, "page.html", "page")
+        assert not any("type=\"button\"" in i for i in issues), issues
+
+
+# ---------------------------------------------------------------------------
 # Technology match checks
 # ---------------------------------------------------------------------------
 
