@@ -988,14 +988,22 @@ def cmd_solve_iter(args):
     from src.agents.analyst import AnalystAgent
 
     signal_bus = get_signal_bus()
+    model_name = getattr(args, "llm_model", None) or "deepseek-v3.1:671b-cloud"
+    # Local models generate at ~1-3 tok/s on CPU; cap num_predict so a
+    # turn finishes in minutes instead of hours. Cloud models keep the
+    # larger budget.
+    is_local = "cloud" not in model_name
+    num_predict = 1024 if is_local else 16384
+    req_timeout = 300 if is_local else 600
     try:
         from langchain_ollama import ChatOllama
         llm = ChatOllama(
-            model="deepseek-v3.1:671b-cloud",
+            model=model_name,
             base_url="http://localhost:11434",
-            temperature=0.3, timeout=600, num_predict=16384,
+            temperature=0.3, timeout=req_timeout, num_predict=num_predict,
         )
-        print("Using DeepSeek V3.1 (671B cloud)")
+        print(f"Using Ollama model: {model_name} "
+              f"(num_predict={num_predict})")
     except Exception:
         llm = get_llm(remote=True)
 
@@ -1504,6 +1512,9 @@ def build_parser():
                        help="Disable in-place concept + validator feedback "
                             "writes so the run is reproducible (default: "
                             "learning enabled)")
+    p_si.add_argument("--llm-model", dest="llm_model", type=str, default=None,
+                       help="Ollama model to use (e.g. qwen3:4b). "
+                            "Default: deepseek-v3.1:671b-cloud.")
     p_si.set_defaults(func=cmd_solve_iter)
 
     # solve-iter-batch
