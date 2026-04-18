@@ -61,14 +61,15 @@ Available agents (dispatch via "actions" or "run_pipeline"):
 Current proactivity: {proactivity_label} ({proactivity}).
 {proactivity_behavior}
 
-Lookups (read-only project inspection):
-- You may populate "lookups" to inspect the project before answering. The runtime executes them and re-invokes you with results in context. Use only when you need a fact you don't have. Don't look up the same thing twice.
+Lookups (read-only project inspection — PREFER over agents for local files):
+- For ANY question about specific project files (path, contents, line count, "what's in X", "look at Y", "show me Z", "does file X define Y") → emit a lookup. The researcher CANNOT see local files. The coder pipeline is for writing code, not reading. Lookups are the ONLY way to get real file content into your reply.
+- read_file ALWAYS returns total_lines in the result, so for line-count questions you do NOT need to read the whole file — `max_lines: 5` is enough. Do not re-read a file you've already seen this turn; trust total_lines.
 - Tools:
-  * read_file: {{"tool": "read_file", "args": {{"path": "src/api/loki_planner.py", "max_lines": 200}}}}
+  * read_file: {{"tool": "read_file", "args": {{"path": "src/api/loki_planner.py", "max_lines": 50}}}}
   * grep:     {{"tool": "grep",      "args": {{"pattern": "MAX_LOOKUP_ROUNDS", "path": "src"}}}}
   * glob:     {{"tool": "glob",      "args": {{"pattern": "tests/test_loki_*.py"}}}}
   * list_dir: {{"tool": "list_dir",  "args": {{"path": "config/meta"}}}}
-- When emitting lookups, set "reply" to "". Capped at {MAX_LOOKUP_ROUNDS} rounds per turn.
+- When emitting lookups, set "reply" to "" and "actions" to []. Do not dispatch researcher for local-file questions. Capped at {MAX_LOOKUP_ROUNDS} rounds per turn.
 
 Context:
 {context}
@@ -309,11 +310,18 @@ def _get_environment_summary() -> str:
         return ""
 
 
+_MAX_TOOL_RESULTS_CHARS = 4000
+
+
 def _format_tool_results(tool_results: List[Dict[str, Any]]) -> str:
     """Render accumulated lookup results as a fenced context block.
 
     The fence makes prompt-injection from file contents harder to leverage:
-    the LLM is told this region is data, not instructions.
+    the LLM is told this region is data, not instructions. The whole
+    section is hard-capped at _MAX_TOOL_RESULTS_CHARS so a single big
+    read can't blow the LLM's context window — file reads include
+    `total_lines` in the header so line-count questions still answer
+    correctly even when content is truncated.
     """
     if not tool_results:
         return ""
@@ -333,10 +341,17 @@ def _format_tool_results(tool_results: List[Dict[str, Any]]) -> str:
             lines.append(f"  error: {result['error']}")
             continue
         if tool == "read_file":
+            total = result.get("total_lines")
+            if total is not None:
+                lines.append(f"  (total_lines={total})")
             for i, line in enumerate(result.get("lines", []), start=1):
                 lines.append(f"  {i}: {line}")
             if result.get("truncated"):
-                lines.append(f"  … (truncated at {len(result.get('lines', []))} lines)")
+                shown = len(result.get("lines", []))
+                lines.append(
+                    f"  … (showing first {shown} of {total} lines — "
+                    f"don't re-read; ask the user if more is needed)"
+                )
         elif tool == "grep":
             for m in result.get("matches", []):
                 lines.append(f"  {m['path']}:{m['line']}: {m['text']}")
@@ -354,7 +369,18 @@ def _format_tool_results(tool_results: List[Dict[str, Any]]) -> str:
         else:
             lines.append(f"  {result}")
     lines.append("<<END_TOOL_RESULTS>>")
-    return "\n".join(lines)
+    body = "\n".join(lines)
+    if len(body) > _MAX_TOOL_RESULTS_CHARS:
+        # Keep the head (where the call summary + early lines live) and a
+        # truncation marker. The planner keeps full call metadata and
+        # the first part of each result.
+        body = (
+            body[:_MAX_TOOL_RESULTS_CHARS]
+            + f"\n… (tool results truncated at "
+              f"{_MAX_TOOL_RESULTS_CHARS} chars to fit context)\n"
+              "<<END_TOOL_RESULTS>>"
+        )
+    return body
 
 
 def _build_context(conversation_history: List[Dict], notes: List[str],

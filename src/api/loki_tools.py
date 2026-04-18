@@ -42,7 +42,13 @@ def _scope(path: str) -> Optional[Path]:
 
 
 def read_file(path: str, max_lines: int = MAX_READ_LINES) -> Dict[str, Any]:
-    """Read a text file. Truncates to `max_lines`, capped at MAX_READ_LINES."""
+    """Read a text file.
+
+    Always returns `total_lines` so the planner can answer line-count
+    questions without re-reading; `lines` holds the first `max_lines`
+    (capped at MAX_READ_LINES) and `truncated` flags whether content
+    was elided.
+    """
     target = _scope(path)
     if target is None:
         return {"error": f"path '{path}' is outside the project root"}
@@ -52,18 +58,18 @@ def read_file(path: str, max_lines: int = MAX_READ_LINES) -> Dict[str, Any]:
         return {"error": f"path '{path}' is not a file"}
     cap = min(max_lines, MAX_READ_LINES)
     try:
+        lines: List[str] = []
+        total = 0
         with target.open("r", encoding="utf-8", errors="replace") as fh:
-            lines = []
             for i, line in enumerate(fh):
-                if i >= cap:
-                    break
-                lines.append(line.rstrip("\n"))
-        truncated = sum(1 for _ in target.open("r", encoding="utf-8",
-                                               errors="replace")) > cap
+                total += 1
+                if i < cap:
+                    lines.append(line.rstrip("\n"))
         return {
             "path": str(target.relative_to(_project_root())),
             "lines": lines,
-            "truncated": truncated,
+            "total_lines": total,
+            "truncated": total > cap,
         }
     except Exception as exc:
         return {"error": f"read failed: {type(exc).__name__}: {exc}"}

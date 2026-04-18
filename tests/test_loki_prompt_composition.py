@@ -104,7 +104,7 @@ def test_core_always_present_at_every_level():
         prompt = _compose_prompt("hello", "no prior context.", proactivity=level)
         assert "You are Loki" in prompt
         assert "Available agents" in prompt
-        assert "Lookups (read-only project inspection)" in prompt
+        assert "Lookups (read-only project inspection" in prompt
         assert PROACTIVITY_LABELS[level] in prompt
         # Behavior for the CURRENT level should be present.
         assert PROACTIVITY_BEHAVIORS[level][:40] in prompt

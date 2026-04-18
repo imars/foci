@@ -30,6 +30,16 @@ def test_read_file_returns_lines(project):
     out = loki_tools.read_file("README.md")
     assert out["lines"] == ["hello", "world"]
     assert out["truncated"] is False
+    assert out["total_lines"] == 2
+
+
+def test_read_file_total_lines_reported_even_when_truncated(project):
+    big = "\n".join(f"line {i}" for i in range(500))
+    (project / "big.txt").write_text(big)
+    out = loki_tools.read_file("big.txt", max_lines=10)
+    assert out["total_lines"] == 500  # full count, not just shown
+    assert len(out["lines"]) == 10
+    assert out["truncated"] is True
 
 
 def test_read_file_truncates_when_over_max(project):
