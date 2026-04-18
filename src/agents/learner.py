@@ -230,21 +230,11 @@ Concrete example:
 Rules for ```test blocks:
 - `program` is a list of DSL ops. Each op is `{"op": name, "params": {...}}`.
   Valid op names: flip_h, flip_v, rot90, rot180, rot270, transpose,
-  anti_transpose, gravity, ray_fill, color_map, crop_fixed,
-  crop_bbox_nonzero, crop_bbox_color, crop_bbox_rarest, tile_map,
-  split_merge, periodic_fill, keep_largest_component,
-  crop_to_largest_component, components_serialize,
-  components_frequency_rank, seed_recolor, crop_to_marker_adjacent,
-  shape_match_recolor, block_corner_ray.
-
-  ray_fill hint: projects each non-zero cell's color along one or more
-  directions until it hits another non-zero cell (or the boundary).
-  Params: {"directions": ["down"], "stop_on": "nonzero"}. Use for
-  "extend colored cells along rows/columns/diagonals" puzzles. Available
-  directions: up, down, left, right, up_left, up_right, down_left,
-  down_right. Optional: "seed_colors": [int,...] to restrict which
-  colors emit rays, "paint_color": int to paint a different color than
-  the seed, "stop_on": "boundary" to run all the way to the edge.
+  anti_transpose, gravity, color_map, crop_fixed, crop_bbox_nonzero,
+  crop_bbox_color, crop_bbox_rarest, tile_map, split_merge,
+  periodic_fill, keep_largest_component, crop_to_largest_component,
+  components_serialize, components_frequency_rank, seed_recolor,
+  crop_to_marker_adjacent, shape_match_recolor, block_corner_ray.
 - Unknown ops return an error in the report — that's fine, just try
   another program.
 - Small budget (a handful of tests per iteration). When the budget is
