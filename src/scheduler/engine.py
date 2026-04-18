@@ -227,11 +227,58 @@ class SchedulerEngine:
                     creator=f"scheduler:{job.id}",
                     generation=child_generation,
                 )
+            elif job.action_type == "shell":
+                await self._dispatch_shell(job)
             else:
                 log.warning("job %s: unknown action_type %r",
                             job.id, job.action_type)
         except Exception as e:
             log.exception("job %s dispatch failed: %s", job.id, e)
+
+    async def _dispatch_shell(self, job: Job) -> None:
+        """Run a shell command for a `shell`-type job.
+
+        Payload: {"command": str, "cwd": Optional[str], "timeout_seconds": int}
+
+        Exit code, stdout, and stderr are logged. A non-zero exit is not an
+        exception — the next scheduled run will try again. Timeouts kill the
+        process group and log a warning.
+        """
+        command = job.action_payload.get("command")
+        if not command:
+            log.warning("job %s: shell action missing 'command' field", job.id)
+            return
+        cwd = job.action_payload.get("cwd")
+        timeout = int(job.action_payload.get("timeout_seconds", 600))
+
+        log.info("job %s: shell fire — cwd=%s timeout=%ds", job.id, cwd, timeout)
+        proc = await asyncio.create_subprocess_shell(
+            command,
+            cwd=cwd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            stdout_b, stderr_b = await asyncio.wait_for(
+                proc.communicate(), timeout=timeout
+            )
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+            log.warning("job %s: shell command timed out after %ds", job.id, timeout)
+            return
+
+        stdout = (stdout_b or b"").decode("utf-8", errors="replace")
+        stderr = (stderr_b or b"").decode("utf-8", errors="replace")
+        # Truncate chatty output so scheduler logs stay readable.
+        tail = lambda s: s if len(s) <= 2000 else "…" + s[-2000:]
+        if proc.returncode == 0:
+            log.info("job %s: shell ok (exit 0)\nstdout: %s", job.id, tail(stdout))
+        else:
+            log.warning(
+                "job %s: shell exit %s\nstdout: %s\nstderr: %s",
+                job.id, proc.returncode, tail(stdout), tail(stderr),
+            )
 
 
 # ─── Helpers ─────────────────────────────────────────────────────────────────
