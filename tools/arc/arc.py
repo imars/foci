@@ -868,6 +868,44 @@ def cmd_extend_learner(args):
     print(f"  correct on test:  {report['n_test_correct']}")
     print(f"  status counts:    {report['status_counts']}")
     print(f"\nReport written to {args.output}")
+
+    # Iteration 2: optionally auto-apply the first fully-solving proposal.
+    if args.apply:
+        from src.agents.learner_extender import (
+            commit_proposal_to_branch, PrimitiveProposal,
+        )
+        # Find the first proposal that solves training AND (if a test
+        # pair is available) passes the held-out test.
+        chosen = None
+        for p_dict in report.get("proposals", []):
+            # Accept strictly solved training; prefer test_correct=True,
+            # accept test_correct=None (no held-out available), skip False.
+            if (p_dict.get("status") == "evaluated"
+                    and p_dict.get("train_total", 0) > 0
+                    and p_dict.get("train_matches") == p_dict.get(
+                        "train_total")
+                    and p_dict.get("test_input_correct") is not False):
+                chosen = p_dict
+                break
+        if chosen is None:
+            print("\n--apply: no proposal solved training fully; nothing "
+                  "to apply.")
+            return 0
+        print(f"\n--apply: committing {chosen['name']!r} for "
+              f"{chosen['puzzle_id']}")
+        proposal = PrimitiveProposal(**{
+            k: v for k, v in chosen.items()
+            if k in PrimitiveProposal.__dataclass_fields__
+        })
+        result = commit_proposal_to_branch(
+            proposal, branch_name=args.apply_branch, verbose=True)
+        if result.get("applied"):
+            print(f"  branch: {result['branch']}")
+            print(f"  commit: {result['commit_sha']}")
+            print("  push with: git push -u origin " + result["branch"])
+        else:
+            print(f"  ❌ apply failed: {result.get('error', '(unknown)')}")
+            return 1
     return 0
 
 
@@ -1924,6 +1962,16 @@ def build_parser():
                         help="Max retry-with-feedback attempts per "
                              "puzzle after the first try (default: 2, "
                              "so up to 3 total LLM calls per puzzle)")
+    p_ext.add_argument("--apply", action="store_true",
+                        help="Apply the first proposal that fully "
+                             "solves training (and passes held-out "
+                             "test if provided) to src/transformers/"
+                             "dsl.py + commit on a feature branch. "
+                             "Never pushes.")
+    p_ext.add_argument("--apply-branch", dest="apply_branch", type=str,
+                        default=None,
+                        help="Override the auto-generated branch "
+                             "name (default: extender/<pid>-<op_name>)")
     p_ext.set_defaults(func=cmd_extend_learner)
 
     # help

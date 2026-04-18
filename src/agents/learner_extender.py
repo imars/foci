@@ -1,20 +1,29 @@
-"""LearnerExtender — primitive proposer (Iteration 1).
+"""LearnerExtender — primitive proposer + applier (Iterations 1, 1.5, 2).
 
 Consumes the primitive_gap entries from a gap report (see
 scripts/mine_gaps.py) and asks an LLM to propose a new DSL primitive
-for each, validating the proposal directly against training pairs
-without mutating the codebase.
+for each, validating the proposal directly against training pairs.
+Iteration 1.5 adds a retry-with-feedback loop; Iteration 2 can apply
+a validated proposal to src/transformers/dsl.py and commit it on a
+feature branch for PR review.
 
-**What this is:** a *proposer*, not a mutator. Output is a structured
-report of which gap puzzles yielded to LLM-proposed code. This is the
-forcing-function signal for whether full codebase mutation
-(Iteration 2) is worth building.
+**What's included:**
+  - Proposer: propose_primitive() with retry-with-feedback loop
+  - Applier (Iteration 2): apply_proposal() inserts a validated op
+    into src/transformers/dsl.py + registers in OPS dict. Opt-in
+    only via CLI --apply; default behavior is propose-only.
+  - Branch commit helper: commit_proposal_to_branch() creates a
+    feature branch off current HEAD, writes the edited dsl.py,
+    commits, and returns the SHA. Never pushes — PR review is
+    human-gated.
 
-**What this is NOT** (see project_learner_extender.md for the full
-spec — Track 2 Iteration 2 and 3):
-  - No edits to dsl.py or learner.py
-  - No git commit / branch creation
-  - No full Anthropic tool-use agent loop
+**What's NOT included** (still pending per project_learner_extender.md):
+  - Auto-generated Phase-0 detector in learner.py (the op is
+    available via DSL/TEST-protocol path, but no auto-detector yet)
+  - ./arc.py solve-iter end-to-end re-validation (we validate
+    directly via training_match + held-out test — faster, equivalent
+    signal for this use case)
+  - Full Anthropic tool-use agent loop with Edit/Bash tools
 
 **Safety model:**
   - LLM output is parsed as JSON, not executed as raw text
@@ -614,6 +623,260 @@ class LearnerExtender:
             "proposals": [r.to_dict() for r in results],
             "status_counts": _counts([r.status for r in results]),
         }
+
+
+# ----------------------------------------------------------------------------
+# Iteration 2: apply a validated proposal to src/transformers/dsl.py
+# ----------------------------------------------------------------------------
+
+# Markers in dsl.py that delimit where new ops and their registrations go.
+# These are stable anchor strings — if the file layout changes we fail loud
+# instead of blindly writing to the wrong place.
+_DSL_DISPATCHER_MARKER = (
+    "# ---------------------------------------------------------------------------\n"
+    "# Dispatcher\n"
+    "# ---------------------------------------------------------------------------\n"
+)
+_DSL_OPS_DECL_PREFIX = (
+    "OPS: Dict[str, Callable[[np.ndarray, Dict[str, Any]], np.ndarray]] = {"
+)
+
+
+def _parse_op_name(code: str) -> Optional[str]:
+    """Extract '<name>' from a `def _op_<name>(...)` in the proposal code."""
+    m = re.search(r"def\s+_op_(\w+)\s*\(", code)
+    return m.group(1) if m else None
+
+
+def apply_proposal(proposal: PrimitiveProposal,
+                    dsl_path: str = "src/transformers/dsl.py"
+                    ) -> Dict[str, Any]:
+    """Insert a validated proposal into dsl.py + register in OPS.
+
+    Returns a dict:
+      {
+        "applied": bool,             # True if new content was produced
+        "op_name": str,              # the <name> in _op_<name>
+        "new_content": str,          # the full updated file contents
+        "original_content": str,     # the pre-edit file contents
+        "error": str,                # empty on success
+      }
+
+    Does NOT write to disk — the caller decides whether to persist.
+    Raises RuntimeError on file-shape issues so bugs fail loud.
+
+    Safety preconditions (all must hold):
+      - proposal.solves_training is True (don't land broken code)
+      - proposal.code passes the same safety scan as propose_primitive
+      - op name matches the `_op_<name>` function def
+      - no collision with existing OPS key or existing `_op_<name>` fn
+      - resulting file parses as valid Python (ast.parse)
+    """
+    import ast
+
+    result = {
+        "applied": False,
+        "op_name": "",
+        "new_content": "",
+        "original_content": "",
+        "error": "",
+    }
+
+    if not proposal.solves_training:
+        result["error"] = ("refusing to apply: proposal does not solve "
+                            f"training ({proposal.train_matches}/"
+                            f"{proposal.train_total})")
+        return result
+
+    violations = _code_safety_violations(proposal.code)
+    if violations:
+        result["error"] = f"safety scan: {'; '.join(violations)}"
+        return result
+
+    op_name = _parse_op_name(proposal.code)
+    if not op_name:
+        result["error"] = "no `def _op_<name>(` found in proposal.code"
+        return result
+    result["op_name"] = op_name
+
+    try:
+        original = Path(dsl_path).read_text()
+    except Exception as e:
+        result["error"] = f"read {dsl_path}: {e}"
+        return result
+    result["original_content"] = original
+
+    # Collision check — avoid trampling existing primitives.
+    if f"def _op_{op_name}(" in original:
+        result["error"] = (f"collision: `def _op_{op_name}(` already "
+                            f"defined in {dsl_path}")
+        return result
+    if f'"{op_name}":' in original:
+        result["error"] = (f"collision: OPS key \"{op_name}\" already "
+                            f"exists in {dsl_path}")
+        return result
+
+    # Locate the dispatcher marker.
+    disp_idx = original.find(_DSL_DISPATCHER_MARKER)
+    if disp_idx == -1:
+        raise RuntimeError(
+            f"{dsl_path}: could not locate the Dispatcher section marker; "
+            f"apply_proposal's file-shape expectations are stale")
+
+    # Locate the OPS-dict opening + its closing brace.
+    ops_open_idx = original.find(_DSL_OPS_DECL_PREFIX, disp_idx)
+    if ops_open_idx == -1:
+        raise RuntimeError(
+            f"{dsl_path}: could not locate the OPS dict declaration")
+    # The dict ends at the next line that starts with "}" after
+    # ops_open_idx. We search line by line.
+    ops_close_idx = original.find("\n}\n", ops_open_idx)
+    if ops_close_idx == -1:
+        raise RuntimeError(
+            f"{dsl_path}: could not locate the OPS dict closing brace")
+    # ops_close_idx points to the '\n' before '}'; we want to insert
+    # just before that newline so the new entry ends up on its own
+    # line above the '}'.
+    insertion_point_for_ops = ops_close_idx + 1  # start of the '}' line
+
+    # Prepare the op function body with an extra blank line above and
+    # below to match surrounding style.
+    op_code = proposal.code.rstrip()
+    # Most LLM proposals include `import numpy as np` inside the fn;
+    # that's harmless since numpy is already imported at module scope
+    # in dsl.py, but `import` at module scope would trip the safety
+    # scan if we re-ran it post-edit. We keep the code verbatim.
+    op_block = f"\n\n{op_code}\n\n"
+
+    # Prepare the OPS entry. Indentation = 4 spaces to match the dict.
+    ops_entry = (
+        f'    # Auto-applied by LearnerExtender for puzzle '
+        f'{proposal.puzzle_id}\n'
+        f'    "{op_name}": _op_{op_name},\n'
+    )
+
+    # Splice: op_block before the dispatcher marker; ops_entry before
+    # the closing brace of OPS.
+    new_content = (
+        original[:disp_idx]
+        + op_block
+        + original[disp_idx:insertion_point_for_ops]
+        + ops_entry
+        + original[insertion_point_for_ops:]
+    )
+
+    # Final safety net: the updated file must still parse as Python.
+    try:
+        ast.parse(new_content)
+    except SyntaxError as e:
+        result["error"] = f"post-edit syntax error: {e}"
+        return result
+
+    result["applied"] = True
+    result["new_content"] = new_content
+    return result
+
+
+def commit_proposal_to_branch(proposal: PrimitiveProposal,
+                                branch_name: Optional[str] = None,
+                                dsl_path: str = "src/transformers/dsl.py",
+                                repo_root: Optional[str] = None,
+                                verbose: bool = True
+                                ) -> Dict[str, Any]:
+    """Apply a proposal and commit on a new branch off current HEAD.
+
+    Returns:
+      {
+        "applied": bool, "op_name": str, "branch": str,
+        "commit_sha": str, "error": str,
+      }
+
+    Never pushes. The caller can review `git show HEAD` on the
+    returned branch and push/open a PR if they approve.
+    """
+    import subprocess
+
+    apply_result = apply_proposal(proposal, dsl_path=dsl_path)
+    out = {
+        "applied": False,
+        "op_name": apply_result.get("op_name", ""),
+        "branch": "",
+        "commit_sha": "",
+        "error": apply_result.get("error", ""),
+    }
+    if not apply_result.get("applied"):
+        return out
+
+    op_name = apply_result["op_name"]
+    branch = (branch_name
+              or f"extender/{proposal.puzzle_id}-{op_name}")
+    out["branch"] = branch
+
+    cwd = repo_root or "."
+
+    def _git(*args, check=True):
+        return subprocess.run(
+            ["git", *args], cwd=cwd, check=check,
+            capture_output=True, text=True, timeout=60)
+
+    # Pre-flight: is the worktree clean enough to commit? We allow
+    # unstaged changes to other files but the dsl_path must not have
+    # uncommitted edits that we'd clobber.
+    try:
+        diff = _git("diff", "--name-only").stdout
+    except subprocess.CalledProcessError as e:
+        out["error"] = f"git diff failed: {e.stderr}"
+        return out
+    if dsl_path in diff.splitlines():
+        out["error"] = (f"{dsl_path} has uncommitted edits; commit or "
+                         "stash before applying a proposal")
+        return out
+
+    # Branch exists? Fail loud.
+    existing = _git("branch", "--list", branch, check=False)
+    if existing.stdout.strip():
+        out["error"] = f"branch {branch!r} already exists"
+        return out
+
+    # Create and checkout the branch.
+    try:
+        _git("checkout", "-b", branch)
+    except subprocess.CalledProcessError as e:
+        out["error"] = f"git checkout -b failed: {e.stderr}"
+        return out
+
+    # Write the file, stage, commit.
+    Path(Path(cwd) / dsl_path).write_text(apply_result["new_content"])
+    try:
+        _git("add", dsl_path)
+        commit_msg = (
+            f"feat(dsl): auto-apply LearnerExtender primitive "
+            f"{op_name} for {proposal.puzzle_id}\n\n"
+            f"Rationale: {proposal.rationale}\n\n"
+            f"Validation: {proposal.train_matches}/"
+            f"{proposal.train_total} training pairs + "
+            f"test_input_correct={proposal.test_input_correct}\n\n"
+            f"Auto-applied by LearnerExtender Iteration 2 — please "
+            f"review before merging. No Phase-0 detector wired yet; "
+            f"the new op is reachable via the DSL TEST protocol."
+        )
+        _git("commit", "-m", commit_msg)
+        sha = _git("rev-parse", "HEAD").stdout.strip()
+    except subprocess.CalledProcessError as e:
+        out["error"] = f"git commit failed: {e.stderr}"
+        return out
+
+    out["applied"] = True
+    out["commit_sha"] = sha
+    if verbose:
+        print(f"✅ [Extender] applied {op_name} on branch {branch} "
+              f"({sha[:8]})")
+    return out
+
+
+# ----------------------------------------------------------------------------
+# Helpers (internal)
+# ----------------------------------------------------------------------------
 
 
 def _counts(xs):
