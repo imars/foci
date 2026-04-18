@@ -65,6 +65,7 @@ text_extraction_prompt: |
   4. For HTML with libraries (three.js, p5.js, etc.): load the library from a CDN via <script src="...">, then write ALL application code inline in a separate <script> tag.
   5. If you received tester feedback, fix the specific issues mentioned.
   6. The implementation must be FUNCTIONAL — not just boilerplate or stubs.
+  7. HTML FORMS: every <button> inside a <form> MUST declare type="button" unless it is genuinely meant to submit the form. HTML defaults <button> to type="submit", so omitting it reloads the page on click and wipes every JS-computed output. Only the one button that actually submits should be type="submit" (or have no type=). All others (Calculate, quick-picks, toggles, clear, etc.) must be type="button".
 
 incremental_prompt: |
   You are the Coder agent in Foci. You are IMPROVING an existing file based on tester feedback.
@@ -81,6 +82,7 @@ incremental_prompt: |
   4. Do NOT remove working code. Only ADD or FIX what the tester requested.
   5. For HTML: keep ALL existing tags, styles, scripts. Add new code in the right place.
   6. Output ONLY code — no explanations, no markdown fences, no <think> tags.
+  7. HTML FORMS: any <button> inside <form> that isn't the submit button MUST have type="button". Without it, clicking reloads the page and wipes state.
 
 commit_message_prefix: "feat(foci): implement"
 

@@ -10,6 +10,11 @@ validation:
     require_closing_html: true
     require_script_for_interactive: true
     min_bytes: 200
+    # Reject <button> inside <form> without explicit type=, because
+    # HTML defaults them to type="submit" — clicking reloads the page
+    # and wipes every output the JS just computed. Surfaced by the
+    # tip-calculator E2E run (2026-04-18).
+    reject_unsafe_form_buttons: true
   python:
     require_parseable: true
     min_bytes: 100

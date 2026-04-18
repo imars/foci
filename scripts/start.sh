@@ -13,7 +13,7 @@
 set -e
 
 PORT="${1:-7860}"
-PROJECT_DIR="$(cd "$(dirname "$0")" && pwd)"
+PROJECT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$PROJECT_DIR"
 
 # Activate venv (try common locations)

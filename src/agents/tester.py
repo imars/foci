@@ -63,6 +63,8 @@ class TesterAgent:
             if html_cfg.get("require_closing_html", True) and "</html>" not in content:
                 issues.append("HTML is truncated — missing </html>. Output the COMPLETE file.")
             issues.extend(self._check_js_syntax(content, filename))
+            if html_cfg.get("reject_unsafe_form_buttons", True):
+                issues.extend(self._check_form_button_types(content))
         elif is_python:
             if py_cfg.get("require_parseable", True):
                 try:
@@ -117,6 +119,39 @@ class TesterAgent:
         finally:
             Path(tmp_path).unlink(missing_ok=True)
         return []
+
+    _FORM_BLOCK_RE = re.compile(
+        r"<form\b[^>]*>(.*?)</form>", re.DOTALL | re.IGNORECASE)
+    _BUTTON_TAG_RE = re.compile(r"<button\b([^>]*)>", re.IGNORECASE)
+    _TYPE_ATTR_RE = re.compile(
+        r'''\btype\s*=\s*["']?(submit|button|reset)''',
+        re.IGNORECASE)
+
+    def _check_form_button_types(self, content: str) -> List[str]:
+        """Flag <button> elements inside <form> that lack an explicit
+        type attribute.
+
+        Rationale: HTML defaults <button> to type="submit", so any
+        <button> inside a <form> without type="button" submits the form
+        when clicked — the page reloads, JS state resets, and all
+        computed outputs vanish. This was the defect that made the
+        tip-calculator Gold-mode build ship unusable (2026-04-18):
+        clicking "18%" submitted the form and blanked every output."""
+        offenders: List[str] = []
+        for form_block in self._FORM_BLOCK_RE.findall(content):
+            for attrs in self._BUTTON_TAG_RE.findall(form_block):
+                if not self._TYPE_ATTR_RE.search(attrs):
+                    offenders.append(attrs.strip())
+        if not offenders:
+            return []
+        sample = offenders[0][:60]
+        return [
+            f"<button> inside <form> is missing type=\"button\" "
+            f"(e.g. <button{(' ' + sample) if sample else ''}>). "
+            f"HTML defaults <button> to type=\"submit\"; clicking "
+            f"submits the form and wipes JS-computed outputs. Add "
+            f"type=\"button\" to every non-submit button inside a form."
+        ]
 
     _RUNTIME_SCRIPT = Path(__file__).parent.parent.parent / "scripts" / "check_html_runtime.js"
 

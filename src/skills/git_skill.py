@@ -2,7 +2,7 @@
 import git
 import re
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional
 
 # === ORIGINAL CODE (100% preserved verbatim - 0 lines changed) ===
 DEFAULT_REPO_PATH = str(Path(__file__).parent.parent.parent.resolve())
@@ -29,13 +29,36 @@ def git_commit(
     message: str,
     repo_path: Optional[str] = None,
     allow_empty: bool = False,
+    paths: Optional[List[str]] = None,
 ) -> str:
+    """Commit staged + dirty changes.
+
+    When `paths` is provided, only those paths are staged (scoped commit).
+    When `paths` is None, falls back to `git add -A` — sweeps the whole
+    worktree. Prefer passing explicit `paths` from pipeline callers so
+    concurrent edits in `src/` or `tests/` can't get bundled into a
+    coder-authored commit.
+    """
     repo_dir = normalize_repo_path(repo_path)
     if not re.match(r"^(feat|fix|refactor|docs|test|chore|style|perf|ci|build|revert)(\(\w+\))?!?: .+", message.strip()):
         return "Error: Commit message must use conventional format"
     try:
         repo = git.Repo(repo_dir, search_parent_directories=True)
-        if repo.is_dirty(untracked_files=True):
+        if paths is not None:
+            if not paths:
+                return "Error: paths list is empty — refusing to commit"
+            # Drop pathspecs that don't exist on disk — git add errors
+            # out on unmatched pathspecs, and for scoped commits a
+            # missing out/{slug}/ directory just means nothing to stage.
+            existing = [p for p in paths if (Path(repo_dir) / p).exists()]
+            if existing:
+                repo.git.add("--", *existing)
+            # After scoped staging, only commit if something is actually
+            # in the index (vs. working tree dirty from unrelated edits).
+            staged = repo.git.diff("--cached", "--name-only").strip()
+            if not staged and not allow_empty:
+                return "No changes to commit (scoped paths clean)"
+        elif repo.is_dirty(untracked_files=True):
             repo.git.add(all=True)
         elif not allow_empty:
             return "No changes to commit (working tree clean)"
