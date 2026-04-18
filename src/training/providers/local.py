@@ -29,7 +29,7 @@ def _run_concept_seq2seq(job: TrainingJob) -> Path:
         k: v for k, v in job.config.items()
         if k in Seq2SeqConfig.__dataclass_fields__
     })
-    examples = load_training_data()
+    examples = load_training_data(encoder_type=config.encoder_type)
     record = run_experiment(
         config, examples,
         notes=job.metadata.get("notes", "via LocalProvider"),

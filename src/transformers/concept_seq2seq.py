@@ -194,29 +194,74 @@ PROFILE_DIM = 16  # SCREENER_PROFILE_DIM from screeners.py
 N_GRID_ROWS = PAD_SIZE  # 30
 ENC_SEQ_LEN = 1 + N_GRID_ROWS  # 31 (1 profile token + 30 row tokens)
 
+# Cell-level encoder vocabulary (for encoder_type="cell2d"):
+# 10 ARC colors (0-9) + a cell-pad sentinel for positions outside the grid.
+CELL_PAD_ID = 10
+NUM_CELL_VALUES = 11
+CELL2D_SEQ_LEN = 1 + PAD_SIZE * PAD_SIZE  # 1 profile + 900 cell tokens
+# Flat-array length for cell2d: profile vec packed up front, then cell ids.
+CELL2D_FLAT_LEN = PROFILE_DIM + PAD_SIZE * PAD_SIZE
 
-def build_encoder_input(profile_vec: np.ndarray,
-                         grid: List[List[int]]) -> np.ndarray:
-    """Build encoder input as sequence of row vectors.
 
-    Returns array of shape (ENC_SEQ_LEN, max_row_dim) where:
-      - First row is profile vec padded to max_row_dim
-      - Next 30 rows are grid rows padded to PAD_SIZE
-    Uses max_row_dim = max(PROFILE_DIM, PAD_SIZE) = 30
+def build_encoder_input_row(profile_vec: np.ndarray,
+                              grid: List[List[int]]) -> np.ndarray:
+    """Row-tokenized encoder input. Shape: (ENC_SEQ_LEN, max_row_dim).
+
+    - First row is profile vec padded to max_row_dim
+    - Next 30 rows are grid rows padded to PAD_SIZE
     """
     max_dim = max(PROFILE_DIM, PAD_SIZE)
     seq = np.zeros((ENC_SEQ_LEN, max_dim), dtype=np.float32)
-
-    # Profile token (row 0)
     seq[0, :len(profile_vec)] = profile_vec[:max_dim]
-
-    # Grid rows (rows 1..30)
     grid_arr = np.array(grid, dtype=np.float32)
     h, w = grid_arr.shape
     for i in range(min(h, N_GRID_ROWS)):
         seq[1 + i, :min(w, PAD_SIZE)] = grid_arr[i, :min(w, PAD_SIZE)]
-
     return seq
+
+
+def build_encoder_input_cell2d(profile_vec: np.ndarray,
+                                 grid: List[List[int]]) -> np.ndarray:
+    """Cell-tokenized encoder input, packed as a flat float array.
+
+    Layout (length CELL2D_FLAT_LEN):
+      [0 : PROFILE_DIM]           profile vec (float)
+      [PROFILE_DIM : PROFILE_DIM + 900]  cell ids as floats (0-9 colors,
+                                          CELL_PAD_ID for padded positions)
+
+    The packed-float shape keeps the data loader and trainer batching
+    code path identical to the row encoder; the model splits and
+    re-interprets on the forward pass.
+    """
+    out = np.zeros(CELL2D_FLAT_LEN, dtype=np.float32)
+    out[:PROFILE_DIM] = 0.0
+    if profile_vec is not None and len(profile_vec) > 0:
+        n = min(len(profile_vec), PROFILE_DIM)
+        out[:n] = np.asarray(profile_vec, dtype=np.float32)[:n]
+
+    cells = np.full(PAD_SIZE * PAD_SIZE, CELL_PAD_ID, dtype=np.float32)
+    grid_arr = np.array(grid, dtype=np.int64)
+    if grid_arr.ndim == 2 and grid_arr.size > 0:
+        h, w = grid_arr.shape
+        h_clip, w_clip = min(h, PAD_SIZE), min(w, PAD_SIZE)
+        view = cells.reshape(PAD_SIZE, PAD_SIZE)
+        view[:h_clip, :w_clip] = grid_arr[:h_clip, :w_clip].astype(np.float32)
+    out[PROFILE_DIM:] = cells
+    return out
+
+
+def build_encoder_input(profile_vec: np.ndarray,
+                         grid: List[List[int]],
+                         encoder_type: str = "row") -> np.ndarray:
+    """Build encoder input. Dispatches on encoder_type ("row" | "cell2d").
+
+    Default "row" preserves the original API; callers that upgrade to
+    "cell2d" get cell-level tokens with 2D positional encoding inside
+    the model.
+    """
+    if encoder_type == "cell2d":
+        return build_encoder_input_cell2d(profile_vec, grid)
+    return build_encoder_input_row(profile_vec, grid)
 
 
 # ---------------------------------------------------------------------------
@@ -237,6 +282,11 @@ class Seq2SeqConfig:
     batch_size: int = 16
     learning_rate: float = 1e-3
     label_smoothing: float = 0.0
+    # Encoder type: "row" (default, legacy row-projection) or "cell2d"
+    # (per-cell tokens with 2D sinusoidal positional encoding).
+    # cell2d has ~30× the encoder sequence length (901 vs 31) so attention
+    # cost grows accordingly — keep batch_size small when using it.
+    encoder_type: str = "row"
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -261,6 +311,42 @@ def _ensure_torch():
         _torch = torch
 
 
+def _build_2d_positional_encoding(height: int, width: int,
+                                    d_model: int):
+    """Sinusoidal 2D positional encoding. Returns (H*W, d_model) tensor.
+
+    Row index is encoded in the first half of d_model, column in the
+    second half — so a cell's vector carries both coordinates and
+    attention can disentangle rows from columns.
+    """
+    _ensure_torch()
+    import torch
+    assert d_model % 2 == 0, "d_model must be even for 2D PE"
+    d_half = d_model // 2
+    # Ensure even subdivisions for sin/cos pairing
+    assert d_half % 2 == 0, "d_model // 2 must be even for 2D PE"
+
+    div = torch.exp(torch.arange(0, d_half, 2).float() *
+                    (-math.log(10000.0) / d_half))  # (d_half/2,)
+
+    rows = torch.arange(height).float().unsqueeze(1)  # (H, 1)
+    cols = torch.arange(width).float().unsqueeze(1)   # (W, 1)
+
+    row_pe = torch.zeros(height, d_half)
+    row_pe[:, 0::2] = torch.sin(rows * div)
+    row_pe[:, 1::2] = torch.cos(rows * div)
+
+    col_pe = torch.zeros(width, d_half)
+    col_pe[:, 0::2] = torch.sin(cols * div)
+    col_pe[:, 1::2] = torch.cos(cols * div)
+
+    # Broadcast to (H, W, d_model): [row_pe | col_pe]
+    row_b = row_pe.unsqueeze(1).expand(height, width, d_half)
+    col_b = col_pe.unsqueeze(0).expand(height, width, d_half)
+    pe_2d = torch.cat([row_b, col_b], dim=-1)  # (H, W, d_model)
+    return pe_2d.reshape(height * width, d_model)
+
+
 def build_seq2seq_model(config: Seq2SeqConfig, max_row_dim: int = 30):
     """Construct the encoder-decoder nn.Module for given config."""
     _ensure_torch()
@@ -271,6 +357,15 @@ def build_seq2seq_model(config: Seq2SeqConfig, max_row_dim: int = 30):
     nhead = config.nhead
     if d_model % nhead != 0:
         raise ValueError(f"d_model ({d_model}) must be divisible by nhead ({nhead})")
+
+    encoder_type = getattr(config, "encoder_type", "row")
+    if encoder_type not in ("row", "cell2d"):
+        raise ValueError(f"Unknown encoder_type: {encoder_type!r}")
+    if encoder_type == "cell2d" and (d_model % 4 != 0):
+        raise ValueError(
+            f"encoder_type='cell2d' requires d_model divisible by 4 "
+            f"(2D PE splits d_model into row/col halves, each needing "
+            f"sin/cos pairs); got d_model={d_model}")
 
     class PositionalEncoding(nn.Module):
         def __init__(self, d_model: int, max_len: int = 512):
@@ -290,9 +385,25 @@ def build_seq2seq_model(config: Seq2SeqConfig, max_row_dim: int = 30):
         def __init__(self):
             super().__init__()
             self.config = config
-            # Encoder input projection: (max_row_dim) → d_model
-            self.enc_input_proj = nn.Linear(max_row_dim, d_model)
-            self.enc_pos = PositionalEncoding(d_model, max_len=ENC_SEQ_LEN + 8)
+            self.encoder_type = encoder_type
+
+            if encoder_type == "row":
+                # Encoder input projection: (max_row_dim) → d_model
+                self.enc_input_proj = nn.Linear(max_row_dim, d_model)
+                self.enc_pos = PositionalEncoding(
+                    d_model, max_len=ENC_SEQ_LEN + 8)
+            else:  # cell2d
+                # Per-cell embedding (10 colors + cell-pad sentinel)
+                self.cell_embed = nn.Embedding(
+                    NUM_CELL_VALUES, d_model, padding_idx=CELL_PAD_ID)
+                # Profile vec → single token via linear projection
+                self.profile_proj = nn.Linear(PROFILE_DIM, d_model)
+                # Fixed 2D positional encoding for the PAD_SIZE×PAD_SIZE grid
+                pe_cells = _build_2d_positional_encoding(
+                    PAD_SIZE, PAD_SIZE, d_model)
+                self.register_buffer("pe_cells", pe_cells)
+                # Learned positional embedding for the profile token
+                self.profile_pos = nn.Parameter(torch.zeros(1, 1, d_model))
 
             # Decoder token embedding
             self.dec_embed = nn.Embedding(VOCAB_SIZE, d_model, padding_idx=PAD_ID)
@@ -313,9 +424,29 @@ def build_seq2seq_model(config: Seq2SeqConfig, max_row_dim: int = 30):
             self.out_proj = nn.Linear(d_model, VOCAB_SIZE)
 
         def encode(self, src_seq):
-            """src_seq: (B, ENC_SEQ_LEN, max_row_dim) → (B, ENC_SEQ_LEN, d_model)"""
-            x = self.enc_input_proj(src_seq)
-            x = self.enc_pos(x)
+            """Encode the source.
+
+            Row mode: src_seq is (B, ENC_SEQ_LEN, max_row_dim) float →
+                      (B, ENC_SEQ_LEN, d_model).
+            Cell2d mode: src_seq is (B, CELL2D_FLAT_LEN) float — first
+                         PROFILE_DIM slots hold the profile vec, the rest
+                         are cell ids coerced to float. Returned memory
+                         shape is (B, 1 + PAD_SIZE*PAD_SIZE, d_model).
+            """
+            if self.encoder_type == "row":
+                x = self.enc_input_proj(src_seq)
+                x = self.enc_pos(x)
+                return self.transformer.encoder(x)
+
+            # cell2d
+            profile = src_seq[:, :PROFILE_DIM]                         # (B, P)
+            cell_ids = src_seq[:, PROFILE_DIM:].long()                 # (B, 900)
+            cell_ids = cell_ids.clamp(0, NUM_CELL_VALUES - 1)
+            cell_emb = self.cell_embed(cell_ids)                       # (B, 900, d)
+            cell_emb = cell_emb + self.pe_cells.unsqueeze(0)           # + 2D PE
+            prof_emb = self.profile_proj(profile).unsqueeze(1)         # (B, 1, d)
+            prof_emb = prof_emb + self.profile_pos                     # learned PE
+            x = torch.cat([prof_emb, cell_emb], dim=1)                 # (B, 901, d)
             return self.transformer.encoder(x)
 
         def decode_step(self, memory, tgt_ids):
@@ -553,6 +684,17 @@ class Seq2SeqTrainer:
             ids = self.model.generate(src, max_len=self.config.max_seq_len)
         return decode_ids(ids)
 
+    def build_input(self, profile_vec: np.ndarray,
+                    grid: List[List[int]]) -> np.ndarray:
+        """Build encoder input matching this trainer's encoder_type.
+
+        Consumers (e.g. solve_arc_iterative) should call this rather than
+        hand-picking build_encoder_input_row/cell2d so the input shape
+        always matches the loaded checkpoint.
+        """
+        return build_encoder_input(profile_vec, grid,
+                                    encoder_type=self.config.encoder_type)
+
     def save(self, path: str) -> None:
         import torch
         Path(path).parent.mkdir(parents=True, exist_ok=True)
@@ -760,8 +902,14 @@ def invalidate_latest_seq2seq() -> None:
 # Training data loader
 # ---------------------------------------------------------------------------
 
-def load_training_data() -> List[Tuple[np.ndarray, List[int]]]:
-    """Load (encoder_input, dsl_token_ids) examples from JSONL."""
+def load_training_data(encoder_type: str = "row"
+                        ) -> List[Tuple[np.ndarray, List[int]]]:
+    """Load (encoder_input, dsl_token_ids) examples from JSONL.
+
+    Encoder inputs are rebuilt at load time using the requested
+    encoder_type, so the on-disk corpus stays encoder-agnostic and the
+    same JSONL can feed both "row" and "cell2d" experiments.
+    """
     if not TRAINING_DATA_PATH.exists():
         return []
 
@@ -783,7 +931,8 @@ def load_training_data() -> List[Tuple[np.ndarray, List[int]]]:
             token_ids = encode_tokens(tokens)
             if not token_ids:
                 continue
-            enc_input = build_encoder_input(profile_vec, grid)
+            enc_input = build_encoder_input(profile_vec, grid,
+                                            encoder_type=encoder_type)
             examples.append((enc_input, token_ids))
     return examples
 

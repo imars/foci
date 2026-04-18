@@ -51,6 +51,10 @@ on:
         description: "Dropout"
         required: false
         default: "0.1"
+      encoder_type:
+        description: "Encoder architecture: 'row' (legacy) or 'cell2d' (per-cell + 2D PE)"
+        required: false
+        default: "row"
 
 # Put the cache key in the run name so the provider can find this
 # specific run among recently-triggered ones.
@@ -79,15 +83,27 @@ jobs:
           pip install numpy pyyaml
 
       - name: Fetch ARC puzzle IDs + populate ArcDataStore
-        run: python arc.py setup-corpus
+        if: ${{ hashFiles('data/concept_seq2seq_training.jsonl') == '' }}
+        run: python tools/arc/arc.py setup-corpus
         timeout-minutes: 15
 
       - name: Generate symbolic training corpus
-        run: python arc.py bootstrap-symbolic
+        if: ${{ hashFiles('data/concept_seq2seq_training.jsonl') == '' }}
+        run: python tools/arc/arc.py bootstrap-symbolic
+
+      - name: Report corpus source
+        run: |
+          if [ -f data/concept_seq2seq_training.jsonl ]; then
+            n=$(grep -c . data/concept_seq2seq_training.jsonl)
+            echo "Using committed corpus: $n examples"
+          else
+            echo "ERROR: no corpus found after optional generation"
+            exit 1
+          fi
 
       - name: Train ${{ inputs.job_name }}
         run: |
-          python arc.py train-seq2seq \
+          python tools/arc/arc.py train-seq2seq \
             --d-model ${{ inputs.d_model }} \
             --nhead ${{ inputs.nhead }} \
             --enc-layers ${{ inputs.enc_layers }} \
@@ -97,6 +113,7 @@ jobs:
             --epochs ${{ inputs.epochs }} \
             --batch-size ${{ inputs.batch_size }} \
             --lr ${{ inputs.learning_rate }} \
+            --encoder-type ${{ inputs.encoder_type }} \
             --notes "GitHub Actions run, cache_key=${{ inputs.cache_key }}"
 
       - name: Locate trained model
