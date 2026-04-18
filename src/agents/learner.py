@@ -203,6 +203,14 @@ You are solving an ARC-AGI puzzle iteratively. On each turn you either
 be expressed as a short DSL program — it's far cheaper to verify a
 program than to guess a grid.
 
+🚨 HARD REQUIREMENT 🚨  If ANY of the valid DSL op names listed below
+(e.g. flip_h, rot90, ray_fill, color_map, gravity, ...) could plausibly
+express the rule you're considering, you MUST emit a ```test block
+FIRST to verify. Skipping straight to `candidates` when a DSL op is in
+reach — especially when your `dsl_tokens` would include one of those
+op names — wastes iterations. Test first; commit only after the test
+passes or you've exhausted the DSL.
+
 ═══════════════════════════════════════════════════════════════════
 MODE A — ```test block  (use this FIRST when possible)
 
@@ -1806,6 +1814,31 @@ class LearnerAgent:
                     f"  i{h['iteration']}: {h['best_score']:.2f}{sub_str} "
                     f"[{tokens}]"
                 )
+
+            # TEST NUDGE: if any prior attempt named a real DSL op in its
+            # dsl_tokens but the score never hit 1.0, push the LLM to
+            # actually TEST that op next time instead of re-guessing.
+            try:
+                from src.transformers.dsl import OPS as _DSL_OPS
+                op_names = set(_DSL_OPS.keys())
+                named_ops = []
+                for h in history[-5:]:
+                    for tok in h.get("dsl_tokens", []) or []:
+                        if tok in op_names and tok not in named_ops:
+                            named_ops.append(tok)
+                hist_top = max(
+                    (h.get("best_score", 0.0) or 0.0) for h in history)
+                if named_ops and hist_top < 0.99:
+                    parts.append(
+                        f"\n🧪 TEST NUDGE: prior attempts named DSL ops "
+                        f"({', '.join(named_ops[:4])}) but no test has "
+                        "been run yet. Emit a ```test block with one of "
+                        "those ops (plus a params guess) BEFORE trying "
+                        "to guess the output grid again — the test "
+                        "report will tell you which params actually match."
+                    )
+            except Exception:
+                pass
 
         if diversity_nudge:
             parts.append(diversity_nudge)
