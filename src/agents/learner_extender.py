@@ -62,7 +62,13 @@ _BANNED_CODE_PATTERNS = [
 
 @dataclass
 class PrimitiveProposal:
-    """Result of one LLM proposal, fully serializable for the report."""
+    """Result of one LLM proposal, fully serializable for the report.
+
+    The top-level fields reflect the BEST attempt across the
+    retry-with-feedback loop (ranked by solves_training, then
+    train_matches, then status != exec_error). Every attempt is
+    preserved in `attempts` for diagnostics.
+    """
     puzzle_id: str
     name: str = ""
     rationale: str = ""
@@ -71,12 +77,16 @@ class PrimitiveProposal:
     # Outcome
     status: str = "pending"   # pending | parse_error | banned_code |
                                # exec_error | no_function | runtime_error
-                               # | invalid_output | evaluated
+                               # | invalid_output | evaluated | llm_error
     error: str = ""
     train_matches: int = 0
     train_total: int = 0
     test_input_correct: Optional[bool] = None  # if we also ran on test
     elapsed_s: float = 0.0
+    # Retry-with-feedback loop. attempts[0] is the first try; later
+    # entries are retries fed back the previous output diffs.
+    attempts: List[Dict[str, Any]] = field(default_factory=list)
+    n_attempts: int = 0
 
     @property
     def solves_training(self) -> bool:
@@ -148,6 +158,53 @@ to params= when calling the function on THIS puzzle's inputs.
 """
 
 
+_RETRY_PROMPT_TEMPLATE = """Your previous proposal for puzzle {puzzle_id}
+matched {matches}/{total} training pairs. Below are the results per
+pair — use them to correct the function.
+
+PREVIOUS CODE:
+```python
+{previous_code}
+```
+
+PREVIOUS params_for_puzzle: {previous_params}
+
+PER-PAIR RESULTS:
+{per_pair_feedback}
+
+{error_context}
+Fix the function so ALL {total} pairs match. You may change the code,
+the params, or both. Keep the same contract (numpy-only,
+def _op_<name>(grid, params) -> np.ndarray, same-shape). Respond with
+the same JSON shape as before:
+
+{{
+  "name": "...",
+  "rationale": "what you changed and why",
+  "code": "def _op_<name>(grid, params):\\n    ...",
+  "params_for_puzzle": {{...}}
+}}
+"""
+
+
+def _format_per_pair_feedback(train_pairs: List[dict],
+                                per_pair: List[dict]) -> str:
+    """Build the per-pair feedback block for the retry prompt."""
+    lines: List[str] = []
+    for i, (pair, result) in enumerate(zip(train_pairs, per_pair)):
+        tag = "MATCHED" if result.get("matched") else "MISSED"
+        lines.append(f"Pair {i + 1} [{tag}]")
+        lines.append(f"  Input:    {_format_grid(pair['input'])}")
+        lines.append(f"  Expected: {_format_grid(pair['output'])}")
+        if result.get("matched"):
+            continue
+        if result.get("error"):
+            lines.append(f"  Error:    {result['error']}")
+        elif result.get("output") is not None:
+            lines.append(f"  Got:      {_format_grid(result['output'])}")
+    return "\n".join(lines)
+
+
 def _format_grid(g) -> str:
     """Compact grid as rows. Keeps size small for the prompt."""
     rows = [repr(list(row)) for row in g]
@@ -211,14 +268,17 @@ def _evaluate_code(code: str,
                     train_pairs: List[dict]) -> tuple:
     """Compile, exec, and run the proposed primitive on each train pair.
 
-    Returns (status, error_msg, matches, total, fn_name).
+    Returns (status, error_msg, matches, total, fn_name, per_pair).
+    `per_pair` is a list of dicts with keys {matched, output, error}
+    aligned with train_pairs — used by the retry-with-feedback loop so
+    the next prompt can show the LLM its actual wrong outputs.
     """
     import numpy as np
 
     # Static safety scan first
     violations = _code_safety_violations(code)
     if violations:
-        return ("banned_code", "; ".join(violations), 0, 0, "")
+        return ("banned_code", "; ".join(violations), 0, 0, "", [])
 
     # Restricted namespace — only numpy + builtins
     namespace: Dict[str, Any] = {"np": np, "numpy": np,
@@ -227,7 +287,7 @@ def _evaluate_code(code: str,
         compiled = compile(code, "<proposed_primitive>", "exec")
         exec(compiled, namespace)
     except Exception as e:
-        return ("exec_error", f"{type(e).__name__}: {e}", 0, 0, "")
+        return ("exec_error", f"{type(e).__name__}: {e}", 0, 0, "", [])
 
     # Find the function — prefer one whose name starts with _op_
     fn = None
@@ -247,26 +307,38 @@ def _evaluate_code(code: str,
                 break
     if fn is None:
         return ("no_function", "no function defined in proposed code",
-                0, 0, "")
+                0, 0, "", [])
 
     matches = 0
     total = len(train_pairs)
+    per_pair: List[dict] = []
     for pair in train_pairs:
         try:
             inp = np.array(pair["input"], dtype=np.int64)
             expected = np.array(pair["output"], dtype=np.int64)
             out = fn(inp.copy(), dict(params))
             out_arr = np.asarray(out)
-            if out_arr.shape == expected.shape \
-                    and np.array_equal(out_arr, expected):
+            matched = (out_arr.shape == expected.shape
+                       and bool(np.array_equal(out_arr, expected)))
+            if matched:
                 matches += 1
-        except Exception:
+            per_pair.append({
+                "matched": matched,
+                "output": out_arr.tolist() if hasattr(out_arr, "tolist")
+                          else list(out_arr),
+                "error": "",
+            })
+        except Exception as e:
             # Any exception on this pair counts as a miss; continue so
             # we get a full tally (useful when the function matches 2/3
             # — that's better signal than "crashes").
-            continue
+            per_pair.append({
+                "matched": False,
+                "output": None,
+                "error": f"{type(e).__name__}: {e}",
+            })
 
-    return ("evaluated", "", matches, total, fn_name)
+    return ("evaluated", "", matches, total, fn_name, per_pair)
 
 
 def _run_on_test(code: str, params: dict,
@@ -323,13 +395,134 @@ class LearnerExtender:
             max_new_colors=mech.get("max_new_colors", "?"),
         )
 
-    def propose_primitive(self, puzzle_entry: dict) -> PrimitiveProposal:
-        """Prompt the LLM for one primitive proposal + validate it."""
+    def propose_primitive(self,
+                            puzzle_entry: dict,
+                            max_retries: int = 2,
+                            verbose: bool = False) -> PrimitiveProposal:
+        """Prompt the LLM for one primitive proposal + validate it,
+        with a retry-with-feedback loop.
+
+        Each attempt's outcome is recorded in `proposal.attempts`.
+        Retries fire when:
+          - status is 'evaluated' and matches < total (partial), OR
+          - status is 'exec_error' (code crashed, might be fixable), OR
+          - status is 'parse_error' (JSON malformed — ask again)
+        We do NOT retry on:
+          - 'banned_code' (safety fail — asking again risks regression)
+          - 'llm_error'   (upstream failure, retrying won't help)
+          - 'no_function' (indicates deeper misunderstanding — rare)
+
+        Returns the BEST attempt by (solves_training, train_matches,
+        status != 'exec_error').
+        """
         pid = puzzle_entry.get("puzzle_id", "?")
-        proposal = PrimitiveProposal(puzzle_id=pid)
+        train_pairs = puzzle_entry.get("train_pairs", [])
         t0 = time.time()
 
+        # Accumulate attempts. best_proposal is re-assigned each time
+        # we find a strictly better result.
+        attempts: List[Dict[str, Any]] = []
+        best: Optional[PrimitiveProposal] = None
+
         prompt = self._build_prompt(puzzle_entry)
+        prev_code: str = ""
+        prev_params: dict = {}
+        prev_per_pair: List[dict] = []
+        prev_status: str = ""
+        prev_error: str = ""
+
+        for attempt_idx in range(max_retries + 1):
+            if attempt_idx > 0:
+                # Build retry prompt using the previous attempt's
+                # actual outputs.
+                error_context = ""
+                if prev_status == "exec_error":
+                    error_context = (f"NOTE: Your previous code crashed "
+                                      f"at runtime: {prev_error}\n\n")
+                elif prev_status == "parse_error":
+                    error_context = ("NOTE: Your previous response was not "
+                                      "valid JSON. Respond with ONLY a JSON "
+                                      "object this time.\n\n")
+                per_pair_feedback = (
+                    _format_per_pair_feedback(train_pairs, prev_per_pair)
+                    if prev_per_pair else "(no per-pair results — code "
+                    "crashed before producing any)"
+                )
+                prompt = _RETRY_PROMPT_TEMPLATE.format(
+                    puzzle_id=pid,
+                    matches=sum(1 for r in prev_per_pair
+                                 if r.get("matched")),
+                    total=len(train_pairs),
+                    previous_code=prev_code or "(none — parse failed)",
+                    previous_params=json.dumps(prev_params),
+                    per_pair_feedback=per_pair_feedback,
+                    error_context=error_context,
+                )
+
+            proposal = self._one_attempt(
+                pid, prompt, train_pairs, puzzle_entry.get("test_pair"))
+            proposal.n_attempts = attempt_idx + 1
+            attempt_record = {
+                "idx": attempt_idx,
+                "status": proposal.status,
+                "name": proposal.name,
+                "matches": proposal.train_matches,
+                "total": proposal.train_total,
+                "error": proposal.error[:300],
+                "code_len": len(proposal.code),
+            }
+            attempts.append(attempt_record)
+            if verbose:
+                print(f"    attempt {attempt_idx + 1}: status={proposal.status} "
+                      f"matches={proposal.train_matches}/"
+                      f"{proposal.train_total}")
+
+            # Update 'best'
+            if best is None or _is_better(proposal, best):
+                best = proposal
+
+            # Early exit on full solve
+            if proposal.solves_training:
+                break
+
+            # Should we retry?
+            retriable = proposal.status in (
+                "evaluated", "exec_error", "parse_error")
+            if not retriable or attempt_idx == max_retries:
+                break
+
+            # Seed the retry prompt
+            prev_code = proposal.code
+            prev_params = proposal.params_for_puzzle
+            prev_status = proposal.status
+            prev_error = proposal.error
+            # Re-run evaluation to capture per_pair (we threw it away
+            # in _one_attempt) — cheap since the code is small.
+            if proposal.status == "evaluated" and proposal.code:
+                _, _, _, _, _, prev_per_pair = _evaluate_code(
+                    proposal.code, proposal.params_for_puzzle, train_pairs)
+            else:
+                prev_per_pair = []
+
+        assert best is not None
+        best.attempts = attempts
+        best.n_attempts = len(attempts)
+        best.elapsed_s = round(time.time() - t0, 2)
+        return best
+
+    def _one_attempt(self,
+                      pid: str,
+                      prompt: str,
+                      train_pairs: List[dict],
+                      test_pair: Optional[dict]
+                      ) -> PrimitiveProposal:
+        """Single proposal → parse → evaluate. No retry logic here.
+
+        Does NOT set attempts/n_attempts/elapsed_s — the outer loop
+        manages those.
+        """
+        proposal = PrimitiveProposal(puzzle_id=pid)
+
         try:
             response = self.llm.invoke(prompt)
             text = (response.content if hasattr(response, "content")
@@ -337,14 +530,12 @@ class LearnerExtender:
         except Exception as e:
             proposal.status = "llm_error"
             proposal.error = f"{type(e).__name__}: {e}"
-            proposal.elapsed_s = round(time.time() - t0, 2)
             return proposal
 
         parsed = _extract_json(text)
         if parsed is None:
             proposal.status = "parse_error"
             proposal.error = f"no JSON object in response (len={len(text)})"
-            proposal.elapsed_s = round(time.time() - t0, 2)
             return proposal
 
         proposal.name = parsed.get("name", "")
@@ -355,31 +546,26 @@ class LearnerExtender:
         if not proposal.code:
             proposal.status = "parse_error"
             proposal.error = "proposal missing 'code' field"
-            proposal.elapsed_s = round(time.time() - t0, 2)
             return proposal
 
-        status, err, matches, total, _fn_name = _evaluate_code(
-            proposal.code, proposal.params_for_puzzle,
-            puzzle_entry.get("train_pairs", []))
+        status, err, matches, total, _fn_name, _per_pair = _evaluate_code(
+            proposal.code, proposal.params_for_puzzle, train_pairs)
         proposal.status = status
         proposal.error = err
         proposal.train_matches = matches
         proposal.train_total = total
 
-        # Optional: if the puzzle_entry has a test input + expected,
-        # also check held-out generalization.
-        test = puzzle_entry.get("test_pair")
-        if proposal.solves_training and test is not None:
+        if proposal.solves_training and test_pair is not None:
             proposal.test_input_correct = _run_on_test(
                 proposal.code, proposal.params_for_puzzle,
-                test.get("input"), test.get("output"))
+                test_pair.get("input"), test_pair.get("output"))
 
-        proposal.elapsed_s = round(time.time() - t0, 2)
         return proposal
 
     def run_over_gap_report(self,
                              gap_report_path: str,
                              limit: Optional[int] = None,
+                             max_retries: int = 2,
                              verbose: bool = True
                              ) -> Dict[str, Any]:
         """Propose primitives for every primitive_gap entry in the
@@ -397,7 +583,8 @@ class LearnerExtender:
             entry["puzzle_id"] = pid
             if verbose:
                 print(f"\n─── [{i}/{len(gaps)}] proposing for {pid} ───")
-            p = self.propose_primitive(entry)
+            p = self.propose_primitive(
+                entry, max_retries=max_retries, verbose=verbose)
             results.append(p)
             if verbose:
                 if p.solves_training:
@@ -409,8 +596,10 @@ class LearnerExtender:
                     elif p.test_input_correct is False:
                         detail += " but test_wrong"
                 else:
-                    mark = "❌"
-                    detail = f"status={p.status}"
+                    mark = "🟡" if p.train_matches > 0 else "❌"
+                    detail = (f"best={p.train_matches}/{p.train_total} "
+                              f"status={p.status} "
+                              f"n_attempts={p.n_attempts}")
                     if p.error:
                         detail += f" — {p.error[:100]}"
                 print(f"  {mark} {pid}  {detail}  ({p.elapsed_s}s)")
@@ -430,3 +619,26 @@ class LearnerExtender:
 def _counts(xs):
     from collections import Counter
     return dict(Counter(xs))
+
+
+def _is_better(a: PrimitiveProposal, b: PrimitiveProposal) -> bool:
+    """Rank proposals for the retry loop's best-attempt selection.
+
+    A proposal is 'better' than b if:
+      1. It solves training and b doesn't, OR
+      2. Tied on solves_training, and has strictly more train_matches, OR
+      3. Tied on solves_training + matches, and b has 'exec_error' while
+         a has 'evaluated' (running-but-wrong beats crashing).
+    """
+    if a.solves_training and not b.solves_training:
+        return True
+    if b.solves_training and not a.solves_training:
+        return False
+    if a.train_matches > b.train_matches:
+        return True
+    if a.train_matches < b.train_matches:
+        return False
+    # Tie-break on status: evaluated > exec_error > parse_error > others
+    rank = {"evaluated": 3, "exec_error": 2, "parse_error": 1,
+             "no_function": 1}
+    return rank.get(a.status, 0) > rank.get(b.status, 0)

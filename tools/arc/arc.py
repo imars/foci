@@ -855,7 +855,8 @@ def cmd_extend_learner(args):
 
     extender = LearnerExtender(llm)
     report = extender.run_over_gap_report(
-        args.gap_report, limit=args.limit, verbose=True)
+        args.gap_report, limit=args.limit,
+        max_retries=args.max_retries, verbose=True)
 
     Path(args.output).write_text(json.dumps(report, indent=2))
 
@@ -1918,6 +1919,11 @@ def build_parser():
                         default=None,
                         help="Override the Ollama primary model "
                              "(fallback chain still applies)")
+    p_ext.add_argument("--max-retries", dest="max_retries", type=int,
+                        default=2,
+                        help="Max retry-with-feedback attempts per "
+                             "puzzle after the first try (default: 2, "
+                             "so up to 3 total LLM calls per puzzle)")
     p_ext.set_defaults(func=cmd_extend_learner)
 
     # help

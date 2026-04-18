@@ -95,7 +95,7 @@ def _pair(inp, out):
 def test_evaluate_code_identity():
     code = "def _op_identity(grid, params):\n    return grid"
     train = [_pair([[1, 2], [3, 4]], [[1, 2], [3, 4]])]
-    status, err, matches, total, name = _evaluate_code(code, {}, train)
+    status, err, matches, total, name, _per_pair = _evaluate_code(code, {}, train)
     assert status == "evaluated"
     assert matches == 1
     assert total == 1
@@ -111,7 +111,7 @@ def test_evaluate_code_flip_h():
         _pair([[1, 2], [3, 4]], [[2, 1], [4, 3]]),
         _pair([[5, 6, 7]], [[7, 6, 5]]),
     ]
-    status, err, matches, total, _ = _evaluate_code(code, {}, train)
+    status, err, matches, total, _, _pp = _evaluate_code(code, {}, train)
     assert status == "evaluated"
     assert matches == 2
 
@@ -126,14 +126,14 @@ def test_evaluate_partial_match():
         _pair([[1]], [[1]]),             # identity → match
         _pair([[1]], [[2]]),             # identity → miss
     ]
-    _, _, matches, total, _ = _evaluate_code(code, {}, train)
+    _, _, matches, total, _, _pp = _evaluate_code(code, {}, train)
     assert matches == 1
     assert total == 2
 
 
 def test_evaluate_exec_error():
     code = "def _op_broken(grid, params):\n    syntax ??? error"
-    status, err, *_ = _evaluate_code(code, {}, [])
+    status, err, matches, total, name, per_pair = _evaluate_code(code, {}, [])
     assert status == "exec_error"
     assert "Error" in err or "error" in err
 
@@ -145,14 +145,14 @@ def test_evaluate_banned_code_blocked():
         "    os.system('echo hi')\n"
         "    return grid\n"
     )
-    status, err, *_ = _evaluate_code(code, {}, [])
+    status, err, matches, total, name, per_pair = _evaluate_code(code, {}, [])
     assert status == "banned_code"
     assert "import" in err or "os." in err
 
 
 def test_evaluate_no_function():
     code = "x = 5"
-    status, *_ = _evaluate_code(code, {}, [])
+    status, *rest = _evaluate_code(code, {}, [])
     assert status == "no_function"
 
 
@@ -163,7 +163,7 @@ def test_evaluate_runtime_exception_is_miss_not_crash():
         "    raise ValueError('nope')\n"
     )
     train = [_pair([[1]], [[1]])]
-    status, err, matches, total, _ = _evaluate_code(code, {}, train)
+    status, err, matches, total, _, _pp = _evaluate_code(code, {}, train)
     assert status == "evaluated"
     assert matches == 0
     assert total == 1
@@ -175,7 +175,7 @@ def test_evaluate_params_pass_through():
         "    return grid + params.get('k', 0)\n"
     )
     train = [_pair([[1, 2]], [[3, 4]])]
-    _, _, matches, _, _ = _evaluate_code(code, {"k": 2}, train)
+    _, _, matches, _, _, _pp = _evaluate_code(code, {"k": 2}, train)
     assert matches == 1
 
 
@@ -294,3 +294,213 @@ def test_proposal_serializable():
     assert d["puzzle_id"] == "x"
     # Round-trips through json cleanly
     assert json.loads(json.dumps(d)) == d
+
+
+# ---------- Per-pair output + retry loop ----------
+
+
+def test_evaluate_returns_per_pair_outputs():
+    code = "def _op_id(grid, params):\n    return grid"
+    train = [
+        _pair([[1, 2]], [[1, 2]]),  # matches
+        _pair([[3, 4]], [[4, 3]]),  # misses (identity vs flip)
+    ]
+    status, err, matches, total, name, per_pair = _evaluate_code(
+        code, {}, train)
+    assert status == "evaluated"
+    assert len(per_pair) == 2
+    assert per_pair[0]["matched"] is True
+    assert per_pair[0]["output"] == [[1, 2]]
+    assert per_pair[1]["matched"] is False
+    assert per_pair[1]["output"] == [[3, 4]]  # identity output
+
+
+def test_evaluate_per_pair_captures_runtime_error():
+    code = (
+        "def _op_x(grid, params):\n"
+        "    if grid.shape == (1, 1):\n"
+        "        raise ValueError('nope')\n"
+        "    return grid\n"
+    )
+    train = [_pair([[1]], [[1]]), _pair([[2, 3]], [[2, 3]])]
+    _, _, matches, _, _, per_pair = _evaluate_code(code, {}, train)
+    assert matches == 1  # second pair matches
+    assert per_pair[0]["matched"] is False
+    assert "ValueError" in per_pair[0]["error"]
+    assert per_pair[0]["output"] is None
+    assert per_pair[1]["matched"] is True
+
+
+def _sequential_llm(responses):
+    """Build a mock whose .invoke() returns each response in order."""
+    m = MagicMock()
+    ais = []
+    for r in responses:
+        ai = MagicMock()
+        ai.content = r
+        ais.append(ai)
+    m.invoke.side_effect = ais
+    return m
+
+
+def test_retry_loop_corrects_partial_match():
+    """First proposal is identity (partial), retry proposes flip (full)."""
+    attempt1 = json.dumps({
+        "name": "id", "rationale": "identity",
+        "code": "def _op_id(grid, params):\n    return grid",
+        "params_for_puzzle": {},
+    })
+    attempt2 = json.dumps({
+        "name": "flip", "rationale": "oh it's a flip",
+        "code": "def _op_flip(grid, params):\n    return np.fliplr(grid)",
+        "params_for_puzzle": {},
+    })
+    ext = LearnerExtender(_sequential_llm([attempt1, attempt2]))
+    result = ext.propose_primitive({
+        "puzzle_id": "p",
+        "train_pairs": [
+            _pair([[1, 2]], [[2, 1]]),
+            _pair([[3, 4]], [[4, 3]]),
+        ],
+    }, max_retries=2)
+    assert result.solves_training is True
+    assert result.n_attempts == 2
+    assert result.name == "flip"
+    # Both attempts recorded
+    assert len(result.attempts) == 2
+    assert result.attempts[0]["matches"] == 0
+    assert result.attempts[1]["matches"] == 2
+
+
+def test_retry_loop_stops_at_first_solve():
+    """First proposal is correct → no retry."""
+    attempt1 = json.dumps({
+        "name": "flip", "rationale": "flip",
+        "code": "def _op_flip(grid, params):\n    return np.fliplr(grid)",
+        "params_for_puzzle": {},
+    })
+    never_called = json.dumps({"name": "x", "code": "x"})
+    llm = _sequential_llm([attempt1, never_called])
+    ext = LearnerExtender(llm)
+    result = ext.propose_primitive({
+        "puzzle_id": "p",
+        "train_pairs": [_pair([[1, 2]], [[2, 1]])],
+    }, max_retries=3)
+    assert result.solves_training is True
+    assert result.n_attempts == 1
+    # The second response should not have been consumed
+    assert llm.invoke.call_count == 1
+
+
+def test_retry_loop_exhausts_without_solve_returns_best():
+    """All 3 attempts fail; result is the BEST (most matches)."""
+    bad = json.dumps({
+        "name": "bad", "rationale": "",
+        "code": "def _op_bad(grid, params):\n    return grid * 0",
+        "params_for_puzzle": {},
+    })
+    partial = json.dumps({
+        "name": "partial", "rationale": "",
+        "code": "def _op_partial(grid, params):\n    return np.fliplr(grid)",
+        "params_for_puzzle": {},
+    })
+    another_bad = json.dumps({
+        "name": "bad2", "rationale": "",
+        "code": "def _op_bad2(grid, params):\n    return np.zeros_like(grid)",
+        "params_for_puzzle": {},
+    })
+    ext = LearnerExtender(_sequential_llm([bad, partial, another_bad]))
+    # 2 train pairs — flip solves one, not the other
+    result = ext.propose_primitive({
+        "puzzle_id": "p",
+        "train_pairs": [
+            _pair([[1, 2]], [[2, 1]]),   # flip matches
+            _pair([[3, 4]], [[3, 4]]),   # identity matches but flip doesn't
+        ],
+    }, max_retries=2)
+    assert not result.solves_training
+    assert result.n_attempts == 3
+    # Best attempt should be the 'partial' flip (1 match), not the
+    # zero-grid attempts (0 matches each).
+    assert result.train_matches == 1
+    assert result.name == "partial"
+    assert len(result.attempts) == 3
+
+
+def test_retry_does_not_fire_on_banned_code():
+    """banned_code is NOT retriable — asking again risks repeat pattern."""
+    banned = json.dumps({
+        "name": "evil",
+        "code": "import os\ndef _op_evil(g, p):\n    os.system('x')\n    return g",
+        "params_for_puzzle": {},
+    })
+    never = json.dumps({"name": "x", "code": "x"})
+    llm = _sequential_llm([banned, never])
+    ext = LearnerExtender(llm)
+    result = ext.propose_primitive({
+        "puzzle_id": "p",
+        "train_pairs": [_pair([[1]], [[1]])],
+    }, max_retries=2)
+    assert result.status == "banned_code"
+    assert result.n_attempts == 1
+    assert llm.invoke.call_count == 1
+
+
+def test_retry_does_not_fire_on_llm_error():
+    """LLM connection errors shouldn't trigger another LLM call
+    immediately — bail and report."""
+    broken = MagicMock()
+    broken.invoke.side_effect = RuntimeError("connection refused")
+    ext = LearnerExtender(broken)
+    result = ext.propose_primitive({
+        "puzzle_id": "p",
+        "train_pairs": [_pair([[1]], [[1]])],
+    }, max_retries=3)
+    assert result.status == "llm_error"
+    assert result.n_attempts == 1
+
+
+def test_retry_fires_on_exec_error_recovers():
+    """Attempt 1 crashes; attempt 2 fixes it."""
+    broken_attempt = json.dumps({
+        "name": "bad", "rationale": "",
+        "code": "def _op_bad(grid, params):\n    raise RuntimeError('x')",
+        "params_for_puzzle": {},
+    })
+    good_attempt = json.dumps({
+        "name": "id", "rationale": "identity",
+        "code": "def _op_id(grid, params):\n    return grid",
+        "params_for_puzzle": {},
+    })
+    ext = LearnerExtender(_sequential_llm([broken_attempt, good_attempt]))
+    result = ext.propose_primitive({
+        "puzzle_id": "p",
+        "train_pairs": [_pair([[1]], [[1]])],
+    }, max_retries=2)
+    # Identity on runtime-exception code → 0/1 matches (status is
+    # 'evaluated' because the function is defined, it just raises).
+    # After retry with good code → 1/1 match, solves_training.
+    assert result.solves_training
+    assert result.n_attempts == 2
+
+
+def test_max_retries_zero_means_no_retry():
+    partial = json.dumps({
+        "name": "id", "rationale": "",
+        "code": "def _op_id(grid, params):\n    return grid",
+        "params_for_puzzle": {},
+    })
+    good = json.dumps({
+        "name": "flip", "rationale": "",
+        "code": "def _op_flip(grid, params):\n    return np.fliplr(grid)",
+        "params_for_puzzle": {},
+    })
+    llm = _sequential_llm([partial, good])
+    ext = LearnerExtender(llm)
+    result = ext.propose_primitive({
+        "puzzle_id": "p",
+        "train_pairs": [_pair([[1, 2]], [[2, 1]])],  # flip needed
+    }, max_retries=0)
+    assert not result.solves_training
+    assert result.n_attempts == 1
+    assert llm.invoke.call_count == 1
