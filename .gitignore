@@ -24,6 +24,13 @@ __MACOSX/
 
 # Runtime data
 data/
+# …but keep the ConceptSeq2Seq training corpus so GitHub Actions
+# runners can train on the same 480-example corpus as local dev
+# (remote runners have no LLM key to regenerate the LLM-bootstrapped
+# half). Refresh by re-committing after bootstrap-concepts runs.
+!data/
+data/*
+!data/concept_seq2seq_training.jsonl
 
 # Logs
 *.log

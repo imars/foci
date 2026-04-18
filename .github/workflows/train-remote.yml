@@ -83,11 +83,23 @@ jobs:
           pip install numpy pyyaml
 
       - name: Fetch ARC puzzle IDs + populate ArcDataStore
+        if: ${{ hashFiles('data/concept_seq2seq_training.jsonl') == '' }}
         run: python tools/arc/arc.py setup-corpus
         timeout-minutes: 15
 
       - name: Generate symbolic training corpus
+        if: ${{ hashFiles('data/concept_seq2seq_training.jsonl') == '' }}
         run: python tools/arc/arc.py bootstrap-symbolic
+
+      - name: Report corpus source
+        run: |
+          if [ -f data/concept_seq2seq_training.jsonl ]; then
+            n=$(grep -c . data/concept_seq2seq_training.jsonl)
+            echo "Using committed corpus: $n examples"
+          else
+            echo "ERROR: no corpus found after optional generation"
+            exit 1
+          fi
 
       - name: Train ${{ inputs.job_name }}
         run: |
