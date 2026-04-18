@@ -86,10 +86,10 @@ remote_tiers:
     providers: ["cloudflare", "cerebras"]
     description: "3B-8B fast/cheap providers for trivial tasks"
   moderate:
-    providers: ["cerebras", "mistral", "google"]
+    providers: ["cerebras", "mistral", "google", "cohere"]
     description: "8B-24B mid-range for standard web apps and scripts"
   complex:
-    providers: ["groq", "deepinfra", "nvidia", "openrouter"]
+    providers: ["groq", "deepinfra", "nvidia", "openrouter", "sambanova", "deepseek", "xai", "github"]
     description: "70B+ models for games, 3D, simulations, complex logic"
 
 # Ollama API endpoint

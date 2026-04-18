@@ -86,6 +86,11 @@ _REMOTE_PROVIDERS = [
     ("nvidia",      "NVIDIA_API_KEY",       "https://integrate.api.nvidia.com/v1",                             "priority_nvidia",      "nvidia/llama-3.3-70b-instruct",      None),
     ("deepinfra",   "DEEPINFRA_API_KEY",    "https://api.deepinfra.com/v1/openai",                             "priority_deepinfra",   "meta-llama/Llama-3.3-70B-Instruct",  None),
     ("cloudflare",  "CLOUDFLARE_API_KEY",   "https://api.cloudflare.com/client/v4/accounts/{account}/ai/v1",   "priority_cloudflare",  "@cf/meta/llama-3.2-3b-instruct",     "CLOUDFLARE_ACCOUNT_ID"),
+    ("sambanova",   "SAMBANOVA_API_KEY",    "https://api.sambanova.ai/v1",                                     "priority_sambanova",   "Meta-Llama-3.3-70B-Instruct",        None),
+    ("github",      "GITHUB_MODELS_TOKEN",  "https://models.github.ai/inference",                              "priority_github",      "openai/gpt-4o",                      None),
+    ("deepseek",    "DEEPSEEK_API_KEY",     "https://api.deepseek.com/v1",                                     "priority_deepseek",    "deepseek-chat",                      None),
+    ("cohere",      "COHERE_API_KEY",       "https://api.cohere.ai/compatibility/v1",                          "priority_cohere",      "command-r-plus-08-2024",             None),
+    ("xai",         "XAI_API_KEY",          "https://api.x.ai/v1",                                             "priority_xai",         "grok-4-fast-non-reasoning",          None),
 ]
 
 # ── Pre-warmed provider pool (Tier 2.3: construct once at startup) ───────────
