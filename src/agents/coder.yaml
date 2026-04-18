@@ -108,3 +108,16 @@ diff_mode:
     Do NOT wrap your response in <think> tags or any reasoning — output raw code only.
     Match the language of the existing file. If it is HTML, output HTML/CSS/JS — NEVER Python.
     I will splice your output into the file automatically.
+
+# Tool-mode editing: model returns JSON SEARCH/REPLACE edits, applied
+# surgically to the existing file. Fixes the blind spot in diff mode,
+# which is additive-only and cannot modify existing buggy lines. Used
+# when tester feedback is present — small models handle "find X,
+# replace with Y" far better than regenerating a full file.
+tool_mode:
+  enabled: true
+  max_model_params_b: 32.0      # broader than diff mode — helps mid-size models too
+  min_model_params_b: 3.0       # skip tool mode on very small models; their JSON discipline is too weak
+  min_existing_bytes: 200       # useful even on smaller files
+  max_edits: 10
+  max_attempts: 2               # one-shot retry with stricter prompt on first failure
