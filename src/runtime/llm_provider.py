@@ -198,8 +198,19 @@ def _race_providers(provider_specs: list, messages: list, kwargs: dict, timeout:
 
 
 def _classify_error(err_str: str) -> str:
-    """Classify an error string into a health category."""
+    """Classify an error string into a health category.
+    Permanent-for-session categories (insufficient_balance, no_access) cause
+    ProviderHealthRegistry to lock the provider out for the rest of the process."""
     err = err_str.lower()
+    # 402 Insufficient Balance — e.g. DeepSeek direct when credits run out.
+    # Checked before 'quota' rate_limit patterns so it isn't miscategorised.
+    if "insufficient balance" in err or "insufficient_balance" in err or "402" in err:
+        return "insufficient_balance"
+    # 403 No access to model — e.g. GitHub Models PAT without gpt-4o scope.
+    # A bare 403 without a no-access marker is ambiguous (could be a temporary
+    # perm issue), so require the access-denied wording too.
+    if "403" in err and ("no access" in err or "no_access" in err or "permission denied" in err or "forbidden" in err):
+        return "no_access"
     if any(x in err for x in ["429", "rate limit", "tokens per day", "tpd", "quota"]):
         return "rate_limit"
     if any(x in err for x in ["401", "unauthorized", "invalid api key", "authentication"]):
@@ -418,7 +429,7 @@ class HistoryTruncatingWrapper(BaseChatModel):
             _err_type = _classify_error(err)
             health.record_failure(_spread_target[0] if _spread_target else _provider, _err_type)
 
-            _is_permanent = _err_type in ("auth", "model_not_found")
+            _is_permanent = _err_type in ("auth", "model_not_found", "insufficient_balance", "no_access")
             _is_retriable = _err_type in ("rate_limit",) or _is_permanent
             if _is_permanent:
                 print(f"⚠️ [LLMWrapper] Permanent provider error ({_err_type}) — racing fallback providers")
