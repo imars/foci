@@ -82,6 +82,11 @@ class PrimitiveProposal:
     name: str = ""
     rationale: str = ""
     params_for_puzzle: Dict[str, Any] = field(default_factory=dict)
+    # Iteration 2.5: a small list of plausible param dicts for this op
+    # family, used to generate a Phase-0 auto-detector that can catch
+    # *other* puzzles in the same family. The first entry is typically
+    # params_for_puzzle itself. Empty → detector is not auto-generated.
+    search_space: List[Dict[str, Any]] = field(default_factory=list)
     code: str = ""
     # Outcome
     status: str = "pending"   # pending | parse_error | banned_code |
@@ -158,12 +163,29 @@ this exact shape:
   "name": "snake_case_primitive_name",
   "rationale": "1-3 sentences on why this primitive captures the pattern",
   "code": "def _op_<name>(grid, params):\\n    import numpy as np  # already in scope, but safe to re-import\\n    ...full function body...",
-  "params_for_puzzle": {{"<param_name>": <json_value>, ...}}
+  "params_for_puzzle": {{"<param_name>": <json_value>, ...}},
+  "search_space": [
+    {{"<param_name>": <value_A>, ...}},
+    {{"<param_name>": <value_B>, ...}},
+    ...
+  ]
 }}
 
-The `code` field should be a single Python function definition as a
-string (with \\n for newlines). `params_for_puzzle` is what to pass
-to params= when calling the function on THIS puzzle's inputs.
+FIELD MEANINGS:
+- `code`: a single Python function definition as a string (with \\n
+  for newlines).
+- `params_for_puzzle`: the exact dict that makes the function match
+  THIS puzzle's training pairs. Used for in-sandbox validation.
+- `search_space`: a small list (2-20 items) of plausible `params`
+  dicts that this primitive family could take across *different*
+  puzzles. Include `params_for_puzzle` as one entry plus a handful
+  of natural variations — different axes, directions, colors,
+  depths, etc. The auto-generated Phase-0 detector will try each
+  entry on future puzzles and short-circuit on a training-match.
+  Keep it SHORT — every entry becomes an O(train_pairs) check, and
+  detectors run on every wrong puzzle, so 20+ combinations slow
+  the whole batch. If the op is truly parameterless, return
+  `[{{}}]` (a single empty-dict entry).
 """
 
 
@@ -551,6 +573,13 @@ class LearnerExtender:
         proposal.rationale = parsed.get("rationale", "")
         proposal.code = parsed.get("code", "")
         proposal.params_for_puzzle = parsed.get("params_for_puzzle", {}) or {}
+        raw_search = parsed.get("search_space") or []
+        # Only keep entries that are dicts with JSON-serializable values.
+        # Silently drop malformed items — we don't want one bad entry
+        # to crash the whole detector-apply step downstream.
+        if isinstance(raw_search, list):
+            proposal.search_space = [s for s in raw_search
+                                       if isinstance(s, dict)]
 
         if not proposal.code:
             proposal.status = "parse_error"
@@ -777,18 +806,224 @@ def apply_proposal(proposal: PrimitiveProposal,
     return result
 
 
+# ---------------------------------------------------------------------------
+# Iteration 2.5: auto-generate a Phase-0 detector and apply to learner.py
+# ---------------------------------------------------------------------------
+
+# Landmarks in src/agents/learner.py that we splice around. Like the
+# dsl.py anchors, these are stable strings — fail loud if they drift.
+_LEARNER_DETECTOR_INSERTION_ANCHOR = "    def _solve_composition_puzzle(self,"
+_LEARNER_INNER_DETECTORS_ANCHOR = "self._solve_seed_ray_fill_puzzle,"
+
+
+def generate_detector_code(op_name: str,
+                             search_space: List[Dict[str, Any]],
+                             rationale: str = "",
+                             source_puzzle_id: str = "") -> str:
+    """Build a Phase-0 detector method body as a Python source string.
+
+    The detector signature matches the existing _solve_*_puzzle shape
+    (see _solve_seed_ray_fill_puzzle for the reference pattern): it
+    takes (self, test_input, train_examples), enumerates the
+    search_space, and delegates to self._candidate_from_program which
+    owns the training_match check.
+
+    Returns a string with 4-space indentation ready to splice into the
+    LearnerAgent class body.
+    """
+    # Render the search_space as a Python literal. json.dumps gives
+    # stable, parseable output for dicts with string/number/list values.
+    search_literal = json.dumps(search_space, indent=8)
+    # Indent the multiline literal so it lands cleanly at class scope.
+    search_literal = search_literal.replace("\n", "\n    ")
+
+    rationale_clean = (rationale or "auto-generated detector").replace(
+        "\n", " ").strip()[:200]
+
+    lines = [
+        f"    # Auto-generated Phase-0 detector for the {op_name} op,",
+        f"    # applied by LearnerExtender for puzzle {source_puzzle_id}.",
+        f"    # {rationale_clean}",
+        f"    _{op_name.upper()}_SEARCH = {search_literal}",
+        "",
+        f"    def _solve_{op_name}_puzzle(self,",
+        f"                                 test_input: List[List[int]],",
+        f"                                 train_examples: List[dict]",
+        f"                                 ) -> Optional[Dict[str, Any]]:",
+        f'        """Auto-generated detector for the {op_name} primitive.',
+        f"",
+        f"        Enumerates a small search space of plausible params",
+        f"        proposed by the LearnerExtender and delegates to",
+        f"        _candidate_from_program for training_match validation.",
+        f'        """',
+        f"        if not train_examples or not test_input or not test_input[0]:",
+        f"            return None",
+        f'        # Same-shape contract: bail out on shape change.',
+        f'        for ex in train_examples:',
+        f'            if (len(ex["input"]) != len(ex["output"])',
+        f'                    or len(ex["input"][0])',
+        f'                    != len(ex["output"][0])):',
+        f'                return None',
+        f"        for params in self._{op_name.upper()}_SEARCH:",
+        f"            program = [{{",
+        f'                "op": "{op_name}",',
+        f'                "params": params,',
+        f"            }}]",
+        f"            cand = self._candidate_from_program(",
+        f"                program, test_input, train_examples,",
+        f'                source="{op_name}_rule_executor",',
+        f'                extras={{"_params": params}},',
+        f"            )",
+        f'            if cand and cand.get("_training_match"):',
+        f"                return cand",
+        f"        return None",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def apply_detector(proposal: PrimitiveProposal,
+                    learner_path: str = "src/agents/learner.py"
+                    ) -> Dict[str, Any]:
+    """Insert an auto-generated detector into learner.py + register
+    in the composition search's inner_detectors list.
+
+    Returns:
+      {
+        "applied": bool,
+        "detector_name": str,     # _solve_<op>_puzzle
+        "new_content": str,
+        "original_content": str,
+        "error": str,
+      }
+
+    Skipped (applied=False, no error) when proposal.search_space is
+    empty — the op is still reachable via the DSL TEST protocol, just
+    without a Phase-0 auto-detector.
+
+    Refuses when:
+      - proposal.solves_training is False
+      - _solve_<op>_puzzle is already defined
+      - the required insertion anchors are missing (fail loud)
+    """
+    import ast
+
+    result = {
+        "applied": False,
+        "detector_name": "",
+        "new_content": "",
+        "original_content": "",
+        "error": "",
+    }
+
+    if not proposal.solves_training:
+        result["error"] = ("refusing to apply detector: proposal does "
+                            "not solve training")
+        return result
+
+    op_name = _parse_op_name(proposal.code)
+    if not op_name:
+        result["error"] = "no `def _op_<name>(` found in proposal.code"
+        return result
+
+    if not proposal.search_space:
+        # Not an error — just nothing to do. The op is applied via
+        # apply_proposal; the detector is an optional enhancement.
+        result["error"] = "no search_space provided — skipping detector"
+        return result
+
+    detector_method = f"_solve_{op_name}_puzzle"
+    result["detector_name"] = detector_method
+
+    try:
+        original = Path(learner_path).read_text()
+    except Exception as e:
+        result["error"] = f"read {learner_path}: {e}"
+        return result
+    result["original_content"] = original
+
+    if f"def {detector_method}(" in original:
+        result["error"] = (f"collision: `def {detector_method}(` already "
+                            f"defined in {learner_path}")
+        return result
+
+    # Locate insertion point for the method.
+    insert_idx = original.find(_LEARNER_DETECTOR_INSERTION_ANCHOR)
+    if insert_idx == -1:
+        raise RuntimeError(
+            f"{learner_path}: could not locate the detector insertion "
+            f"anchor `{_LEARNER_DETECTOR_INSERTION_ANCHOR}`; "
+            f"apply_detector's file-shape expectations are stale")
+
+    # Build and splice in the detector code.
+    detector_block = generate_detector_code(
+        op_name, proposal.search_space,
+        rationale=proposal.rationale,
+        source_puzzle_id=proposal.puzzle_id)
+
+    new_content = (
+        original[:insert_idx]
+        + detector_block
+        + "\n"
+        + original[insert_idx:]
+    )
+
+    # Also register in the composition search's inner_detectors list.
+    # Anchor: the self._solve_seed_ray_fill_puzzle, line; insert a new
+    # self._solve_<op>_puzzle, line right after it.
+    inner_anchor = _LEARNER_INNER_DETECTORS_ANCHOR
+    inner_idx = new_content.find(inner_anchor)
+    if inner_idx == -1:
+        raise RuntimeError(
+            f"{learner_path}: could not locate inner_detectors anchor "
+            f"`{inner_anchor}`")
+    # Find the end of that anchor line (the '\n' after it) so we know
+    # where to insert the new entry.
+    line_end = new_content.find("\n", inner_idx)
+    if line_end == -1:
+        raise RuntimeError(
+            f"{learner_path}: inner_detectors anchor line is malformed")
+    # Derive the indentation from the anchor line itself so we match.
+    line_start = new_content.rfind("\n", 0, inner_idx) + 1
+    indent = new_content[line_start:inner_idx]
+    new_entry = f"\n{indent}self.{detector_method},"
+    new_content = (
+        new_content[:line_end]
+        + new_entry
+        + new_content[line_end:]
+    )
+
+    try:
+        ast.parse(new_content)
+    except SyntaxError as e:
+        result["error"] = f"post-edit syntax error: {e}"
+        return result
+
+    result["applied"] = True
+    result["new_content"] = new_content
+    return result
+
+
 def commit_proposal_to_branch(proposal: PrimitiveProposal,
                                 branch_name: Optional[str] = None,
                                 dsl_path: str = "src/transformers/dsl.py",
+                                learner_path: str = "src/agents/learner.py",
                                 repo_root: Optional[str] = None,
+                                apply_detector_too: bool = True,
                                 verbose: bool = True
                                 ) -> Dict[str, Any]:
     """Apply a proposal and commit on a new branch off current HEAD.
+
+    When `apply_detector_too=True` (default) and the proposal has a
+    non-empty search_space, also generates + inserts a Phase-0
+    detector into learner.py and registers it in the composition
+    search. Both files land in a single commit.
 
     Returns:
       {
         "applied": bool, "op_name": str, "branch": str,
         "commit_sha": str, "error": str,
+        "detector_applied": bool, "detector_name": str,
       }
 
     Never pushes. The caller can review `git show HEAD` on the
@@ -803,6 +1038,8 @@ def commit_proposal_to_branch(proposal: PrimitiveProposal,
         "branch": "",
         "commit_sha": "",
         "error": apply_result.get("error", ""),
+        "detector_applied": False,
+        "detector_name": "",
     }
     if not apply_result.get("applied"):
         return out
@@ -812,6 +1049,20 @@ def commit_proposal_to_branch(proposal: PrimitiveProposal,
               or f"extender/{proposal.puzzle_id}-{op_name}")
     out["branch"] = branch
 
+    # Optionally also apply the detector.
+    detector_result = None
+    if apply_detector_too and proposal.search_space:
+        detector_result = apply_detector(proposal, learner_path=learner_path)
+        if detector_result.get("applied"):
+            out["detector_applied"] = True
+            out["detector_name"] = detector_result["detector_name"]
+        elif detector_result.get("error") and \
+                "skipping detector" not in detector_result["error"]:
+            # Hard failure on detector apply — don't mask it.
+            out["error"] = (f"detector apply failed: "
+                             f"{detector_result['error']}")
+            return out
+
     cwd = repo_root or "."
 
     def _git(*args, check=True):
@@ -819,16 +1070,19 @@ def commit_proposal_to_branch(proposal: PrimitiveProposal,
             ["git", *args], cwd=cwd, check=check,
             capture_output=True, text=True, timeout=60)
 
-    # Pre-flight: is the worktree clean enough to commit? We allow
-    # unstaged changes to other files but the dsl_path must not have
-    # uncommitted edits that we'd clobber.
+    # Pre-flight: worktree cleanliness for the files we're about to edit.
     try:
         diff = _git("diff", "--name-only").stdout
     except subprocess.CalledProcessError as e:
         out["error"] = f"git diff failed: {e.stderr}"
         return out
-    if dsl_path in diff.splitlines():
-        out["error"] = (f"{dsl_path} has uncommitted edits; commit or "
+    dirty = set(diff.splitlines())
+    paths_to_touch = [dsl_path]
+    if out["detector_applied"]:
+        paths_to_touch.append(learner_path)
+    conflicts = [p for p in paths_to_touch if p in dirty]
+    if conflicts:
+        out["error"] = (f"{conflicts} have uncommitted edits; commit or "
                          "stash before applying a proposal")
         return out
 
@@ -845,20 +1099,42 @@ def commit_proposal_to_branch(proposal: PrimitiveProposal,
         out["error"] = f"git checkout -b failed: {e.stderr}"
         return out
 
-    # Write the file, stage, commit.
+    # Write the files, stage, commit.
     Path(Path(cwd) / dsl_path).write_text(apply_result["new_content"])
+    add_paths = [dsl_path]
+    if out["detector_applied"]:
+        Path(Path(cwd) / learner_path).write_text(
+            detector_result["new_content"])
+        add_paths.append(learner_path)
+
     try:
-        _git("add", dsl_path)
+        for p in add_paths:
+            _git("add", p)
+        detector_note = ""
+        if out["detector_applied"]:
+            detector_note = (
+                f"\n\nAlso auto-applied Phase-0 detector "
+                f"{out['detector_name']} with "
+                f"{len(proposal.search_space)} search-space entries. "
+                f"The detector is registered in the composition "
+                f"search's inner_detectors list."
+            )
+        elif apply_detector_too and not proposal.search_space:
+            detector_note = (
+                "\n\nNo Phase-0 detector generated (proposal lacked "
+                "a search_space). The new op is reachable via the "
+                "DSL TEST protocol."
+            )
         commit_msg = (
-            f"feat(dsl): auto-apply LearnerExtender primitive "
+            f"feat(learner): auto-apply LearnerExtender primitive "
             f"{op_name} for {proposal.puzzle_id}\n\n"
             f"Rationale: {proposal.rationale}\n\n"
             f"Validation: {proposal.train_matches}/"
             f"{proposal.train_total} training pairs + "
-            f"test_input_correct={proposal.test_input_correct}\n\n"
-            f"Auto-applied by LearnerExtender Iteration 2 — please "
-            f"review before merging. No Phase-0 detector wired yet; "
-            f"the new op is reachable via the DSL TEST protocol."
+            f"test_input_correct={proposal.test_input_correct}"
+            f"{detector_note}\n\n"
+            f"Auto-applied by LearnerExtender Iteration 2.5 — please "
+            f"review before merging."
         )
         _git("commit", "-m", commit_msg)
         sha = _git("rev-parse", "HEAD").stdout.strip()
@@ -869,8 +1145,10 @@ def commit_proposal_to_branch(proposal: PrimitiveProposal,
     out["applied"] = True
     out["commit_sha"] = sha
     if verbose:
-        print(f"✅ [Extender] applied {op_name} on branch {branch} "
-              f"({sha[:8]})")
+        extra = (f" + detector {out['detector_name']}"
+                 if out["detector_applied"] else "")
+        print(f"✅ [Extender] applied {op_name}{extra} on branch "
+              f"{branch} ({sha[:8]})")
     return out
 
 

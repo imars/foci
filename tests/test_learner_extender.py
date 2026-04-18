@@ -14,6 +14,8 @@ from src.agents.learner_extender import (
     _evaluate_code,
     _parse_op_name,
     apply_proposal,
+    apply_detector,
+    generate_detector_code,
 )
 
 
@@ -675,6 +677,239 @@ def test_apply_proposal_file_shape_error(tmp_path):
     p = _make_solved_proposal(code, name_override="x")
     with pytest.raises(RuntimeError, match="Dispatcher"):
         apply_proposal(p, dsl_path=str(dsl))
+
+
+# ---------- Iteration 2.5: search_space + apply_detector ----------
+
+
+_MINI_LEARNER = (
+    "from __future__ import annotations\n"
+    "from typing import Any, Dict, List, Optional\n"
+    "\n"
+    "\n"
+    "class LearnerAgent:\n"
+    "    def _candidate_from_program(self, program, test_input,\n"
+    "                                 train_examples, source, extras=None):\n"
+    "        # stub\n"
+    "        return None\n"
+    "\n"
+    "    def _solve_seed_ray_fill_puzzle(self, test_input, train_examples):\n"
+    "        return None\n"
+    "\n"
+    "    def _solve_composition_puzzle(self,\n"
+    "                                   test_input,\n"
+    "                                   train_examples):\n"
+    "        inner_detectors = [\n"
+    "            self._solve_seed_ray_fill_puzzle,\n"
+    "            self._solve_tiling_puzzle,\n"
+    "        ]\n"
+    "        return None\n"
+    "\n"
+    "    def _solve_tiling_puzzle(self, test_input, train_examples):\n"
+    "        return None\n"
+)
+
+
+def _make_solved_proposal_with_search(code, name_override,
+                                        search_space):
+    p = _make_solved_proposal(code, name_override=name_override)
+    p.search_space = search_space
+    return p
+
+
+def test_generate_detector_code_produces_valid_python():
+    import ast
+    code = generate_detector_code(
+        "my_op",
+        search_space=[{"a": 1}, {"a": 2, "b": "x"}],
+        rationale="test rationale",
+        source_puzzle_id="p123",
+    )
+    # Must parse when wrapped in a class body
+    wrapped = "class C:\n" + code
+    ast.parse(wrapped)
+    # Key fragments present
+    assert "_MY_OP_SEARCH" in code
+    assert 'def _solve_my_op_puzzle(' in code
+    assert '"op": "my_op"' in code
+    assert '"my_op_rule_executor"' in code
+    assert "p123" in code   # source puzzle annotation
+
+
+def test_generate_detector_code_empty_search_space():
+    import ast
+    code = generate_detector_code("empty_op", search_space=[])
+    wrapped = "class C:\n" + code
+    ast.parse(wrapped)
+    assert "_EMPTY_OP_SEARCH" in code
+
+
+def test_apply_detector_refuses_without_search_space(tmp_path):
+    learner = tmp_path / "learner.py"
+    learner.write_text(_MINI_LEARNER)
+    p = _make_solved_proposal_with_search(
+        "def _op_empty(g, params):\n    return g",
+        "empty", search_space=[])
+    result = apply_detector(p, learner_path=str(learner))
+    assert result["applied"] is False
+    assert "search_space" in result["error"]
+    # No file mutation
+    assert learner.read_text() == _MINI_LEARNER
+
+
+def test_apply_detector_refuses_unsolved(tmp_path):
+    learner = tmp_path / "learner.py"
+    learner.write_text(_MINI_LEARNER)
+    p = PrimitiveProposal(
+        puzzle_id="p", code="def _op_x(g, p):\n    return g",
+        status="evaluated", train_matches=0, train_total=3,
+        search_space=[{"k": 1}])
+    result = apply_detector(p, learner_path=str(learner))
+    assert result["applied"] is False
+    assert "does not solve" in result["error"]
+
+
+def test_apply_detector_refuses_on_collision(tmp_path):
+    learner = tmp_path / "learner.py"
+    learner.write_text(_MINI_LEARNER)
+    # _solve_seed_ray_fill_puzzle already exists
+    p = _make_solved_proposal_with_search(
+        "def _op_seed_ray_fill(g, p):\n    return g",
+        "seed_ray_fill", search_space=[{}])
+    result = apply_detector(p, learner_path=str(learner))
+    assert result["applied"] is False
+    assert "collision" in result["error"]
+
+
+def test_apply_detector_happy_path(tmp_path):
+    import ast
+    learner = tmp_path / "learner.py"
+    learner.write_text(_MINI_LEARNER)
+    p = _make_solved_proposal_with_search(
+        "def _op_new_thing(g, params):\n    return g",
+        "new_thing",
+        search_space=[{"mode": "a"}, {"mode": "b"}],
+    )
+    result = apply_detector(p, learner_path=str(learner))
+    assert result["applied"] is True
+    assert result["detector_name"] == "_solve_new_thing_puzzle"
+    nc = result["new_content"]
+    # Both the method and the inner_detectors registration present
+    assert "def _solve_new_thing_puzzle(" in nc
+    assert "self._solve_new_thing_puzzle," in nc
+    # inner_detectors entry is after seed_ray_fill entry (appended)
+    srf_idx = nc.find("self._solve_seed_ray_fill_puzzle,")
+    new_idx = nc.find("self._solve_new_thing_puzzle,")
+    assert srf_idx < new_idx
+    # And new method is BEFORE _solve_composition_puzzle
+    method_idx = nc.find("def _solve_new_thing_puzzle(")
+    comp_idx = nc.find("def _solve_composition_puzzle(")
+    assert method_idx < comp_idx
+    # File is still valid Python
+    ast.parse(nc)
+
+
+def test_apply_detector_generated_method_is_executable(tmp_path):
+    """Exec the new learner.py, instantiate the class, and verify the
+    auto-generated detector method exists and can be called."""
+    import numpy as np
+    learner = tmp_path / "learner.py"
+    learner.write_text(_MINI_LEARNER)
+    p = _make_solved_proposal_with_search(
+        "def _op_idp(g, params):\n    return g",
+        "idp", search_space=[{"x": 1}])
+    result = apply_detector(p, learner_path=str(learner))
+    assert result["applied"] is True
+
+    ns: dict = {}
+    exec(compile(result["new_content"], str(learner), "exec"), ns)
+    agent = ns["LearnerAgent"]()
+    # The new method exists and is callable
+    assert hasattr(agent, "_solve_idp_puzzle")
+    # Empty train_examples → None (short-circuit)
+    assert agent._solve_idp_puzzle([[1]], []) is None
+
+
+def test_apply_detector_file_shape_error(tmp_path):
+    learner = tmp_path / "learner.py"
+    learner.write_text("class LearnerAgent:\n    pass\n")  # no anchor
+    p = _make_solved_proposal_with_search(
+        "def _op_x(g, p):\n    return g", "x",
+        search_space=[{}])
+    with pytest.raises(RuntimeError, match="insertion anchor"):
+        apply_detector(p, learner_path=str(learner))
+
+
+def test_apply_detector_survives_complex_search_space(tmp_path):
+    """Nested dicts + lists + mixed types should round-trip via
+    json.dumps in generate_detector_code."""
+    import ast
+    learner = tmp_path / "learner.py"
+    learner.write_text(_MINI_LEARNER)
+    search = [
+        {"axis": 0, "colors": [1, 2, 3], "mode": "strict"},
+        {"axis": 1, "colors": [], "mode": "loose", "threshold": 0.5},
+        {},  # truly-parameterless fallback
+    ]
+    p = _make_solved_proposal_with_search(
+        "def _op_complex(g, params):\n    return g", "complex",
+        search_space=search)
+    result = apply_detector(p, learner_path=str(learner))
+    assert result["applied"] is True
+    ast.parse(result["new_content"])
+
+
+# ---------- JSON parse picks up search_space ----------
+
+
+def test_propose_primitive_parses_search_space():
+    proposal_json = json.dumps({
+        "name": "foo",
+        "rationale": "test",
+        "code": "def _op_foo(grid, params):\n    return np.fliplr(grid)",
+        "params_for_puzzle": {},
+        "search_space": [{}, {"k": 1}, {"k": 2}],
+    })
+    ext = LearnerExtender(_fake_llm(proposal_json))
+    result = ext.propose_primitive({
+        "puzzle_id": "p",
+        "train_pairs": [_pair([[1, 2]], [[2, 1]])],
+    }, max_retries=0)
+    assert result.solves_training
+    assert result.search_space == [{}, {"k": 1}, {"k": 2}]
+
+
+def test_propose_primitive_filters_bad_search_space():
+    proposal_json = json.dumps({
+        "name": "foo",
+        "rationale": "test",
+        "code": "def _op_foo(grid, params):\n    return np.fliplr(grid)",
+        "params_for_puzzle": {},
+        "search_space": [{"good": 1}, "not a dict", 42, {"also_good": 2}],
+    })
+    ext = LearnerExtender(_fake_llm(proposal_json))
+    result = ext.propose_primitive({
+        "puzzle_id": "p",
+        "train_pairs": [_pair([[1, 2]], [[2, 1]])],
+    }, max_retries=0)
+    # Only the two dicts survive; strings and ints filtered
+    assert result.search_space == [{"good": 1}, {"also_good": 2}]
+
+
+def test_propose_primitive_missing_search_space_is_empty():
+    proposal_json = json.dumps({
+        "name": "foo",
+        "rationale": "test",
+        "code": "def _op_foo(grid, params):\n    return np.fliplr(grid)",
+        "params_for_puzzle": {},
+        # No search_space key at all
+    })
+    ext = LearnerExtender(_fake_llm(proposal_json))
+    result = ext.propose_primitive({
+        "puzzle_id": "p",
+        "train_pairs": [_pair([[1, 2]], [[2, 1]])],
+    }, max_retries=0)
+    assert result.search_space == []
 
 
 def test_max_retries_zero_means_no_retry():
