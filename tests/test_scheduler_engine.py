@@ -150,6 +150,51 @@ def test_skill_dispatch_async_method(store, runtime, skill):
     assert fake.calls[0].get("async") is True
 
 
+def test_shell_dispatch_success(store, runtime, skill, tmp_path):
+    marker = tmp_path / "shell_ran"
+    job = skill.schedule(
+        name="deploy",
+        trigger="in 60 seconds",
+        owner="system",
+        action_type="shell",
+        action_payload={"command": f"touch {marker}", "timeout_seconds": 30},
+    )
+    store.update(job.id, next_run_at=int(time.time()) - 1)
+    asyncio.run(_run_one_tick(store, runtime))
+    assert marker.exists(), "shell command should have run and created the marker"
+
+
+def test_shell_dispatch_nonzero_exit_is_logged_not_raised(store, runtime, skill):
+    # A failing command should not raise out of dispatch — the engine logs
+    # it and lets the next scheduled run try again.
+    job = skill.schedule(
+        name="flaky",
+        trigger="in 60 seconds",
+        owner="system",
+        action_type="shell",
+        action_payload={"command": "exit 3", "timeout_seconds": 30},
+    )
+    store.update(job.id, next_run_at=int(time.time()) - 1)
+    asyncio.run(_run_one_tick(store, runtime))
+    # Recurrence / bookkeeping still happens even though the command failed.
+    after = store.get(job.id)
+    assert after.run_count == 1
+
+
+def test_shell_dispatch_missing_command_warns(store, runtime, skill):
+    job = skill.schedule(
+        name="bad",
+        trigger="in 60 seconds",
+        owner="system",
+        action_type="shell",
+        action_payload={},  # no command
+    )
+    store.update(job.id, next_run_at=int(time.time()) - 1)
+    asyncio.run(_run_one_tick(store, runtime))
+    after = store.get(job.id)
+    assert after.run_count == 1  # marked fired, just logged a warning
+
+
 def test_agent_dispatch(store, runtime, skill):
     job = skill.schedule(
         name="research",

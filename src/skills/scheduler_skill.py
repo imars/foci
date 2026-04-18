@@ -88,7 +88,7 @@ class SchedulerSkill:
             raise ValueError("schedule: name is required")
         if not owner:
             raise ValueError("schedule: owner is required")
-        if action_type not in ("loki_prompt", "skill", "agent"):
+        if action_type not in ("loki_prompt", "skill", "agent", "shell"):
             raise ValueError(f"schedule: unknown action_type {action_type!r}")
 
         # Generation guardrail: reject runaway chains.
