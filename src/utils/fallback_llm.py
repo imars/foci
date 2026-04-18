@@ -27,7 +27,8 @@ from __future__ import annotations
 
 import re
 import time
-from typing import Any, Iterable, List, Optional, Tuple
+from datetime import datetime, timezone
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 
 _RATE_LIMIT_PATTERNS = (
@@ -43,6 +44,114 @@ def _is_rate_limit_error(exc: BaseException) -> bool:
     """True if the exception text matches a rate-limit signature."""
     msg = str(exc)
     return any(pat.search(msg) for pat in _RATE_LIMIT_PATTERNS)
+
+
+# Header names we consider interesting when a 429 fires. Order matters
+# for display — most-informative first.
+_RATE_LIMIT_HEADERS = (
+    "retry-after",
+    "x-ratelimit-reset",
+    "x-ratelimit-reset-requests",
+    "x-ratelimit-reset-tokens",
+    "x-ratelimit-remaining",
+    "x-ratelimit-remaining-requests",
+    "x-ratelimit-remaining-tokens",
+    "x-ratelimit-limit",
+    "x-ratelimit-limit-requests",
+    "x-ratelimit-limit-tokens",
+    "anthropic-ratelimit-requests-reset",
+    "anthropic-ratelimit-requests-remaining",
+    "anthropic-ratelimit-tokens-reset",
+    "anthropic-ratelimit-tokens-remaining",
+)
+
+
+def _headers_from(exc: BaseException) -> Optional[Dict[str, str]]:
+    """Walk the common paths exceptions from LLM client libraries use to
+    surface HTTP response headers, and return a case-insensitive dict.
+
+    Returns None when no headers are discoverable — that's typical for
+    Ollama's exceptions, which just wrap the response body as a string.
+    """
+    candidates = []
+
+    # OpenAI-style / Anthropic-style: exc.response with .headers
+    response = getattr(exc, "response", None)
+    if response is not None:
+        h = getattr(response, "headers", None)
+        if h is not None:
+            candidates.append(h)
+
+    # Some libraries expose headers directly on the exception
+    direct = getattr(exc, "headers", None)
+    if direct is not None:
+        candidates.append(direct)
+
+    # httpx sometimes nests the response under `exc.response.response`
+    if response is not None:
+        inner = getattr(response, "response", None)
+        if inner is not None:
+            h = getattr(inner, "headers", None)
+            if h is not None:
+                candidates.append(h)
+
+    for h in candidates:
+        try:
+            # dict-like objects (requests.structures.CaseInsensitiveDict,
+            # httpx.Headers, plain dict) all support .items() or iteration.
+            items = h.items() if hasattr(h, "items") else list(h)
+            return {str(k).lower(): str(v) for k, v in items}
+        except Exception:
+            continue
+    return None
+
+
+def _extract_rate_limit_info(exc: BaseException
+                               ) -> Optional[Dict[str, str]]:
+    """Return a dict of rate-limit-ish headers from a 429 exception, or
+    None when nothing is available. Keys are lowercased."""
+    headers = _headers_from(exc)
+    if not headers:
+        return None
+    found: Dict[str, str] = {}
+    for name in _RATE_LIMIT_HEADERS:
+        if name in headers:
+            found[name] = headers[name]
+    return found or None
+
+
+def _format_reset_ts(ts: float) -> str:
+    """'HH:MM:SS UTC (Mon)' for a unix epoch timestamp."""
+    dt = datetime.fromtimestamp(ts, timezone.utc)
+    return dt.strftime("%H:%M:%S UTC %a %Y-%m-%d")
+
+
+def _format_rate_limit_info(info: Dict[str, str]) -> str:
+    """Compact one-line display of rate-limit headers.
+
+    Enriches timestamp-style fields (retry-after seconds, reset unix
+    epoch) with a human-readable 'reset at HH:MM:SS UTC' hint when we
+    can parse them.
+    """
+    parts: List[str] = []
+    now = time.time()
+    for key, raw in info.items():
+        extra = ""
+        try:
+            val_float = float(raw)
+            # retry-after: seconds from now (RFC 7231)
+            if key == "retry-after" and val_float > 0:
+                extra = " → reset at " + _format_reset_ts(now + val_float)
+            # x-ratelimit-reset: may be unix epoch OR seconds-from-now
+            # depending on provider. Treat 1e9+ as epoch, else seconds.
+            elif "reset" in key and val_float > 0:
+                ts = (val_float if val_float > 1_000_000_000
+                      else now + val_float)
+                extra = " → reset at " + _format_reset_ts(ts)
+        except (ValueError, TypeError):
+            pass
+        parts.append(f"{key}={raw}{extra}")
+    return "  ".join(parts)
 
 
 def _provider_display(name: str, llm: Any) -> str:
@@ -82,6 +191,10 @@ class FallbackLLM:
         self._providers: List[Tuple[str, Any]] = list(providers)
         self._active_idx = 0
         self._health = health_registry
+        # Most recent rate-limit observation. Populated on every 429 we
+        # catch — useful for answering "when does the quota reset?"
+        # programmatically.
+        self._last_rate_limit_info: Optional[Dict[str, Any]] = None
 
     # --- LangChain-compatible surface --------------------------------
 
@@ -121,11 +234,21 @@ class FallbackLLM:
                 latency_ms = (time.time() - t0) * 1000
                 if _is_rate_limit_error(exc):
                     last_err = exc
+                    info = _extract_rate_limit_info(exc)
                     self._record_failure(name, "rate_limit")
+                    # Stash the most recent rate-limit info so callers
+                    # can introspect "when does the quota reset?"
+                    self._last_rate_limit_info = {
+                        "provider": name,
+                        "info": info,
+                        "at": time.time(),
+                    }
                     if idx == self._active_idx:
                         display = _provider_display(name, provider)
-                        print(f"⚠️ [FallbackLLM] {display} rate-limited "
-                              f"— trying fallback")
+                        print(f"⚠️ [FallbackLLM] {display} "
+                              f"rate-limited — trying fallback")
+                        if info:
+                            print(f"   {_format_rate_limit_info(info)}")
                     continue
                 # Non-rate-limit error: record as generic failure and
                 # propagate (don't silently swap models).
@@ -161,6 +284,14 @@ class FallbackLLM:
 
     def providers(self) -> List[Tuple[str, Any]]:
         return list(self._providers)
+
+    def last_rate_limit_info(self) -> Optional[Dict[str, Any]]:
+        """Return info about the most recently observed 429, or None.
+
+        Shape: {"provider": str, "info": {header: value, ...} | None,
+                 "at": float unix_ts}
+        """
+        return self._last_rate_limit_info
 
     # --- Health registry helpers ------------------------------------
 
