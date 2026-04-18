@@ -126,6 +126,41 @@ def estimate_tokens(messages) -> int:
     return max(total_chars // 4, 100)
 
 
+def _resolve_model_name(invocable) -> str:
+    """Best-effort pull of the underlying model name from an LLM or chain.
+
+    LangChain chat models expose `.model` (ChatOllama) or `.model_name`
+    (ChatOpenAI). Chains wrap an LLM under `.llm`. Empty string when
+    nothing is discoverable — caller should treat that as "unknown"."""
+    return str(
+        getattr(invocable, "model_name", "")
+        or getattr(invocable, "model", "")
+        or getattr(getattr(invocable, "llm", None), "model_name", "")
+        or getattr(getattr(invocable, "llm", None), "model", "")
+        or ""
+    )
+
+
+def _mark_model_rate_limited(model_name: str) -> None:
+    """Tell the ModelSelector singleton that `model_name` just 429'd so
+    escalate() and _usable_models() skip it for the rest of the session.
+
+    Accessed via the module-level `_instance` to avoid *constructing* a
+    selector from unrelated contexts (e.g. tests that monkey-patch).
+    Silent no-op if the selector hasn't been initialised yet or doesn't
+    expose mark_unavailable (older wrapper types, mocks).
+    """
+    if not model_name:
+        return
+    try:
+        from src.runtime import model_selector as _ms
+        sel = getattr(_ms, "_instance", None)
+        if sel is not None and hasattr(sel, "mark_unavailable"):
+            sel.mark_unavailable(model_name)
+    except Exception:
+        pass
+
+
 def safe_invoke(invocable, input_arg, timeout_seconds: int = 60):
     """Invoke an LLM or chain with a hard timeout.
 
@@ -140,7 +175,15 @@ def safe_invoke(invocable, input_arg, timeout_seconds: int = 60):
     accumulate_token_usage so cumulative token totals reflect ALL agent
     LLM calls, not just loki_planner. Extraction failures are silent
     no-ops (proven safe in focus_019 tests).
+
+    Rate-limit hook: if the underlying invoke raises a 429 / weekly-quota
+    error, we notify the ModelSelector singleton so the rest of the
+    session stops picking that model via escalate() or select_model().
+    The exception is always re-raised — this hook only records; it does
+    not swallow errors or retry.
     """
+    # Local import to avoid a circular dep (fallback_llm → llm_utils).
+    from src.utils.fallback_llm import _is_rate_limit_error
     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
         future = pool.submit(invocable.invoke, input_arg)
         try:
@@ -148,6 +191,10 @@ def safe_invoke(invocable, input_arg, timeout_seconds: int = 60):
         except concurrent.futures.TimeoutError:
             future.cancel()
             raise TimeoutError(f"LLM invoke timed out after {timeout_seconds}s")
+        except Exception as exc:
+            if _is_rate_limit_error(exc):
+                _mark_model_rate_limited(_resolve_model_name(invocable))
+            raise
     try:
         # For chains, .invoke() returns a dict whose keys depend on the
         # chain's output shape — scan for a plausible response object.
@@ -161,13 +208,7 @@ def safe_invoke(invocable, input_arg, timeout_seconds: int = 60):
                 ):
                     candidate = v
                     break
-        model_name = (
-            getattr(invocable, "model_name", "")
-            or getattr(invocable, "model", "")
-            or getattr(getattr(invocable, "llm", None), "model_name", "")
-            or ""
-        )
-        accumulate_token_usage(candidate, model_name=str(model_name))
+        accumulate_token_usage(candidate, model_name=_resolve_model_name(invocable))
     except Exception:
         pass
     return response
