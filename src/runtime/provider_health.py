@@ -18,8 +18,14 @@ _BACKOFF_DURATIONS = {
     "model_not_found": 300,
     "timeout": 30,
     "unknown": 30,
+    # Permanent-for-session classes — retrying won't help until restart:
+    "insufficient_balance": 0,  # e.g. DeepSeek 402 — provider out of credit
+    "no_access": 0,             # e.g. GitHub Models 403 — PAT can't see model
 }
 _MAX_BACKOFF = 300  # cap for exponential backoff
+# Session-permanent disable window — 10^9s ≈ 31 years, effectively "until process restart"
+_SESSION_DISABLE_SECONDS = 10 ** 9
+_PERMANENT_ERRORS = {"insufficient_balance", "no_access"}
 _LATENCY_WINDOW = 50  # rolling window size for latency samples
 _SPREAD_THRESHOLD = 0.8  # spread traffic if primary handles > 80% of calls
 _ROBIN_DECAY_SECONDS = 3600  # reset usage counters every hour for fair distribution
@@ -62,6 +68,9 @@ class ProviderStatus:
     total_calls: int = 0
     calls_last_minute: int = 0
     _minute_start: float = 0.0
+    # True once we've seen a permanent-for-session error (e.g. 402/403).
+    # Locks the provider out for the rest of the process so Robin stops picking it.
+    session_disabled: bool = False
 
 
 class ProviderHealthRegistry:
@@ -121,6 +130,11 @@ class ProviderHealthRegistry:
         """Record a successful LLM call. Resets failure counters."""
         with self._lock:
             ps = self._get_or_create(name)
+            # A session-disabled provider shouldn't have been called at all; if a stray
+            # success leaks through (e.g. a racing future we couldn't cancel), keep
+            # the disable in place — don't re-open a provider we know is broken.
+            if ps.session_disabled:
+                return
             ps.last_success = time.time()
             ps.consecutive_failures = 0
             ps.error_type = ""
@@ -140,13 +154,31 @@ class ProviderHealthRegistry:
             ps.calls_last_minute += 1
 
     def record_failure(self, name: str, error_type: str = "unknown") -> None:
-        """Record a failed LLM call. Applies exponential backoff."""
+        """Record a failed LLM call. Applies exponential backoff.
+        Permanent-for-session errors (insufficient_balance, no_access) disable the
+        provider for the rest of the process so Robin stops picking it and the
+        L1 planner doesn't collapse to its fallback on repeat failures."""
         with self._lock:
             ps = self._get_or_create(name)
             ps.last_failure = time.time()
             ps.consecutive_failures += 1
             ps.error_type = error_type
             ps.total_calls += 1
+
+            if error_type in _PERMANENT_ERRORS:
+                # Disable for the session. Log once per provider — subsequent
+                # failures of the same kind shouldn't spam the log.
+                was_disabled = ps.session_disabled
+                ps.session_disabled = True
+                ps.status = "down"
+                ps.backoff_until = time.time() + _SESSION_DISABLE_SECONDS
+                if not was_disabled:
+                    reason = {
+                        "insufficient_balance": "402 Insufficient Balance — provider out of credit",
+                        "no_access": "403 No access to configured model",
+                    }[error_type]
+                    print(f"🚫 [Health] {name} disabled for session: {reason}")
+                return
 
             # Exponential backoff: base * 2^(failures-1), capped
             base = _BACKOFF_DURATIONS.get(error_type, _BACKOFF_DURATIONS["unknown"])
