@@ -600,6 +600,9 @@ class CoderAgent:
         domain_rules = get_coder_rules(user_request)
         if domain_rules:
             prompt_parts.append(f"\n{domain_rules}")
+        loki_site_block = self._loki_site_context(target_filename)
+        if loki_site_block:
+            prompt_parts.append(loki_site_block)
         if research_context:
             prompt_parts.append(f"\n=== RESEARCH FINDINGS (use this data for content) ===\n{research_context}\n=== END RESEARCH FINDINGS ===")
         step_ctx = self._step_context(current_step)
@@ -614,6 +617,30 @@ class CoderAgent:
             prompt_parts.append(f"\nTESTER FEEDBACK (fix these specific issues):\n{tester_feedback}")
         prompt_parts.append(f"\nOutput the COMPLETE updated file. Include ALL existing code plus your fixes/additions. Do NOT rewrite or replace existing functions.")
         return "\n".join(prompt_parts)
+
+    _LOKI_SITE_ROOT = Path(__file__).resolve().parent.parent.parent / "loki-site"
+
+    def _loki_site_context(self, target_filename: str) -> str:
+        """Inject loki-site/DESIGN.md as an authoritative guide when the
+        target is inside loki-site/. The doc carries the exact palette,
+        font stack, rune convention, anti-patterns, and tester checklist.
+        Without this, the LLM hallucinates palette values and invents
+        marketing copy on every run; with it, the pipeline has a stable
+        ground-truth reference for first-pass compliance.
+        """
+        if not target_filename.startswith("loki-site/"):
+            return ""
+        design_path = self._LOKI_SITE_ROOT / "DESIGN.md"
+        try:
+            design = design_path.read_text(encoding="utf-8")
+        except Exception:
+            return ""
+        return (
+            "\n=== LOKI-SITE DESIGN RULES (authoritative — follow these exactly, "
+            "do NOT invent palette values, fonts, or copy) ===\n"
+            + design
+            + "\n=== END LOKI-SITE DESIGN RULES ===\n"
+        )
 
     def _get_available_packages(self, target_filename: str) -> str:
         """Return a short context block listing installed packages for Python tasks."""
@@ -648,8 +675,9 @@ class CoderAgent:
             research_block = f"\n=== RESEARCH FINDINGS (use this data for content) ===\n{research_context}\n=== END RESEARCH FINDINGS ===\n"
         step_ctx = self._step_context(current_step)
         env_block = self._get_available_packages(target_filename)
+        loki_site_block = self._loki_site_context(target_filename)
         return (
-            f"{TEXT_EXTRACTION_PROMPT}\n{domain_block}{research_block}{env_block}{step_ctx}\n"
+            f"{TEXT_EXTRACTION_PROMPT}\n{domain_block}{loki_site_block}{research_block}{env_block}{step_ctx}\n"
             f"Task: {user_request}\n"
             f"Target file: {target_filename}\n"
         )
