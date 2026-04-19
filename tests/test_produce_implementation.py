@@ -226,7 +226,7 @@ class TestProduceImplementationMocked:
         """With no coder and bootstrap disabled, cycle returns FAILURE."""
         from src.agents.meta.foci_agent import FociAgent
         from src.agents.minimal_registry import MinimalSkillRegistry, MinimalAgentRegistry
-        from conftest import MockPlanner, MockTester, MockFileSkill, MockGitSkill
+        from tests._mocks import MockPlanner, MockTester, MockFileSkill, MockGitSkill
 
         skill_reg = MinimalSkillRegistry()
         skill_reg.register('file_skill', MockFileSkill(tmp_out_dir))
@@ -251,7 +251,7 @@ class TestProduceImplementationMocked:
         """Recursion stops after MAX_CYCLES even if tester keeps returning PARTIAL."""
         from src.agents.meta.foci_agent import FociAgent
         from src.agents.minimal_registry import MinimalSkillRegistry, MinimalAgentRegistry
-        from conftest import MockPlanner, MockCoder, MockFileSkill, MockGitSkill
+        from tests._mocks import MockPlanner, MockCoder, MockFileSkill, MockGitSkill
 
         class AlwaysFailTester:
             def test(self, state, manifest):
@@ -280,7 +280,7 @@ class TestProduceImplementationMocked:
         """On retry, tester feedback is available to the next cycle's planner/coder."""
         from src.agents.meta.foci_agent import FociAgent
         from src.agents.minimal_registry import MinimalSkillRegistry, MinimalAgentRegistry
-        from conftest import MockCoder, MockFileSkill, MockGitSkill
+        from tests._mocks import MockCoder, MockFileSkill, MockGitSkill
 
         captured_states = []
 
@@ -352,7 +352,7 @@ class TestProduceImplementationLive:
         from src.agents.planner import PlannerAgent
         from src.agents.executor import ExecutorAgent
         from src.agents.tester import TesterAgent
-        from conftest import MockFileSkill, MockGitSkill
+        from tests._mocks import MockFileSkill, MockGitSkill
 
         skill_reg = MinimalSkillRegistry()
         skill_reg.register('file_skill', MockFileSkill(tmp_path))
@@ -380,7 +380,7 @@ class TestProduceImplementationLive:
         from src.agents.planner import PlannerAgent
         from src.agents.executor import ExecutorAgent
         from src.agents.tester import TesterAgent
-        from conftest import MockFileSkill, MockGitSkill
+        from tests._mocks import MockFileSkill, MockGitSkill
 
         skill_reg = MinimalSkillRegistry()
         file_skill = MockFileSkill(tmp_path)
