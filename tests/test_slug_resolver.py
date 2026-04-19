@@ -11,7 +11,11 @@ from pathlib import Path
 
 import pytest
 
-from src.skills.slug_resolver import resolve_out_path, _candidate_score
+from src.skills.slug_resolver import (
+    resolve_out_path,
+    _candidate_score,
+    extract_pinned_slug,
+)
 from src.runtime.pa_runtime import _strip_version_suffix
 
 
@@ -118,3 +122,73 @@ def test_missing_out_root_is_graceful(tmp_path, monkeypatch):
     resolved = resolve_out_path("out/anything")
     assert resolved.corrected is False
     assert resolved.path == Path("out/anything")
+
+
+# --- extract_pinned_slug: conversational slug stickiness (2026-04-19) ---
+# Regression coverage for the T6/T7 finding: corrective prompts
+# ("that landed wrong, the file is at out/equation-solver/...") were
+# being turned into brand-new slugs by the LLM picker. When the prompt
+# explicitly names an existing out/<slug>/ path, that mention must win.
+
+
+@pytest.fixture
+def pinned_out(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "equation-solver").mkdir()
+    (out / "equation-solver" / "v1").mkdir()
+    (out / "equation-solver" / "v1" / "equation-solver.html").write_text(
+        "<html></html>", encoding="utf-8"
+    )
+    (out / "mathjax-preview-update").mkdir()
+    return tmp_path
+
+
+def test_pin_returns_slug_named_in_full_path(pinned_out):
+    prompt = (
+        "Please open out/equation-solver/v1/equation-solver.html and "
+        "add a MathJax typeset call."
+    )
+    assert extract_pinned_slug(prompt, Path("out")) == "equation-solver"
+
+
+def test_pin_returns_slug_named_as_bare_directory(pinned_out):
+    prompt = "check out/equation-solver for the existing file"
+    assert extract_pinned_slug(prompt, Path("out")) == "equation-solver"
+
+
+def test_pin_last_valid_mention_wins_on_corrective_prompt(pinned_out):
+    # T7 shape: user names the wrong location first, the right one last.
+    prompt = (
+        "You put the fix under out/mathjax-preview-update but the app "
+        "actually lives at out/equation-solver/v1/equation-solver.html"
+    )
+    assert extract_pinned_slug(prompt, Path("out")) == "equation-solver"
+
+
+def test_pin_ignores_slug_whose_dir_does_not_exist(pinned_out):
+    prompt = "write it to out/brand-new-thing/v1/brand-new-thing.html"
+    # brand-new-thing has no existing dir, so we refuse to pin and let
+    # the LLM slug picker run. Otherwise the first mention of any path
+    # would lock in a fresh slug forever.
+    assert extract_pinned_slug(prompt, Path("out")) == ""
+
+
+def test_pin_returns_empty_when_no_out_path_mentioned(pinned_out):
+    prompt = "add a counter and a break timer"
+    assert extract_pinned_slug(prompt, Path("out")) == ""
+
+
+def test_pin_returns_empty_when_out_root_missing(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)  # no out/ dir
+    prompt = "edit out/anything/file.html"
+    assert extract_pinned_slug(prompt, Path("out")) == ""
+
+
+def test_pin_captures_only_slug_not_tail(pinned_out):
+    # The captured slug must not include `v1` or the filename.
+    prompt = "edit out/equation-solver/v1/equation-solver.html please"
+    slug = extract_pinned_slug(prompt, Path("out"))
+    assert slug == "equation-solver"
+    assert "/" not in slug
