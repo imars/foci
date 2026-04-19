@@ -521,24 +521,19 @@ class PARuntime:
         # pollute the LLM context and cause failures on subsequent runs.
         initial_messages = [HumanMessage(content=user_query)]
         saved_stats = self.memory.get("llm_stats", {"calls": 0, "model": self.model_name, "total_tokens": 0})
-        task_slug = self._generate_task_slug(user_query, slug_hint=slug_hint)
-        # If this slug already has a prior versioned file on disk, pin
-        # the extension to match — a follow-up "add counter + break timer"
-        # to an existing HTML pomodoro must land in the same .html, not
-        # in a fresh .go file because the prompt lost the "html" keyword.
-        prior_ext = self._detect_prior_extension(task_slug)
-        ext = self._infer_extension(user_query, existing_extension=prior_ext)
-        target_filename = f"{task_slug}{ext}"
-        # Sub-project routing (M3): if the prompt names a nested
-        # out/<app>/<sub>/[v<N>/]<file> path AND that file exists on
-        # disk, pin the coder to the sub-project layout so the fix-turn
-        # contract reads the right file and writes back at the right
-        # depth. extract_pinned_file handles both the "prose false
-        # positive" guard and the top-level `out/<app>/v<N>/…` carve-out
-        # (which stays in the single-segment slug regime).
+        # Sub-project routing (M3) runs BEFORE the LLM slug picker:
+        # when the prompt explicitly names a nested out/<app>/<sub>/…
+        # path that resolves to a real file, the app segment is
+        # authoritative, so picking a fresh slug and walking the
+        # filesystem for a prior extension under it is pure waste
+        # (and a real LLM round-trip in the non-stub case). Hit →
+        # skip _generate_task_slug and _detect_prior_extension
+        # entirely. Miss → fall through to the legacy path.
         sub_project: Optional[str] = None
         pinned_version: Optional[int] = None
         pinned_is_fix = False
+        task_slug: str = ""
+        target_filename: str = ""
         if target_mode != "in_place" and not workspace_root:
             from src.skills.slug_resolver import extract_pinned_file
             pinned = extract_pinned_file(user_query, self.out_dir)
@@ -560,6 +555,15 @@ class PARuntime:
                     f"sub_project={sub_project} "
                     f"target_filename={target_filename} "
                     f"version={pinned_version}")
+        if not pinned_is_fix:
+            task_slug = self._generate_task_slug(user_query, slug_hint=slug_hint)
+            # If this slug already has a prior versioned file on disk, pin
+            # the extension to match — a follow-up "add counter + break timer"
+            # to an existing HTML pomodoro must land in the same .html, not
+            # in a fresh .go file because the prompt lost the "html" keyword.
+            prior_ext = self._detect_prior_extension(task_slug)
+            ext = self._infer_extension(user_query, existing_extension=prior_ext)
+            target_filename = f"{task_slug}{ext}"
         # In-place mode: the coder edits allowlisted files, so the
         # target_filename must be one of them (not a fresh task_slug
         # derived from the prompt). Use the first allowlist entry as

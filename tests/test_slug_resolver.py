@@ -327,3 +327,22 @@ def test_project_dir_with_sub_project():
 
 def test_project_dir_without_sub_project():
     assert project_dir("equation-solver", None) == "out/equation-solver"
+
+
+def test_extract_pinned_file_version_like_sub_name(tmp_path, monkeypatch):
+    """A sub-project named `v2-alpha` must not be treated as a top-level
+    version segment. The top-level carve-out only excludes the exact
+    `v<digits>/` shape; anything else (including kebab-case names that
+    happen to start with `v<digits>`) is a legitimate sub-project.
+    """
+    monkeypatch.chdir(tmp_path)
+    out = tmp_path / "out"
+    (out / "engine" / "v2-alpha" / "v1").mkdir(parents=True)
+    target = out / "engine" / "v2-alpha" / "v1" / "v2-alpha.html"
+    target.write_text("<html>alpha</html>", encoding="utf-8")
+    prompt = "edit out/engine/v2-alpha/v1/v2-alpha.html to add a footer"
+    pinned = extract_pinned_file(prompt, Path("out"))
+    assert pinned is not None
+    assert pinned.app == "engine"
+    assert pinned.sub == "v2-alpha"
+    assert pinned.version == 1

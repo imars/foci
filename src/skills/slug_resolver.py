@@ -31,15 +31,20 @@ _OUT_PATH_RE = re.compile(
     r"\bout/([a-z0-9][a-z0-9-]*)(/[^\s)>\"'`]*)?(?=[\s)>\"'`]|$)"
 )
 
-# Matches `out/<app>/<sub>/[v<N>/]<file>` where <sub> is NOT a `v<digits>`
-# version segment. Group names mirror the sub-project design note §4.
-# The `(?!v\d+)` lookahead is what distinguishes a sub-project from a
-# top-level versioned build: `out/foo/v1/foo.html` is top-level
-# (no sub-project); `out/foo/display-tex/v1/display-tex.html` is nested.
+# Matches `out/<app>/<sub>/[v<N>/]<file>` where <sub> is NOT the
+# `v<digits>/` version-dir shape. Group names mirror the sub-project
+# design note §4. The `(?!v\d+/)` lookahead is what distinguishes a
+# sub-project from a top-level versioned build:
+#   out/foo/v1/foo.html               → top-level (no sub-project)
+#   out/foo/display-tex/v1/…          → nested
+# The `/` anchor on the lookahead is deliberate (tighter than the
+# earlier `\b` variant): a sub-project legitimately named `v2-alpha`
+# or `v1-engine` must not be rejected just because its first two
+# characters look like a version segment.
 _SUB_PATH_RE = re.compile(
     r"\bout/"
     r"(?P<app>[a-z0-9][a-z0-9-]*)/"
-    r"(?!v\d+(?:/|\b))"
+    r"(?!v\d+/)"
     r"(?P<sub>[a-z0-9][a-z0-9-]*)/"
     r"(?:v(?P<version>\d+)/)?"
     r"(?P<basename>[^\s)>\"'`/]+)"

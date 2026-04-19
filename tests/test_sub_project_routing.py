@@ -151,6 +151,43 @@ def test_coder_resolve_existing_path_honours_sub_project(m0_fixture):
         "out", "equation-solver", "display-tex", "v1", "display-tex.html")
 
 
+def test_add_task_skips_sub_project_routing_in_place_mode(runtime):
+    """target_mode='in_place' (self-modify pipeline) must NOT trip
+    sub-project routing — the allowlist is authoritative and the
+    prompt's path mention is treated as a reference, not a target.
+    """
+    prompt = (
+        "In `out/equation-solver/display-tex/v1/display-tex.html`, "
+        "change E=mc^2 to a^2+b^2=c^2."
+    )
+    with patch("src.runtime.pa_runtime.git_create_focus_branch",
+               return_value="stub-branch"):
+        _, init_state = runtime.add_task(
+            prompt,
+            target_mode="in_place",
+            target_files=["src/some/file.py"],
+        )
+    # Sub-project must stay None; target_filename must come from the
+    # allowlist, not from the prompt's path mention.
+    assert init_state["sub_project"] is None
+    assert init_state["target_filename"] == "src/some/file.py"
+    assert init_state["iterative_refinement"] is False
+
+
+def test_add_task_skips_sub_project_routing_workspace_mode(runtime):
+    """workspace_root set → the session is bound to an external
+    workspace, so out/<app>/<sub>/ extraction must no-op.
+    """
+    prompt = "edit out/equation-solver/display-tex/v1/display-tex.html"
+    with patch("src.runtime.pa_runtime.git_create_focus_branch",
+               return_value="stub-branch"):
+        _, init_state = runtime.add_task(
+            prompt,
+            workspace_root="/tmp/some-workspace",
+        )
+    assert init_state["sub_project"] is None
+
+
 def test_coder_read_missing_sub_project_fallback(m0_fixture):
     """Without sub_project set, the coder reads from the top-level layout.
 
