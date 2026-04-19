@@ -57,6 +57,12 @@
       "runtimeExecutable": "/Users/ian/.pyenv/versions/3.11.0/bin/python3",
       "runtimeArgs": ["-m", "http.server", "8005", "--directory", "/Users/ian/dev/projects/agents/foci/Claude/.claude/worktrees/unruffled-franklin-e0284b/out/pomodoro-timer-v1/v8"],
       "port": 8005
+    },
+    {
+      "name": "eqn-preview",
+      "runtimeExecutable": "/Users/ian/.pyenv/versions/3.11.0/bin/python3",
+      "runtimeArgs": ["-m", "http.server", "8006", "--directory", "/Users/ian/dev/projects/agents/foci/Claude/.claude/worktrees/unruffled-franklin-e0284b/out/equation-solver/v4"],
+      "port": 8006
     }
   ]
 }
