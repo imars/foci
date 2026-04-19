@@ -3,7 +3,7 @@
   "configurations": [
     {
       "name": "foci-api",
-      "runtimeExecutable": "/Users/ian/dev/projects/agents/foci/.venv/bin/python",
+      "runtimeExecutable": "/Users/ian/dev/projects/agents/foci-venv/bin/python",
       "runtimeArgs": ["src/main.py", "--mode", "api"],
       "port": 7860
     },

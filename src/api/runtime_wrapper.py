@@ -22,6 +22,7 @@ from src.api.loki_planner import plan as loki_plan, LokiActionPlan
 from src.scheduler.engine import SchedulerEngine
 from src.scheduler.store import JobStore
 from src.skills.scheduler_skill import SchedulerSkill
+from src.observation import EventType, Layer, record as _obs_record
 
 
 def _extract_uid(task: str) -> str | None:
@@ -624,11 +625,18 @@ class EventEmittingRuntime(PARuntime):
     ) -> Optional[str]:
         """Dispatch a specific agent with a prompt.
 
-        Used by scheduled jobs with action_type='agent'. For now this
-        re-enters run_task with the prompt — Loki will route to the named
-        agent via its normal planning. A future revision can bypass Loki
-        and dispatch directly into PARuntime at the requested node.
+        Used by scheduled jobs with action_type='agent'. Known agents
+        get a direct-dispatch branch (they own a multi-step workflow
+        that Loki's planner can't route correctly). Unknown agents fall
+        through to run_task, where Loki's planner will attempt routing.
         """
+        if agent_name == "publisher":
+            return await self._dispatch_publisher(
+                prompt,
+                session_id=session_id,
+                creator=creator,
+                generation=generation,
+            )
         framed = f"[scheduled via {creator or 'scheduler'}] {agent_name}: {prompt}"
         return await self.run_task(
             framed,
@@ -636,6 +644,99 @@ class EventEmittingRuntime(PARuntime):
             creator=creator,
             generation=generation,
         )
+
+    async def _dispatch_publisher(
+        self,
+        prompt: str,
+        *,
+        session_id: Optional[str] = None,
+        creator: Optional[str] = None,
+        generation: int = 1,
+    ) -> str:
+        """Direct-dispatch branch for the publisher agent.
+
+        Skips Loki's planner entirely: the publisher owns the full
+        daily-dispatch workflow (research → draft → write frontmatter
+        files → npm build → deploy). The scheduler calls this for
+        jobs with action_type='agent', agent='publisher'.
+
+        Returns the task_id so the UI/scheduler can pivot to the
+        task's event stream.
+        """
+        import asyncio as _asyncio
+        from pathlib import Path as _Path
+        from src.agents.publisher import PublisherAgent
+
+        task_id = self._make_task_id(prompt)
+        ctx = self._setup_bus(task_id, session_id=session_id)
+
+        # Structured "⏰ fired by scheduler" badge, matching run_task.
+        if creator and creator.startswith("scheduler:"):
+            fired_job_id = creator.split(":", 1)[1]
+            fired_job = self._scheduler_skill.get(fired_job_id)
+            self._emit_to_ctx(
+                ctx, "scheduler_fired", agent="scheduler",
+                content=(
+                    f"⏰ Fired by scheduled job "
+                    f"{fired_job.name if fired_job else fired_job_id[:8]}"
+                ),
+                job_id=fired_job_id,
+                job_name=(fired_job.name if fired_job else ""),
+                generation=generation,
+            )
+
+        self._emit_to_ctx(ctx, "agent_start", agent="publisher",
+                          content="Publisher: drafting daily dispatch…")
+        task_start = time.time()
+
+        def _emit(level: str, message: str) -> None:
+            event_type = "error" if level == "error" else "agent_message"
+            self._emit_to_ctx(ctx, event_type, agent="publisher",
+                              content=message, level=level)
+
+        # Resolve repo root from the working directory Loki was started
+        # from. The scheduler jobs already assume this is /foci, so we
+        # reuse self._project_root when available, else Path.cwd().
+        repo_root = getattr(self, "_project_root", None) or _Path.cwd()
+
+        agent = PublisherAgent(repo_root=_Path(repo_root))
+        # Run the (mostly-blocking) publisher workflow off the event
+        # loop so the scheduler tick isn't pinned on npm/git/deploy.
+        loop = _asyncio.get_running_loop()
+        try:
+            result = await loop.run_in_executor(
+                None, lambda: agent.run(prompt, emit=_emit)
+            )
+        except Exception as e:
+            self._emit_to_ctx(ctx, "error", agent="publisher", content=str(e))
+            self._record_task(task_id, prompt, "failed",
+                              "publisher", task_start)
+            if ctx and ctx.bus:
+                ctx.bus.close()
+            return task_id
+
+        success = bool(result.deploy_ok)
+        summary = (
+            f"📰 wrote {len(result.written)} file(s); "
+            f"build_ok={result.build_ok} deploy_ok={result.deploy_ok}"
+        )
+        if result.errors:
+            summary += "\n⚠️ " + "; ".join(result.errors)
+        self._emit_to_ctx(
+            ctx, "task_complete", agent="system",
+            content=summary, success=success, task_id=task_id,
+            written=result.written,
+            build_ok=result.build_ok,
+            deploy_ok=result.deploy_ok,
+        )
+        self._record_task(
+            task_id, prompt,
+            "complete" if success else "failed",
+            "publisher", task_start,
+        )
+        if ctx and ctx.bus:
+            ctx.bus.close()
+        return task_id
 
     def _get_current_ctx(self) -> Optional[TaskContext]:
         """Get the TaskContext for the current thread's pipeline."""
@@ -1074,6 +1175,126 @@ class EventEmittingRuntime(PARuntime):
             phase=phase,
         )
 
+    # --- Claude-Code-style todos (per_concept_sub_projects §6.5 item 3) ---
+    #
+    # L1 seed: when the Gold-mode Loki planner dispatches the pipeline, we
+    # know the high-level shape of the run (architect → coder → tester)
+    # without asking a model. Emit those phase-level todos now so the user
+    # sees a checklist the moment the pipeline starts. L2 (node overrides)
+    # flips them in_progress / completed as each phase runs.
+    #
+    # No model calls here — reads off the runtime's existing knowledge of
+    # what it is dispatching.
+
+    _PIPELINE_SEED_TODOS: List[Dict[str, str]] = [
+        {"content": "Run the architect", "active_form": "Running the architect"},
+        {"content": "Run the coder", "active_form": "Running the coder"},
+        {"content": "Run the tester", "active_form": "Running the tester"},
+    ]
+
+    def _emit_todo_change(
+        self,
+        ctx: TaskContext,
+        session_id: str,
+        before: list,
+        after: list,
+        owner: str,
+    ) -> None:
+        """Route a todo_state_change event through _emit_to_ctx.
+
+        Ensures the event lands in BOTH the SSE bus (live UI) and
+        ctx.event_log (session persistence + observation-log mining).
+        """
+        self._emit_to_ctx(
+            ctx,
+            "todo_state_change",
+            agent=owner or "system",
+            content="",
+            session_id=session_id,
+            owner=owner,
+            before=list(before or []),
+            after=list(after or []),
+        )
+
+    def _seed_pipeline_todos(self, ctx: Optional[TaskContext]) -> None:
+        """Seed the session's todo list with the pipeline shape.
+
+        Tolerant of missing session_id / missing bus: todos are a UX
+        affordance, not a pipeline-critical signal.
+        """
+        if ctx is None or not ctx.session_id:
+            return
+        from src.api.todo_events import write_todos
+        todos = [
+            {**t, "status": "pending", "owner": "planner"}
+            for t in self._PIPELINE_SEED_TODOS
+        ]
+        write_todos(
+            ctx.session_id, todos, owner="planner",
+            emit=lambda sid, b, a, o: self._emit_todo_change(ctx, sid, b, a, o),
+        )
+
+    # Token used to match a seed todo to an agent invocation. Keeps the
+    # seed list's content strings as the single source of truth.
+    _AGENT_TODO_TOKEN = {
+        "architect": "Run the architect",
+        "coder": "Run the coder",
+        "tester": "Run the tester",
+    }
+
+    def _transition_todo(
+        self,
+        ctx: Optional[TaskContext],
+        agent: str,
+        to_status: str,
+    ) -> None:
+        """Mark the todo matching `agent` with `to_status`.
+
+        Matching is by exact `content` on the seed-list phrasing. When
+        advancing a todo to in_progress, any other todo currently in
+        in_progress is coerced to done so the at-most-one-in_progress
+        invariant holds across the pipeline. Normal flow has the prior
+        agent's end-transition close its todo first, so the coerce
+        branch is a belt-and-braces guard.
+
+        Silently no-ops when the session has no todos yet (e.g. a
+        workspace-bound or self-modify run where L1 seeding was
+        bypassed) so L2 never fails loudly on a missing precondition.
+        """
+        if ctx is None or not ctx.session_id:
+            return
+        if to_status not in ("in_progress", "done", "completed"):
+            return
+        token = self._AGENT_TODO_TOKEN.get(agent)
+        if token is None:
+            return
+        from src.memory.session_store import get_session_store
+        from src.api.todo_events import write_todos
+        current = get_session_store().list_todos(ctx.session_id) or []
+        if not current:
+            return
+        updated: List[Dict[str, Any]] = []
+        changed = False
+        for t in current:
+            new_t = dict(t)
+            content = new_t.get("content") or new_t.get("text") or ""
+            if content == token:
+                if new_t.get("status") != to_status:
+                    new_t["status"] = to_status
+                    changed = True
+            elif to_status == "in_progress" and new_t.get("status") == "in_progress":
+                # Defensive: a previous agent's in_progress was never
+                # closed. Close it now so the invariant holds.
+                new_t["status"] = "done"
+                changed = True
+            updated.append(new_t)
+        if not changed:
+            return
+        write_todos(
+            ctx.session_id, updated, owner="pa_runtime",
+            emit=lambda sid, b, a, o: self._emit_todo_change(ctx, sid, b, a, o),
+        )
+
     def _process_interjections(self, ctx: TaskContext) -> None:
         """Check for user messages queued during pipeline execution."""
         while not ctx.message_queue.empty():
@@ -1138,6 +1359,7 @@ class EventEmittingRuntime(PARuntime):
         if self._check_cancelled(state):
             return {"messages": state.get("messages", []), "next_role": "END"}
         self._emit_chapter("architect")
+        self._transition_todo(ctx, "architect", "in_progress")
         self._emit("agent_start", agent="architect")
         result = super().architect_node(state)
         msg = result.get("messages", [{}])[-1]
@@ -1145,6 +1367,7 @@ class EventEmittingRuntime(PARuntime):
         self._emit("agent_message", agent="architect",
                    content=getattr(msg, "content", str(msg)),
                    build_steps=len(steps))
+        self._transition_todo(ctx, "architect", "done")
         # focus_013 inc.3: optional plan-approval gate. Runs after the
         # architect has produced its decomposed plan, before downstream
         # agents see it. Flag off (default) → no-op. Flag on + proactivity
@@ -1169,6 +1392,7 @@ class EventEmittingRuntime(PARuntime):
         if self._check_cancelled(state):
             return {"messages": state.get("messages", []), "next_role": "END", "output_version": state.get("output_version", 0)}
         self._emit_chapter("coder")
+        self._transition_todo(ctx, "coder", "in_progress")
         self._emit("agent_start", agent="coder",
                    step_index=state.get("current_step_index"),
                    step_total=len(state.get("build_steps") or []))
@@ -1178,6 +1402,10 @@ class EventEmittingRuntime(PARuntime):
         new_version = result.get("output_version", prev_version)
         self._emit("agent_message", agent="coder",
                    content=getattr(msg, "content", str(msg)))
+        # Close the coder todo once the node returns. On a tester-fail →
+        # coder-retry loop the entry transition re-opens it to in_progress
+        # the next time this node fires, so the UI tracks retries.
+        self._transition_todo(ctx, "coder", "done")
         if new_version > prev_version:
             target_fn = state.get("target_filename", "")
             artifacts = result.get("produced_artifacts", [])
@@ -1223,6 +1451,7 @@ class EventEmittingRuntime(PARuntime):
         if self._check_cancelled(state):
             return {"messages": state.get("messages", []), "next_role": "END"}
         self._emit_chapter("tester")
+        self._transition_todo(ctx, "tester", "in_progress")
         self._emit("agent_start", agent="tester",
                    attempt=state.get("tester_attempts", 0) + 1)
         result = super().tester_node(state)
@@ -1233,6 +1462,10 @@ class EventEmittingRuntime(PARuntime):
                    content=msg_content,
                    success=result.get("success", False),
                    next_role=result.get("next_role", ""))
+        # The tester always finishes its turn when this node returns,
+        # whether the verdict was pass or fail. A subsequent tester run
+        # (after a coder retry) will re-open this todo to in_progress.
+        self._transition_todo(ctx, "tester", "done")
         # focus_020 inc.2 — emit a structured agent_error alongside the
         # legacy agent_message so downstream agents can branch on .kind.
         if not is_success:
@@ -3197,12 +3430,16 @@ class EventEmittingRuntime(PARuntime):
                 stripped,
                 target_mode="in_place",
                 target_files=self_modify_files,
+                session_id=session_id,
+                escape_hatch="self_modify",
             )
 
         # ── !focus escape hatch: bypass Loki, run full pipeline ──
         if stripped.startswith("!focus "):
             return await self._run_pipeline(
                 stripped[len("!focus "):].strip(),
+                session_id=session_id,
+                escape_hatch="focus",
             )
 
         # ── Workspace FILES suffix ──
@@ -3239,6 +3476,24 @@ class EventEmittingRuntime(PARuntime):
                 store.add_task_id(session_id, task_id)
             except Exception:
                 pass  # Don't block task on session bookkeeping
+
+        _obs_record(
+            Layer.L1, EventType.USER_UTTERANCE,
+            session_id=session_id,
+            turn_id=task_id,
+            payload={
+                "utterance_length": len(user_query or ""),
+                "stripped_length": len(stripped or ""),
+                "proactivity": self._proactivity,
+                "creator": creator,
+                "generation": generation,
+                "has_workspace_files": bool(workspace_target_files),
+                "workspace_id": ws_id_for_task,
+            },
+            raw_ref=(
+                f"session:{session_id}" if session_id else None
+            ),
+        )
 
         task_start = time.time()
         agents_used = ["loki"]
@@ -3615,6 +3870,29 @@ class EventEmittingRuntime(PARuntime):
                 needs_pipeline = False
                 action_plan.actions = []
 
+            _obs_record(
+                Layer.L1, EventType.USER_NEXT_ACTION,
+                session_id=session_id,
+                turn_id=task_id,
+                payload={
+                    "needs_pipeline": bool(needs_pipeline),
+                    "run_pipeline_planner": bool(action_plan.run_pipeline),
+                    "proactive_override": bool(proactive_override),
+                    "is_discussion": bool(_is_discussion),
+                    "has_build_kw": bool(_has_build_kw),
+                    "has_confirmation": bool(_has_confirmation),
+                    "has_prior_build": bool(_has_prior_build),
+                    "only_standalone": bool(_only_standalone),
+                    "has_writer_action": bool(_has_writer_action),
+                    "action_agents": [
+                        str(a.get("agent", ""))
+                        for a in (action_plan.actions or [])
+                    ],
+                    "reply_length": len(action_plan.reply or ""),
+                    "proactivity": self._proactivity,
+                },
+            )
+
             if needs_pipeline:
                 pipeline_query = self._resolve_pipeline_query(stripped, history)
                 self._save_context(action_plan, stripped, action_plan.reply,
@@ -3636,6 +3914,20 @@ class EventEmittingRuntime(PARuntime):
                     elif any(kw in _lower for kw in ("full file", "full-file", "regenerate full")):
                         coding_mode = "full"
 
+                _obs_record(
+                    Layer.L1, EventType.DISPATCHED_TASK,
+                    session_id=session_id,
+                    turn_id=task_id,
+                    payload={
+                        "pipeline_query_length": len(pipeline_query or ""),
+                        "model_preference": model_pref,
+                        "coding_mode": coding_mode,
+                        "workspace_id": ws_id_for_task,
+                        "target_files_count": len(workspace_target_files or []),
+                        "slug_hint": action_plan.slug_hint,
+                        "target_mode": "workspace" if ws_id_for_task else "sandbox",
+                    },
+                )
                 # Launch pipeline in BACKGROUND — don't block the user
                 asyncio.create_task(self._run_pipeline_background(
                     pipeline_query, task_id, ctx, task_start,
@@ -3786,6 +4078,11 @@ class EventEmittingRuntime(PARuntime):
                 f"task={task_id} target_mode={target_mode} "
                 f"target_files={target_files}\n")
             _sys.stdout.flush()
+        # Seed the per-session todo checklist with the pipeline shape
+        # (L1 dispatch boundary — per_concept_sub_projects §6.5 item 3).
+        # Single point of seeding for all three callers (run_task full
+        # pipeline, learner neural trigger, !focus escape hatch).
+        self._seed_pipeline_todos(ctx)
         status = "unknown"
         try:
             from langchain_core.messages import HumanMessage
@@ -3879,6 +4176,12 @@ class EventEmittingRuntime(PARuntime):
             effective_slug_hint = slug_hint if not (
                 target_mode == "in_place" or workspace_id
             ) else None
+            # Thread correlation ids through add_task so they're in
+            # init_state at graph.invoke time — the Increment 1 finding
+            # is that post-hoc init_state[key] = val doesn't survive
+            # LangGraph channel propagation; these must be constructor
+            # args on add_task. L2 nodes read them off state to stamp
+            # observation records.
             _, init_state = self.add_task(
                 query,
                 target_mode=target_mode,
@@ -3887,6 +4190,8 @@ class EventEmittingRuntime(PARuntime):
                 workspace_id=workspace_id,
                 workspace_root=workspace_root,
                 slug_hint=effective_slug_hint,
+                session_id=ctx.session_id,
+                api_task_id=task_id,
             )
 
             # Only enter iterative mode if the new task is related to the prior one.
@@ -4068,6 +4373,49 @@ class EventEmittingRuntime(PARuntime):
                               content=result.get("output_file", ""),
                               success=result.get("success", False),
                               task_id=task_id)
+            _obs_record(
+                Layer.L1, EventType.BUILD_OUTCOME,
+                session_id=ctx.session_id,
+                turn_id=task_id,
+                project_slug=(
+                    result.get("task_slug")
+                    if isinstance(result, dict) else None
+                ),
+                payload={
+                    "success": bool(
+                        result.get("success", False)
+                        if isinstance(result, dict) else False
+                    ),
+                    "duration_s": round(time.time() - task_start, 2),
+                    "target_mode": target_mode or (
+                        "workspace" if workspace_id else "sandbox"
+                    ),
+                    "workspace_id": workspace_id,
+                    "output_version": (
+                        result.get("output_version")
+                        if isinstance(result, dict) else None
+                    ),
+                    "cycles": (
+                        result.get("cycles")
+                        if isinstance(result, dict) else None
+                    ),
+                    "tester_attempts": (
+                        result.get("tester_attempts")
+                        if isinstance(result, dict) else None
+                    ),
+                    "current_model": (
+                        result.get("current_model", "")
+                        if isinstance(result, dict) else ""
+                    ),
+                    "output_file": (
+                        result.get("output_file", "")
+                        if isinstance(result, dict) else ""
+                    ),
+                },
+                raw_ref=(
+                    f"session:{ctx.session_id}" if ctx.session_id else None
+                ),
+            )
             self._save_pipeline_result(result, session_id=ctx.session_id)
             # Write reflection journal entry (post-completion, non-blocking)
             try:
@@ -4107,6 +4455,23 @@ class EventEmittingRuntime(PARuntime):
                 }, duration_s=time.time() - task_start)
             except Exception:
                 pass
+            _obs_record(
+                Layer.L1, EventType.BUILD_OUTCOME,
+                session_id=ctx.session_id,
+                turn_id=task_id,
+                payload={
+                    "success": False,
+                    "duration_s": round(time.time() - task_start, 2),
+                    "target_mode": target_mode or (
+                        "workspace" if workspace_id else "sandbox"
+                    ),
+                    "workspace_id": workspace_id,
+                    "failure_type": _exc_type,
+                },
+                raw_ref=(
+                    f"session:{ctx.session_id}" if ctx.session_id else None
+                ),
+            )
         finally:
             self._record_task(task_id, query, status,
                               "loki → pipeline", task_start)
@@ -4144,24 +4509,62 @@ class EventEmittingRuntime(PARuntime):
 
     async def _run_pipeline(self, query: str,
                              target_mode: Optional[str] = None,
-                             target_files: Optional[List[str]] = None) -> str:
+                             target_files: Optional[List[str]] = None,
+                             session_id: Optional[str] = None,
+                             escape_hatch: Optional[str] = None) -> str:
         """Run the full LangGraph pipeline with its own bus (for !focus).
 
         target_mode / target_files are passed through to the background
         pipeline so !self_modify can reuse the !focus bypass path.
+
+        escape_hatch tags the observation stream so mining can count
+        direct-to-L2 dispatches vs. Gold-mode ones — "focus" or
+        "self_modify" per the two call sites, None for any non-escape
+        caller. The event is still tagged L1 because it's the user's
+        turn being classified (just via a different route than the
+        Gold-mode planner).
         """
         task_id, init_state = self.add_task(
             query,
             target_mode=target_mode,
             target_files=target_files,
+            session_id=session_id,
+            api_task_id=None,  # filled in by _run_pipeline_background
         )
-        ctx = self._setup_bus(task_id)
+        ctx = self._setup_bus(task_id, session_id=session_id)
         task_start = time.time()
 
         # Record user message server-side (same as Loki path)
         self._emit_to_ctx(ctx, "agent_message", agent="user", content=query)
         self._emit_to_ctx(ctx, "agent_start", agent="system",
                           content=f"Pipeline started: {query[:100]}")
+
+        if escape_hatch:
+            _obs_record(
+                Layer.L1, EventType.USER_UTTERANCE,
+                session_id=session_id,
+                turn_id=task_id,
+                payload={
+                    "utterance_length": len(query or ""),
+                    "stripped_length": len(query or ""),
+                    "proactivity": self._proactivity,
+                    "escape_hatch": escape_hatch,
+                },
+                raw_ref=(
+                    f"session:{session_id}" if session_id else None
+                ),
+            )
+            _obs_record(
+                Layer.L1, EventType.DISPATCHED_TASK,
+                session_id=session_id,
+                turn_id=task_id,
+                payload={
+                    "pipeline_query_length": len(query or ""),
+                    "target_mode": target_mode or "sandbox",
+                    "target_files_count": len(target_files or []),
+                    "escape_hatch": escape_hatch,
+                },
+            )
 
         # Launch in background for !focus too
         asyncio.create_task(self._run_pipeline_background(

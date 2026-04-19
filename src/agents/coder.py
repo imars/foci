@@ -176,11 +176,71 @@ def _unwrap_python_html(text: str) -> str | None:
     return None
 
 
+# Markers of a fabricated "tool call" narration block. Small models sometimes
+# invent these in prose and the whole block leaks into the written file.
+_NARRATION_MARKERS = (
+    "ADMIN_NOTE:",
+    "BEGINNING_FILE_WRITE:",
+    "BEGINNING_FILE_READ:",
+    "FILE_CONTENT:",
+    "END_WRITE",
+    "END_READ",
+    "BEGINNING_GIT_COMMIT",
+    "BEGINNING_GIT_STATUS",
+)
+_NARRATION_TERMINATOR_RE = re.compile(
+    r"\n\s*(?:END_WRITE|END_READ|END_COMMIT|END_STATUS|"
+    r"BEGINNING_GIT_COMMIT|BEGINNING_GIT_STATUS|"
+    r"BEGINNING_FILE_READ|BEGINNING_FILE_WRITE)\b"
+)
+_NARRATION_BODY_START_RES = (
+    re.compile(r"<!DOCTYPE\s+html\b", re.IGNORECASE),
+    re.compile(r"<html\b", re.IGNORECASE),
+    re.compile(r"\\documentclass\b"),
+    re.compile(r"^#!/", re.MULTILINE),
+    re.compile(r"^```\w*\s*\n", re.MULTILINE),
+)
+
+
+def _strip_tool_narration(text: str) -> str:
+    """Strip fabricated tool-invocation narration that wraps real content.
+
+    Observed on task 348787d000e0 (2026-04-19): a model prefixed the file
+    body with ``ADMIN_NOTE:`` / ``BEGINNING_FILE_WRITE:`` / ``FILE_CONTENT:``
+    lines and appended ``END_WRITE`` + git-status narration. None are real
+    tool calls — they're prose the model invented, and they were concatenated
+    in front of ``<!DOCTYPE html>`` and written to disk verbatim.
+    """
+    if not any(m in text for m in _NARRATION_MARKERS):
+        return text
+
+    # Prefer the explicit body marker if the narration is well-formed.
+    m = re.search(r"FILE_CONTENT:\s*\n", text)
+    if m:
+        text = text[m.end():]
+    else:
+        # Fall back to scanning for the first plausible body start.
+        body_start = None
+        for pat in _NARRATION_BODY_START_RES:
+            mm = pat.search(text)
+            if mm and (body_start is None or mm.start() < body_start):
+                body_start = mm.start()
+        if body_start is not None:
+            text = text[body_start:]
+
+    # Cut off any trailing narration (END_WRITE, git-status blocks, ...).
+    term = _NARRATION_TERMINATOR_RE.search(text)
+    if term:
+        text = text[:term.start()]
+    return text.strip()
+
+
 def _extract_code(text: str) -> str | None:
     """Extract code from LLM response, stripping think blocks and markdown fences."""
     if not text:
         return None
     text = _strip_think_blocks(text)
+    text = _strip_tool_narration(text)
 
     # Recover HTML from Python-that-writes-HTML (common small-model failure)
     unwrapped = _unwrap_python_html(text)
@@ -549,6 +609,34 @@ class CoderAgent:
             return content
         return None
 
+    def _resolve_existing_path(self, filename: str, state: dict = None) -> Path | None:
+        """Return the absolute path the coder last read via `_read_existing_file`.
+
+        Used by the Read-before-Edit gate in fix-turn mode to register
+        the target path as read. Mirrors the logic of `_read_existing_file`
+        without actually re-reading — kept as a separate helper so the
+        two codepaths don't drift. Returns None when no candidate path
+        can be resolved (in which case the gate falls back to using the
+        raw filename, which will match the mark_read call that uses the
+        same string).
+        """
+        st = state or {}
+        target_mode = st.get("target_mode")
+        if target_mode == "in_place":
+            worktree = st.get("self_modify_worktree")
+            if worktree:
+                return (Path(worktree) / filename).resolve()
+            return (Path(__file__).resolve().parent.parent.parent / filename).resolve()
+        task_slug = st.get("task_slug", "")
+        version = st.get("output_version", 0)
+        if task_slug and version > 0:
+            base = Path("out") / task_slug / f"v{version}"
+        elif task_slug:
+            base = Path("out") / task_slug
+        else:
+            base = Path("out")
+        return (base / filename).resolve()
+
     def _step_context(self, current_step: dict = None) -> str:
         """Format current build step for prompt injection."""
         if not current_step:
@@ -643,6 +731,7 @@ class CoderAgent:
     def _apply_edits_in_memory(
         self, existing_code: str, target_filename: str, instruction: str,
         llm, max_edits: int = 10, prior_error: str | None = None,
+        editing_skill=None, read_path: str | None = None,
     ) -> tuple[str | None, list[dict], str | None]:
         """Ask the LLM for SEARCH/REPLACE edits as JSON and apply them to
         an in-memory copy of existing_code. Does NOT touch disk — the
@@ -663,8 +752,25 @@ class CoderAgent:
         Edits are rejected if old_string is empty, absent from the file,
         or non-unique (unless replace_all=true). A rejected edit aborts
         the whole batch rather than applying a partial fix.
+
+        When an ``editing_skill`` with an active Read-before-Edit gate is
+        passed, the gate is checked against ``read_path`` before any LLM
+        call — the in-memory splice is logically equivalent to
+        ``EditingSkill.edit_file`` and must honour the same contract
+        (P1: docs/design/per_concept_sub_projects.md §6.5).
         """
         import json as _json
+
+        if editing_skill is not None and getattr(
+            editing_skill, "_require_read_before_edit", False
+        ):
+            gate_path = read_path or target_filename
+            if not editing_skill.has_read(gate_path):
+                return None, [], (
+                    f"Read-before-Edit gate: {gate_path} was not read "
+                    f"this turn; coder must issue an explicit read "
+                    f"before applying surgical edits."
+                )
 
         # Build a cat -n style view so the model can see line numbers
         # when reasoning about which region to edit.
@@ -1070,7 +1176,23 @@ class CoderAgent:
         has_fix_directive = bool(tester_feedback) or (
             is_iterative_refinement and bool(user_request)
         )
-        use_tool = (
+        # Fix-turn mode (P1: docs/design/per_concept_sub_projects.md §6.5).
+        # When there's an existing file AND a fix directive, the coder's
+        # only mutation affordance is surgical edit_file. Previously we
+        # allowed the heuristic `_should_use_tool_mode` to veto tool mode
+        # (e.g. for very small local models) and silently fell through to
+        # a full-file rewrite — which is the exact pathology conv2/3/4
+        # documented: adjacent code gets dropped, theme/textarea/wiring
+        # regressions appear. In fix-turn mode we now ALWAYS route through
+        # tool mode, and if it exhausts we preserve the existing file
+        # rather than regenerating from scratch. Multi-step builds (with
+        # `current_step`) keep their additive/template flow — the
+        # pathology the doc describes is specific to no-step fix turns.
+        is_fix_turn = (
+            is_incremental and has_fix_directive and bool(existing_code)
+            and not current_step
+        )
+        use_tool = is_fix_turn or (
             is_incremental and has_fix_directive and bool(existing_code)
             and (
                 coding_mode == "tool"
@@ -1088,7 +1210,7 @@ class CoderAgent:
             print(
                 f"🛠️ [CoderAgent] TOOL MODE: surgical edits for {target_filename} "
                 f"(model={current_model}, file={len(existing_code)}B, "
-                f"trigger={trigger})"
+                f"trigger={trigger}{', fix-turn contract' if is_fix_turn else ''})"
             )
             if tester_feedback:
                 instruction = (
@@ -1105,39 +1227,89 @@ class CoderAgent:
                     f"Apply the minimum edits needed to satisfy this user request:\n"
                     f"{user_request}"
                 )
+
+            # Activate Read-before-Edit gate for fix turns. The coder
+            # already holds the file contents in `existing_code`; we
+            # record that as the "explicit read" so the gate in
+            # `_apply_edits_in_memory` is satisfied.
+            fix_turn_skill = None
+            gate_path = target_filename
+            if is_fix_turn:
+                from src.skills.editing_skill import get_editing_skill
+                fix_turn_skill = get_editing_skill()
+                fix_turn_skill.begin_turn(require_read=True)
+                try:
+                    from pathlib import Path as _P
+                    resolved = self._resolve_existing_path(target_filename, state)
+                    gate_path = str(resolved) if resolved else target_filename
+                except Exception:
+                    gate_path = target_filename
+                fix_turn_skill.mark_read(gate_path)
+
             prior_tool_err: str | None = None
             tool_succeeded = False
-            for tool_attempt in range(max_tool_attempts):
-                edited, applied, tool_err = self._apply_edits_in_memory(
-                    existing_code, target_filename, instruction,
-                    llm_for_generation, max_edits=max_edits,
-                    prior_error=prior_tool_err,
-                )
-                if edited and applied:
-                    is_valid, validation_fb = _validate_content(
-                        edited, target_filename, self.config)
-                    if is_valid:
+            try:
+                for tool_attempt in range(max_tool_attempts):
+                    edited, applied, tool_err = self._apply_edits_in_memory(
+                        existing_code, target_filename, instruction,
+                        llm_for_generation, max_edits=max_edits,
+                        prior_error=prior_tool_err,
+                        editing_skill=fix_turn_skill,
+                        read_path=gate_path,
+                    )
+                    if edited and applied:
+                        is_valid, validation_fb = _validate_content(
+                            edited, target_filename, self.config)
+                        if is_valid:
+                            print(
+                                f"✅ [CoderAgent] Tool mode succeeded: "
+                                f"{len(applied)} edit(s), "
+                                f"{len(existing_code)}B → {len(edited)}B"
+                                f"{' (after retry)' if tool_attempt > 0 else ''}"
+                            )
+                            tool_succeeded = True
+                            return self._write_and_return(
+                                state, target_filename, edited, current_model)
+                        prior_tool_err = f"produced invalid output: {validation_fb}"
                         print(
-                            f"✅ [CoderAgent] Tool mode succeeded: "
-                            f"{len(applied)} edit(s), "
-                            f"{len(existing_code)}B → {len(edited)}B"
-                            f"{' (after retry)' if tool_attempt > 0 else ''}"
+                            f"⚠️ [CoderAgent] Tool mode attempt {tool_attempt + 1}/"
+                            f"{max_tool_attempts} invalid: {validation_fb}"
                         )
-                        tool_succeeded = True
-                        return self._write_and_return(
-                            state, target_filename, edited, current_model)
-                    prior_tool_err = f"produced invalid output: {validation_fb}"
-                    print(
-                        f"⚠️ [CoderAgent] Tool mode attempt {tool_attempt + 1}/"
-                        f"{max_tool_attempts} invalid: {validation_fb}"
-                    )
-                elif tool_err:
-                    prior_tool_err = tool_err
-                    print(
-                        f"⚠️ [CoderAgent] Tool mode attempt {tool_attempt + 1}/"
-                        f"{max_tool_attempts} failed: {tool_err}"
-                    )
+                    elif tool_err:
+                        prior_tool_err = tool_err
+                        print(
+                            f"⚠️ [CoderAgent] Tool mode attempt {tool_attempt + 1}/"
+                            f"{max_tool_attempts} failed: {tool_err}"
+                        )
+            finally:
+                if fix_turn_skill is not None:
+                    fix_turn_skill.end_turn()
+
             if not tool_succeeded:
+                if is_fix_turn:
+                    # Fix-turn contract: no fall-through to full-file
+                    # rewrite. Preserve the existing file and surface
+                    # the last tool-mode error to the tester so the
+                    # next turn has context to try a different angle.
+                    err_detail = prior_tool_err or "tool mode exhausted"
+                    print(
+                        f"🔒 [CoderAgent] Fix-turn contract: tool mode "
+                        f"exhausted {max_tool_attempts} attempts — "
+                        f"preserving {target_filename} (no full rewrite). "
+                        f"last_error={err_detail[:120]}"
+                    )
+                    summary = (
+                        f"Handoff to tester: surgical edit failed for "
+                        f"{target_filename} ({err_detail[:200]}). "
+                        f"Existing file preserved; fix-turn contract "
+                        f"blocks full-file rewrite."
+                    )
+                    return {
+                        "messages": state.get("messages", []) + [
+                            AIMessage(content=summary)],
+                        "next": "tester",
+                        "current_model": current_model,
+                    }
                 print(
                     f"⚠️ [CoderAgent] Tool mode exhausted {max_tool_attempts} "
                     f"attempts — falling through"

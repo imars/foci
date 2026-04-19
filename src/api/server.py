@@ -34,7 +34,7 @@ from fastapi.staticfiles import StaticFiles
 from src.api.models import (
     TaskSubmission, TaskResponse, MessageBody,
     SessionCreate, SessionUpdate, SessionResponse, SessionDetail, SessionEventsBody,
-    TodoCreate, TodoUpdate, TodoResponse,
+    TodoCreate, TodoUpdate, TodoResponse, TodoReplaceBody,
     ChipCreate, ChipResponse,
     BrowserAction,
     ScheduleJobCreate, ScheduleJobUpdate, PromoteDeferBody, SchedulePreviewBody,
@@ -546,6 +546,21 @@ async def delete_session_todo(session_id: str, todo_id: str):
     if not store.delete_todo(session_id, todo_id):
         raise HTTPException(status_code=404, detail=f"Todo not found: {todo_id}")
     return {"status": "deleted"}
+
+
+@app.put("/api/sessions/{session_id}/todos", response_model=list[TodoResponse])
+async def replace_session_todos(session_id: str, body: TodoReplaceBody):
+    """Atomic full-list replace — Claude-Code-style writer API."""
+    from src.memory.session_store import get_session_store
+    store = get_session_store()
+    if store.get(session_id) is None:
+        raise HTTPException(status_code=404, detail=f"Session not found: {session_id}")
+    raw = [t.model_dump(exclude_none=True) for t in body.todos]
+    try:
+        result = store.replace_todos(session_id, raw, owner=body.owner or "")
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return result or []
 
 
 # --- Spawn-task chips (focus_014 increment 2) ---

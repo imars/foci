@@ -27,6 +27,7 @@ from src.agents.tester import TesterAgent
 from src.agents.researcher import ResearcherAgent
 from src.agents.architect import ArchitectAgent
 from src.types.agent_state import AgentState
+from src.observation import EventType, Layer, record as _obs_record
 
 # === Isolated Researcher (focus_012 increment 3) ===
 # Optional: strip the full research report down to a bounded summary before
@@ -497,7 +498,9 @@ class PARuntime:
                   self_modify_worktree: Optional[str] = None,
                   workspace_id: Optional[str] = None,
                   workspace_root: Optional[str] = None,
-                  slug_hint: Optional[str] = None) -> Tuple[str, AgentState]:
+                  slug_hint: Optional[str] = None,
+                  session_id: Optional[str] = None,
+                  api_task_id: Optional[str] = None) -> Tuple[str, AgentState]:
         """Build the initial AgentState for a new pipeline task.
 
         target_mode / target_files are the self-modify pipeline mode
@@ -588,6 +591,9 @@ class PARuntime:
             "workspace_tree": None,
             "workspace_summary": None,
             "iterative_refinement": is_iterative_refinement,
+            # Observation-log correlation (M0).
+            "session_id": session_id,
+            "api_task_id": api_task_id,
         }
         # Inject ingested workspace context if available
         if workspace_id:
@@ -624,7 +630,8 @@ class PARuntime:
                     "self_modify_worktree",
                     "workspace_id", "workspace_root",
                     "touched_files",
-                    "workspace_tree", "workspace_summary"):
+                    "workspace_tree", "workspace_summary",
+                    "session_id", "api_task_id"):
             val = state.get(key)
             if val is not None:
                 result[key] = val
@@ -916,6 +923,23 @@ class PARuntime:
 
         # Include architect_artifact YAML so runtime_wrapper can emit it for UI drill-down
         manifest_yaml = yaml.dump(manifest, default_flow_style=False)
+        _obs_record(
+            Layer.L2, EventType.ARCHITECT_DECOMPOSITION,
+            session_id=state.get("session_id"),
+            # turn_id means "the id the API / client sees" everywhere.
+            # For direct `python -m src.main` runs there's no API layer,
+            # so fall back to the inner pipeline task_id.
+            turn_id=state.get("api_task_id") or state.get("task_id"),
+            project_slug=state.get("task_slug"),
+            payload={
+                "manifest_name": manifest.get("name") if isinstance(manifest, dict) else None,
+                "build_steps_count": len(step_state.get("build_steps") or []),
+                "cycles": state["cycles"],
+                "manifest_yaml_bytes": len(manifest_yaml or ""),
+                "target_mode": state.get("target_mode") or "sandbox",
+                "pipeline_task_id": state.get("task_id"),
+            },
+        )
         return self._carry_preferences(state, {"messages": [AIMessage(content=response)], "next_role": _BOOTSTRAP["heuristic_routing"]["after_architect"], "llm_stats": updated_stats, "generated_manifest": manifest, "architect_artifact": manifest_yaml, "cycles": state["cycles"], **step_state})
 
     def coder_node(self, state: AgentState) -> Dict[str, Any]:
@@ -954,6 +978,26 @@ class PARuntime:
             print(f"💾 [VectorMemory] Indexed code output for: {user_query[:60]}")
         # Use the version set by CoderAgent (propagated via executor), not a separate increment
         coder_result = {"messages": [AIMessage(content=response)], "next_role": next_role, "llm_stats": updated_stats, "cycles": state["cycles"], "output_version": state.get("output_version", 0), "produced_artifacts": state.get("produced_artifacts", []), "source_code": state.get("source_code"), "current_model": state.get("current_model", "")}
+        _obs_record(
+            Layer.L2, EventType.CODER_RUN,
+            session_id=state.get("session_id"),
+            turn_id=state.get("api_task_id") or state.get("task_id"),
+            project_slug=state.get("task_slug"),
+            payload={
+                "next_role": str(next_role),
+                "output_version": state.get("output_version", 0),
+                "cycles": state["cycles"],
+                "tester_attempts": state.get("tester_attempts", 0),
+                "current_model": state.get("current_model", ""),
+                "coding_mode": state.get("coding_mode"),
+                "target_mode": state.get("target_mode") or "sandbox",
+                "iterative_refinement": bool(state.get("iterative_refinement")),
+                "response_length": len(response or ""),
+                "produced_artifacts_count": len(state.get("produced_artifacts") or []),
+                "touched_files_count": len(state.get("touched_files") or []),
+                "pipeline_task_id": state.get("task_id"),
+            },
+        )
         # Pass through build step state
         if state.get("build_steps"):
             coder_result["build_steps"] = state["build_steps"]
@@ -1189,6 +1233,29 @@ class PARuntime:
             result["tester_feedback"] = tester_feedback
             error_line = tester_feedback.split("\n")[0].replace("TESTER FEEDBACK:", "").strip()
             result["last_tester_error"] = error_line
+        _obs_record(
+            Layer.L2, EventType.TESTER_VERDICT,
+            session_id=state.get("session_id"),
+            turn_id=state.get("api_task_id") or state.get("task_id"),
+            project_slug=state.get("task_slug"),
+            payload={
+                "next_role": str(next_role),
+                "success": bool(state.get("success", False)),
+                "tester_attempts": state["tester_attempts"],
+                "cycles": state["cycles"],
+                "error_sig": (
+                    tester_feedback.split("\n")[0][:100]
+                    if tester_feedback else None
+                ),
+                "current_model": state.get("current_model", ""),
+                "target_mode": state.get("target_mode") or "sandbox",
+                "build_step_index": state.get("current_step_index"),
+                "build_steps_total": (
+                    len(state.get("build_steps") or []) or None
+                ),
+                "pipeline_task_id": state.get("task_id"),
+            },
+        )
         return self._carry_preferences(state, result)
 
     def executor_node(self, state: AgentState) -> Dict[str, Any]:

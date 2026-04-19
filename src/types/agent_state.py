@@ -74,3 +74,12 @@ class AgentState(TypedDict):
     # full-rewrote and dropped adjacent code. See coder.py near
     # is_iterative_refinement read for the downstream consumer.
     iterative_refinement: Optional[bool]
+    # Observation-log correlation (M0). When the pipeline is dispatched
+    # from the API layer, this carries the session_id so L2 node
+    # observations can cross-join with L1 events under the same session.
+    # Null for direct `python -m src.main` runs that bypass the API.
+    session_id: Optional[str]
+    # The API-layer task_id (distinct from the inner pipeline task_id
+    # set by add_task). Populated when the caller wants L2 events to
+    # correlate against the outer id the client sees.
+    api_task_id: Optional[str]
