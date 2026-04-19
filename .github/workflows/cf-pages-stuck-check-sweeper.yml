@@ -1,0 +1,102 @@
+name: CF Pages stuck-check sweeper
+
+# Cloudflare Pages sometimes fails a deployment with "unable to submit build
+# job" on its own infrastructure and then its GitHub App never posts the
+# terminal check-run state, leaving the "Cloudflare Pages" check-run stuck
+# at status=in_progress forever on open PRs. The manual workaround is to
+# push an empty commit to retrigger; this workflow closes the stuck check
+# automatically by PATCHing it to conclusion=neutral so the PR isn't
+# visually blocked. The preview artifact is not recovered — the author
+# can push a new commit if they want a fresh deploy.
+#
+# Investigation + root cause in project memory:
+#   memory/project_cf_pages_stuck_pending.md
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+permissions:
+  checks: write
+  pull-requests: read
+  contents: read
+
+concurrency:
+  group: cf-pages-stuck-check-sweeper
+  cancel-in-progress: false
+
+jobs:
+  sweep:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Close stuck Cloudflare Pages check-runs
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          STUCK_THRESHOLD_MINUTES: "10"
+          MAX_CLOSURES_PER_RUN: "10"
+        run: |
+          set -euo pipefail
+
+          threshold_minutes=${STUCK_THRESHOLD_MINUTES}
+          max_closures=${MAX_CLOSURES_PER_RUN}
+          now_epoch=$(date -u +%s)
+          closed=0
+
+          prs_json=$(gh pr list --repo "$GITHUB_REPOSITORY" --state open \
+            --json number,headRefOid --limit 100)
+          echo "Scanning $(echo "$prs_json" | jq 'length') open PR(s)"
+
+          # Pre-compute the flat list of (pr_number, head_sha) tuples so the
+          # main loop runs in the parent shell and can maintain 'closed'.
+          while IFS=$'\t' read -r pr_number head_sha; do
+            if [ "$closed" -ge "$max_closures" ]; then
+              echo "Hit MAX_CLOSURES_PER_RUN=$max_closures; stopping."
+              break
+            fi
+
+            # Single-pass filter inside gh api so we never re-parse the raw
+            # check-run payload (its output.summary can contain unescaped
+            # control characters that break a second jq round-trip).
+            candidates=$(gh api \
+              "repos/$GITHUB_REPOSITORY/commits/$head_sha/check-runs?check_name=Cloudflare+Pages&per_page=100" \
+              --jq '.check_runs[] | select(.status == "in_progress") | "\(.id)\t\(.started_at // "")"')
+
+            if [ -z "$candidates" ]; then
+              continue
+            fi
+
+            while IFS=$'\t' read -r run_id started_at; do
+              if [ -z "$run_id" ] || [ -z "$started_at" ]; then
+                continue
+              fi
+
+              started_epoch=$(date -u -d "$started_at" +%s 2>/dev/null || echo 0)
+              if [ "$started_epoch" -eq 0 ]; then
+                continue
+              fi
+
+              age_minutes=$(( (now_epoch - started_epoch) / 60 ))
+              if [ "$age_minutes" -lt "$threshold_minutes" ]; then
+                continue
+              fi
+
+              echo "PR #$pr_number: closing stuck check-run $run_id (age ${age_minutes}m)"
+
+              summary="Auto-closed by cf-pages-stuck-check-sweeper after ${age_minutes} minutes in \`in_progress\`. Cloudflare's GitHub App did not post a terminal state (known bug when CF infrastructure returns \"unable to submit build job\"). Push any new commit to request a fresh deploy."
+
+              gh api -X PATCH "repos/$GITHUB_REPOSITORY/check-runs/$run_id" \
+                -F status=completed \
+                -F conclusion=neutral \
+                -F "output[title]=Auto-closed: stuck in_progress" \
+                -F "output[summary]=$summary" \
+                > /dev/null
+
+              closed=$((closed + 1))
+              if [ "$closed" -ge "$max_closures" ]; then
+                break
+              fi
+            done <<< "$candidates"
+          done < <(echo "$prs_json" | jq -r '.[] | "\(.number)\t\(.headRefOid)"')
+
+          echo "Done. Closed $closed stuck check-run(s)."
