@@ -1,11 +1,15 @@
 """Todo observation-log emit helper.
 
 Every `replace_todos` call by an agent should emit a `todo_state_change`
-event to the task's event bus (and, in the future, the M0 observation
-log). This module centralizes that emit so L1 and L2 writers stay tiny
-and the payload shape stays consistent.
+event both to the task's SSE bus (live UI updates) and to the session's
+sync event_log (persisted history, observation-log mining). Routing
+through the runtime's `_emit_to_ctx` gives both for free, so this
+module's job is:
 
-Payload:
+  1. Call `SessionStore.replace_todos` (tolerant of invariant violations).
+  2. Invoke a caller-supplied `emit` callable with the diff payload.
+
+Payload shape (unchanged):
   event_type=todo_state_change
   agent=owner (e.g. "planner", "pa_runtime")
   content=""  (todos live in metadata; keep `content` empty for UI brevity)
@@ -16,15 +20,18 @@ Payload:
     "after":  list[dict],   # normalized todos returned by replace_todos
   }
 
-Intentionally tolerant: if the bus is missing, is already closed, or the
-emit raises, we swallow — todo tracking is a UX affordance, never a
-pipeline-critical signal.
+Tolerant by design: missing session, missing emit callable, or an
+invariant rejection all no-op — todo tracking is a UX affordance, never
+a pipeline-critical signal.
 """
 from __future__ import annotations
 
-from typing import Optional
+from typing import Callable, Optional
 
 from src.api.events import PipelineEvent, TaskEventBus
+
+
+EmitFn = Callable[[str, list, list, str], None]
 
 
 def emit_todo_state_change(
@@ -34,6 +41,13 @@ def emit_todo_state_change(
     after: list,
     owner: str = "",
 ) -> None:
+    """Bus-only emit (no session_log persistence).
+
+    Kept for callers that only have a bus in hand (tests, tools
+    operating outside the runtime). Production callers should use
+    `write_todos(..., emit=ctx_emit)` so the event also lands in the
+    synchronous session event_log.
+    """
     if bus is None:
         return
     try:
@@ -49,7 +63,6 @@ def emit_todo_state_change(
             },
         ))
     except Exception:
-        # Never break a pipeline over a UX affordance emit.
         pass
 
 
@@ -58,12 +71,18 @@ def write_todos(
     todos: list,
     owner: str = "",
     bus: Optional[TaskEventBus] = None,
+    emit: Optional[EmitFn] = None,
 ) -> Optional[list]:
-    """Atomic replace + bus emit. Returns the normalized list or None.
+    """Atomic replace + emit. Returns the normalized list or None.
 
-    Convenience wrapper: every L1/L2 site goes through this so the emit
-    cannot be forgotten. Missing session_id → no-op (returns None) so
-    callers can pass `ctx.session_id` unconditionally without guarding.
+    Pass `emit` to route the event through a callable with signature
+    `(session_id, before, after, owner) -> None` — the runtime supplies
+    one that wraps `_emit_to_ctx`, which persists to session event_log
+    in addition to the SSE bus. Callers that only have a bus can pass
+    `bus=...` instead and the helper emits to the bus only.
+
+    Missing session_id → no-op (returns None) so callers can pass
+    `ctx.session_id` unconditionally without guarding.
     """
     if not session_id:
         return None
@@ -73,8 +92,6 @@ def write_todos(
     try:
         after = store.replace_todos(session_id, todos, owner=owner)
     except ValueError:
-        # Invariant violation — caller bug. Log and drop to keep the
-        # pipeline running; the UI just won't see this transition.
         import sys
         sys.stdout.write(
             f"⚠️ [todo_events] replace_todos rejected for session "
@@ -84,5 +101,11 @@ def write_todos(
         return None
     if after is None:
         return None
-    emit_todo_state_change(bus, session_id, before, after, owner=owner)
+    if emit is not None:
+        try:
+            emit(session_id, before, after, owner)
+        except Exception:
+            pass
+    else:
+        emit_todo_state_change(bus, session_id, before, after, owner=owner)
     return after

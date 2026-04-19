@@ -1091,6 +1091,30 @@ class EventEmittingRuntime(PARuntime):
         {"content": "Run the tester", "active_form": "Running the tester"},
     ]
 
+    def _emit_todo_change(
+        self,
+        ctx: TaskContext,
+        session_id: str,
+        before: list,
+        after: list,
+        owner: str,
+    ) -> None:
+        """Route a todo_state_change event through _emit_to_ctx.
+
+        Ensures the event lands in BOTH the SSE bus (live UI) and
+        ctx.event_log (session persistence + observation-log mining).
+        """
+        self._emit_to_ctx(
+            ctx,
+            "todo_state_change",
+            agent=owner or "system",
+            content="",
+            session_id=session_id,
+            owner=owner,
+            before=list(before or []),
+            after=list(after or []),
+        )
+
     def _seed_pipeline_todos(self, ctx: Optional[TaskContext]) -> None:
         """Seed the session's todo list with the pipeline shape.
 
@@ -1105,7 +1129,8 @@ class EventEmittingRuntime(PARuntime):
             for t in self._PIPELINE_SEED_TODOS
         ]
         write_todos(
-            ctx.session_id, todos, owner="planner", bus=ctx.bus,
+            ctx.session_id, todos, owner="planner",
+            emit=lambda sid, b, a, o: self._emit_todo_change(ctx, sid, b, a, o),
         )
 
     # Token used to match a seed todo to an agent invocation. Keeps the
@@ -1165,7 +1190,8 @@ class EventEmittingRuntime(PARuntime):
         if not changed:
             return
         write_todos(
-            ctx.session_id, updated, owner="pa_runtime", bus=ctx.bus,
+            ctx.session_id, updated, owner="pa_runtime",
+            emit=lambda sid, b, a, o: self._emit_todo_change(ctx, sid, b, a, o),
         )
 
     def _process_interjections(self, ctx: TaskContext) -> None:

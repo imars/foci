@@ -98,6 +98,29 @@ def test_seed_pipeline_todos_emits_observation_event(fresh_store, monkeypatch):
     assert len(ev.metadata["after"]) == 3
 
 
+def test_todo_state_change_persists_to_event_log(fresh_store, monkeypatch):
+    """Regression guard — the SSE bus emit alone wasn't enough: the
+    observation-log spec requires todo_state_change to land in the
+    session's synchronous event_log too, or reload / mining loses it."""
+    session = fresh_store.create()
+    rt, ctx, bus = _build_runtime(monkeypatch, session["id"])
+
+    rt._seed_pipeline_todos(ctx)
+    rt._transition_todo(ctx, "architect", "in_progress")
+
+    logged = [
+        e for e in ctx.event_log
+        if e["event_type"] == "todo_state_change"
+    ]
+    assert len(logged) == 2  # one seed + one transition
+    # Each payload must carry the full diff for observation-log miners.
+    for e in logged:
+        md = e["metadata"]
+        assert "before" in md
+        assert "after" in md
+        assert md["session_id"] == session["id"]
+
+
 def test_seed_pipeline_todos_without_session_is_noop(fresh_store, monkeypatch):
     rt, ctx, bus = _build_runtime(monkeypatch, session_id=None)
     rt._seed_pipeline_todos(ctx)
