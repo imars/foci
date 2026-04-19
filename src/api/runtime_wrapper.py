@@ -1074,6 +1074,93 @@ class EventEmittingRuntime(PARuntime):
             phase=phase,
         )
 
+    # --- Claude-Code-style todos (per_concept_sub_projects §6.5 item 3) ---
+    #
+    # L1 seed: when the Gold-mode Loki planner dispatches the pipeline, we
+    # know the high-level shape of the run (architect → coder → tester)
+    # without asking a model. Emit those phase-level todos now so the user
+    # sees a checklist the moment the pipeline starts. L2 (node overrides)
+    # flips them in_progress / completed as each phase runs.
+    #
+    # No model calls here — reads off the runtime's existing knowledge of
+    # what it is dispatching.
+
+    _PIPELINE_SEED_TODOS: List[Dict[str, str]] = [
+        {"content": "Plan the build", "active_form": "Planning the build"},
+        {"content": "Build the output", "active_form": "Building the output"},
+        {"content": "Verify the output", "active_form": "Verifying the output"},
+    ]
+
+    def _seed_pipeline_todos(self, ctx: Optional[TaskContext]) -> None:
+        """Seed the session's todo list with the pipeline shape.
+
+        Tolerant of missing session_id / missing bus: todos are a UX
+        affordance, not a pipeline-critical signal.
+        """
+        if ctx is None or not ctx.session_id:
+            return
+        from src.api.todo_events import write_todos
+        todos = [
+            {**t, "status": "pending", "owner": "planner"}
+            for t in self._PIPELINE_SEED_TODOS
+        ]
+        write_todos(
+            ctx.session_id, todos, owner="planner", bus=ctx.bus,
+        )
+
+    def _transition_todo(
+        self,
+        ctx: Optional[TaskContext],
+        phase: str,
+        to_status: str,
+    ) -> None:
+        """Mark the todo matching `phase` with `to_status`.
+
+        Phase matching is done by substring on the `content` field so
+        the seed list is the single source of truth for phrasing. Any
+        preceding `in_progress` todo is coerced to `done` to preserve
+        the at-most-one-in_progress invariant as phases advance.
+
+        Silently no-ops when the session has no todos yet (e.g. a
+        workspace-bound or self-modify run where L1 seeding was
+        bypassed) so L2 never fails loudly on a missing precondition.
+        """
+        if ctx is None or not ctx.session_id:
+            return
+        if to_status not in ("in_progress", "done", "completed"):
+            return
+        phase_token = {
+            "plan": "Plan",
+            "build": "Build",
+            "verify": "Verify",
+        }.get(phase)
+        if phase_token is None:
+            return
+        from src.memory.session_store import get_session_store
+        from src.api.todo_events import write_todos
+        current = get_session_store().list_todos(ctx.session_id) or []
+        if not current:
+            return
+        updated: List[Dict[str, Any]] = []
+        changed = False
+        for t in current:
+            new_t = dict(t)
+            content = new_t.get("content") or new_t.get("text") or ""
+            if content.startswith(phase_token):
+                if new_t.get("status") != to_status:
+                    new_t["status"] = to_status
+                    changed = True
+            elif to_status == "in_progress" and new_t.get("status") == "in_progress":
+                # Advancing to a new in_progress phase → close the previous one.
+                new_t["status"] = "done"
+                changed = True
+            updated.append(new_t)
+        if not changed:
+            return
+        write_todos(
+            ctx.session_id, updated, owner="pa_runtime", bus=ctx.bus,
+        )
+
     def _process_interjections(self, ctx: TaskContext) -> None:
         """Check for user messages queued during pipeline execution."""
         while not ctx.message_queue.empty():
@@ -3760,6 +3847,11 @@ class EventEmittingRuntime(PARuntime):
                 f"task={task_id} target_mode={target_mode} "
                 f"target_files={target_files}\n")
             _sys.stdout.flush()
+        # Seed the per-session todo checklist with the pipeline shape
+        # (L1 dispatch boundary — per_concept_sub_projects §6.5 item 3).
+        # Single point of seeding for all three callers (run_task full
+        # pipeline, learner neural trigger, !focus escape hatch).
+        self._seed_pipeline_todos(ctx)
         status = "unknown"
         try:
             from langchain_core.messages import HumanMessage
