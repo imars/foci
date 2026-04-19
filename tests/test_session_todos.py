@@ -108,3 +108,115 @@ def test_todos_persist_across_store_reload(fresh_store, tmp_path):
     todos = reloaded.list_todos(session["id"])
     assert len(todos) == 1
     assert todos[0]["text"] == "survives reload"
+
+
+# --- Atomic-replace writer API (Claude-Code-style todos) ---
+
+def test_replace_todos_atomic(fresh_store):
+    session = fresh_store.create()
+    result = fresh_store.replace_todos(session["id"], [
+        {"content": "Plan the build", "active_form": "Planning the build", "status": "in_progress"},
+        {"content": "Run the tests", "active_form": "Running the tests", "status": "pending"},
+    ], owner="planner")
+    assert result is not None
+    assert len(result) == 2
+    assert result[0]["content"] == "Plan the build"
+    assert result[0]["text"] == "Plan the build"  # legacy mirror
+    assert result[0]["active_form"] == "Planning the build"
+    assert result[0]["status"] == "in_progress"
+    assert result[0]["owner"] == "planner"
+    assert result[1]["status"] == "pending"
+
+    # list_todos reads back the same shape
+    listed = fresh_store.list_todos(session["id"])
+    assert [t["id"] for t in listed] == [t["id"] for t in result]
+
+
+def test_replace_todos_rejects_multiple_in_progress(fresh_store):
+    session = fresh_store.create()
+    with pytest.raises(ValueError, match="at most one"):
+        fresh_store.replace_todos(session["id"], [
+            {"content": "A", "status": "in_progress"},
+            {"content": "B", "status": "in_progress"},
+        ])
+    # nothing persisted on rejection
+    assert fresh_store.list_todos(session["id"]) == []
+
+
+def test_replace_todos_preserves_created_at_by_id(fresh_store):
+    session = fresh_store.create()
+    first = fresh_store.replace_todos(session["id"], [
+        {"content": "Ongoing task", "status": "pending"},
+    ], owner="planner")
+    original_id = first[0]["id"]
+    original_created = first[0]["created_at"]
+
+    # Second replace reuses the id → created_at is preserved.
+    import time as _t
+    _t.sleep(0.01)
+    second = fresh_store.replace_todos(session["id"], [
+        {"id": original_id, "content": "Ongoing task", "status": "in_progress"},
+        {"content": "New task", "status": "pending"},
+    ], owner="planner")
+    same = next(t for t in second if t["id"] == original_id)
+    assert same["created_at"] == original_created
+    assert same["status"] == "in_progress"
+    assert same["updated_at"] > original_created
+
+
+def test_replace_todos_accepts_completed_alias(fresh_store):
+    session = fresh_store.create()
+    result = fresh_store.replace_todos(session["id"], [
+        {"content": "Done work", "status": "completed"},
+    ])
+    # Canonicalized to "done" so the legacy UI keeps working.
+    assert result[0]["status"] == "done"
+
+
+def test_replace_todos_empty_clears_list(fresh_store):
+    session = fresh_store.create()
+    fresh_store.replace_todos(session["id"], [
+        {"content": "To be removed", "status": "pending"},
+    ])
+    cleared = fresh_store.replace_todos(session["id"], [])
+    assert cleared == []
+    assert fresh_store.list_todos(session["id"]) == []
+
+
+def test_replace_todos_drops_empty_content(fresh_store):
+    session = fresh_store.create()
+    result = fresh_store.replace_todos(session["id"], [
+        {"content": "   ", "status": "pending"},
+        {"content": "", "status": "pending"},
+        {"content": "kept", "status": "pending"},
+    ])
+    assert [t["content"] for t in result] == ["kept"]
+
+
+def test_replace_todos_falls_back_to_text_field(fresh_store):
+    # Legacy callers that speak only `text` (not `content`) still work.
+    session = fresh_store.create()
+    result = fresh_store.replace_todos(session["id"], [
+        {"text": "legacy shape", "status": "pending"},
+    ])
+    assert result[0]["content"] == "legacy shape"
+    assert result[0]["text"] == "legacy shape"
+    # active_form defaults to content when not provided
+    assert result[0]["active_form"] == "legacy shape"
+
+
+def test_replace_todos_missing_session(fresh_store):
+    assert fresh_store.replace_todos("no-such", [{"content": "x"}]) is None
+
+
+def test_add_todo_accepts_completed_alias(fresh_store):
+    session = fresh_store.create()
+    todo = fresh_store.add_todo(session["id"], "x", status="completed")
+    assert todo["status"] == "done"
+
+
+def test_update_todo_accepts_completed_alias(fresh_store):
+    session = fresh_store.create()
+    todo = fresh_store.add_todo(session["id"], "x")
+    updated = fresh_store.update_todo(session["id"], todo["id"], status="completed")
+    assert updated["status"] == "done"
