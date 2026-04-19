@@ -9,6 +9,8 @@ All existing CLI, !focus, conductor mode, chat, etc. 100% untouched.
 """
 import os
 import json
+import time
+import uuid
 import yaml
 from pathlib import Path
 from typing import Optional, Dict, Any
@@ -21,6 +23,12 @@ from src.runtime.pa_runtime import get_runtime
 from src.memory.simple_memory import memory
 from src.agents.assistant.hybrid_llm_router import get_hybrid_router
 from src.runtime.llm_provider import LLMProvider
+from src.observation import (
+    EventType as _ObsEvent,
+    Layer as _ObsLayer,
+    prompt_shape_hash as _obs_prompt_shape_hash,
+    record as _obs_record,
+)
 from .db_visualiser import DatabaseVisualiser  # ← Database Visualiser component
 from .output_preview import OutputPreview      # ← Output Preview component
 
@@ -29,7 +37,7 @@ with open(BOOTSTRAP_PATH, encoding="utf-8") as f:
     CONFIG = yaml.safe_load(f)
 
 class Assistant:
-    def __init__(self):
+    def __init__(self, front_end: str = "web"):
         self.console = Console()
         self.runtime = get_runtime(mode="pa")
         self.proactivity = 1
@@ -45,6 +53,12 @@ class Assistant:
         self.db_visualiser = DatabaseVisualiser()
         self.output_preview = OutputPreview()
         self._last_output_file = None
+        # L0 observation context: only captured when invoked from the
+        # single-shot CLI front-end (loki <prompt> style). The web path
+        # is Gold-mode / L1 territory; its observations are emitted by
+        # the API runtime wrapper, not here.
+        self._front_end = front_end
+        self._obs_session_id = uuid.uuid4().hex[:8]
         print(f"✅ Assistant '{self.name}' ready with swarm conductor + evolved intent routing (level {self.interactivity_level})")
 
     def load_personality(self):
@@ -90,18 +104,61 @@ class Assistant:
         safe = safe.strip("_") or "generated_focus"
         return f"{safe}.py"
 
+    # Static prompt shapes used by _generate_loki_reply. Hashed at
+    # module scope so the same shape → same hash across processes; the
+    # user's substituted `content` never enters the hash.
+    _LOKI_REPLY_TEMPLATE = (
+        "You are Loki. Reply warmly and concisely to: {content}"
+    )
+    _LOKI_FOCUS_RESULT_TEMPLATE = (
+        "You are Loki. User just finished a focus. Result:\n{content}\n"
+        "Reply warmly, proactively, in character (suggest next step)."
+    )
+
     def _generate_loki_reply(self, content: str, is_focus_result: bool = False) -> str:
         remote_llm = self._llm_provider.get_llm(remote=True)
         if is_focus_result:
-            prompt = f"You are Loki. User just finished a focus. Result:\n{content}\nReply warmly, proactively, in character (suggest next step)."
+            template = self._LOKI_FOCUS_RESULT_TEMPLATE
         else:
-            prompt = f"You are Loki. Reply warmly and concisely to: {content}"
+            template = self._LOKI_REPLY_TEMPLATE
+        prompt = template.format(content=content)
+        t0 = time.monotonic()
+        reply_text: Optional[str] = None
+        error_type: Optional[str] = None
         try:
             reply = remote_llm.invoke(prompt)
-            return reply.content.strip()
+            reply_text = reply.content.strip()
+            return reply_text
         except Exception as e:
-            print(f"⚠️ [Loki] Reply generation failed: {type(e).__name__} — returning raw content")
+            error_type = type(e).__name__
+            print(f"⚠️ [Loki] Reply generation failed: {error_type} — returning raw content")
             return content
+        finally:
+            # L0 observation — only capture for the single-shot CLI path.
+            # Web chat already goes through L1 via the API runtime wrapper.
+            if self._front_end == "cli":
+                latency_ms = int((time.monotonic() - t0) * 1000)
+                _obs_record(
+                    _ObsLayer.L0, _ObsEvent.CLI_COMPLETION,
+                    session_id=self._obs_session_id,
+                    payload={
+                        "model": getattr(self, "remote_model", None),
+                        "prompt_shape_hash": _obs_prompt_shape_hash(template),
+                        "completion_length": (
+                            len(reply_text) if reply_text is not None else 0
+                        ),
+                        # user-accepted is not observable in a REPL loop;
+                        # reserved for a future single-shot `loki <prompt>`
+                        # invocation where exit-status can carry intent.
+                        "user_accepted": None,
+                        "latency_ms": latency_ms,
+                        # cost — the provider doesn't expose per-call
+                        # cost accounting here; leave null for M0.
+                        "cost": None,
+                        "is_focus_result": bool(is_focus_result),
+                        "error_type": error_type,
+                    },
+                )
 
     def _conductor_call(self, agent: str, task: str):
         """Loki internally commands any agent (Researcher, Architect, Coder, etc.)."""
@@ -270,7 +327,7 @@ class Assistant:
 
 # ── Launcher (called from main.py) ─────────────────────────────────────
 def run_assistant(mode: str = "web"):
-    assistant = Assistant()
+    assistant = Assistant(front_end=mode)
     if mode == "cli":
         assistant.cli_loop()
     else:

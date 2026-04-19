@@ -22,6 +22,7 @@ from src.api.loki_planner import plan as loki_plan, LokiActionPlan
 from src.scheduler.engine import SchedulerEngine
 from src.scheduler.store import JobStore
 from src.skills.scheduler_skill import SchedulerSkill
+from src.observation import EventType, Layer, record as _obs_record
 
 
 def _extract_uid(task: str) -> str | None:
@@ -3214,6 +3215,24 @@ class EventEmittingRuntime(PARuntime):
             except Exception:
                 pass  # Don't block task on session bookkeeping
 
+        _obs_record(
+            Layer.L1, EventType.USER_UTTERANCE,
+            session_id=session_id,
+            turn_id=task_id,
+            payload={
+                "utterance_length": len(user_query or ""),
+                "stripped_length": len(stripped or ""),
+                "proactivity": self._proactivity,
+                "creator": creator,
+                "generation": generation,
+                "has_workspace_files": bool(workspace_target_files),
+                "workspace_id": ws_id_for_task,
+            },
+            raw_ref=(
+                f"session:{session_id}" if session_id else None
+            ),
+        )
+
         task_start = time.time()
         agents_used = ["loki"]
         # Must be pre-initialized so the `finally` teardown doesn't raise
@@ -3589,6 +3608,29 @@ class EventEmittingRuntime(PARuntime):
                 needs_pipeline = False
                 action_plan.actions = []
 
+            _obs_record(
+                Layer.L1, EventType.USER_NEXT_ACTION,
+                session_id=session_id,
+                turn_id=task_id,
+                payload={
+                    "needs_pipeline": bool(needs_pipeline),
+                    "run_pipeline_planner": bool(action_plan.run_pipeline),
+                    "proactive_override": bool(proactive_override),
+                    "is_discussion": bool(_is_discussion),
+                    "has_build_kw": bool(_has_build_kw),
+                    "has_confirmation": bool(_has_confirmation),
+                    "has_prior_build": bool(_has_prior_build),
+                    "only_standalone": bool(_only_standalone),
+                    "has_writer_action": bool(_has_writer_action),
+                    "action_agents": [
+                        str(a.get("agent", ""))
+                        for a in (action_plan.actions or [])
+                    ],
+                    "reply_length": len(action_plan.reply or ""),
+                    "proactivity": self._proactivity,
+                },
+            )
+
             if needs_pipeline:
                 pipeline_query = self._resolve_pipeline_query(stripped, history)
                 self._save_context(action_plan, stripped, action_plan.reply,
@@ -3610,6 +3652,20 @@ class EventEmittingRuntime(PARuntime):
                     elif any(kw in _lower for kw in ("full file", "full-file", "regenerate full")):
                         coding_mode = "full"
 
+                _obs_record(
+                    Layer.L1, EventType.DISPATCHED_TASK,
+                    session_id=session_id,
+                    turn_id=task_id,
+                    payload={
+                        "pipeline_query_length": len(pipeline_query or ""),
+                        "model_preference": model_pref,
+                        "coding_mode": coding_mode,
+                        "workspace_id": ws_id_for_task,
+                        "target_files_count": len(workspace_target_files or []),
+                        "slug_hint": action_plan.slug_hint,
+                        "target_mode": "workspace" if ws_id_for_task else "sandbox",
+                    },
+                )
                 # Launch pipeline in BACKGROUND — don't block the user
                 asyncio.create_task(self._run_pipeline_background(
                     pipeline_query, task_id, ctx, task_start,
@@ -4042,6 +4098,49 @@ class EventEmittingRuntime(PARuntime):
                               content=result.get("output_file", ""),
                               success=result.get("success", False),
                               task_id=task_id)
+            _obs_record(
+                Layer.L1, EventType.BUILD_OUTCOME,
+                session_id=ctx.session_id,
+                turn_id=task_id,
+                project_slug=(
+                    result.get("task_slug")
+                    if isinstance(result, dict) else None
+                ),
+                payload={
+                    "success": bool(
+                        result.get("success", False)
+                        if isinstance(result, dict) else False
+                    ),
+                    "duration_s": round(time.time() - task_start, 2),
+                    "target_mode": target_mode or (
+                        "workspace" if workspace_id else "sandbox"
+                    ),
+                    "workspace_id": workspace_id,
+                    "output_version": (
+                        result.get("output_version")
+                        if isinstance(result, dict) else None
+                    ),
+                    "cycles": (
+                        result.get("cycles")
+                        if isinstance(result, dict) else None
+                    ),
+                    "tester_attempts": (
+                        result.get("tester_attempts")
+                        if isinstance(result, dict) else None
+                    ),
+                    "current_model": (
+                        result.get("current_model", "")
+                        if isinstance(result, dict) else ""
+                    ),
+                    "output_file": (
+                        result.get("output_file", "")
+                        if isinstance(result, dict) else ""
+                    ),
+                },
+                raw_ref=(
+                    f"session:{ctx.session_id}" if ctx.session_id else None
+                ),
+            )
             self._save_pipeline_result(result, session_id=ctx.session_id)
             # Write reflection journal entry (post-completion, non-blocking)
             try:
@@ -4081,6 +4180,23 @@ class EventEmittingRuntime(PARuntime):
                 }, duration_s=time.time() - task_start)
             except Exception:
                 pass
+            _obs_record(
+                Layer.L1, EventType.BUILD_OUTCOME,
+                session_id=ctx.session_id,
+                turn_id=task_id,
+                payload={
+                    "success": False,
+                    "duration_s": round(time.time() - task_start, 2),
+                    "target_mode": target_mode or (
+                        "workspace" if workspace_id else "sandbox"
+                    ),
+                    "workspace_id": workspace_id,
+                    "failure_type": _exc_type,
+                },
+                raw_ref=(
+                    f"session:{ctx.session_id}" if ctx.session_id else None
+                ),
+            )
         finally:
             self._record_task(task_id, query, status,
                               "loki → pipeline", task_start)
