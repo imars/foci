@@ -15,6 +15,9 @@ from src.skills.slug_resolver import (
     resolve_out_path,
     _candidate_score,
     extract_pinned_slug,
+    extract_pinned_file,
+    versioned_dir,
+    project_dir,
 )
 from src.runtime.pa_runtime import _strip_version_suffix
 
@@ -214,3 +217,113 @@ def test_pin_captures_only_slug_not_tail(pinned_out):
     slug = extract_pinned_slug(prompt, Path("out"))
     assert slug == "equation-solver"
     assert "/" not in slug
+
+
+# --- extract_pinned_file: sub-project path extraction (M3, 2026-04-19) ---
+# Regression coverage for the M0 post-P1 re-run finding
+# (docs/design/m0_findings.md §Post-P1): a prompt naming
+# `out/<app>/<sub>/v<N>/<file>` was routed to the top-level <app>
+# slug because the resolver only captured the first path segment.
+# The new extractor returns the sub-project dimension so add_task can
+# pin `sub_project`, `output_version`, and `target_filename`.
+
+
+@pytest.fixture
+def sub_project_out(tmp_path, monkeypatch):
+    """Stand up a fake `out/` with the M0 sub-project layout."""
+    monkeypatch.chdir(tmp_path)
+    out = tmp_path / "out"
+    out.mkdir()
+    # Top-level app, no sub-project
+    (out / "equation-solver" / "v1").mkdir(parents=True)
+    (out / "equation-solver" / "v1" / "equation-solver.html").write_text(
+        "<html>top-level</html>", encoding="utf-8"
+    )
+    # Nested sub-project fixture (the M0 case)
+    (out / "equation-solver" / "display-tex" / "v1").mkdir(parents=True)
+    (out / "equation-solver" / "display-tex" / "v1" / "display-tex.html"
+     ).write_text("<html>fixture</html>", encoding="utf-8")
+    return tmp_path
+
+
+def test_extract_pinned_file_m0_case(sub_project_out):
+    prompt = (
+        "In `out/equation-solver/display-tex/v1/display-tex.html`, "
+        "change the displayed LaTeX formula from `E=mc^2` to `a^2+b^2=c^2`."
+    )
+    pinned = extract_pinned_file(prompt, Path("out"))
+    assert pinned is not None
+    assert pinned.app == "equation-solver"
+    assert pinned.sub == "display-tex"
+    assert pinned.version == 1
+    assert pinned.basename == "display-tex.html"
+    assert pinned.existed is True
+
+
+def test_extract_pinned_file_top_level_returns_none(sub_project_out):
+    # `out/foo/v1/foo.html` must not capture `sub="v1"`.
+    prompt = "edit out/equation-solver/v1/equation-solver.html"
+    assert extract_pinned_file(prompt, Path("out")) is None
+
+
+def test_extract_pinned_file_prose_false_positive(sub_project_out):
+    # A mention that doesn't resolve to a real file is likely prose.
+    prompt = "imagine writing out/foo/bar/baz.html at some point"
+    assert extract_pinned_file(prompt, Path("out")) is None
+
+
+def test_extract_pinned_file_no_version(sub_project_out):
+    # `out/<app>/<sub>/<file>` (no v<N>) resolves directly if the
+    # file exists. Create the shape on disk first.
+    out = sub_project_out / "out"
+    (out / "equation-solver" / "display-tex" / "latest.html").write_text(
+        "<html>no-version</html>", encoding="utf-8"
+    )
+    prompt = "look at out/equation-solver/display-tex/latest.html"
+    pinned = extract_pinned_file(prompt, Path("out"))
+    assert pinned is not None
+    assert pinned.version is None
+    assert pinned.basename == "latest.html"
+
+
+def test_extract_pinned_file_empty_prompt():
+    assert extract_pinned_file("", Path("out")) is None
+    assert extract_pinned_file(None, Path("out")) is None  # type: ignore[arg-type]
+
+
+def test_extract_pinned_file_later_mention_wins(sub_project_out):
+    # Mirror extract_pinned_slug's corrective-prompt behaviour:
+    # when two paths are named, the last valid one is authoritative.
+    out = sub_project_out / "out"
+    (out / "alpha" / "page-a" / "v1").mkdir(parents=True)
+    (out / "alpha" / "page-a" / "v1" / "page-a.html").write_text(
+        "<html>a</html>", encoding="utf-8"
+    )
+    prompt = (
+        "You put the change in out/equation-solver/display-tex/v1/display-tex.html "
+        "but it should really be in out/alpha/page-a/v1/page-a.html"
+    )
+    pinned = extract_pinned_file(prompt, Path("out"))
+    assert pinned is not None
+    assert pinned.app == "alpha"
+    assert pinned.sub == "page-a"
+
+
+def test_versioned_dir_with_sub_project():
+    assert versioned_dir("equation-solver", "display-tex",
+                         1) == "out/equation-solver/display-tex/v1"
+
+
+def test_versioned_dir_without_sub_project():
+    # Backwards-compatible with the pre-M3 layout.
+    assert versioned_dir("equation-solver", None, 2) == "out/equation-solver/v2"
+    assert versioned_dir("equation-solver", "", 2) == "out/equation-solver/v2"
+
+
+def test_project_dir_with_sub_project():
+    assert project_dir("equation-solver",
+                       "display-tex") == "out/equation-solver/display-tex"
+
+
+def test_project_dir_without_sub_project():
+    assert project_dir("equation-solver", None) == "out/equation-solver"

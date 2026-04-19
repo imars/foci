@@ -529,6 +529,28 @@ class PARuntime:
         prior_ext = self._detect_prior_extension(task_slug)
         ext = self._infer_extension(user_query, existing_extension=prior_ext)
         target_filename = f"{task_slug}{ext}"
+        # Sub-project routing (M3): if the prompt names a nested
+        # out/<app>/<sub>/[v<N>/]<file> path AND that file exists on
+        # disk, pin the coder to the sub-project layout so the fix-turn
+        # contract reads the right file and writes back at the right
+        # depth. extract_pinned_file handles both the "prose false
+        # positive" guard and the top-level `out/<app>/v<N>/…` carve-out
+        # (which stays in the single-segment slug regime).
+        sub_project: Optional[str] = None
+        pinned_version: Optional[int] = None
+        if target_mode != "in_place" and not workspace_root:
+            from src.skills.slug_resolver import extract_pinned_file
+            pinned = extract_pinned_file(user_query, self.out_dir)
+            if pinned is not None:
+                task_slug = pinned.app
+                sub_project = pinned.sub
+                target_filename = pinned.basename
+                pinned_version = pinned.version
+                print(
+                    f"[PA] sub-project routing: task_slug={task_slug} "
+                    f"sub_project={sub_project} "
+                    f"target_filename={target_filename} "
+                    f"version={pinned_version}")
         # In-place mode: the coder edits allowlisted files, so the
         # target_filename must be one of them (not a fresh task_slug
         # derived from the prompt). Use the first allowlist entry as
@@ -547,8 +569,11 @@ class PARuntime:
                 f"[PA] workspace mode: target_filename="
                 f"{target_filename} (from target_files[0])")
         # Ensure output subdirectory exists (sandbox mode); in-place
-        # mode doesn't use out/{slug}/ but the dir creation is idempotent
+        # mode doesn't use out/{slug}/ but the dir creation is idempotent.
+        # Sub-project routing adds a nested segment under the app dir.
         task_out_dir = self.out_dir / task_slug
+        if sub_project:
+            task_out_dir = task_out_dir / sub_project
         task_out_dir.mkdir(parents=True, exist_ok=True)
         init_state: AgentState = {
             "messages": initial_messages,
@@ -566,7 +591,11 @@ class PARuntime:
             "user_query": user_query,
             "target_filename": target_filename,
             "task_slug": task_slug,
-            "output_version": 0,
+            "sub_project": sub_project,
+            # Pinned fix-turn against a prior versioned file: start the
+            # output_version counter at the named version so _write_and_return
+            # writes v{N+1} and _read_existing_file reads v{N} first.
+            "output_version": pinned_version if pinned_version else 0,
             "model_preference": None,
             "coding_mode": None,
             "target_mode": target_mode,
@@ -613,6 +642,7 @@ class PARuntime:
                     "iterative_refinement",
                     "target_mode", "target_files",
                     "target_filename",
+                    "sub_project",
                     "self_modify_worktree",
                     "workspace_id", "workspace_root",
                     "touched_files",
@@ -857,11 +887,13 @@ class PARuntime:
             start_idx = 0
             target_filename = state.get("target_filename", "output.html")
             task_slug = state.get("task_slug", "")
+            sub_project = state.get("sub_project") or None
+            from src.skills.slug_resolver import versioned_dir as _vdir, project_dir as _pdir
             leading_version = 1
             for idx, bs in enumerate(build_steps):
                 if bs.get("skip_llm"):
                     template_content = apply_template_step(bs)
-                    version_dir = f"out/{task_slug}/v{leading_version}" if task_slug else "out"
+                    version_dir = _vdir(task_slug, sub_project, leading_version) if task_slug else "out"
                     try:
                         from src.skills.file_skill import get_file_skill
                         fs = get_file_skill()
@@ -870,19 +902,19 @@ class PARuntime:
                             output_path = fs.write_file(filename=target_filename, content=template_content, directory=version_dir)
                         else:
                             # Subsequent templates: read existing, splice, write to new version
-                            prev_dir = f"out/{task_slug}/v{leading_version}" if task_slug else "out"
+                            prev_dir = _vdir(task_slug, sub_project, leading_version) if task_slug else "out"
                             existing = fs.read_file(target_filename, directory=prev_dir) or ""
                             diff_hint = bs.get("diff_hint")
                             from src.runtime.knowledge import splice_step_output
                             spliced = splice_step_output(existing, template_content, target_filename, diff_hint=diff_hint)
                             leading_version += 1
-                            version_dir = f"out/{task_slug}/v{leading_version}" if task_slug else "out"
+                            version_dir = _vdir(task_slug, sub_project, leading_version) if task_slug else "out"
                             output_path = fs.write_file(filename=target_filename, content=spliced, directory=version_dir)
                             # Update symlink
                             import os
                             from pathlib import Path
                             if task_slug:
-                                link = Path(f"out/{task_slug}/{target_filename}")
+                                link = Path(_pdir(task_slug, sub_project)) / target_filename
                                 if link.is_symlink() or link.exists():
                                     link.unlink()
                                 link.symlink_to(f"v{leading_version}/{target_filename}")
@@ -1152,10 +1184,12 @@ class PARuntime:
                     template_content = apply_template_step(build_steps[next_step_idx])
                     if template_content:
                         task_slug = state.get("task_slug", "")
+                        sub_project = state.get("sub_project") or None
                         target_filename = state.get("target_filename", "output.html")
                         version = state.get("output_version", 1)
+                        from src.skills.slug_resolver import versioned_dir as _vdir, project_dir as _pdir
                         # Read existing file, splice template, write back
-                        version_dir = f"out/{task_slug}/v{version}" if task_slug else "out"
+                        version_dir = _vdir(task_slug, sub_project, version) if task_slug else "out"
                         try:
                             from src.skills.file_skill import get_file_skill
                             fs = get_file_skill()
@@ -1165,14 +1199,14 @@ class PARuntime:
                             spliced = splice_step_output(existing, template_content, target_filename, diff_hint=diff_hint)
                             # Write to new version
                             new_version = version + 1
-                            new_dir = f"out/{task_slug}/v{new_version}" if task_slug else "out"
+                            new_dir = _vdir(task_slug, sub_project, new_version) if task_slug else "out"
                             fs.write_file(filename=target_filename, content=spliced, directory=new_dir)
                             state["output_version"] = new_version
                             # Update symlink
                             import os
                             from pathlib import Path
                             if task_slug:
-                                link = Path(f"out/{task_slug}/{target_filename}")
+                                link = Path(_pdir(task_slug, sub_project)) / target_filename
                                 if link.is_symlink() or link.exists():
                                     link.unlink()
                                 link.symlink_to(f"v{new_version}/{target_filename}")
@@ -1252,11 +1286,13 @@ class PARuntime:
         state["cycles"] = state.get("cycles", 0) + 1
         derived_name = state.get("target_filename", self.default_filename)
         task_slug = state.get("task_slug", "")
+        sub_project = state.get("sub_project") or None
         version = state.get("output_version", 0)
+        from src.skills.slug_resolver import versioned_dir, project_dir
         if task_slug and version > 0:
-            target_file = self.out_dir / task_slug / f"v{version}" / derived_name
+            target_file = Path(versioned_dir(task_slug, sub_project, version)) / derived_name
         elif task_slug:
-            target_file = self.out_dir / task_slug / derived_name
+            target_file = Path(project_dir(task_slug, sub_project)) / derived_name
         else:
             target_file = self.out_dir / derived_name
         if target_file.exists() and version > 0:
@@ -1342,11 +1378,13 @@ print("Python version:", sys.version)
         result = self.graph.invoke(initial_state, config)
         target_filename = result.get("target_filename") or self._get_target_filename(initial_state.get("focus_manifest"), initial_state.get("user_query", ""))
         task_slug = result.get("task_slug") or initial_state.get("task_slug", "")
+        sub_project = result.get("sub_project") or initial_state.get("sub_project") or None
         version = result.get("output_version") or initial_state.get("output_version", 0)
+        from src.skills.slug_resolver import versioned_dir as _versioned_dir, project_dir as _project_dir
         if task_slug and version > 0:
-            target_file = self.out_dir / task_slug / f"v{version}" / target_filename
+            target_file = Path(_versioned_dir(task_slug, sub_project, version)) / target_filename
         elif task_slug:
-            target_file = self.out_dir / task_slug / target_filename
+            target_file = Path(_project_dir(task_slug, sub_project)) / target_filename
         else:
             target_file = self.out_dir / target_filename
         success = target_file.exists()

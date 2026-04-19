@@ -35,6 +35,13 @@ class AgentState(TypedDict):
     current_step_index: Optional[int]              # Which build step we're on (0-based)
     current_step: Optional[Dict[str, str]]         # The active step dict {step, test}
     task_slug: Optional[str]                         # Short project name for output subfolder (e.g. "rubiks-cube")
+    # Sub-project segment (M3) — set when add_task resolves a prompt
+    # naming a nested out/<app>/<sub>/… path via extract_pinned_file.
+    # Inserted between task_slug and the v<N> version dir, so the coder
+    # reads/writes at out/<task_slug>/<sub_project>/v<N>/<target_filename>
+    # instead of the top-level out/<task_slug>/v<N>/… layout. See
+    # docs/design/sub_project_routing.md §3.
+    sub_project: Optional[str]
     output_version: Optional[int]                    # Current output version (1, 2, 3...) — increments on each coder write
     model_preference: Optional[str]                  # User-requested model constraint: "local", "cloud", or specific model name
     coding_mode: Optional[str]                       # User-requested coding mode: "diff" (snippet-based) or "full" (full-file)
