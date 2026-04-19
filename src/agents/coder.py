@@ -582,30 +582,43 @@ class CoderAgent:
             return False
         return True
 
-    def _should_use_tool_mode(self, model_name: str, existing_code_len: int) -> bool:
+    def _should_use_tool_mode(self, model_name: str, existing_code_len: int,
+                               is_iterative: bool = False) -> bool:
         """Decide whether to use tool-mode (surgical SEARCH/REPLACE) editing.
         Returns True when the model is small/medium and the file is large enough
-        to be worth a surgical edit. Caller must also verify tester_feedback
-        is present — tool mode only applies to the bug-fix path.
+        to be worth a surgical edit. Caller must also verify there is a
+        fix directive to apply — tool mode only applies to edit paths.
 
         Skips models below min_model_params_b: very small models (~1.7B)
         cannot reliably emit valid SEARCH/REPLACE JSON, so tool-mode
         attempts waste a round-trip and fall through to diff mode anyway.
+
+        ``is_iterative`` relaxes the cloud-model exclusion. Full-file
+        rewrites from cloud models silently drop prior fixes on
+        conversational refinement turns (equation-editor E2E T5/T8/T10,
+        2026-04-19: T8 reverted T5's v2→v3 API fix; T10 shuffled the
+        typeset call). On iterative refinements, surgical edits are
+        higher-value than regeneration regardless of model size.
         """
         cfg = self.config.get("tool_mode", {})
         if not cfg.get("enabled", False):
             return False
         if not self.model_selector or not model_name:
             return False
-        # Cloud/remote models do fine with full-file rewrites
-        if model_name.startswith("__") or "cloud" in model_name:
+        # Cloud/remote models: fine with full rewrites for fresh builds,
+        # but drop fixes on iterative refinement — allow tool mode there.
+        is_cloud = model_name.startswith("__") or "cloud" in model_name
+        if is_cloud and not is_iterative:
             return False
         min_params = cfg.get("min_model_params_b", 3.0)
         max_params = cfg.get("max_model_params_b", 32.0)
         min_bytes = cfg.get("min_existing_bytes", 200)
-        params_b = self.model_selector.get_model_params(model_name)
-        if params_b <= 0 or params_b < min_params or params_b >= max_params:
-            return False
+        # Cloud-iterative path bypasses the param-size floor — remote
+        # models are known-capable of emitting valid SEARCH/REPLACE JSON.
+        if not is_cloud:
+            params_b = self.model_selector.get_model_params(model_name)
+            if params_b <= 0 or params_b < min_params or params_b >= max_params:
+                return False
         if existing_code_len < min_bytes:
             return False
         return True
@@ -1044,26 +1057,53 @@ class CoderAgent:
         # Tool mode asks the LLM for minimal old→new edits and applies
         # them to the in-memory file, then passes the result through
         # the normal versioned write path.
+        #
+        # Fix-directive sources (either kicks in):
+        #   - tester_feedback: the inner coder↔tester loop flagged a bug.
+        #   - iterative-refinement + user_request: the user's own
+        #     change directive on a conversational fix turn. Previously
+        #     the gate required tester_feedback, so the FIRST coder
+        #     pass of a conversational fix always fell through to full
+        #     rewrite and dropped prior edits (equation-editor E2E
+        #     T5/T8/T10, 2026-04-19).
+        has_fix_directive = bool(tester_feedback) or (
+            is_iterative_refinement and bool(user_request)
+        )
         use_tool = (
-            is_incremental and bool(tester_feedback) and bool(existing_code)
+            is_incremental and has_fix_directive and bool(existing_code)
             and (
                 coding_mode == "tool"
-                or self._should_use_tool_mode(current_model, len(existing_code or ""))
+                or self._should_use_tool_mode(
+                    current_model, len(existing_code or ""),
+                    is_iterative=is_iterative_refinement,
+                )
             )
         )
         if use_tool:
             tool_cfg = self.config.get("tool_mode", {})
             max_edits = int(tool_cfg.get("max_edits", 10))
             max_tool_attempts = int(tool_cfg.get("max_attempts", 2))
+            trigger = "tester_feedback" if tester_feedback else "user_directive"
             print(
                 f"🛠️ [CoderAgent] TOOL MODE: surgical edits for {target_filename} "
-                f"(model={current_model}, file={len(existing_code)}B)"
+                f"(model={current_model}, file={len(existing_code)}B, "
+                f"trigger={trigger})"
             )
-            instruction = (
-                f"Apply the minimum edits needed to satisfy this tester feedback:\n"
-                f"{tester_feedback}\n\n"
-                f"Original task: {user_request}"
-            )
+            if tester_feedback:
+                instruction = (
+                    f"Apply the minimum edits needed to satisfy this tester feedback:\n"
+                    f"{tester_feedback}\n\n"
+                    f"Original task: {user_request}"
+                )
+            else:
+                # Conversational-fix path: the user's own directive IS
+                # the instruction. Keep the user_request verbatim — it
+                # typically contains the exact fix description
+                # ("change to typesetPromise", "restore dark theme").
+                instruction = (
+                    f"Apply the minimum edits needed to satisfy this user request:\n"
+                    f"{user_request}"
+                )
             prior_tool_err: str | None = None
             tool_succeeded = False
             for tool_attempt in range(max_tool_attempts):
