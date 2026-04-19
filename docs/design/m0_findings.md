@@ -356,3 +356,92 @@ not, or (b) the second commit on the M3 branch only fixed the
    delta between `m0-m3-v3-2026-04-19` and the fresh-restart path so
    future "internal E2E ✅ but reproduction ❌" gaps are caught at
    review time, not on the next baseline reading.
+
+---
+
+## Post-M3.1 re-read (2026-04-20)
+
+**Loki:** worktree `claude/nervous-gagarin-289319` — adds the basename
+forwarding fix (this PR). Server started via `./scripts/start.sh 7861`.
+**Task:** `9026fdda4a8d` via `POST /api/tasks`, same prompt as §Setup,
+proactivity = 2.
+**Run wallclock:** ~90s (CODER → TESTER → CODER → end).
+
+### Root cause
+
+`CoderAgent.code` derived `target_filename` from `_parse_task_context`,
+which regex-matches `"Target filename: …"` in the executor's task_msg.
+The executor writes that line from `state.get("target_filename")` —
+**but only in in_place mode did the coder fall back to state as the
+authoritative source**. In sandbox mode (the M0 scenario), message
+parsing won, and any upstream drift — stale task_msg from a prior
+tester cycle, session-carried prior_filename, iterative-mode slug
+reuse — silently overrode the pinned basename from `add_task`.
+
+The fix (`src/agents/coder.py` ≈L988) inverts the precedence for all
+modes: prefer `state["target_filename"]` when set, use ctx only as a
+legacy fallback. Belt-and-suspenders: `_run_pipeline_background`'s
+iterative-mode branch no longer clobbers the pinned slug/basename when
+`add_task` set `sub_project` from the prompt.
+
+### MD5 — fixture preserved
+
+```
+MD5 (docs/design/m0_fixtures/display-tex.html)          = c84c401a63cef682269db2aaf6baf0b4
+MD5 (out/equation-solver/display-tex/v1/display-tex.html) before = c84c401a63cef682269db2aaf6baf0b4
+MD5 (out/equation-solver/display-tex/v1/display-tex.html) after  = c84c401a63cef682269db2aaf6baf0b4
+```
+
+### Coder landed at the right file
+
+Versioned writes go to the nested sub-project dir **with the pinned
+basename**:
+
+```
+out/equation-solver/display-tex/v1/display-tex.html  (fixture, untouched)
+out/equation-solver/display-tex/v2/display-tex.html  (coder, fix-turn)
+out/equation-solver/display-tex/v3/display-tex.html  (coder, identical to v2)
+```
+
+No top-level `out/equation-solver/v*/` directories are produced, and
+no `equation-solver.html` basename appears anywhere under
+`out/equation-solver/display-tex/`.
+
+### Diff vs fixture — exactly 1 line
+
+```
+$ diff out/equation-solver/display-tex/v1/display-tex.html \
+       out/equation-solver/display-tex/v3/display-tex.html
+47c47
+<   <div id="display">$$E = mc^2$$</div>
+---
+>   <div id="display">$$a^2+b^2=c^2$$</div>
+```
+
+7 characters replaced. 1553 B → 1556 B (only the 3-byte formula
+expansion).
+
+### Feature table — fixture vs final v3
+
+| Feature in fixture                    | Present in v3 output? |
+|---------------------------------------|-----------------------|
+| `background: #111` (dark theme)       | ✅ preserved |
+| `color: #eee`                         | ✅ preserved |
+| `#status` div + "typesetting…" copy   | ✅ preserved |
+| `__mathjax_ready__` window flag       | ✅ preserved |
+| `<div id="display">…</div>`           | ✅ structure preserved, formula swapped |
+| Custom `-apple-system` font stack     | ✅ preserved |
+| Subtitle paragraph                    | ✅ preserved |
+| Formula swap (`E=mc^2` → `a^2+b^2=c^2`) | ✅ present |
+| `ADMIN_NOTE` / monologue leak          | ✅ no leak |
+
+**0 ❌ / 8 ✅** — the flip the Post-M3 verdict called out.
+
+### Verdict
+
+**M0 closed.** P1 (surgical edit contract) + M3 (sub-project routing,
+all four fields) + M3.1 (basename forwarding through the state
+boundary) together produce the predicted outcome: the user names a
+nested path, the fixture is preserved byte-for-byte, the coder touches
+only the 7 characters the prompt requested, and every adjacent-feature
+regression from the baseline §1–§2 is gone.
