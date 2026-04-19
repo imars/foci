@@ -152,6 +152,33 @@ python src/main.py --mode inspect --clean
 - `--search TERM` — Filter results by keyword
 - `--clean` — Auto-prune duplicate messages from SimpleMemory
 
+## Writer + Voices (focus_025 + focus_026)
+
+The Writer agent is **not** a slash command — `loki_planner` routes
+prose-keyword prompts (`write`, `draft`, `article`, `dispatch`,
+`op-ed`, `blurb`, `README`) to it automatically with a priority
+override that bypasses the code pipeline. Don't look for `/write`
+— just write your prompt naturally.
+
+To draft against a specific voice from the standalone CLI:
+
+```bash
+python -m src.agents.writer_pipeline \
+  --voice loki --content-type op-ed \
+  --task "draft a piece on small models beating large ones" \
+  --target-file out/draft.md
+```
+
+**Options:**
+- `--voice NAME` — Directory name under `voices/` (e.g. `loki`, `naturalist`). `python -c "from src.voices import VoiceRegistry; print(VoiceRegistry.list_available())"` lists all.
+- `--content-type TYPE` — One of `op-ed`, `dispatch`, `editorial`, `showcase`, `readme`, `email`, `commit-message`, `note`. Drives the register table in [config/agents/writer.md](../config/agents/writer.md).
+- `--task TEXT` — The brief.
+- `--target-file PATH` — Write final prose here (via `FileSkill`, subject to the permission matrix).
+- `--n-candidates N` — Generate N drafts and rerank against tuning forks (default 1).
+
+See [docs/VOICES.md](VOICES.md) for the voice authoring contract
+and how identity / style / tuning forks are used at runtime.
+
 ## Additional Flags
 
 ### `--test-architect`
@@ -184,9 +211,18 @@ Set in `.env` or export directly:
 - `MISTRAL_API_KEY` — Mistral API key (optional)
 - `NVIDIA_API_KEY` — NVIDIA API key (optional)
 - `DEEPINFRA_API_KEY` — DeepInfra API key (optional)
-- `CLOUDFLARE_API_KEY` — Cloudflare Workers AI key (optional)
+- `CLOUDFLARE_API_KEY` / `CLOUDFLARE_ACCOUNT_ID` — Cloudflare Workers AI (optional)
 - `HF_TOKEN` — HuggingFace token (optional)
+- `SAMBANOVA_API_KEY` — SambaNova (optional, v2.7.0)
+- `GITHUB_MODELS_TOKEN` — GitHub Models PAT, `models:read` scope (optional, v2.7.0)
+- `DEEPSEEK_API_KEY` — DeepSeek V3 / R1 (optional, v2.7.0)
+- `COHERE_API_KEY` — Cohere Command R+ (optional, v2.7.0)
+- `XAI_API_KEY` — xAI Grok 4 / Grok 4 Fast (optional, v2.7.0)
 - `RESEND_API_KEY` — Resend API key (for EmailSkill sending via loki@foqi.org)
+- `FOCI_TRIGGER_SECRET` — HMAC secret for `/api/triggers/inbound` (focus_021); required if you expose the trigger endpoint to the public internet
+- `FOCI_LIVE_TESTS` — Set to `1` to enable `@pytest.mark.live` tests that hit real providers (default: skip)
+
+See [.env.example](../.env.example) for placeholder formats and signup links for each provider.
 
 ## Tests
 

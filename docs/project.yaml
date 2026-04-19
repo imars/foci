@@ -346,7 +346,7 @@ architect_agent:
   invocation_pattern: |
     Any agent or the runtime sends a target specification and command ("upscale", "decompose", "refine"). The Architect returns one or more ready-to-activate focus manifests.
   implementation_notes: |
-    Fully implemented in architect.py + architect.yaml (v0.2.9+). Uses ResearcherAgent for complex domains (stock prices, APIs, rate limits). Static fallbacks for GROQ TPD. Now the canonical specification engine for the entire swarm. foci_agent.py should delegate all manifest generation to it.
+    Fully implemented in src/agents/architect.py + architect.yaml (v0.2.9+). Uses ResearcherAgent for complex domains (stock prices, APIs, rate limits). Static fallbacks for GROQ TPD. Now the canonical specification engine for the entire swarm. src/agents/foci.py (the meta-foci self-improvement loop, formerly foci_agent.py) delegates all manifest generation to it.
 
 protocol_evolution_rules:
   canonical_source: this file (project.yaml)

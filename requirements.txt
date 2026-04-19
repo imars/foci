@@ -1,60 +1,60 @@
 # Core runtime
-pyyaml
-python-dotenv
-pydantic
+pyyaml>=6.0.3
+python-dotenv>=1.2.2
+pydantic>=2.13.0
 
 # LLM / Agent framework
-langchain-core
-langchain-openai
-langchain-ollama
-langchain-huggingface
-langgraph
-openai
+langchain-core>=1.2.29
+langchain-openai>=1.1.13
+langchain-ollama>=1.1.0
+langchain-huggingface>=1.2.1
+langgraph>=1.1.6
+openai>=2.31.0
 
 # Groq
-langchain-groq
+langchain-groq>=1.1.2
 
 # Anthropic
-langchain-anthropic
+langchain-anthropic>=1.4.0
 
 # Vector memory
-chromadb
+chromadb>=1.5.7
 
 # Local inference
-ollama
+ollama>=0.6.1
 
 # Gradio web UI
-gradio>=4.0
+gradio>=6.12.0
 
 # Swarm (requires Python 3.10+)
 swarm @ git+https://github.com/openai/swarm.git
 
 # Data & visualization
-pandas
-plotly
-numpy
+pandas>=3.0.2
+plotly>=6.7.0
+numpy>=1.26.4,<2  # ChromaDB compat — bumping past 2.x breaks bool8/int0 imports
 
 # CLI formatting
-rich
+rich>=14.3.4
 
 # Web search (Tier 0 for Researcher)
-ddgs
-trafilatura
+ddgs>=9.13.1
+trafilatura>=2.0.0
 
 # Git integration
-gitpython
+gitpython>=3.1.46
 
 # Pub/sub
-pyzmq
+pyzmq>=27.1.0
 
 # FastAPI + Svelte UI backend
-fastapi
-uvicorn[standard]
+fastapi>=0.135.3
+uvicorn[standard]>=0.44.0
 
 # MCP client
-mcp>=1.0.0
+mcp>=1.27.0
 
 # Testing
-pytest
-pytest-asyncio
-pytest-timeout
+pytest>=9.0.3
+pytest-asyncio>=1.3.0
+pytest-timeout>=2.4.0

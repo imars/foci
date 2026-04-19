@@ -58,6 +58,33 @@ python src/main.py --mode api
 
 See [docs/QUICKSTART.md](docs/QUICKSTART.md) for detailed setup.
 
+### Writer / Voices
+
+Prose-keyword prompts route to the Writer agent automatically. To
+draft against a specific voice from Python:
+
+```python
+from src.agents.writer_pipeline import WriterService, WriterRequest
+
+result = WriterService.instance().draft(WriterRequest(
+    task="Dispatch on the FCC ruling — 200 words",
+    voice="loki", content_type="dispatch", n_candidates=3,
+    target_file="loki-site/articles/2026-04-19-fcc.md",
+))
+```
+
+Or from the CLI:
+
+```bash
+python -m src.agents.writer_pipeline \
+  --voice loki --content-type op-ed \
+  --task "draft a piece on small models beating large ones" \
+  --target-file out/draft.md
+```
+
+See [docs/VOICES.md](docs/VOICES.md) for how voices are authored
+and the tuning-fork / drift-detection contract.
+
 ## Modes
 
 | Mode | Command | Description |
@@ -75,6 +102,8 @@ See [docs/QUICKSTART.md](docs/QUICKSTART.md) for detailed setup.
 - [Quick Start](docs/QUICKSTART.md) -- Installation and first run
 - [Architecture](docs/ARCHITECTURE.md) -- System design and agent pipeline
 - [CLI Reference](docs/CLI.md) -- All modes, flags, and endpoints
+- [Voices](docs/VOICES.md) -- Authoring voices for the Writer agent (focus_026)
+- [Agents as Markdown](docs/AGENTS_AS_MARKDOWN.md) -- Defining agents as `.md` files (focus_022)
 - [Protocol Definition](docs/project.yaml) -- Complete living protocol (v2.7.0), including the 27-focus catalog
 
 ## License

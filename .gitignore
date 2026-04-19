@@ -39,6 +39,8 @@ logs/
 # Temporary
 *.tmp
 *.temp
+*.bak
+*.orig
 
 # Jupyter copy files (e.g. file-Copy1.py)
 **/*-Copy*

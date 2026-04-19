@@ -67,9 +67,11 @@ Observability
 | Analyst | `src/agents/analyst.py` | 0.1.0 | Read-only systems analyst; gathers signal bus, task history, reflections, system resources |
 | Assistant | `src/agents/assistant/` | 0.2.3 | User-facing frontend (CLI + Gradio); level-1 proposes plans decisively |
 | Learner | `src/agents/learner.py` | 0.1.0 | Autonomous domain knowledge discovery (symbolic YAML extraction + neural transformer training) |
+| LearnerExtender | `src/agents/learner_extender.py` | 0.1.0 | Auto-improvement track: proposes new DSL primitives from gap-mined examples, retries with feedback, auto-applies on a feature branch, registers detectors in composition search |
+| Writer | `config/agents/writer.md` | 0.1.0 | General-purpose prose agent (markdown, not Python). Routed to by `loki_planner` on prose-keyword prompts; embodies whichever voice is passed in the user prompt (see [VOICES.md](VOICES.md)) |
 | Meta (Foci) | `src/agents/meta/` | 2.0.0 | Self-improvement cycle with feedback accumulation (max 5 cycles) |
 
-Most agents load configuration from a companion `.yaml` file (no hard-coded prompts). Executor and Meta agents are configured programmatically.
+Most agents load configuration from a companion `.yaml` file (no hard-coded prompts). Executor and Meta agents are configured programmatically. Writer is a markdown agent (focus_022 loader) — see [docs/AGENTS_AS_MARKDOWN.md](AGENTS_AS_MARKDOWN.md).
 
 ## Pipeline Flow
 
@@ -444,7 +446,7 @@ Focuses are immutable once published. Updates create new versions in the lineage
 - `config/config.yaml` -- Primary inference engine and model
 - `config/model_priority.yaml` -- Model priority lists per provider
 - `config/model_selector.yaml` -- Task complexity → model tier mapping
-- `config/meta/focus_*.yaml` -- Focus specifications (001-024); focus_001..009 baseline, focus_010..019 parity, focus_020..024 post-parity follow-ups
+- `config/meta/focus_*.yaml` -- Focus specifications (001-027); focus_001..009 baseline, focus_010..019 Claude-Code parity, focus_020..024 post-parity follow-ups, focus_025..027 voiced-prose track (Writer + voice pipeline + loki-site design pipeline)
 - `config/knowledge/*.yaml` -- Domain rules and build steps
 
 See `docs/project.yaml` for the complete protocol definition.

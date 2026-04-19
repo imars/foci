@@ -63,3 +63,42 @@ Multiple paragraphs fine.
 
 See `config/agents/summariser.md` for a working reference that
 uses every supported frontmatter field.
+
+## Real-world example: Writer (focus_025)
+
+[config/agents/writer.md](../config/agents/writer.md) is the first
+non-trivial markdown agent — a general-purpose prose agent that the
+[loki_planner](../src/api/loki_planner.py) routes prose-keyword
+prompts to (with a priority override that bypasses the code
+pipeline). Its frontmatter:
+
+```markdown
+---
+name: writer
+description: General-purpose prose agent. Produces writing in whichever voice is passed in the user prompt.
+model_hint: claude-sonnet-4-5
+skills:
+  - file_skill
+tags:
+  - utility
+  - writing
+---
+```
+
+Writer demonstrates two patterns the loader and dispatch layer
+support beyond the summariser reference:
+
+1. **Caller-injected context** — the user prompt carries a voice
+   bundle (identity files + style guide + tuning forks) assembled
+   by the [voice pipeline](VOICES.md). The markdown agent stays
+   voice-agnostic; the contract is "embody whichever voice is
+   passed in the prompt."
+2. **Two-turn dispatch** — `runtime_wrapper` calls the agent twice
+   (draft → self-check rewrite) and writes the final result via
+   `FileSkill` against the standard permission matrix. The agent
+   itself is unaware of the second turn; the orchestration is in
+   the dispatch branch, not the prompt.
+
+The takeaway: a markdown agent is a *role*, not a *pipeline*. Wrap
+it in a runtime dispatch when you need multi-turn flow or file
+output, but keep the prompt itself focused on identity + behavior.
