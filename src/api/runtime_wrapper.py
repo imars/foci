@@ -624,11 +624,18 @@ class EventEmittingRuntime(PARuntime):
     ) -> Optional[str]:
         """Dispatch a specific agent with a prompt.
 
-        Used by scheduled jobs with action_type='agent'. For now this
-        re-enters run_task with the prompt — Loki will route to the named
-        agent via its normal planning. A future revision can bypass Loki
-        and dispatch directly into PARuntime at the requested node.
+        Used by scheduled jobs with action_type='agent'. Known agents
+        get a direct-dispatch branch (they own a multi-step workflow
+        that Loki's planner can't route correctly). Unknown agents fall
+        through to run_task, where Loki's planner will attempt routing.
         """
+        if agent_name == "publisher":
+            return await self._dispatch_publisher(
+                prompt,
+                session_id=session_id,
+                creator=creator,
+                generation=generation,
+            )
         framed = f"[scheduled via {creator or 'scheduler'}] {agent_name}: {prompt}"
         return await self.run_task(
             framed,
@@ -636,6 +643,99 @@ class EventEmittingRuntime(PARuntime):
             creator=creator,
             generation=generation,
         )
+
+    async def _dispatch_publisher(
+        self,
+        prompt: str,
+        *,
+        session_id: Optional[str] = None,
+        creator: Optional[str] = None,
+        generation: int = 1,
+    ) -> str:
+        """Direct-dispatch branch for the publisher agent.
+
+        Skips Loki's planner entirely: the publisher owns the full
+        daily-dispatch workflow (research → draft → write frontmatter
+        files → npm build → deploy). The scheduler calls this for
+        jobs with action_type='agent', agent='publisher'.
+
+        Returns the task_id so the UI/scheduler can pivot to the
+        task's event stream.
+        """
+        import asyncio as _asyncio
+        from pathlib import Path as _Path
+        from src.agents.publisher import PublisherAgent
+
+        task_id = self._make_task_id(prompt)
+        ctx = self._setup_bus(task_id, session_id=session_id)
+
+        # Structured "⏰ fired by scheduler" badge, matching run_task.
+        if creator and creator.startswith("scheduler:"):
+            fired_job_id = creator.split(":", 1)[1]
+            fired_job = self._scheduler_skill.get(fired_job_id)
+            self._emit_to_ctx(
+                ctx, "scheduler_fired", agent="scheduler",
+                content=(
+                    f"⏰ Fired by scheduled job "
+                    f"{fired_job.name if fired_job else fired_job_id[:8]}"
+                ),
+                job_id=fired_job_id,
+                job_name=(fired_job.name if fired_job else ""),
+                generation=generation,
+            )
+
+        self._emit_to_ctx(ctx, "agent_start", agent="publisher",
+                          content="Publisher: drafting daily dispatch…")
+        task_start = time.time()
+
+        def _emit(level: str, message: str) -> None:
+            event_type = "error" if level == "error" else "agent_message"
+            self._emit_to_ctx(ctx, event_type, agent="publisher",
+                              content=message, level=level)
+
+        # Resolve repo root from the working directory Loki was started
+        # from. The scheduler jobs already assume this is /foci, so we
+        # reuse self._project_root when available, else Path.cwd().
+        repo_root = getattr(self, "_project_root", None) or _Path.cwd()
+
+        agent = PublisherAgent(repo_root=_Path(repo_root))
+        # Run the (mostly-blocking) publisher workflow off the event
+        # loop so the scheduler tick isn't pinned on npm/git/deploy.
+        loop = _asyncio.get_running_loop()
+        try:
+            result = await loop.run_in_executor(
+                None, lambda: agent.run(prompt, emit=_emit)
+            )
+        except Exception as e:
+            self._emit_to_ctx(ctx, "error", agent="publisher", content=str(e))
+            self._record_task(task_id, prompt, "failed",
+                              "publisher", task_start)
+            if ctx and ctx.bus:
+                ctx.bus.close()
+            return task_id
+
+        success = bool(result.deploy_ok)
+        summary = (
+            f"📰 wrote {len(result.written)} file(s); "
+            f"build_ok={result.build_ok} deploy_ok={result.deploy_ok}"
+        )
+        if result.errors:
+            summary += "\n⚠️ " + "; ".join(result.errors)
+        self._emit_to_ctx(
+            ctx, "task_complete", agent="system",
+            content=summary, success=success, task_id=task_id,
+            written=result.written,
+            build_ok=result.build_ok,
+            deploy_ok=result.deploy_ok,
+        )
+        self._record_task(
+            task_id, prompt,
+            "complete" if success else "failed",
+            "publisher", task_start,
+        )
+        if ctx and ctx.bus:
+            ctx.bus.close()
+        return task_id
 
     def _get_current_ctx(self) -> Optional[TaskContext]:
         """Get the TaskContext for the current thread's pipeline."""
