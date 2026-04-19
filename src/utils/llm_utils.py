@@ -204,9 +204,29 @@ def is_source_extension(ext: str) -> bool:
     return ext.lower() in _SOURCE_CODE_EXTENSIONS
 
 
-def infer_extension(llm, query: str, timeout_seconds: int = 10) -> str | None:
+def infer_extension(
+    llm,
+    query: str,
+    timeout_seconds: int = 10,
+    existing_extension: str | None = None,
+) -> str | None:
     """Fast LLM-based file extension inference. Returns extension (e.g. '.rs')
-    or None on timeout/error. Rejects non-source-code extensions."""
+    or None on timeout/error. Rejects non-source-code extensions.
+
+    When ``existing_extension`` is provided and is a known source-code
+    extension, it is returned immediately without invoking the LLM. This
+    is the authoritative signal for an extend/update task: the pipeline
+    has already committed to a language/extension on disk, and keyword
+    heuristics on the follow-up prompt must not override it. (Regression:
+    a "Update X.html to add a counter and break timer" prompt previously
+    got re-inferred as Go because the inferrer never saw the prior file.)
+    """
+    if existing_extension:
+        ext = existing_extension.lower()
+        if is_source_extension(ext):
+            return ext
+        print(f"⚠️ [infer_extension] existing_extension '{existing_extension}' "
+              f"is not a known source extension — ignoring override")
     try:
         prompt = _EXTENSION_PROMPT.format(query=query[:200])
         response = safe_invoke(llm, prompt, timeout_seconds=timeout_seconds)
