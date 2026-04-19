@@ -42,6 +42,15 @@ class AgentState(TypedDict):
     # instead of the top-level out/<task_slug>/v<N>/… layout. See
     # docs/design/sub_project_routing.md §3.
     sub_project: Optional[str]
+    # First-turn fix-turn signal (M3). Set by add_task when a sub-project
+    # extraction hit an existing file on disk — i.e. the prompt is
+    # "change X in this existing file", not "build a fresh X". Without
+    # this, is_incremental in coder.py requires tester_feedback or a
+    # prior step_idx, which is never true on the first turn of a
+    # session, so the first turn falls through to INITIAL BUILD (full
+    # rewrite) and the fixture gets wiped before the fix-turn contract
+    # can fire on subsequent iterations.
+    iterative_refinement: Optional[bool]
     output_version: Optional[int]                    # Current output version (1, 2, 3...) — increments on each coder write
     model_preference: Optional[str]                  # User-requested model constraint: "local", "cloud", or specific model name
     coding_mode: Optional[str]                       # User-requested coding mode: "diff" (snippet-based) or "full" (full-file)

@@ -538,6 +538,7 @@ class PARuntime:
         # (which stays in the single-segment slug regime).
         sub_project: Optional[str] = None
         pinned_version: Optional[int] = None
+        pinned_is_fix = False
         if target_mode != "in_place" and not workspace_root:
             from src.skills.slug_resolver import extract_pinned_file
             pinned = extract_pinned_file(user_query, self.out_dir)
@@ -546,6 +547,14 @@ class PARuntime:
                 sub_project = pinned.sub
                 target_filename = pinned.basename
                 pinned_version = pinned.version
+                # A nested path that resolves to an existing file is a
+                # fix-turn by construction — "change X in this file".
+                # Mark iterative_refinement so the coder's is_incremental
+                # check fires even on the first session turn (no
+                # tester_feedback, no prior step_idx). This is what
+                # lets the fix-turn contract (PR #337) see existing_code
+                # non-empty and route through surgical edits.
+                pinned_is_fix = True
                 print(
                     f"[PA] sub-project routing: task_slug={task_slug} "
                     f"sub_project={sub_project} "
@@ -596,6 +605,7 @@ class PARuntime:
             # output_version counter at the named version so _write_and_return
             # writes v{N+1} and _read_existing_file reads v{N} first.
             "output_version": pinned_version if pinned_version else 0,
+            "iterative_refinement": pinned_is_fix,
             "model_preference": None,
             "coding_mode": None,
             "target_mode": target_mode,
