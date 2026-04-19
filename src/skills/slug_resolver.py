@@ -21,13 +21,15 @@ from pathlib import Path
 from typing import List, Tuple
 
 
-# Matches an `out/<slug>/...` reference inside a user prompt. The slug
+# Matches an `out/<slug>` reference inside a user prompt. The slug
 # follows the same alphabet as `_generate_task_slug` emits: lowercase
-# letters, digits, and internal hyphens. The terminating lookahead is
-# a `/`, whitespace, or end-of-string so a mention like
-# `out/equation-solver/v1/equation-solver.html` captures exactly
-# `equation-solver` and not the tail.
-_OUT_PATH_RE = re.compile(r"\bout/([a-z0-9][a-z0-9-]*)(?=/|\s|$)")
+# letters, digits, and internal hyphens. Group 2 captures whether the
+# mention has a trailing path segment (`/v1/foo.html`) — used to
+# distinguish a bare mention (possibly a typo) from an aspirational
+# full path (explicit build-target naming).
+_OUT_PATH_RE = re.compile(
+    r"\bout/([a-z0-9][a-z0-9-]*)(/[^\s)>\"'`]*)?(?=[\s)>\"'`]|$)"
+)
 
 
 def extract_pinned_slug(prompt: str,
@@ -42,22 +44,34 @@ def extract_pinned_slug(prompt: str,
     creates a new project instead of editing the existing one.
 
     When the prompt explicitly names a path under ``out/``, that
-    mention is authoritative. This helper extracts the slug when the
-    named directory actually exists under ``out_root``; otherwise it
-    returns ``""`` and the caller falls back to the normal slug picker
-    (a typo or imagined path must not pin a new slug).
+    mention is authoritative. A mention pins the slug if EITHER:
+      (a) the named directory already exists under ``out_root`` (the
+          user is referring back to a prior build), OR
+      (b) the mention includes a trailing path segment like
+          ``out/equation-solver/v1/equation-solver.html`` (the user is
+          explicitly naming a build target, even on the first build —
+          regression fix for the T3 finding where the slug LLM ignored
+          the user's path and picked keywords from the surrounding
+          text instead).
+
+    A bare mention (``out/foo``) without a trailing segment only pins
+    when (a) holds, so a passing typo cannot lock in a new slug.
 
     Multiple valid mentions → the last one wins. Corrective prompts
     name the wrong target first ("you put it in X") and the right
     target last ("I want it in Y").
     """
-    if not prompt or not out_root.is_dir():
+    if not prompt:
         return ""
-    matches = _OUT_PATH_RE.findall(prompt)
+    matches = [(m.group(1), bool(m.group(2) and m.group(2) != "/"))
+               for m in _OUT_PATH_RE.finditer(prompt)]
     if not matches:
         return ""
-    for slug in reversed(matches):
-        if (out_root / slug).is_dir():
+    root_exists = out_root.is_dir()
+    for slug, has_tail in reversed(matches):
+        if root_exists and (out_root / slug).is_dir():
+            return slug
+        if has_tail:
             return slug
     return ""
 
