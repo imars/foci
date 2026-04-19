@@ -228,7 +228,12 @@ def infer_extension(
         print(f"⚠️ [infer_extension] existing_extension '{existing_extension}' "
               f"is not a known source extension — ignoring override")
     try:
-        prompt = _EXTENSION_PROMPT.format(query=query[:200])
+        # 800-char window (was 200) — long prompts can bury the explicit
+        # output-format instruction ("single self-contained HTML file",
+        # "save to .html") past the 200-char cliff while the first chunk is
+        # dense with rendering-library names like "LaTeX" / "MathJax" that
+        # bias the LLM toward the wrong extension.
+        prompt = _EXTENSION_PROMPT.format(query=query[:800])
         response = safe_invoke(llm, prompt, timeout_seconds=timeout_seconds)
         raw = response.content.strip().lower().strip('"\'`')
         # Extract the first token that looks like an extension

@@ -118,3 +118,61 @@ class TestDetectPriorExtension:
         (tmp_path / slug / "v1" / f"{slug}.py").write_text("x = 1\n")
         stub = type("S", (), {"out_dir": tmp_path})()
         assert PARuntime._detect_prior_extension(stub, slug) == ".py"
+
+
+class TestKeywordPickerHTMLOverride:
+    """Explicit HTML-file signals must beat the lang_extensions scan, or
+    a prompt like 'build a single self-contained HTML file that renders
+    LaTeX via MathJax' picks .tex (because 'latex' matches first).
+    """
+
+    @staticmethod
+    def _stub_runtime():
+        from src.runtime.pa_runtime import PARuntime
+        return type("S", (PARuntime,), {})  # subclass so bound-method call works
+
+    def test_equation_solver_prompt_picks_html_not_tex(self):
+        from src.runtime.pa_runtime import PARuntime
+        stub = type("S", (), {})()
+        prompt = (
+            "Build a comprehensive equation editor and solver as a single "
+            "self-contained HTML file. Use MathJax via CDN to render LaTeX "
+            "live as the user types. Save the file to out/equation-solver/"
+            "v1/equation-solver.html"
+        )
+        assert PARuntime._keyword_extension_pick(stub, prompt) == ".html"
+
+    def test_plain_latex_doc_still_picks_tex(self):
+        from src.runtime.pa_runtime import PARuntime
+        stub = type("S", (), {})()
+        prompt = "Write a LaTeX document about quantum mechanics"
+        assert PARuntime._keyword_extension_pick(stub, prompt) == ".tex"
+
+    def test_mathjax_alone_picks_html(self):
+        from src.runtime.pa_runtime import PARuntime
+        stub = type("S", (), {})()
+        prompt = "Render math with MathJax"
+        assert PARuntime._keyword_extension_pick(stub, prompt) == ".html"
+
+
+class TestTesterExtensionOverrideRegex:
+    """Regex shape used by tester_node's Output-.X-instead parser. Kept as a
+    pure-string test because tester_node itself pulls in PARuntime's heavy
+    __init__; the contract we care about is 'the regex catches the tester's
+    exact phrasing from tester.py's _check_technology_match'.
+    """
+    import re
+
+    PATTERN = re.compile(r"Output (\.[A-Za-z0-9]+) instead")
+
+    def test_matches_html_suggestion(self):
+        feedback = (
+            "TESTER FEEDBACK: Task requires HTML/JavaScript but file is "
+            ".tex. Output .html instead.\nASSIGNED_ROLE: coder"
+        )
+        m = self.PATTERN.search(feedback)
+        assert m is not None and m.group(1) == ".html"
+
+    def test_no_match_when_no_suggestion(self):
+        feedback = "TESTER FEEDBACK: File is only 32 bytes — too short."
+        assert self.PATTERN.search(feedback) is None
