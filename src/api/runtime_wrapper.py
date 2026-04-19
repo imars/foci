@@ -10,6 +10,7 @@ import asyncio
 import hashlib
 import time
 import threading
+import traceback as _tb
 from dataclasses import dataclass, field
 from typing import Dict, Any, Optional, List, Tuple
 
@@ -2494,6 +2495,11 @@ class EventEmittingRuntime(PARuntime):
                 mem.set(key, None)
         except Exception:
             last_error = None
+        # Build-outcomes guard: surfaces this session's pipeline
+        # success/failure tally so recap questions ("what did we build
+        # today?") can't be answered confidently with a success when
+        # every build turn errored.
+        build_outcomes = self._session_build_outcomes(session_id)
         # focus_024 inc.3 — streaming opt-in. Pass a bound
         # stream_fn so loki_planner can drive partial_message events
         # via the runtime's helper when the provider supports .stream().
@@ -2505,7 +2511,7 @@ class EventEmittingRuntime(PARuntime):
         return await asyncio.to_thread(
             loki_plan, user_prompt, history, notes, deferred,
             self._proactivity, llm, last_result, scheduled_jobs,
-            last_error, _stream_fn,
+            last_error, _stream_fn, build_outcomes,
         )
 
     # === Message interjection (user sends while pipeline runs) ===
@@ -2609,6 +2615,88 @@ class EventEmittingRuntime(PARuntime):
             print(f"📋 [TaskHistory] Recorded: {task_id[:8]} — {status} ({entry['time']})")
         except Exception as e:
             print(f"❌ [TaskHistory] Failed to record {task_id[:8]}: {e}")
+
+    # Cap on per-session build-outcome history; old entries age out the
+    # front. 50 covers any realistic session without bloating the prompt.
+    _BUILD_OUTCOMES_CAP = 50
+
+    def _append_build_outcome(
+        self, session_id: Optional[str], task_id: str,
+        prompt: str, status: str,
+    ) -> None:
+        """Append a pipeline outcome to the per-session ledger.
+
+        The ledger is what ``_session_build_outcomes`` summarises into
+        Loki's planner context so end-of-session recaps can't claim
+        success when every build this session errored (observed in the
+        pomodoro E2E: 3/3 build turns failed, Loki still described the
+        output file as written). No-op when ``session_id`` is None —
+        ad-hoc pipeline runs don't need the ledger.
+        """
+        if not session_id:
+            return
+        try:
+            mem = self._get_memory()
+            key = self._ctx_key("loki_build_outcomes", session_id)
+            ledger = mem.get(key, []) or []
+            ledger.append({
+                "task_id": task_id[:12],
+                "status": status,
+                "prompt": (prompt or "")[:200],
+                "ts": time.time(),
+            })
+            mem.set(key, ledger[-self._BUILD_OUTCOMES_CAP:])
+        except Exception as e:
+            print(
+                f"⚠️ [BuildOutcomes] append failed for "
+                f"session={session_id} task={task_id[:8]}: {e}")
+
+    def _session_build_outcomes(
+        self, session_id: Optional[str],
+    ) -> Optional[Dict[str, Any]]:
+        """Summarise this session's pipeline outcomes for Loki's planner.
+
+        Returns a compact dict when any pipeline has run in this session
+        (so Loki can tell the user what actually happened), else None.
+        Shape:
+            {
+              "attempts": int,
+              "succeeded": int,
+              "failed": int,
+              "recent_failures": [{"task_id","prompt","status"}, ...],
+            }
+        ``recent_failures`` is capped at the last 3 so the context stays
+        small.
+        """
+        if not session_id:
+            return None
+        try:
+            mem = self._get_memory()
+            key = self._ctx_key("loki_build_outcomes", session_id)
+            ledger = mem.get(key, []) or []
+        except Exception:
+            return None
+        if not ledger:
+            return None
+        succeeded = sum(1 for e in ledger if e.get("status") == "complete")
+        failed = sum(
+            1 for e in ledger
+            if e.get("status") in ("failed", "cancelled", "error"))
+        recent_failures = [
+            {
+                "task_id": e.get("task_id", ""),
+                "prompt": e.get("prompt", ""),
+                "status": e.get("status", ""),
+            }
+            for e in ledger
+            if e.get("status") in ("failed", "cancelled", "error")
+        ][-3:]
+        return {
+            "attempts": len(ledger),
+            "succeeded": succeeded,
+            "failed": failed,
+            "recent_failures": recent_failures,
+        }
 
     async def run_task(
         self,
@@ -3480,7 +3568,18 @@ class EventEmittingRuntime(PARuntime):
                 print(f"⚠️ [Reflection] Journal write failed: {e}")
         except BaseException as e:
             status = "failed"
-            self._emit_to_ctx(ctx, "error", agent="system", content=str(e))
+            _exc_type = type(e).__name__
+            _exc_str = str(e) or "(empty exception message)"
+            _tb_tail = _tb.format_exc()[-2000:]
+            print(
+                f"❌ [Pipeline] task={task_id} failed with "
+                f"{_exc_type}: {_exc_str}\n{_tb_tail}")
+            self._emit_to_ctx(
+                ctx, "error", agent="system",
+                content=f"{_exc_type}: {_exc_str}",
+                traceback_tail=_tb_tail,
+                task_id=task_id,
+            )
             # Write reflection journal entry for failures too
             try:
                 from src.reflection.journal import append_entry
@@ -3502,6 +3601,12 @@ class EventEmittingRuntime(PARuntime):
         finally:
             self._record_task(task_id, query, status,
                               "loki → pipeline", task_start)
+            # Per-session build-outcome ledger. Feeds Loki's planner
+            # context so session recaps can't claim a build succeeded
+            # when every pipeline task this session errored. Keyed by
+            # session_id, capped at 50 entries.
+            self._append_build_outcome(
+                ctx.session_id, task_id, query, status)
             # Persist pipeline events to session store so they survive
             # page reloads. The UI also persists via POST /sessions/{id}/events,
             # but that only works if the browser was watching the SSE stream.
