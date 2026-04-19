@@ -150,6 +150,11 @@ no-op.
 
 ## Post-P1 re-run (2026-04-19)
 
+**Null result, not a refutation of P1.** The router never handed the
+coder the sub-project fixture, so the fix-turn contract never fired;
+what follows is evidence that M3 gates the M0 re-read, not evidence
+about P1's surgical-edit behaviour.
+
 Re-ran the identical baseline prompt against a Loki server restarted
 from `main` with P1 merged (PR [#337](https://github.com/imars/foci/pull/337)).
 
