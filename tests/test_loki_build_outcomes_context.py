@@ -154,3 +154,142 @@ def test_plan_backwards_compatible_without_build_outcomes():
         proactivity=1, llm=llm,
     )
     assert "Pipeline builds this session" not in llm._last_prompt
+
+
+# --- last_build rendering ------------------------------------------------
+#
+# The equation-solver E2E on 2026-04-19 showed Loki hallucinating a file
+# size ("1,024 lines") for a known output path that was in fact 91 lines /
+# 1880 bytes. These tests pin the fix: when build_outcomes.last_build is
+# populated with live filesystem stats, Loki's prompt carries the numbers
+# verbatim with an explicit instruction not to guess.
+
+
+def test_context_renders_last_build_stats_when_present():
+    from src.api.loki_planner import _build_context
+
+    outcomes = {
+        "attempts": 1, "succeeded": 1, "failed": 0,
+        "recent_failures": [],
+        "last_build": {
+            "path": "out/equation-solver/v1/equation-solver.html",
+            "bytes": 1880,
+            "lines": 91,
+        },
+    }
+    ctx = _build_context(
+        conversation_history=[], notes=[], deferred=[],
+        build_outcomes=outcomes,
+    )
+    assert "out/equation-solver/v1/equation-solver.html" in ctx
+    assert "1880 bytes" in ctx
+    assert "91 lines" in ctx
+    # The do-not-guess instruction must land in the prompt; that's the
+    # whole point of surfacing the numbers.
+    assert "do NOT" in ctx or "do not" in ctx.lower()
+
+
+def test_context_omits_last_build_block_when_absent():
+    from src.api.loki_planner import _build_context
+
+    outcomes = {
+        "attempts": 1, "succeeded": 1, "failed": 0,
+        "recent_failures": [],
+        # last_build missing — prior shape, still valid.
+    }
+    ctx = _build_context(
+        conversation_history=[], notes=[], deferred=[],
+        build_outcomes=outcomes,
+    )
+    assert "Last successful build" not in ctx
+
+
+def test_context_handles_oversized_file_with_null_line_count():
+    """_last_build_stat returns lines=None for >10MB files; the
+    prompt should still render bytes and not crash on the null."""
+    from src.api.loki_planner import _build_context
+
+    outcomes = {
+        "attempts": 1, "succeeded": 1, "failed": 0,
+        "recent_failures": [],
+        "last_build": {
+            "path": "out/huge/blob.bin",
+            "bytes": 12_345_678,
+            "lines": None,
+        },
+    }
+    ctx = _build_context(
+        conversation_history=[], notes=[], deferred=[],
+        build_outcomes=outcomes,
+    )
+    assert "12345678 bytes" in ctx
+    assert "lines=?" in ctx
+
+
+# --- _last_build_stat filesystem read -----------------------------------
+
+
+def test_last_build_stat_reads_live_from_disk(tmp_path):
+    """The stat helper must count bytes and lines from the actual file,
+    not from a cached number. Regression against the hallucination:
+    if we trusted a stored value and the file changed, we'd be wrong
+    again."""
+    from src.api.runtime_wrapper import EventEmittingRuntime
+
+    target = tmp_path / "out" / "equation-solver" / "v1" / "equation-solver.html"
+    target.parent.mkdir(parents=True)
+    target.write_text("<html>\n<body>\nhi\n</body>\n</html>\n")
+    expected_bytes = target.stat().st_size
+    expected_lines = 5  # five newlines
+
+    class _FakeMem:
+        def __init__(self, path):
+            self._path = path
+
+        def get(self, key, default=None):
+            if key.endswith("loki_last_output_path"):
+                return self._path
+            return default
+
+    # Bind the methods as if on an instance without running __init__.
+    inst = EventEmittingRuntime.__new__(EventEmittingRuntime)
+    inst._get_memory = lambda: _FakeMem(str(target))
+    inst._ctx_key = lambda name, session_id=None: f"{session_id}:{name}"
+
+    out = EventEmittingRuntime._last_build_stat(inst, "sess-1")
+    assert out is not None
+    assert out["path"] == str(target)
+    assert out["bytes"] == expected_bytes
+    assert out["lines"] == expected_lines
+
+
+def test_last_build_stat_returns_none_when_path_missing(tmp_path):
+    from src.api.runtime_wrapper import EventEmittingRuntime
+
+    class _FakeMem:
+        def get(self, key, default=None):
+            return default
+
+    inst = EventEmittingRuntime.__new__(EventEmittingRuntime)
+    inst._get_memory = lambda: _FakeMem()
+    inst._ctx_key = lambda name, session_id=None: f"{session_id}:{name}"
+
+    assert EventEmittingRuntime._last_build_stat(inst, "sess-1") is None
+
+
+def test_last_build_stat_returns_none_when_file_gone(tmp_path):
+    """If the path stored in memory no longer exists on disk (e.g.
+    user deleted out/), return None rather than fabricate stats."""
+    from src.api.runtime_wrapper import EventEmittingRuntime
+
+    class _FakeMem:
+        def get(self, key, default=None):
+            if key.endswith("loki_last_output_path"):
+                return str(tmp_path / "does-not-exist.html")
+            return default
+
+    inst = EventEmittingRuntime.__new__(EventEmittingRuntime)
+    inst._get_memory = lambda: _FakeMem()
+    inst._ctx_key = lambda name, session_id=None: f"{session_id}:{name}"
+
+    assert EventEmittingRuntime._last_build_stat(inst, "sess-1") is None

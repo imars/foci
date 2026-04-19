@@ -187,3 +187,56 @@ class TestApplyTesterChecks:
         issues = apply_tester_checks(content, "counter page")
         orbit_issues = [i for i in issues if "OrbitControls" in i]
         assert len(orbit_issues) == 0
+
+    def test_html_with_latex_strings_not_flagged_as_latex(self):
+        """Regression: an HTML file containing LaTeX fragments like \\frac
+        or \\sum inside JS string literals (e.g. MathJax input) must NOT
+        be validated against LaTeX rules. The .html extension is the
+        primary signal — the content sniff must not override it.
+
+        Before the fix, the equation-solver pipeline spent its full
+        5/5 iteration budget on T6 and T7 being told its HTML output
+        "must start with \\documentclass" because the query contained
+        the keyword "latex" and the LaTeX domain's tester_checks were
+        applied to the .html output regardless of extension.
+        """
+        html_with_latex_fragments = (
+            '<!DOCTYPE html>\n<html><head>'
+            '<script src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>'
+            '</head><body>'
+            '<div id="out"></div>'
+            '<script>'
+            'const tex = "\\\\frac{a}{b} + \\\\sum_{i=0}^{n} x_i";'
+            'document.getElementById("out").innerHTML = "$$" + tex + "$$";'
+            'MathJax.typesetPromise();'
+            '</script>'
+            '</body></html>'
+        )
+        query = "build an equation solver that renders LaTeX with MathJax"
+        issues = apply_tester_checks(
+            html_with_latex_fragments, query, filename="solver.html")
+        latex_issues = [i for i in issues
+                        if "documentclass" in i.lower()
+                        or "\\begin{document}" in i
+                        or "\\end{document}" in i]
+        assert latex_issues == [], (
+            f"HTML file with LaTeX-in-JS-strings was flagged as LaTeX: "
+            f"{latex_issues}"
+        )
+
+    def test_latex_checks_still_fire_on_tex_file(self):
+        """Counterpart to the HTML-fragments test — the LaTeX
+        must-exist checks still fire for real .tex files, so the
+        extension gate doesn't silently disable the validator."""
+        not_really_latex = "hello, world — no documentclass here"
+        issues = apply_tester_checks(
+            not_really_latex, "write a latex doc", filename="paper.tex")
+        joined = " ".join(issues)
+        assert "\\documentclass" in joined
+
+    def test_latex_checks_fire_when_filename_unknown(self):
+        """When no filename is provided, the extension gate can't
+        resolve so checks run (back-compat with existing callsites)."""
+        issues = apply_tester_checks("no latex here", "write a latex doc")
+        joined = " ".join(issues)
+        assert "\\documentclass" in joined

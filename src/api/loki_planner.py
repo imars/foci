@@ -113,6 +113,8 @@ PROACTIVITY_BEHAVIORS = {
 WRITER_GUIDANCE = """[WRITER GUIDANCE — the user wants prose]
 Writing/prose requests take priority over run_pipeline. Dispatch the writer agent as a STANDALONE action with run_pipeline=false. The coder pipeline produces code/HTML shells, NOT voiced prose.
 
+Scope/advice questions stay in chat — never dispatch writer for them. If the user is asking for YOUR opinion, a recommendation, a scope suggestion, a feature list, or any "what's a sensible …?", "what should …?", "should we …?", "what features would you put in v1?" — answer inline in `reply` and emit NO actions. Length directives like "two short paragraphs" or "a quick list" are conversational formatting hints, not writer briefs. Writer is for FINISHED PROSE DELIVERABLES with a clear topic and audience (op-ed, README, release note, announcement, email body, commit message). Scope advice is conversation, not a deliverable — dispatching writer on it gives the agent a summarised task with no grounding and the draft hallucinates.
+
 Writer action shape:
 {{"agent": "writer", "task": "<prose request>", "target_file": "<absolute path or /tmp/... draft>", "content_type": "<op-ed|dispatch|editorial|showcase|readme|email|commit-message|note|generic>", "style_guide_path": "<optional path>", "context_files": ["<optional paths>"], "output_format": "<markdown|html|plain, default markdown>", "length_hint": "<optional e.g. '~800 words'>", "draft_mode": <true|false>}}
 
@@ -425,6 +427,27 @@ def _build_context(conversation_history: List[Dict], notes: List[str],
                     f"  - [{f.get('status', '?')}] "
                     f"{f.get('task_id', '?')[:8]}: "
                     f"{(f.get('prompt') or '')[:120]}")
+        # Last successful build's file stats (live from disk). Lets
+        # Loki answer "how big is that file?" questions directly without
+        # hallucinating a size. Observed on equation-solver.html: the
+        # task_complete event carried 1880 chars, but when the user
+        # asked "how big is the file you just wrote?" Loki invented
+        # "1,024 lines" (actual: 91 lines / 1880 bytes) because the
+        # metadata wasn't in the prompt.
+        lb = build_outcomes.get("last_build")
+        if lb and lb.get("path"):
+            size_part = (f"{lb['bytes']} bytes"
+                         if lb.get("bytes") is not None else "? bytes")
+            line_part = (f"{lb['lines']} lines"
+                         if lb.get("lines") is not None else "lines=?")
+            lines.append(
+                f"Last successful build (live filesystem stat):\n"
+                f"  path: {lb['path']}\n"
+                f"  {size_part}, {line_part}\n"
+                f"  Use these numbers verbatim if the user asks about "
+                f"file size, length, byte count, or line count — do NOT "
+                f"guess. If the user asks about a DIFFERENT file, say "
+                f"you'll need to read it.")
         parts.append("\n".join(lines))
     # focus_020 inc.4 — surface the last structured AgentError so Loki
     # can branch on .kind without grepping content. Only the most recent

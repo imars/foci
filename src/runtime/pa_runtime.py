@@ -438,8 +438,20 @@ class PARuntime:
         a ``-v1``/``-v2`` suffix or the disk layout becomes
         ``out/foo-v1/v1/foo-v1.html`` and user mentions like
         ``out/foo/`` silently miss.
+
+        When the prompt names an existing ``out/<slug>/...`` path, that
+        mention is authoritative and short-circuits the LLM pick.
+        Without this, an iterative "fix that — the file is at
+        out/equation-solver/v1/equation-solver.html" lands in a fresh
+        slug derived from the correction's keywords.
         """
         import re as _re
+        from src.skills.slug_resolver import extract_pinned_slug
+        pinned = extract_pinned_slug(user_query, self.out_dir)
+        if pinned:
+            pinned = _strip_version_suffix(pinned)
+            print(f"📁 [PA] Task slug (path-pinned): {pinned}")
+            return pinned
         # Try LLM first
         try:
             result = self.llm_provider.get_llm(remote=True).invoke(

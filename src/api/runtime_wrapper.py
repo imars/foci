@@ -201,6 +201,7 @@ _DEFERRAL_PHRASES = (
 _DISCUSSION_INTERROGATIVES = (
     _re.compile(r"^\s*what\s+(features|options|colors|colours|names|things|parts|fields|pieces)\b"),
     _re.compile(r"^\s*what\s+(should|could|would|might)\s+"),
+    _re.compile(r"^\s*what(?:['’]?s|\s+is)\s+(a\s+)?(sensible|reasonable|sane|good|smart|the)\b"),
     _re.compile(r"^\s*which\s+"),
     _re.compile(r"^\s*how\s+about\s+"),
     _re.compile(r"^\s*should\s+we\s+"),
@@ -251,8 +252,16 @@ def _is_discussion_question(text: str) -> bool:
       "should we include a dark mode toggle?"
       "which icon set do you recommend?"
 
+    And mixed prompts where the question is followed by a trailing
+    length/format directive:
+      "I want to build X. Before we start, what's a sensible v1 scope?
+       Two short paragraphs."
+    The trailing "Two short paragraphs." used to knock this out of
+    discussion mode because the prompt didn't end with "?". It now
+    matches via the deferral-plus-question-anywhere path.
+
     Does NOT fire on polite-imperative build requests ("can you build me
-    a tetris clone?"), which are build intents despite ending with "?".
+    a tetris clone?"), which are build intents despite containing "?".
     """
     if not text:
         return False
@@ -264,21 +273,29 @@ def _is_discussion_question(text: str) -> bool:
     if _POLITE_IMPERATIVE_BUILD.search(lower):
         return False
 
-    ends_with_q = lower.endswith("?")
+    contains_q = "?" in lower
     has_deferral = any(p in lower for p in _DEFERRAL_PHRASES)
 
-    # Deferral phrase + a question somewhere → discussion (T2 pattern).
-    if has_deferral and ends_with_q:
+    # Deferral phrase + a question anywhere → discussion. Allows trailing
+    # directives ("Two short paragraphs.") to follow the question
+    # without knocking out detection.
+    if has_deferral and contains_q:
         return True
 
-    last = _last_sentence(lower)
-    has_interrogative = any(pat.match(last) for pat in _DISCUSSION_INTERROGATIVES)
+    if not contains_q:
+        return False
 
-    # Pure discussion question: interrogative opener on the last clause
-    # AND ends with "?". No need to also check for build verbs — the
-    # polite-imperative guard above already handles those.
-    if has_interrogative and ends_with_q:
-        return True
+    # Pure discussion question: any sentence in the prompt opens with a
+    # discussion interrogative. Scanning all sentences (not only the
+    # last) catches prompts that pin a length/format directive after
+    # the actual question.
+    sentences = _re.split(r"(?<=[.!?])\s+|\s+[—–-]{1,2}\s+", lower)
+    for s in sentences:
+        s = s.strip()
+        if not s:
+            continue
+        if any(pat.match(s) for pat in _DISCUSSION_INTERROGATIVES):
+            return True
 
     return False
 
@@ -2939,9 +2956,13 @@ class EventEmittingRuntime(PARuntime):
               "succeeded": int,
               "failed": int,
               "recent_failures": [{"task_id","prompt","status"}, ...],
+              "last_build": {"path","bytes","lines"} | None,
             }
         ``recent_failures`` is capped at the last 3 so the context stays
-        small.
+        small. ``last_build`` is populated from the most recent successful
+        pipeline's output path (stat'd live from disk) so "how big is the
+        file you just wrote?" questions can be answered from context
+        without the LLM hallucinating a number.
         """
         if not session_id:
             return None
@@ -2966,12 +2987,51 @@ class EventEmittingRuntime(PARuntime):
             for e in ledger
             if e.get("status") in ("failed", "cancelled", "error")
         ][-3:]
+        last_build = self._last_build_stat(session_id) if succeeded else None
         return {
             "attempts": len(ledger),
             "succeeded": succeeded,
             "failed": failed,
             "recent_failures": recent_failures,
+            "last_build": last_build,
         }
+
+    def _last_build_stat(
+        self, session_id: Optional[str],
+    ) -> Optional[Dict[str, Any]]:
+        """Return {path, bytes, lines} for the last successful build.
+
+        Reads the path from the ``loki_last_output_path`` memory key
+        (already set by ``_save_pipeline_result`` on every successful
+        completion) and stats the file live. Returning live metadata is
+        the whole point — a cached number could be wrong if the file
+        was edited or deleted between turns. Returns None if the path
+        is missing or unreadable.
+        """
+        try:
+            mem = self._get_memory()
+            path = mem.get(
+                self._ctx_key("loki_last_output_path", session_id), "")
+        except Exception:
+            return None
+        if not path:
+            return None
+        try:
+            from pathlib import Path
+            p = Path(path)
+            if not p.is_file():
+                return None
+            size = p.stat().st_size
+            # Cap line-count work so a pathological artifact can't
+            # stall the planner. 10MB is way past the sandbox's
+            # real output sizes.
+            if size > 10_000_000:
+                return {"path": str(p), "bytes": size, "lines": None}
+            with p.open("rb") as f:
+                lines = sum(1 for _ in f)
+            return {"path": str(p), "bytes": size, "lines": lines}
+        except Exception:
+            return None
 
     async def run_task(
         self,
@@ -3379,12 +3439,29 @@ class EventEmittingRuntime(PARuntime):
                 proactive_override = False
                 # Strip pipeline-triggering actions so the fallthrough
                 # `any(agent in architect/coder/tester/executor)` check
-                # below doesn't re-dispatch the pipeline.
+                # below doesn't re-dispatch the pipeline. Writer is
+                # stripped too unless the user explicitly signalled a
+                # prose deliverable — a scope-advice question like
+                # "what's a sensible v1 scope? Two short paragraphs."
+                # is chat, not a writer brief. Before this guard, a
+                # writer dispatched on such a prompt received a
+                # summarised 50-char task ("provide a concise v1
+                # scope") with no grounding and hallucinated
+                # training-data boilerplate.
+                _stripped_agents = [
+                    "architect", "coder", "tester", "executor"
+                ]
+                if not _has_writer_kw:
+                    _stripped_agents.append("writer")
+                _pre_strip = len(action_plan.actions)
                 action_plan.actions = [
                     a for a in action_plan.actions
-                    if a.get("agent") not in (
-                        "architect", "coder", "tester", "executor")
+                    if a.get("agent") not in _stripped_agents
                 ]
+                if len(action_plan.actions) != _pre_strip:
+                    _has_writer_action = any(
+                        a.get("agent") == "writer"
+                        for a in action_plan.actions)
                 _only_standalone = (
                     action_plan.actions
                     and all(a.get("agent") in _standalone_agents

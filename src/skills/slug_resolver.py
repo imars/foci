@@ -15,9 +15,51 @@ it returns a short note so the caller can surface the correction
 rather than silently swapping paths.
 """
 from __future__ import annotations
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Tuple
+
+
+# Matches an `out/<slug>/...` reference inside a user prompt. The slug
+# follows the same alphabet as `_generate_task_slug` emits: lowercase
+# letters, digits, and internal hyphens. The terminating lookahead is
+# a `/`, whitespace, or end-of-string so a mention like
+# `out/equation-solver/v1/equation-solver.html` captures exactly
+# `equation-solver` and not the tail.
+_OUT_PATH_RE = re.compile(r"\bout/([a-z0-9][a-z0-9-]*)(?=/|\s|$)")
+
+
+def extract_pinned_slug(prompt: str,
+                        out_root: Path = Path("out")) -> str:
+    """Return a slug the user named via an ``out/<slug>/...`` path.
+
+    The slug picker in ``pa_runtime._generate_task_slug`` is stateless —
+    it asks an LLM to kebab-case the current prompt. Corrective
+    conversational turns ("that landed in the wrong place, the file is
+    at out/equation-solver/v1/...") have different keyword density than
+    the original build, so the LLM picks a fresh slug and the pipeline
+    creates a new project instead of editing the existing one.
+
+    When the prompt explicitly names a path under ``out/``, that
+    mention is authoritative. This helper extracts the slug when the
+    named directory actually exists under ``out_root``; otherwise it
+    returns ``""`` and the caller falls back to the normal slug picker
+    (a typo or imagined path must not pin a new slug).
+
+    Multiple valid mentions → the last one wins. Corrective prompts
+    name the wrong target first ("you put it in X") and the right
+    target last ("I want it in Y").
+    """
+    if not prompt or not out_root.is_dir():
+        return ""
+    matches = _OUT_PATH_RE.findall(prompt)
+    if not matches:
+        return ""
+    for slug in reversed(matches):
+        if (out_root / slug).is_dir():
+            return slug
+    return ""
 
 
 @dataclass
