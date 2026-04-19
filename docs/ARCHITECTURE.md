@@ -377,15 +377,57 @@ Foundation for offloading LearnerAgent training to external compute without embe
 
 The `setup-corpus` CLI primes the cache. LearnerAgent never talks to a provider SDK directly — it goes through `router.py`.
 
-## ARC Rule Executors
+## ARC Solver
 
-In addition to the symbolic + neural LearnerAgent pathways, the ARC solver carries a small library of object-level rule executors that solve puzzle families at zero LLM iterations:
+The ARC solver runs three layered pathways, each used when its preconditions hold:
 
-- `split_merge` -- Split-and-recombine patterns
+1. **Object-level rule executors** -- Hand-coded primitives that solve whole puzzle families at zero LLM iterations.
+2. **Composition search** -- Depth-1 → depth-2 → depth-3 (`F → F → D`) search over the DSL primitive library, gated by per-puzzle reachability so depth-3 runs only when shallower depths fail.
+3. **LLM-in-the-loop DSL synthesis** -- The iterative solver writes candidate DSL programs and verifies them against all training pairs via the inline ```test protocol before committing.
+
+### DSL Primitives
+
+The DSL ([src/transformers/dsl.py](src/transformers/dsl.py)) currently exposes (non-exhaustive):
+
+- `split_merge` -- Split-and-recombine patterns; supports marker-line dividers (non-halving)
 - `periodic_fill` -- Periodic pattern completion
-- `keep` / `crop_to_largest_component` -- Component-selection rules
+- `keep` / `crop_to_largest_component` -- Component selection (now with `which: "largest" | "smallest"` and deterministic tie-break)
+- `ray_fill` / `seed_ray_fill` -- Project a cell's color along directions until boundary or stop-cell
+- `shape_match_recolor` -- Recolor background-color components whose normalized shape matches a template
+- `components_serialize` / `seed_recolor` -- Collapse a 1D line of components to a vector; recolor by seed match
+- `components_frequency_rank` -- Order components by colour frequency
+- `crop_to_marker_adjacent` -- Crop to the component adjacent to a marker
 
-The `dsl_program_to_concept_tokens` helper + `bootstrap-symbolic` CLI generate training tokens from solved DSL programs for the neural pathway.
+### Inline TEST Protocol
+
+The iterative LLM solver emits a fenced ```test block carrying a candidate DSL program; `run_program_on_examples` executes it against all training pairs and returns a structured pass/fail report (shape mismatch, cell diffs, actual grid, errors). The wrapper feeds the report back into a follow-up turn so the LLM can debug before committing. TEST is force-fired when a known DSL op is in reach for the puzzle, and a local-model cap prevents small models from churning when remote tier would solve it cheaply. Budget-capped with a forced-commit fallback.
+
+### FallbackLLM + Provider Health
+
+[FallbackLLM](src/runtime/llm_provider.py) wraps the existing provider pool with rate-limit header capture: on a 429, the wrapper records reset time, remaining quota, and provider identity into a `last_info` slot consumers can inspect. An hourly [DeepSeek quota watcher](scripts/watch_deepseek_quota.py) cron job logs available headroom so out-of-budget runs fail loudly instead of silently degrading.
+
+### Reproducibility + Remote Compute
+
+`solve_arc_iterative(..., eval_mode=True)` pins all stochastic seeds for deterministic benchmark re-runs. The [.github/workflows/train-remote.yml](.github/workflows/train-remote.yml) workflow dispatches both ARC solves and Learner training to GitHub Actions runners; GitHubActionsProvider in `src/training/providers/` is the live router target. The `dsl_program_to_concept_tokens` helper + `bootstrap-symbolic` CLI generate training tokens from solved DSL programs for the neural pathway.
+
+## LearnerAgent + LearnerExtender
+
+The LearnerAgent has two pathways: **symbolic** (YAML rule extraction with auto-apply on feature branches) and **neural** (ConceptSeq2Seq transformer training).
+
+**Encoder choice** (`Seq2SeqConfig.encoder_type`):
+- `row` (default) -- Row-projection encoder; faster, fewer params, wins at equal compute on the current 480-example bootstrap corpus.
+- `cell2d` (opt-in) -- Per-cell tokenizer with 2D sinusoidal positional encoding; attention runs over actual spatial relationships. Prerequisite for the N-D generalisation roadmap. Parked at parity (matched row at 78× slower); revisit on object-level primitives or 5K+ corpus.
+
+**LearnerExtender** ([src/agents/learner_extender.py](src/agents/learner_extender.py)) is the auto-improvement track that proposes new DSL primitives from observed gaps:
+
+| Iteration | Capability |
+|-----------|------------|
+| 1 | Primitive proposer — emits candidate DSL ops from gap-mined examples |
+| 1.5 | Retry-with-feedback loop — failed proposals get the test report and re-attempt |
+| 2 | Auto-apply validated proposals to `dsl.py` and commit on a feature branch |
+| 2.5 | Auto-generate Phase-0 detectors and register them in composition search |
+
+[scripts/mine_gaps.py](scripts/mine_gaps.py) runs deterministic primitive-gap categorisation against the corpus, producing the worklist the extender feeds on. State snapshot/restore lets a long extender run resume after interruption without losing progress.
 
 ## Focus Protocol
 
