@@ -176,11 +176,71 @@ def _unwrap_python_html(text: str) -> str | None:
     return None
 
 
+# Markers of a fabricated "tool call" narration block. Small models sometimes
+# invent these in prose and the whole block leaks into the written file.
+_NARRATION_MARKERS = (
+    "ADMIN_NOTE:",
+    "BEGINNING_FILE_WRITE:",
+    "BEGINNING_FILE_READ:",
+    "FILE_CONTENT:",
+    "END_WRITE",
+    "END_READ",
+    "BEGINNING_GIT_COMMIT",
+    "BEGINNING_GIT_STATUS",
+)
+_NARRATION_TERMINATOR_RE = re.compile(
+    r"\n\s*(?:END_WRITE|END_READ|END_COMMIT|END_STATUS|"
+    r"BEGINNING_GIT_COMMIT|BEGINNING_GIT_STATUS|"
+    r"BEGINNING_FILE_READ|BEGINNING_FILE_WRITE)\b"
+)
+_NARRATION_BODY_START_RES = (
+    re.compile(r"<!DOCTYPE\s+html\b", re.IGNORECASE),
+    re.compile(r"<html\b", re.IGNORECASE),
+    re.compile(r"\\documentclass\b"),
+    re.compile(r"^#!/", re.MULTILINE),
+    re.compile(r"^```\w*\s*\n", re.MULTILINE),
+)
+
+
+def _strip_tool_narration(text: str) -> str:
+    """Strip fabricated tool-invocation narration that wraps real content.
+
+    Observed on task 348787d000e0 (2026-04-19): a model prefixed the file
+    body with ``ADMIN_NOTE:`` / ``BEGINNING_FILE_WRITE:`` / ``FILE_CONTENT:``
+    lines and appended ``END_WRITE`` + git-status narration. None are real
+    tool calls — they're prose the model invented, and they were concatenated
+    in front of ``<!DOCTYPE html>`` and written to disk verbatim.
+    """
+    if not any(m in text for m in _NARRATION_MARKERS):
+        return text
+
+    # Prefer the explicit body marker if the narration is well-formed.
+    m = re.search(r"FILE_CONTENT:\s*\n", text)
+    if m:
+        text = text[m.end():]
+    else:
+        # Fall back to scanning for the first plausible body start.
+        body_start = None
+        for pat in _NARRATION_BODY_START_RES:
+            mm = pat.search(text)
+            if mm and (body_start is None or mm.start() < body_start):
+                body_start = mm.start()
+        if body_start is not None:
+            text = text[body_start:]
+
+    # Cut off any trailing narration (END_WRITE, git-status blocks, ...).
+    term = _NARRATION_TERMINATOR_RE.search(text)
+    if term:
+        text = text[:term.start()]
+    return text.strip()
+
+
 def _extract_code(text: str) -> str | None:
     """Extract code from LLM response, stripping think blocks and markdown fences."""
     if not text:
         return None
     text = _strip_think_blocks(text)
+    text = _strip_tool_narration(text)
 
     # Recover HTML from Python-that-writes-HTML (common small-model failure)
     unwrapped = _unwrap_python_html(text)
