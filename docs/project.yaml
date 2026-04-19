@@ -1,14 +1,17 @@
 codename: Loki
 final_product_name: Foci
-version: "2.6.0"
+version: "2.7.0"
 format: yaml
 document_date: "2026-02-21"
-last_updated: "2026-04-17"
+last_updated: "2026-04-19"
 status: living_protocol_definition
 maintained_by: meta_foci_agent (with systems_architect oversight)
 license: MIT
 
 changelog:
+  - version: "2.7.0"
+    date: "2026-04-19"
+    summary: "Voiced-prose track (focus_025..027) plus operational hardening. focus_025 (writer_agent): config/agents/writer.md ships as the first non-trivial markdown agent — universal rules, register table, format contract — with loki_planner routing prose-keyword prompts to Writer (never the code pipeline) and runtime_wrapper running a two-turn draft → self-check → write_file flow. focus_026 (voice_pipeline): voices/<name>/ directory abstraction (identity files + STYLE.md + TUNING_FORKS.md + voice.yaml) with VoiceRegistry boot discovery, WriterService.draft single/ensemble/multi-voice modes, tuning-fork embedding for plagiarism + drift detection, burned_phrases/burned_topics first-line guards. Ships TEMPLATE/ + loki/ + naturalist/ voices. focus_027 (loki_site_design_pipeline): hand-authored loki-site/DESIGN.md codifies design tokens / page shell / widget pattern / anti-patterns; CoderAgent prepends DESIGN.md to its prompt for any loki-site/* target, reaching pipeline / hand-fix parity. news.html split into template + per-article markdown so daily content runs can't overwrite the page shell. Operational fixes: provider fan-out expanded to 24 GitHub Models + SambaNova/DeepSeek/Cohere/xAI Grok (#305, #309); provider_health session-disables on 402/403 (#306); coder escalates to remote tier before churning small local models (#312); planner routes to all 7 agents and stops letting reasoning keywords override role (#310); loki gates pipeline dispatch on discussion/deferral questions (#317); pipeline pins extension to prior versioned file on extend turns (#316); slug-aware path resolver under out/ (#318); coder bug-fix path routes through surgical tool mode (#304); coder git_commit staging scoped to out/{slug}/ (#296); Learner extender + FallbackLLM header capture + DeepSeek quota watcher (#293); shell action_type + standing deploy cron jobs (#292); planner passthrough guard + action-trace logs (#289). Three new focus blueprints raise the catalog to 27."
   - version: "2.6.0"
     date: "2026-04-17"
     summary: "Post-parity follow-ups (focus_020..024): structured_errors (typed AgentError with kind vocabulary on a dedicated PipelineEvent), remote_triggers (POST /api/triggers/inbound with HMAC + optional IMAP poller so external systems can spawn sessions), agents_as_markdown (config/agents/*.md with YAML frontmatter → MarkdownAgent, auto-registered at boot), tool_use_streaming (partial_message PipelineEvents with live token coalescing in PipelineLog), and deferred_followups (fleet-wide token accounting at every agent LLM chokepoint, loki_planner streaming opt-in). Full focus catalog (001–024) added to this document. ARC solver: 6 new symbolic solves + deterministic eval_mode + split_merge marker-line dividers. Root-tree tidy (#277) untracks stale outputs and heavy assets. All focus_*.yaml versions bumped."
@@ -305,6 +308,18 @@ emergent_primitives:
     description: |
       Inline token streaming from LLM responses (focus_023). A new 'partial_message' PipelineEvent carries {seq, delta, done, stream_id}; the UI appends deltas into a live message bubble keyed by stream_id and coalesces high-frequency deltas. Streaming is opt-in per call via a runtime_wrapper helper; non-opting call sites keep emitting atomic agent_message events unchanged.
     invariant: "Every partial_message stream terminates with a final agent_message carrying the coalesced text — clients that ignore partials still see the complete output."
+  writer_agent:
+    description: |
+      General-purpose prose agent (focus_025) defined entirely as a markdown file (config/agents/writer.md) on the focus_022 loader. The Loki planner routes prose-keyword prompts (write, draft, article, dispatch, op-ed, blurb, README) to Writer with a priority override, bypassing the code pipeline. runtime_wrapper executes a two-turn dispatch — draft → self-check rewrite → file write — extracting target_file, style_guide_path, content_type, byline, and today's date from key=value pairs in the user prompt. Writer's universal rules forbid throat-clearing, corporate filler, sycophantic openers, AI self-reference, and invented specifics; the register table (op-ed / dispatch / editorial / showcase / readme / email / commit-message / note) and output-format contract (markdown / html / plain) keep output ready-to-publish.
+    invariant: "Pure-prose tasks NEVER reach the code pipeline; Writer dispatches through its own branch in _execute_action and the file write goes through FileSkill under the standard permission matrix."
+  voice_pipeline:
+    description: |
+      Multi-voice generation backbone for Writer (focus_026). Each voice lives under voices/<name>/ as identity files + STYLE.md + TUNING_FORKS.md + a thin voice.yaml. VoiceRegistry discovers voices at boot; WriterService.draft(WriterRequest) supports three modes — single-candidate, n-candidate ensemble with reranking, and round-robin multi-voice. Identity + style guide are injected into every draft prompt; tuning forks are NEVER injected (injection causes verbatim reproduction) — they are embedded once and used post-draft to detect plagiarism (high cosine similarity) and off-voice drift (low similarity to any same-content-type fork). voice.yaml carries burned_phrases (first-line string-match guard) and burned_topics (DO-NOT prompt patterns). Ships TEMPLATE/ + loki/ + naturalist/ out of the box.
+    invariant: "Tuning forks are read post-draft only; a test asserts the assembled draft prompt contains zero fork passages. burned_phrases reject exact echoes before the embedding check runs."
+  loki_site_design_pipeline:
+    description: |
+      DESIGN.md context-injection rule that brings self_modify runs against loki-site/* to hand-fix parity (focus_027). loki-site/DESIGN.md codifies design tokens (JetBrains Mono / Cinzel / Noto Sans Runic, GitHub-dark palette + Loki pink), the page shell, the widget pattern (rune launcher, accessible panel), and anti-patterns (Font Awesome where runes belong, invented marketing features, fake LokiWidget.init SDK code, Unicode escapes). CoderAgent prepends DESIGN.md to its prompt whenever the target file is inside loki-site/; targets outside loki-site/ are unaffected. news.html split into a stable template + per-article markdown under loki-site/articles/ so daily content runs can never overwrite the page shell — the failure mode that triggered the 1bf0d76 / 46e4d85 revert chain is now structurally impossible.
+    invariant: "DESIGN.md is the single source of truth for loki-site visual language; the coder cannot edit it as a side-effect of a content task, and tester rejects palette values not present in src/input.css."
 
 foci_architecture:
   master_blueprint: focus_001.yaml
@@ -352,6 +367,7 @@ protocol_evolution_rules:
     - Diff-based generation, model preference threading, and knowledge-driven decomposition are canonical (v2.3.0)
     - claude_code_parity surfaces are canonical (v2.5.0): observability (StatusLine/TodoTracker/chapter markers), context economy (deferred schemas + semantic compaction + isolated researcher), control & safety (hooks + knowledge validator + plan gate + permission matrix with interactive ASK), user surfaces (slash commands + spawn-task chips), editing primitives (EditingSkill), conversation baseline (chat-first level-1), token accounting (budget meter)
     - Post-parity surfaces are canonical (v2.6.0): structured AgentError vocabulary, remote triggers (HMAC + IMAP), MarkdownAgent loader, tool-use streaming with partial_message events, fleet-wide token accounting
+    - Voiced-prose track is canonical (v2.7.0): Writer markdown agent with prose-keyword routing override, voice pipeline (identity + style injected, tuning forks embedded post-draft for plagiarism/drift detection, burned_phrases/burned_topics guards), loki-site design pipeline (DESIGN.md context injection + news template/article split)
 
 focus_catalog:
   description: |
@@ -360,7 +376,8 @@ focus_catalog:
     focus_010 is the Claude Code parity umbrella; focus_011..015 are its direct sub-focuses.
     focus_016..019 extend parity (editing, interactive permissions, conversation baseline, token accounting).
     focus_020..024 are post-parity follow-ups that shore up errors, eventing, authoring, and streaming.
-  total: 24
+    focus_025..027 introduce the voiced-prose track: a Writer markdown agent, a multi-voice pipeline with plagiarism + drift detection, and a loki-site design pipeline that brings self_modify runs to hand-fix parity.
+  total: 27
   entries:
     - id: focus_001
       codename: foci_master_blueprint
@@ -434,6 +451,15 @@ focus_catalog:
     - id: focus_024
       codename: deferred_followups
       summary: "Small wiring items deferred from 019/022/023: fleet-wide token accumulation at every agent LLM chokepoint, PARuntime auto-registers config/agents/*.md at boot, loki_planner opts into llm.stream() when supported."
+    - id: focus_025
+      codename: writer_agent
+      summary: "Writer — general-purpose prose agent (config/agents/writer.md) with universal rules + register table + format contract. loki_planner routes prose-keyword prompts to Writer; runtime_wrapper runs draft → self-check → write_file."
+    - id: focus_026
+      codename: voice_pipeline
+      summary: "Multi-voice backbone for Writer: voices/<name>/ directory layout, VoiceRegistry, WriterService.draft (single/ensemble/multi-voice), tuning-fork embedding for plagiarism + drift detection, burned_phrases/burned_topics guards. Ships TEMPLATE/ + loki/ + naturalist/."
+    - id: focus_027
+      codename: loki_site_design_pipeline
+      summary: "loki-site/DESIGN.md codifies design tokens / page shell / widget pattern / anti-patterns; CoderAgent injects DESIGN.md when target is inside loki-site/. news.html split into template + per-article markdown so daily content runs can't overwrite the page shell."
 
 focus_manifest_schema:
   description: minimal schema
@@ -509,6 +535,7 @@ models_and_inference: |
   Model preference threading: users can specify preferred model and coding mode from Loki UI; preferences persist through the full LangGraph pipeline via SimpleMemory fallback.
   Diff-based generation: CoderAgent auto-selects snippet-only mode for small models (<=8B params), splicing output programmatically. Proven with qwen3:1.7b and qwen3:4b on decomposed tasks.
   Automatic model escalation: on repeated tester failures, coder escalates to larger models.
+  Provider fan-out (v2.7.0): 24+ providers wired via parallel racing — the GitHub Models bucket alone exposes 24 access-verified models alongside SambaNova, DeepSeek, Cohere, xAI Grok (grok-4 + grok-4-fast-reasoning + grok-4-fast-non-reasoning), Groq, OpenRouter, HuggingFace. provider_health session-disables on permanent 402/403 errors so a single bad token never poisons the rotation. Coder escalates to the remote tier before churning through local models on hard tasks.
 
 security_and_trust_model:
   authentication: "Per-agent Ed25519 keypair; signed join requests"
@@ -556,6 +583,8 @@ guiding_slogans:
   - "Every iteration preserved — versioned output is audit."
   - "Decompose first, generate small — tiny models win on narrow steps."
   - "Diff what changed, don't rewrite the world."
+  - "Voice is identity + style; tuning forks are calibration, never copy."
+  - "Escalate to remote tier before churning small local models."
 
 meta_focus_self_bootstrapping_and_improvement: |
   The Meta-Focus (governed by focus_001.yaml) continuously evolves the protocol, UX, efficiency…
