@@ -3172,12 +3172,16 @@ class EventEmittingRuntime(PARuntime):
                 stripped,
                 target_mode="in_place",
                 target_files=self_modify_files,
+                session_id=session_id,
+                escape_hatch="self_modify",
             )
 
         # ── !focus escape hatch: bypass Loki, run full pipeline ──
         if stripped.startswith("!focus "):
             return await self._run_pipeline(
                 stripped[len("!focus "):].strip(),
+                session_id=session_id,
+                escape_hatch="focus",
             )
 
         # ── Workspace FILES suffix ──
@@ -4242,24 +4246,62 @@ class EventEmittingRuntime(PARuntime):
 
     async def _run_pipeline(self, query: str,
                              target_mode: Optional[str] = None,
-                             target_files: Optional[List[str]] = None) -> str:
+                             target_files: Optional[List[str]] = None,
+                             session_id: Optional[str] = None,
+                             escape_hatch: Optional[str] = None) -> str:
         """Run the full LangGraph pipeline with its own bus (for !focus).
 
         target_mode / target_files are passed through to the background
         pipeline so !self_modify can reuse the !focus bypass path.
+
+        escape_hatch tags the observation stream so mining can count
+        direct-to-L2 dispatches vs. Gold-mode ones — "focus" or
+        "self_modify" per the two call sites, None for any non-escape
+        caller. The event is still tagged L1 because it's the user's
+        turn being classified (just via a different route than the
+        Gold-mode planner).
         """
         task_id, init_state = self.add_task(
             query,
             target_mode=target_mode,
             target_files=target_files,
+            session_id=session_id,
+            api_task_id=None,  # filled in by _run_pipeline_background
         )
-        ctx = self._setup_bus(task_id)
+        ctx = self._setup_bus(task_id, session_id=session_id)
         task_start = time.time()
 
         # Record user message server-side (same as Loki path)
         self._emit_to_ctx(ctx, "agent_message", agent="user", content=query)
         self._emit_to_ctx(ctx, "agent_start", agent="system",
                           content=f"Pipeline started: {query[:100]}")
+
+        if escape_hatch:
+            _obs_record(
+                Layer.L1, EventType.USER_UTTERANCE,
+                session_id=session_id,
+                turn_id=task_id,
+                payload={
+                    "utterance_length": len(query or ""),
+                    "stripped_length": len(query or ""),
+                    "proactivity": self._proactivity,
+                    "escape_hatch": escape_hatch,
+                },
+                raw_ref=(
+                    f"session:{session_id}" if session_id else None
+                ),
+            )
+            _obs_record(
+                Layer.L1, EventType.DISPATCHED_TASK,
+                session_id=session_id,
+                turn_id=task_id,
+                payload={
+                    "pipeline_query_length": len(query or ""),
+                    "target_mode": target_mode or "sandbox",
+                    "target_files_count": len(target_files or []),
+                    "escape_hatch": escape_hatch,
+                },
+            )
 
         # Launch in background for !focus too
         asyncio.create_task(self._run_pipeline_background(

@@ -59,6 +59,18 @@ def test_observation_round_trip():
     assert decoded.schema_version == SCHEMA_VERSION
 
 
+def test_observation_has_no_sub_project_field():
+    """sub_project was removed — additive change in v2 if it ever lands."""
+    obs = Observation(
+        timestamp=utcnow(),
+        layer="L1",
+        event_type="user_utterance",
+    )
+    assert not hasattr(obs, "sub_project")
+    line = obs.to_jsonl()
+    assert "sub_project" not in line
+
+
 def test_observation_json_is_single_line():
     obs = Observation(
         timestamp=utcnow(),
@@ -70,14 +82,6 @@ def test_observation_json_is_single_line():
     assert "\n" not in line, "embedded newlines would break JSONL format"
 
 
-def test_observation_defaults_sub_project_null():
-    """sub_project is reserved for the sub-project proposal — always null in M0."""
-    obs = Observation(
-        timestamp=utcnow(),
-        layer="L2",
-        event_type="coder_run",
-    )
-    assert obs.sub_project is None
 
 
 # ── Writer path layout ────────────────────────────────────────────
@@ -263,7 +267,9 @@ def test_l2_tester_verdict_emits_record(tmp_writer):
     runtime._carry_preferences = lambda state, result: result
 
     state = {
-        "task_id": "task-001",
+        "task_id": "pipeline-inner",
+        "api_task_id": "outer-api-001",
+        "session_id": "sess-L2",
         "task_slug": "demo",
         "user_query": "build a demo",
         "tester_attempts": 0,
@@ -283,10 +289,48 @@ def test_l2_tester_verdict_emits_record(tmp_writer):
     assert len(tester_events) == 1
     t = tester_events[0]
     assert t["layer"] == "L2"
-    assert t["turn_id"] == "task-001"
+    # turn_id prefers the outer API id for cross-layer join
+    assert t["turn_id"] == "outer-api-001"
+    assert t["session_id"] == "sess-L2"
     assert t["project_slug"] == "demo"
     assert t["payload"]["next_role"] == "END"
     assert t["payload"]["success"] is True
+    # Inner id still available in payload
+    assert t["payload"]["pipeline_task_id"] == "pipeline-inner"
+
+
+def test_l2_falls_back_to_pipeline_task_id_without_api(tmp_writer):
+    """Direct `python -m src.main` runs have no api_task_id — turn_id
+    falls back to the pipeline task_id so the record isn't unanchored."""
+    from src.runtime.pa_runtime import PARuntime
+
+    runtime = PARuntime.__new__(PARuntime)
+    runtime.tester = MagicMock()
+    runtime.tester.test.return_value = ("All good", "END")
+    runtime.memory = MagicMock()
+    runtime.memory.get.return_value = {"calls": 0, "model": "m", "total_tokens": 0}
+    runtime.memory.set = MagicMock()
+    runtime.model_name = "m"
+    runtime._route_agent_llm = lambda *a, **kw: None
+    runtime._carry_preferences = lambda state, result: result
+
+    state = {
+        "task_id": "pipeline-only",
+        "task_slug": "demo",
+        "tester_attempts": 0,
+        "cycles": 0,
+        "success": False,
+        "messages": [],
+    }
+    PARuntime.tester_node(runtime, state)
+
+    events = [
+        json.loads(l)
+        for l in tmp_writer.path_for().read_text().strip().splitlines()
+    ]
+    t = next(e for e in events if e["event_type"] == "tester_verdict")
+    assert t["turn_id"] == "pipeline-only"
+    assert t["payload"]["pipeline_task_id"] == "pipeline-only"
 
 
 def test_l2_coder_run_emits_record(tmp_writer):
@@ -303,7 +347,9 @@ def test_l2_coder_run_emits_record(tmp_writer):
     runtime._carry_preferences = lambda state, result: result
 
     state = {
-        "task_id": "task-002",
+        "task_id": "inner-002",
+        "api_task_id": "outer-002",
+        "session_id": "sess-coder",
         "task_slug": "tetris",
         "user_query": "build tetris",
         "cycles": 0,
@@ -323,10 +369,12 @@ def test_l2_coder_run_emits_record(tmp_writer):
     assert len(coder_events) == 1
     c = coder_events[0]
     assert c["layer"] == "L2"
-    assert c["turn_id"] == "task-002"
+    assert c["turn_id"] == "outer-002"
+    assert c["session_id"] == "sess-coder"
     assert c["project_slug"] == "tetris"
     assert c["payload"]["next_role"] == "tester"
     assert c["payload"]["output_version"] == 1
+    assert c["payload"]["pipeline_task_id"] == "inner-002"
 
 
 # ── L1 writer: exercise a single hook via record() surrogate ──────
@@ -363,3 +411,45 @@ def test_l1_user_utterance_shape(tmp_writer):
     # No raw user content ever appears in the payload.
     assert "utterance" not in u["payload"]
     assert "prompt" not in u["payload"]
+
+
+def test_l1_escape_hatch_carries_tag(tmp_writer):
+    """!focus / !self_modify dispatches are still L1, tagged by escape_hatch.
+
+    Direct test of `_run_pipeline` needs a full EventEmittingRuntime
+    (scheduler, LLM provider, async). Contract-level: the writer in
+    runtime_wrapper stamps escape_hatch on both user_utterance and
+    dispatched_task, letting mining count direct-to-L2 rates.
+    """
+    record(
+        Layer.L1, EventType.USER_UTTERANCE,
+        session_id="sess-eh",
+        turn_id="outer-eh",
+        payload={
+            "utterance_length": 42,
+            "proactivity": 3,
+            "escape_hatch": "self_modify",
+        },
+    )
+    record(
+        Layer.L1, EventType.DISPATCHED_TASK,
+        session_id="sess-eh",
+        turn_id="outer-eh",
+        payload={
+            "pipeline_query_length": 42,
+            "target_mode": "in_place",
+            "target_files_count": 2,
+            "escape_hatch": "self_modify",
+        },
+    )
+
+    events = [
+        json.loads(l)
+        for l in tmp_writer.path_for().read_text().strip().splitlines()
+    ]
+    assert all(e["layer"] == "L1" for e in events)
+    assert all(e["payload"]["escape_hatch"] == "self_modify" for e in events)
+    # No raw prompt text leaked.
+    for e in events:
+        assert "query" not in e["payload"]
+        assert "prompt" not in e["payload"]

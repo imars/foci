@@ -912,7 +912,10 @@ class PARuntime:
         _obs_record(
             Layer.L2, EventType.ARCHITECT_DECOMPOSITION,
             session_id=state.get("session_id"),
-            turn_id=state.get("task_id"),
+            # turn_id means "the id the API / client sees" everywhere.
+            # For direct `python -m src.main` runs there's no API layer,
+            # so fall back to the inner pipeline task_id.
+            turn_id=state.get("api_task_id") or state.get("task_id"),
             project_slug=state.get("task_slug"),
             payload={
                 "manifest_name": manifest.get("name") if isinstance(manifest, dict) else None,
@@ -920,7 +923,7 @@ class PARuntime:
                 "cycles": state["cycles"],
                 "manifest_yaml_bytes": len(manifest_yaml or ""),
                 "target_mode": state.get("target_mode") or "sandbox",
-                "api_task_id": state.get("api_task_id"),
+                "pipeline_task_id": state.get("task_id"),
             },
         )
         return self._carry_preferences(state, {"messages": [AIMessage(content=response)], "next_role": _BOOTSTRAP["heuristic_routing"]["after_architect"], "llm_stats": updated_stats, "generated_manifest": manifest, "architect_artifact": manifest_yaml, "cycles": state["cycles"], **step_state})
@@ -964,7 +967,7 @@ class PARuntime:
         _obs_record(
             Layer.L2, EventType.CODER_RUN,
             session_id=state.get("session_id"),
-            turn_id=state.get("task_id"),
+            turn_id=state.get("api_task_id") or state.get("task_id"),
             project_slug=state.get("task_slug"),
             payload={
                 "next_role": str(next_role),
@@ -978,7 +981,7 @@ class PARuntime:
                 "response_length": len(response or ""),
                 "produced_artifacts_count": len(state.get("produced_artifacts") or []),
                 "touched_files_count": len(state.get("touched_files") or []),
-                "api_task_id": state.get("api_task_id"),
+                "pipeline_task_id": state.get("task_id"),
             },
         )
         # Pass through build step state
@@ -1219,7 +1222,7 @@ class PARuntime:
         _obs_record(
             Layer.L2, EventType.TESTER_VERDICT,
             session_id=state.get("session_id"),
-            turn_id=state.get("task_id"),
+            turn_id=state.get("api_task_id") or state.get("task_id"),
             project_slug=state.get("task_slug"),
             payload={
                 "next_role": str(next_role),
@@ -1236,7 +1239,7 @@ class PARuntime:
                 "build_steps_total": (
                     len(state.get("build_steps") or []) or None
                 ),
-                "api_task_id": state.get("api_task_id"),
+                "pipeline_task_id": state.get("task_id"),
             },
         )
         return self._carry_preferences(state, result)

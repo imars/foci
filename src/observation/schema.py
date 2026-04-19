@@ -68,19 +68,19 @@ class EventType(str, enum.Enum):
 class Observation:
     """One row in the observation log.
 
-    `sub_project` is reserved for the sub-project proposal
-    (per_concept_sub_projects.md) — it's nullable now and stays nullable
-    until that proposal lands. Keeping the slot ensures we don't need a
-    schema migration when it does.
+    If the sub-project proposal (per_concept_sub_projects.md) lands
+    later, add `sub_project` as a new optional field under
+    `schema_version = 2` — v1 readers ignore unknown keys, so no
+    migration is required. Reserving the slot pre-emptively was the
+    wrong default.
     """
     timestamp: str                              # ISO 8601 UTC (ends with Z)
     layer: str                                  # Layer.value
     event_type: str                             # EventType.value
     schema_version: int = SCHEMA_VERSION
     session_id: Optional[str] = None            # from session_store when available
-    turn_id: Optional[str] = None               # task_id for L1/L2; null for L0
+    turn_id: Optional[str] = None               # API task_id when available; falls back to pipeline task_id; null for L0
     project_slug: Optional[str] = None          # out/<slug>/ slug when known
-    sub_project: Optional[str] = None           # reserved — always null in M0
     payload: Dict[str, Any] = field(default_factory=dict)
     raw_ref: Optional[str] = None               # pointer to session archive
 
@@ -203,7 +203,6 @@ def record(
     session_id: Optional[str] = None,
     turn_id: Optional[str] = None,
     project_slug: Optional[str] = None,
-    sub_project: Optional[str] = None,
     payload: Optional[Dict[str, Any]] = None,
     raw_ref: Optional[str] = None,
 ) -> None:
@@ -224,7 +223,6 @@ def record(
             session_id=session_id,
             turn_id=turn_id,
             project_slug=project_slug,
-            sub_project=sub_project,
             payload=dict(payload or {}),
             raw_ref=raw_ref,
         )
