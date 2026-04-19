@@ -150,7 +150,137 @@ def _wants_build(text: str, has_prior_build: bool = False) -> bool:
     if _GREETING_OPENER.search(lower) and not _CONCRETE_TARGET.search(lower):
         return False
 
+    # Discussion/deferral prompts ("Let's build X. Before we start, what
+    # features would v1 have?") must stay in chat even though they match
+    # a build keyword — the user is explicitly deferring the build. See
+    # _is_discussion_question for the signals.
+    if _is_discussion_question(lower):
+        return False
+
     return True
+
+
+# ── Discussion/question gate ────────────────────────────────────────────────
+# A mixed-intent prompt like
+#   "Let's actually build a pomodoro timer. Before we start, what features
+#    would you put in v1 vs leave for later?"
+# previously tripped both the build-keyword heuristic AND the planner LLM,
+# dispatching the full pipeline on what was plainly a discussion turn. Even
+# a bare "what features should v1 have?" leaked through because the planner
+# LLM sometimes hallucinates run_pipeline=true on any project-adjacent
+# question. The gate below lets both paths be vetoed by explicit defer/chat
+# signals — interrogative opener, trailing "?", or a "before we start"
+# deferral marker.
+
+_DEFERRAL_PHRASES = (
+    "before we start",
+    "before we build",
+    "before we begin",
+    "before we dive",
+    "before we jump",
+    "before we code",
+    "before we move on",
+    "before starting",
+    "before building",
+    "before you start",
+    "before you build",
+    "before jumping in",
+    "before diving in",
+    "first though,",
+    "first, though",
+    "quick question",
+    "one quick question",
+    "one question first",
+    "couple of questions",
+    "few questions first",
+)
+
+# Interrogative / speculative openers that flag a discussion question.
+# Matched against the *last sentence* of the prompt so "Let's build X.
+# What do you think?" still lands in discussion mode.
+_DISCUSSION_INTERROGATIVES = (
+    _re.compile(r"^\s*what\s+(features|options|colors|colours|names|things|parts|fields|pieces)\b"),
+    _re.compile(r"^\s*what\s+(should|could|would|might)\s+"),
+    _re.compile(r"^\s*which\s+"),
+    _re.compile(r"^\s*how\s+about\s+"),
+    _re.compile(r"^\s*should\s+we\s+"),
+    _re.compile(r"^\s*could\s+we\s+"),
+    _re.compile(r"^\s*would\s+(you|we)\s+"),
+    _re.compile(r"^\s*do\s+you\s+think\s+"),
+    _re.compile(r"^\s*what\s+do\s+you\s+think\b"),
+    _re.compile(r"^\s*thoughts\s+on\s+"),
+    _re.compile(r"^\s*any\s+thoughts\b"),
+)
+
+# Polite-imperative build requests ("can you build me a tetris?") must NOT
+# be treated as discussion even though they end with "?".
+_POLITE_IMPERATIVE_BUILD = _re.compile(
+    r"\b(can|could|will|would)\s+(you|ya|u)\s+"
+    r"(please\s+)?"
+    r"(build|make|create|generate|produce|write|develop|code|implement)\b",
+    _re.IGNORECASE,
+)
+
+
+def _last_sentence(lower: str) -> str:
+    """Return the last non-empty sentence/clause of ``lower``.
+
+    Split on ., !, ? and em/en dashes so "Let's build X. Before we start,
+    what features...?" returns "what features...?" for interrogative
+    matching. The trailing "?" is preserved.
+    """
+    parts = _re.split(r"(?<=[.!?])\s+|\s+[—–-]{1,2}\s+", lower.strip())
+    for p in reversed(parts):
+        s = p.strip()
+        if s:
+            return s
+    return lower.strip()
+
+
+def _is_discussion_question(text: str) -> bool:
+    """Return True when ``text`` is a discussion/planning question.
+
+    The canonical false-positive case is:
+      "Let's actually build a pomodoro timer with a task list. Before we
+       start, what features would you put in v1 vs leave for later?"
+    The user is explicitly deferring the build to talk through scope. The
+    planner should reply conversationally, not dispatch the pipeline.
+
+    Also catches bare interrogatives:
+      "what features should v1 have?"
+      "should we include a dark mode toggle?"
+      "which icon set do you recommend?"
+
+    Does NOT fire on polite-imperative build requests ("can you build me
+    a tetris clone?"), which are build intents despite ending with "?".
+    """
+    if not text:
+        return False
+    lower = text.lower().strip()
+    if not lower:
+        return False
+
+    # Polite imperatives always route to build.
+    if _POLITE_IMPERATIVE_BUILD.search(lower):
+        return False
+
+    ends_with_q = lower.endswith("?")
+    has_deferral = any(p in lower for p in _DEFERRAL_PHRASES)
+
+    # Deferral phrase + a question somewhere → discussion (T2 pattern).
+    if has_deferral and ends_with_q:
+        return True
+
+    last = _last_sentence(lower)
+    has_interrogative = any(pat.match(last) for pat in _DISCUSSION_INTERROGATIVES)
+
+    # Pure discussion question: interrogative opener on the last clause
+    # AND ends with "?". No need to also check for build verbs — the
+    # polite-imperative guard above already handles those.
+    if has_interrogative and ends_with_q:
+        return True
+
+    return False
 
 
 @dataclass
@@ -3204,11 +3334,43 @@ class EventEmittingRuntime(PARuntime):
             if proactive_override:
                 print(f"⬆️ [Loki] Proactivity override: detected {'build request' if _has_build_kw else 'confirmation'} → run_pipeline=true")
 
+            # ── Discussion/question gate ──────────────────────────────
+            # Vetoes a pipeline dispatch when the user's prompt is a
+            # discussion/planning question. The planner LLM sometimes
+            # sets run_pipeline=true on mixed-intent prompts like
+            # "Let's build X. Before we start, what features should v1
+            # have?" — the user is clearly deferring the build to talk
+            # through scope. Run this AFTER proactive_override so the
+            # keyword heuristic gets vetoed too.
+            _is_discussion = _is_discussion_question(stripped)
+            if _is_discussion:
+                if action_plan.run_pipeline or proactive_override:
+                    print(
+                        f"💬 [Loki] Discussion-gate veto: prompt is a "
+                        f"question/deferral → staying in chat"
+                    )
+                action_plan.run_pipeline = False
+                proactive_override = False
+                # Strip pipeline-triggering actions so the fallthrough
+                # `any(agent in architect/coder/tester/executor)` check
+                # below doesn't re-dispatch the pipeline.
+                action_plan.actions = [
+                    a for a in action_plan.actions
+                    if a.get("agent") not in (
+                        "architect", "coder", "tester", "executor")
+                ]
+                _only_standalone = (
+                    action_plan.actions
+                    and all(a.get("agent") in _standalone_agents
+                            for a in action_plan.actions)
+                )
+
             needs_pipeline = (
                 action_plan.run_pipeline  # Explicit pipeline request always honored
                 or proactive_override      # Build-keyword override (level-gated)
                 or (
-                    not _only_standalone
+                    not _is_discussion
+                    and not _only_standalone
                     and any(a.get("agent") in ("architect", "coder", "tester", "executor") for a in action_plan.actions)
                 )
             )
