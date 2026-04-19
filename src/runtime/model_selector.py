@@ -16,6 +16,46 @@ except Exception:
     _CONFIG = {}
 
 
+# Remote providers reachable via an __<name>__ sentinel, ordered by escalation
+# preference. All of these are wired into the pre-warmed pool in llm_provider.py
+# (PRs #305/#309). The coder's retry loop walks this chain before (or after,
+# depending on current model size) walking up through local Ollama models.
+_REMOTE_ESCALATION_CHAIN = [
+    ("__cerebras__",    "CEREBRAS_API_KEY",     "Cerebras"),
+    ("__github__",      "GITHUB_MODELS_TOKEN",  "GitHub Models"),
+    ("__sambanova__",   "SAMBANOVA_API_KEY",    "SambaNova"),
+    ("__deepseek__",    "DEEPSEEK_API_KEY",     "DeepSeek"),
+    ("__xai__",         "XAI_API_KEY",          "xAI"),
+    ("__cohere__",      "COHERE_API_KEY",       "Cohere"),
+    ("__openrouter__",  "OPENROUTER_API_KEY",   "OpenRouter"),
+    ("__groq__",        "GROQ_API_KEY",         "Groq"),
+]
+
+# Per-sentinel model/base-url/env-var spec. Used by get_llm() to construct a
+# ChatOpenAI-compatible client on demand. Matches priority_<provider>[0] /
+# base_url in config/model_priority.yaml. __groq__ is special-cased below.
+_REMOTE_SENTINEL_SPECS = {
+    "__cerebras__":    ("llama3.1-8b",                   "https://api.cerebras.ai/v1",              "CEREBRAS_API_KEY"),
+    "__github__":      ("openai/gpt-4.1",                "https://models.github.ai/inference",      "GITHUB_MODELS_TOKEN"),
+    "__sambanova__":   ("Meta-Llama-3.3-70B-Instruct",   "https://api.sambanova.ai/v1",             "SAMBANOVA_API_KEY"),
+    "__deepseek__":    ("deepseek-chat",                 "https://api.deepseek.com/v1",             "DEEPSEEK_API_KEY"),
+    "__xai__":         ("grok-4-fast-non-reasoning",     "https://api.x.ai/v1",                     "XAI_API_KEY"),
+    "__cohere__":      ("command-r-plus-08-2024",        "https://api.cohere.ai/compatibility/v1",  "COHERE_API_KEY"),
+    "__openrouter__":  ("qwen/qwen3-coder:free",         "https://openrouter.ai/api/v1",            "OPENROUTER_API_KEY"),
+}
+
+# Below this parameter size (in billions) the escalation prefers a healthy
+# remote provider over the next-larger local model. This is what routes
+# small-local failures (qwen3:1.7b → llama3.2:latest → qwen3:4b) into the
+# GitHub Models tier instead of churning through more undersized locals.
+_REMOTE_PREFERRED_BELOW_PARAMS = 8.0
+
+
+def _is_remote_sentinel(model_name: str) -> bool:
+    """Any __<name>__ string refers to a remote provider, not an Ollama model."""
+    return bool(model_name) and model_name.startswith("__") and model_name.endswith("__")
+
+
 def _parse_param_size(size_str: str) -> float:
     """Parse '8.2B' or '494.03M' into billions."""
     s = size_str.strip().upper()
@@ -130,7 +170,7 @@ class ModelSelector:
         (671.0) than itself. Remote sentinels and unknown cloud models
         fall back to 100.0 as a sensible "large" default.
         """
-        if model_name in ("__openrouter__", "__groq__", "__cerebras__"):
+        if _is_remote_sentinel(model_name):
             return 100.0
         for m in self.discover_models():
             if m["name"] == model_name:
@@ -230,6 +270,18 @@ class ModelSelector:
         Uses get_model_params() to handle cloud/remote sentinels (__openrouter__, __groq__, *cloud*)."""
         models = self._usable_models()
         current_params = self.get_model_params(current_model)
+        is_local = bool(current_model) and not _is_remote_sentinel(current_model)
+
+        # If the current model is an undersized local, walking up to the
+        # next local (still < 8B) wastes a retry on a model that is just
+        # as unlikely to succeed. Jump to the remote tier first so the
+        # coder can reach GitHub Models / PR #305 providers. Only do this
+        # when a healthy, credentialed remote is actually available —
+        # otherwise we fall through to the local ladder below.
+        if is_local and current_params < _REMOTE_PREFERRED_BELOW_PARAMS:
+            remote = self._pick_remote_sentinel(current_model)
+            if remote:
+                return remote
 
         # Find the next usable model that's strictly larger, skipping the
         # current model itself (guards against get_model_params / discover
@@ -243,21 +295,28 @@ class ModelSelector:
                 print(f"⬆️ [ModelSelector] Escalating: {current_model} → {m['name']} ({m['params_b']}B)")
                 return m["name"]
 
-        # All local models exhausted — try cloud/remote providers
-        # Order: Cerebras (fast, reliable) → OpenRouter (free) → Groq
-        _remote_chain = [
-            ("__cerebras__", "CEREBRAS_API_KEY", "Cerebras"),
-            ("__openrouter__", "OPENROUTER_API_KEY", "OpenRouter"),
-            ("__groq__", "GROQ_API_KEY", "Groq"),
-        ]
-        for sentinel, env_key, label in _remote_chain:
-            if sentinel in self._disabled_models:
-                continue
-            if current_model != sentinel and os.getenv(env_key, "").strip():
-                print(f"⬆️ [ModelSelector] Escalating to {label} (remote)")
-                return sentinel
+        # All local models exhausted — try cloud/remote providers.
+        remote = self._pick_remote_sentinel(current_model)
+        if remote:
+            return remote
 
         print(f"⚠️ [ModelSelector] No larger model available — {current_model} is the best we have")
+        return None
+
+    def _pick_remote_sentinel(self, current_model: str) -> Optional[str]:
+        """Return the first remote sentinel in _REMOTE_ESCALATION_CHAIN that
+        is credentialed (env var set), not the caller's current model, and
+        not marked unavailable this session. Returns None if nothing in the
+        chain is usable."""
+        for sentinel, env_key, label in _REMOTE_ESCALATION_CHAIN:
+            if sentinel == current_model:
+                continue
+            if sentinel in self._disabled_models:
+                continue
+            if not os.getenv(env_key, "").strip():
+                continue
+            print(f"⬆️ [ModelSelector] Escalating to {label} ({sentinel})")
+            return sentinel
         return None
 
     def select_remote_provider(self, query: str, preference: str = None) -> Optional[str]:
@@ -297,24 +356,16 @@ class ModelSelector:
 
     def get_llm(self, model_name: str, temperature: float = 0.3):
         """Create an LLM instance for the given model name."""
-        if model_name == "__openrouter__":
-            from langchain_openai import ChatOpenAI
-            return ChatOpenAI(
-                model="qwen/qwen3-coder:free",
-                openai_api_base="https://openrouter.ai/api/v1",
-                openai_api_key=os.getenv("OPENROUTER_API_KEY"),
-                temperature=temperature,
-                max_tokens=4096,
-            )
         if model_name == "__groq__":
             from langchain_groq import ChatGroq
             return ChatGroq(model="llama-3.3-70b-versatile", temperature=temperature, max_tokens=4096)
-        if model_name == "__cerebras__":
+        if model_name in _REMOTE_SENTINEL_SPECS:
             from langchain_openai import ChatOpenAI
+            model, base_url, env_key = _REMOTE_SENTINEL_SPECS[model_name]
             return ChatOpenAI(
-                model="llama3.1-8b",
-                openai_api_base="https://api.cerebras.ai/v1",
-                openai_api_key=os.getenv("CEREBRAS_API_KEY"),
+                model=model,
+                openai_api_base=base_url,
+                openai_api_key=os.getenv(env_key),
                 temperature=temperature,
                 max_tokens=4096,
             )

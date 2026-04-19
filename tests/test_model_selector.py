@@ -11,6 +11,29 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 from src.runtime.model_selector import ModelSelector, _parse_param_size
 
 
+# Environment keys the escalation chain inspects. Tests that assert a specific
+# local/remote pick must blank these so they don't leak from the developer's
+# shell or CI env and silently flip the answer.
+_REMOTE_ENV_KEYS = {
+    "CEREBRAS_API_KEY": "",
+    "GITHUB_MODELS_TOKEN": "",
+    "SAMBANOVA_API_KEY": "",
+    "DEEPSEEK_API_KEY": "",
+    "XAI_API_KEY": "",
+    "COHERE_API_KEY": "",
+    "OPENROUTER_API_KEY": "",
+    "GROQ_API_KEY": "",
+}
+
+
+@pytest.fixture
+def no_remote_env(monkeypatch):
+    """Clear every remote provider credential so escalation is deterministic."""
+    for key in _REMOTE_ENV_KEYS:
+        monkeypatch.setenv(key, "")
+    yield
+
+
 # ---------------------------------------------------------------------------
 # Parameter size parsing
 # ---------------------------------------------------------------------------
@@ -98,11 +121,13 @@ class TestEscalation:
         ]
         return sel
 
-    def test_escalate_from_smallest(self, selector_with_models):
+    def test_escalate_from_smallest(self, selector_with_models, no_remote_env):
+        # Without any remote credentials, small-local escalation walks
+        # through the next local model instead of jumping to a sentinel.
         next_model = selector_with_models.escalate("qwen3:1.7b")
         assert next_model == "qwen3:4b"
 
-    def test_escalate_from_medium(self, selector_with_models):
+    def test_escalate_from_medium(self, selector_with_models, no_remote_env):
         next_model = selector_with_models.escalate("qwen3:4b")
         assert next_model == "llama3.2:latest"
 
@@ -112,16 +137,42 @@ class TestEscalation:
         names = [m["name"] for m in usable]
         assert "deepseek-r1:latest" not in names
 
-    def test_escalate_at_top_returns_none(self, selector_with_models):
+    def test_escalate_at_top_returns_none(self, selector_with_models, no_remote_env):
         """When at the largest usable model with no API keys, returns None."""
-        with patch.dict("os.environ", {"OPENROUTER_API_KEY": "", "GROQ_API_KEY": ""}, clear=False):
-            next_model = selector_with_models.escalate("llama3.2:latest")
-            assert next_model is None
+        next_model = selector_with_models.escalate("llama3.2:latest")
+        assert next_model is None
 
-    def test_escalate_to_openrouter(self, selector_with_models):
-        with patch.dict("os.environ", {"OPENROUTER_API_KEY": "sk-test"}, clear=False):
-            next_model = selector_with_models.escalate("llama3.2:latest")
-            assert next_model == "__openrouter__"
+    def test_escalate_to_openrouter(self, selector_with_models, no_remote_env, monkeypatch):
+        monkeypatch.setenv("OPENROUTER_API_KEY", "sk-test")
+        next_model = selector_with_models.escalate("llama3.2:latest")
+        assert next_model == "__openrouter__"
+
+    # --- GH Models tier insertion (the new behavior) -----------------------
+
+    def test_small_local_prefers_remote_over_next_local(self, selector_with_models, no_remote_env, monkeypatch):
+        """Starting from an undersized local (< 8B), escalation jumps to
+        the remote tier instead of churning through other small locals.
+        Regression: previously the coder walked qwen3:1.7b → llama3.2 →
+        qwen3:4b before ever trying GitHub Models."""
+        monkeypatch.setenv("GITHUB_MODELS_TOKEN", "ghp-test")
+        next_model = selector_with_models.escalate("qwen3:1.7b")
+        assert next_model == "__github__"
+
+    def test_remote_chain_order_cerebras_before_github(self, selector_with_models, no_remote_env, monkeypatch):
+        """Cerebras still wins over GitHub when both are credentialed."""
+        monkeypatch.setenv("CEREBRAS_API_KEY", "sk-test")
+        monkeypatch.setenv("GITHUB_MODELS_TOKEN", "ghp-test")
+        next_model = selector_with_models.escalate("qwen3:1.7b")
+        assert next_model == "__cerebras__"
+
+    def test_github_reached_when_cerebras_disabled(self, selector_with_models, no_remote_env, monkeypatch):
+        """If cerebras is 429'd / disabled, escalation steps to GitHub
+        Models next — not to another undersized local."""
+        monkeypatch.setenv("CEREBRAS_API_KEY", "sk-test")
+        monkeypatch.setenv("GITHUB_MODELS_TOKEN", "ghp-test")
+        selector_with_models.mark_unavailable("__cerebras__")
+        next_model = selector_with_models.escalate("qwen3:1.7b")
+        assert next_model == "__github__"
 
 
 # ---------------------------------------------------------------------------
@@ -141,7 +192,7 @@ class TestEscalationSkipsDisabled:
         ]
         return sel
 
-    def test_cloud_model_not_returned_as_own_escalation(self, selector_with_cloud):
+    def test_cloud_model_not_returned_as_own_escalation(self, selector_with_cloud, no_remote_env):
         """Regression: get_model_params used to return 100.0 for any
         'cloud' model while discover_models returned the real 671B, so
         escalate(deepseek-...-cloud) saw 671>100 and returned the same
@@ -149,38 +200,31 @@ class TestEscalationSkipsDisabled:
         next_model = selector_with_cloud.escalate("deepseek-v3.1:671b-cloud")
         assert next_model != "deepseek-v3.1:671b-cloud"
 
-    def test_disabled_cloud_model_skipped_for_smaller_caller(self, selector_with_cloud):
+    def test_disabled_cloud_model_skipped_for_smaller_caller(self, selector_with_cloud, no_remote_env, monkeypatch):
         """Given llama3.2 (8B) as current model, the untouched escalation
         picks the 671B deepseek cloud. After marking it unavailable (e.g.
         on a 429), escalate must fall through to the remote chain
         instead of returning the dead model."""
-        # Baseline: without disablement, deepseek cloud is the escalation.
+        # Baseline: 8B local with no remote credentials → walk up locally.
         next_model = selector_with_cloud.escalate("llama3.2:latest")
         assert next_model == "deepseek-v3.1:671b-cloud"
 
         # After a 429 marks deepseek unavailable, next escalation should
         # pick a remote sentinel (Cerebras is first in the chain).
         selector_with_cloud.mark_unavailable("deepseek-v3.1:671b-cloud")
-        with patch.dict("os.environ", {
-            "CEREBRAS_API_KEY": "sk-test",
-            "OPENROUTER_API_KEY": "",
-            "GROQ_API_KEY": "",
-        }, clear=False):
-            next_model = selector_with_cloud.escalate("llama3.2:latest")
+        monkeypatch.setenv("CEREBRAS_API_KEY", "sk-test")
+        next_model = selector_with_cloud.escalate("llama3.2:latest")
         assert next_model == "__cerebras__"
         assert next_model != "deepseek-v3.1:671b-cloud"
 
-    def test_disabled_remote_sentinel_skipped(self, selector_with_cloud):
+    def test_disabled_remote_sentinel_skipped(self, selector_with_cloud, no_remote_env, monkeypatch):
         """If Cerebras also 429s, escalation should step to the next
-        remote in the chain (OpenRouter / Groq)."""
+        credentialed remote in the chain."""
         selector_with_cloud.mark_unavailable("deepseek-v3.1:671b-cloud")
         selector_with_cloud.mark_unavailable("__cerebras__")
-        with patch.dict("os.environ", {
-            "CEREBRAS_API_KEY": "sk-test",
-            "OPENROUTER_API_KEY": "",
-            "GROQ_API_KEY": "sk-test",
-        }, clear=False):
-            next_model = selector_with_cloud.escalate("llama3.2:latest")
+        monkeypatch.setenv("CEREBRAS_API_KEY", "sk-test")
+        monkeypatch.setenv("GROQ_API_KEY", "sk-test")
+        next_model = selector_with_cloud.escalate("llama3.2:latest")
         assert next_model == "__groq__"
 
     def test_disabled_model_excluded_from_select(self, selector_with_cloud):
@@ -207,7 +251,7 @@ class TestCoderEscalationSkipsRateLimitedModel:
         )
         assert _is_rate_limit_error(err)
 
-    def test_coder_marks_model_after_rate_limit(self, monkeypatch, tmp_path):
+    def test_coder_marks_model_after_rate_limit(self, monkeypatch, tmp_path, no_remote_env):
         """Simulate a 429 from the active model inside the coder retry
         loop and verify ModelSelector.mark_unavailable was invoked and
         the second attempt uses a different model."""
@@ -251,12 +295,8 @@ class TestCoderEscalationSkipsRateLimitedModel:
             assert is_rl(e)
             sel.mark_unavailable(current_model)
 
-        with patch.dict("os.environ", {
-            "CEREBRAS_API_KEY": "sk-test",
-            "OPENROUTER_API_KEY": "",
-            "GROQ_API_KEY": "",
-        }, clear=False):
-            next_model = sel.escalate(current_model)
+        monkeypatch.setenv("CEREBRAS_API_KEY", "sk-test")
+        next_model = sel.escalate(current_model)
 
         # deepseek is disabled; must not be picked again for the retry.
         assert next_model != "deepseek-v3.1:671b-cloud"
