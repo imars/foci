@@ -652,3 +652,47 @@ class TestShouldUseToolMode:
              patch("src.agents.coder.ALL_TOOLS", []):
             agent = CoderAgent(llm=fake_llm, tools=[])
         assert agent._should_use_tool_mode("qwen3:4b", 5000) is False
+
+    # ── Iterative-refinement relaxation (fix for equation-editor T5/T8/T10) ──
+    # Cloud models drop prior fixes on full-rewrite refinement turns. When
+    # is_iterative=True, tool mode is higher-value than regeneration — allow it
+    # for both cloud and oversized-local models, bypassing the param-size floor
+    # for cloud (remote models are known-capable of emitting valid JSON).
+
+    def test_cloud_model_iterative_yes(self):
+        coder = self._coder_with_model_selector(671.0)
+        assert coder._should_use_tool_mode(
+            "deepseek-v3.1:671b-cloud", 5000, is_iterative=True) is True
+
+    def test_openrouter_sentinel_iterative_yes(self):
+        coder = self._coder_with_model_selector(0)
+        assert coder._should_use_tool_mode(
+            "__openrouter__", 5000, is_iterative=True) is True
+
+    def test_cloud_iterative_still_respects_min_bytes(self):
+        # A file too small to be worth surgical editing gets full rewrite
+        # even on iterative refinement.
+        coder = self._coder_with_model_selector(671.0)
+        assert coder._should_use_tool_mode(
+            "deepseek-v3.1:671b-cloud", 50, is_iterative=True) is False
+
+    def test_oversized_local_model_iterative_still_no(self):
+        # Local models above the param ceiling stay excluded even on
+        # iterative — the cloud-bypass is for remote models, not giant
+        # local ones (which are rarely used for refinement loops anyway).
+        coder = self._coder_with_model_selector(70.0)
+        assert coder._should_use_tool_mode(
+            "qwen3:70b", 5000, is_iterative=True) is False
+
+    def test_sub_3b_model_iterative_still_no(self):
+        # Very small local models can't emit valid SEARCH/REPLACE JSON
+        # even on iterative — the param floor stays.
+        coder = self._coder_with_model_selector(1.7)
+        assert coder._should_use_tool_mode(
+            "qwen3:1.7b", 5000, is_iterative=True) is False
+
+    def test_default_is_iterative_false(self):
+        # Callers that predate the kwarg keep their old behavior.
+        coder = self._coder_with_model_selector(671.0)
+        assert coder._should_use_tool_mode(
+            "deepseek-v3.1:671b-cloud", 5000) is False
