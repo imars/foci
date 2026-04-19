@@ -10,6 +10,7 @@ import asyncio
 import hashlib
 import time
 import threading
+import traceback as _tb
 from dataclasses import dataclass, field
 from typing import Dict, Any, Optional, List, Tuple
 
@@ -31,6 +32,125 @@ def _extract_uid(task: str) -> str | None:
     # Fallback: any standalone number that looks like a UID
     m = _re.search(r'\b(\d{1,8})\b', task)
     return m.group(1) if m else None
+
+
+# ── Build-intent detection ──────────────────────────────────────────────────
+# Used by the proactivity override to decide whether a user message should
+# force run_pipeline=true. Kept at module scope so tests can exercise it
+# without spinning up an EventEmittingRuntime.
+
+_BUILD_KEYWORDS = (
+    "build", "create", "produce", "make", "implement",
+    "generate", "write", "develop", "code", "output",
+    "pdf", "script", "app", "program", "file",
+    "upgrade", "integrate", "hot-swap", "train model",
+    "transformer",
+)
+
+# Only meaningful when the session already has prior build output — a bare
+# "fix" or "update" on a fresh session is usually conversational.
+_ITERATIVE_KEYWORDS = (
+    "add", "change", "update", "modify", "refactor",
+    "fix", "improve", "redesign", "restyle", "remove",
+    "now ", "also ", "instead", "swap", "replace",
+)
+
+# Suggestion-seeking phrasing: the user is asking what to build, not
+# describing what to build. Match these BEFORE the keyword check can win.
+_SUGGESTION_PATTERNS = (
+    # "what's a fun/cool/good ... (app|project|...)"
+    _re.compile(r"\bwhat'?s\s+a\s+(fun|cool|good|nice|neat|interesting|simple|quick)\b"),
+    # "what should/could/can/would I/we/you build|make|..."
+    _re.compile(
+        r"\bwhat\s+(should|could|can|would|do|shall)\s+"
+        r"(i|we|you|us|ya)\b.*\b"
+        r"(build|make|create|do|develop|code|produce|generate)\b"
+    ),
+    # "what to build|make|..."
+    _re.compile(r"\bwhat\s+to\s+(build|make|create|develop|code|produce|generate)\b"),
+    # "got any ideas", "have any ideas", "any ideas"
+    _re.compile(r"\b(got|have|any)\s+(any\s+)?ideas?\b"),
+    # "any suggestions"
+    _re.compile(r"\bany\s+suggestions?\b"),
+    # "suggest something / suggest a / suggest an"
+    _re.compile(r"\bsuggest\s+(something|anything|a|an)\b"),
+    # "recommend something / recommend a / recommend an"
+    _re.compile(r"\brecommend\s+(something|anything|a|an)\b"),
+    # "what kind/sort/type of X should we build"
+    _re.compile(r"\bwhat\s+(kind|sort|type)\s+of\b"),
+)
+
+# Vague targets — no concrete noun phrase behind a build verb.
+_VAGUE_TARGETS = (
+    _re.compile(r"\b(something|anything)\s+(fun|cool|interesting|nice|simple|random|neat|quick)\b"),
+    _re.compile(r"\bwhatever\s+(you|ya)\s+(think|want|like|prefer)\b"),
+)
+
+_GREETING_OPENER = _re.compile(
+    r"^\s*(?:hi|hello|hey|yo|sup|howdy|greetings|"
+    r"good\s+(?:morning|afternoon|evening))\b",
+    _re.IGNORECASE,
+)
+
+# A concrete target looks like "<build-verb> [me/us] a/an/the <noun>" or
+# a quoted/identifier target right after a build verb. We also accept
+# plural/bare noun phrases ("build tetris", "create todos").
+_CONCRETE_TARGET = _re.compile(
+    r"\b(build|make|create|generate|produce|write|develop|code|implement)\s+"
+    r"(?:me\s+|us\s+|you\s+)?"
+    r"(?:a|an|the|some|my|our|another|yet\s+another)?\s*"
+    r"[\w\-]{2,}",
+    _re.IGNORECASE,
+)
+
+
+def _wants_build(text: str, has_prior_build: bool = False) -> bool:
+    """Return True when ``text`` is a concrete build request.
+
+    The caller uses this to decide whether to force the full build
+    pipeline on top of whatever the planner LLM chose. Conservative by
+    design: a false negative means Loki chats (cheap), a false positive
+    means we dispatch the pipeline on an opener and waste a run.
+
+    Rejects:
+      - greeting-only openers with no concrete target
+      - suggestion-seeking phrasing ("what's a fun app to build?",
+        "got any ideas?", "what should we build today?")
+      - vague targets ("make something fun")
+
+    Accepts:
+      - "build me a tetris clone"
+      - "create a todo app with React"
+      - "make a CRM for dentists"
+      - on sessions with prior output, iterative edits ("fix the bug",
+        "add a dark mode toggle")
+    """
+    if not text:
+        return False
+    lower = text.lower().strip()
+
+    has_kw = any(kw in lower for kw in _BUILD_KEYWORDS)
+    if not has_kw and has_prior_build:
+        has_kw = any(kw in lower for kw in _ITERATIVE_KEYWORDS)
+    if not has_kw:
+        return False
+
+    # Suggestion-seeking phrasing wins over any keyword match. The user
+    # is asking what to build, not telling us to build something.
+    for pat in _SUGGESTION_PATTERNS:
+        if pat.search(lower):
+            return False
+    for pat in _VAGUE_TARGETS:
+        if pat.search(lower):
+            return False
+
+    # Greeting openers only count as build requests when there's a
+    # concrete target attached — "hey, build me a tetris clone" is a
+    # build; "hi loki, what's a fun app to build?" is not.
+    if _GREETING_OPENER.search(lower) and not _CONCRETE_TARGET.search(lower):
+        return False
+
+    return True
 
 
 @dataclass
@@ -2500,6 +2620,11 @@ class EventEmittingRuntime(PARuntime):
                 mem.set(key, None)
         except Exception:
             last_error = None
+        # Build-outcomes guard: surfaces this session's pipeline
+        # success/failure tally so recap questions ("what did we build
+        # today?") can't be answered confidently with a success when
+        # every build turn errored.
+        build_outcomes = self._session_build_outcomes(session_id)
         # focus_024 inc.3 — streaming opt-in. Pass a bound
         # stream_fn so loki_planner can drive partial_message events
         # via the runtime's helper when the provider supports .stream().
@@ -2531,7 +2656,7 @@ class EventEmittingRuntime(PARuntime):
         return await asyncio.to_thread(
             loki_plan, user_prompt, history, notes, deferred,
             self._proactivity, llm, last_result, scheduled_jobs,
-            last_error, _stream_fn, on_lookup_round,
+            last_error, _stream_fn, on_lookup_round, build_outcomes,
         )
 
     # === Message interjection (user sends while pipeline runs) ===
@@ -2635,6 +2760,88 @@ class EventEmittingRuntime(PARuntime):
             print(f"📋 [TaskHistory] Recorded: {task_id[:8]} — {status} ({entry['time']})")
         except Exception as e:
             print(f"❌ [TaskHistory] Failed to record {task_id[:8]}: {e}")
+
+    # Cap on per-session build-outcome history; old entries age out the
+    # front. 50 covers any realistic session without bloating the prompt.
+    _BUILD_OUTCOMES_CAP = 50
+
+    def _append_build_outcome(
+        self, session_id: Optional[str], task_id: str,
+        prompt: str, status: str,
+    ) -> None:
+        """Append a pipeline outcome to the per-session ledger.
+
+        The ledger is what ``_session_build_outcomes`` summarises into
+        Loki's planner context so end-of-session recaps can't claim
+        success when every build this session errored (observed in the
+        pomodoro E2E: 3/3 build turns failed, Loki still described the
+        output file as written). No-op when ``session_id`` is None —
+        ad-hoc pipeline runs don't need the ledger.
+        """
+        if not session_id:
+            return
+        try:
+            mem = self._get_memory()
+            key = self._ctx_key("loki_build_outcomes", session_id)
+            ledger = mem.get(key, []) or []
+            ledger.append({
+                "task_id": task_id[:12],
+                "status": status,
+                "prompt": (prompt or "")[:200],
+                "ts": time.time(),
+            })
+            mem.set(key, ledger[-self._BUILD_OUTCOMES_CAP:])
+        except Exception as e:
+            print(
+                f"⚠️ [BuildOutcomes] append failed for "
+                f"session={session_id} task={task_id[:8]}: {e}")
+
+    def _session_build_outcomes(
+        self, session_id: Optional[str],
+    ) -> Optional[Dict[str, Any]]:
+        """Summarise this session's pipeline outcomes for Loki's planner.
+
+        Returns a compact dict when any pipeline has run in this session
+        (so Loki can tell the user what actually happened), else None.
+        Shape:
+            {
+              "attempts": int,
+              "succeeded": int,
+              "failed": int,
+              "recent_failures": [{"task_id","prompt","status"}, ...],
+            }
+        ``recent_failures`` is capped at the last 3 so the context stays
+        small.
+        """
+        if not session_id:
+            return None
+        try:
+            mem = self._get_memory()
+            key = self._ctx_key("loki_build_outcomes", session_id)
+            ledger = mem.get(key, []) or []
+        except Exception:
+            return None
+        if not ledger:
+            return None
+        succeeded = sum(1 for e in ledger if e.get("status") == "complete")
+        failed = sum(
+            1 for e in ledger
+            if e.get("status") in ("failed", "cancelled", "error"))
+        recent_failures = [
+            {
+                "task_id": e.get("task_id", ""),
+                "prompt": e.get("prompt", ""),
+                "status": e.get("status", ""),
+            }
+            for e in ledger
+            if e.get("status") in ("failed", "cancelled", "error")
+        ][-3:]
+        return {
+            "attempts": len(ledger),
+            "succeeded": succeeded,
+            "failed": failed,
+            "recent_failures": recent_failures,
+        }
 
     async def run_task(
         self,
@@ -2847,25 +3054,20 @@ class EventEmittingRuntime(PARuntime):
                 and all(a.get("agent") in _standalone_agents for a in action_plan.actions)
             )
 
-            _build_keywords = ("build", "create", "produce", "make", "implement",
-                               "generate", "write", "develop", "code", "output",
-                               "pdf", "script", "app", "program", "file",
-                               "upgrade", "integrate", "hot-swap", "train model",
-                               "transformer")
-            # Iterative keywords only trigger pipeline when there's prior output in session
-            _iterative_keywords = ("add", "change", "update", "modify", "refactor",
-                                   "fix", "improve", "redesign", "restyle", "remove",
-                                   "now ", "also ", "instead", "swap", "replace")
             _lower = stripped.lower()
-            _has_build_kw = any(kw in _lower for kw in _build_keywords)
             _has_confirmation = any(kw in _lower for kw in self._CONFIRMATION_WORDS)
             # Check if this session has prior output — if so, iterative words trigger pipeline
             mem = self._get_memory()
             _has_prior_build = bool(mem.get(self._ctx_key("loki_last_source", session_id), ""))
-            if not _has_build_kw and _has_prior_build:
-                _has_build_kw = any(kw in _lower for kw in _iterative_keywords)
-                if _has_build_kw:
-                    print(f"🔄 [Loki] Iterative keyword detected with prior build in session → treating as build request")
+            # _wants_build filters out greeting openers and suggestion-seeking
+            # phrasing ("what's a fun app to build?") that used to trip the
+            # substring-only keyword check. An 11-turn E2E run was repeatedly
+            # pulled into build mode by casual chat before this tightening.
+            _has_build_kw = _wants_build(stripped, has_prior_build=_has_prior_build)
+            if _has_build_kw and _has_prior_build and not any(
+                kw in _lower for kw in _BUILD_KEYWORDS
+            ):
+                print(f"🔄 [Loki] Iterative keyword detected with prior build in session → treating as build request")
 
             # ── Writing-intent detection + writer-routing enforcement ──
             # If the user's prompt is clearly a prose/writing request, the
@@ -3506,7 +3708,18 @@ class EventEmittingRuntime(PARuntime):
                 print(f"⚠️ [Reflection] Journal write failed: {e}")
         except BaseException as e:
             status = "failed"
-            self._emit_to_ctx(ctx, "error", agent="system", content=str(e))
+            _exc_type = type(e).__name__
+            _exc_str = str(e) or "(empty exception message)"
+            _tb_tail = _tb.format_exc()[-2000:]
+            print(
+                f"❌ [Pipeline] task={task_id} failed with "
+                f"{_exc_type}: {_exc_str}\n{_tb_tail}")
+            self._emit_to_ctx(
+                ctx, "error", agent="system",
+                content=f"{_exc_type}: {_exc_str}",
+                traceback_tail=_tb_tail,
+                task_id=task_id,
+            )
             # Write reflection journal entry for failures too
             try:
                 from src.reflection.journal import append_entry
@@ -3528,6 +3741,12 @@ class EventEmittingRuntime(PARuntime):
         finally:
             self._record_task(task_id, query, status,
                               "loki → pipeline", task_start)
+            # Per-session build-outcome ledger. Feeds Loki's planner
+            # context so session recaps can't claim a build succeeded
+            # when every pipeline task this session errored. Keyed by
+            # session_id, capped at 50 entries.
+            self._append_build_outcome(
+                ctx.session_id, task_id, query, status)
             # Persist pipeline events to session store so they survive
             # page reloads. The UI also persists via POST /sessions/{id}/events,
             # but that only works if the browser was watching the SSE stream.

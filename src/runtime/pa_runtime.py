@@ -507,10 +507,19 @@ class PARuntime:
         """Set the agent's LLM based on task complexity (load balancing)."""
         query = state.get("user_query", "")
         if query and hasattr(agent, "set_llm"):
+            _agent_name = type(agent).__name__
+            print(
+                f"🧭 [PA._route_agent_llm] {_agent_name} selecting LLM "
+                f"(task_id={state.get('task_id', '?')}, "
+                f"pref={state.get('model_preference')!r})")
             task_llm = self.llm_provider.get_task_llm(query, state.get("model_preference"))
             agent.set_llm(task_llm)
 
     def planner_node(self, state: AgentState) -> Dict[str, Any]:
+        print(
+            f"🧠 [PA.planner_node] entered task={state.get('task_id', '?')} "
+            f"cycles={state.get('cycles', 0)} "
+            f"messages={len(state.get('messages', []) or [])}")
         messages = state.get("messages", [])
         latest_query = messages[-1].content if messages else ""
         if self._is_complex_query(latest_query):
@@ -1043,6 +1052,18 @@ print("Python version:", sys.version)
                 f"target_mode={initial_state.get('target_mode')!r} "
                 f"target_files={initial_state.get('target_files')!r}\n")
             _sys.stdout.flush()
+        # Always-on trace at the graph.invoke boundary. Cheap (one
+        # print per task) and breaks the "silent 60s" failure class:
+        # if this line appears but nothing from planner_node follows,
+        # the hang is inside LangGraph's first-node dispatch or the
+        # first provider call, not in foci orchestration.
+        _msgs = initial_state.get("messages", []) or []
+        print(
+            f"🚀 [PARuntime.run] graph.invoke "
+            f"task={initial_state.get('task_id', '?')} "
+            f"slug={initial_state.get('task_slug', '?')!r} "
+            f"messages={len(_msgs)} "
+            f"target_mode={initial_state.get('target_mode') or 'sandbox'}")
         result = self.graph.invoke(initial_state, config)
         target_filename = result.get("target_filename") or self._get_target_filename(initial_state.get("focus_manifest"), initial_state.get("user_query", ""))
         task_slug = result.get("task_slug") or initial_state.get("task_slug", "")

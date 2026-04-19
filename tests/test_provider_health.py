@@ -88,6 +88,51 @@ class TestRecordFailure:
         assert s["backoff_until"] is not None
 
 
+class TestPermanentSessionDisable:
+    def test_insufficient_balance_disables_for_session(self, registry):
+        registry.record_failure("deepseek", "insufficient_balance")
+        assert registry.is_available("deepseek") is False
+        s = registry.get_status()["deepseek"]
+        assert s["status"] == "down"
+        # Backoff should be far in the future, not just the 5-min cap
+        assert s["backoff_until"] > 10_000  # seconds
+
+    def test_no_access_disables_for_session(self, registry):
+        registry.record_failure("github", "no_access")
+        assert registry.is_available("github") is False
+        assert registry.get_status()["github"]["status"] == "down"
+
+    def test_session_disable_survives_success(self, registry):
+        """A stray race-success after disable must not re-open the provider."""
+        registry.record_failure("deepseek", "insufficient_balance")
+        registry.record_success("deepseek", 100.0)
+        assert registry.is_available("deepseek") is False
+
+    def test_session_disable_excluded_from_robin(self, registry):
+        registry.record_failure("github", "no_access")
+        registry.record_success("groq", 100.0)
+        pick = registry.select_robin_provider(["github", "groq"])
+        assert pick == "groq"
+
+
+class TestErrorClassification:
+    """Covers the _classify_error helper in llm_provider — lives here because
+    mis-classification is what lets 402/403 slip past the health registry."""
+
+    def test_402_insufficient_balance(self):
+        from src.runtime.llm_provider import _classify_error
+        assert _classify_error("APIStatusError: 402 Insufficient Balance") == "insufficient_balance"
+
+    def test_403_no_access_to_model(self):
+        from src.runtime.llm_provider import _classify_error
+        assert _classify_error("PermissionDeniedError: 403 No access to model: openai/gpt-4o") == "no_access"
+
+    def test_bare_403_without_access_marker_is_unknown(self):
+        # A naked 403 without an access-denied marker shouldn't be permanently disabled
+        from src.runtime.llm_provider import _classify_error
+        assert _classify_error("403") != "no_access"
+
+
 class TestIsAvailable:
     def test_unknown_provider_is_available(self, registry):
         assert registry.is_available("never_seen") is True
