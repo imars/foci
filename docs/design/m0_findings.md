@@ -311,9 +311,16 @@ the fixture against the final output:
 | `ADMIN_NOTE` / monologue leak          | ✅ no leak (PR #341 fix held) |
 
 `diff v1/display-tex.html v4/equation-solver.html` is **not** the
-"exactly 1 line (formula swap)" predicted; it is `2c2,4c4-95` —
-essentially every byte differs because the basename mismatch caused
-INITIAL BUILD, not a fix-turn surgical edit.
+"exactly 1 line (formula swap)" predicted; the hunk header is
+`2c2` + `4,40c4,95` — essentially every byte differs because the
+basename mismatch caused INITIAL BUILD, not a fix-turn surgical edit.
+
+> Note — fixture quoting drift. §2 above quotes the fixture line as
+> `$$E=mc^2$$` (no spaces). The on-disk fixture is `$$E = mc^2$$`
+> (with spaces, MD5 `c84c401a…` unchanged across all three readings).
+> The §2 quote is a transcription error in the original baseline doc,
+> not a fixture mutation; flagged here so future readers don't read it
+> as evidence of a stealth edit.
 
 ### Verdict
 
@@ -322,8 +329,9 @@ dimension correctly (the coder writes under `display-tex/`, no longer
 top-level), and P1 preserved the v1 fixture exactly. But the coder
 read the wrong basename inside the sub-project, so the fix-turn
 contract never fired on the right file, and the same regression class
-recurred at the new path: 7 of the 8 regressions from §2 reappear in
-v4. The decomposition + P1 framing remains correct, but a third bug
+recurred at the new path: all 7 of the §2 baseline regressions
+reappear in v4 (the new formula-swap and monologue-leak rows are the
+only ✅). The decomposition + P1 framing remains correct, but a third bug
 sits between routing and reading — `target_filename` is pinned to
 `display-tex.html` by `add_task` and then overridden (or simply not
 forwarded) before CoderAgent's `_resolve_existing_path` runs.
