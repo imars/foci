@@ -48,6 +48,18 @@ from src.api.runtime_wrapper import _is_discussion_question, _wants_build
     "thoughts on using Tailwind?",
     "any thoughts on the color palette?",
     "would you recommend a local-first approach?",
+    # Mixed prompt: question followed by a trailing length directive.
+    # Previously knocked out of discussion mode because it doesn't end
+    # with "?". Now caught via the deferral + contains-"?" path.
+    "Hi Loki — I want to build an equation editor and solver. "
+    "Before we start, what's a sensible v1 scope, and what should we "
+    "leave for later iterations? Two short paragraphs.",
+    # Same shape, no deferral marker, caught via the any-sentence
+    # interrogative scan.
+    "I'm thinking about a markdown note app. What should v1 include? "
+    "Keep it brief.",
+    # "what's a sensible …?" alone, trailing format hint.
+    "what's a sensible v1 scope? One paragraph please.",
 ])
 def test_discussion_prompts_route_to_chat(msg):
     assert _is_discussion_question(msg) is True, (
@@ -135,3 +147,17 @@ def test_question_without_discussion_interrogative_not_discussion():
     # A random question mark on an otherwise-directive prompt shouldn't
     # trip the gate. "build me X, ok?" ends with "?" but opens imperatively.
     assert _is_discussion_question("build me a tetris clone, ok?") is False
+
+
+def test_trailing_length_directive_does_not_knock_out_discussion():
+    """Regression: a mid-prompt question followed by a length/format
+    directive like "Two short paragraphs." used to fail detection
+    because the prompt no longer ended with "?". The equation-editor
+    T1 prompt from ``unruffled-franklin-e0284b`` hit this exact shape.
+    """
+    msg = (
+        "Hi Loki — I want to build an equation editor and solver. "
+        "Before we start, what's a sensible v1 scope, and what should we "
+        "leave for later iterations? Two short paragraphs."
+    )
+    assert _is_discussion_question(msg) is True
