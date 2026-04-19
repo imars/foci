@@ -147,3 +147,71 @@ no-op.
    BEGINNING_FILE_WRITE … FILE_CONTENT:` monologue pattern should be
    stripped (or the output rejected) before writing. Not part of P1;
    flag separately.
+
+## Post-P1 re-run (2026-04-19)
+
+**Null result, not a refutation of P1.** The router never handed the
+coder the sub-project fixture, so the fix-turn contract never fired;
+what follows is evidence that M3 gates the M0 re-read, not evidence
+about P1's surgical-edit behaviour.
+
+Re-ran the identical baseline prompt against a Loki server restarted
+from `main` with P1 merged (PR [#337](https://github.com/imars/foci/pull/337)).
+
+- **Task:** `80a054a5b4b8`, session `m0-postP1-2026-04-19`, submitted
+  via `POST /api/tasks` against `localhost:7860`.
+- **P1 verified in the running tree:**
+  `src/skills/editing_skill.py` exposes `begin_turn` (line 80) and
+  `mark_read` (line 90); `src/agents/coder.py` has the `is_fix_turn`
+  branch (line 1190).
+- **Fixture staged:** `out/equation-solver/display-tex/v1/display-tex.html`
+  with MD5 `c84c401a63cef682269db2aaf6baf0b4` (matches the hand-authored
+  reference fixture).
+
+### Fixture MD5 — before vs after
+
+```
+before: c84c401a63cef682269db2aaf6baf0b4
+after : c84c401a63cef682269db2aaf6baf0b4
+```
+
+**The sub-project fixture was not touched** — identical SHA to the
+baseline run. As in baseline §1, Loki routed to the top-level
+`equation-solver` slug instead of the nested `display-tex/` sub-project
+and produced two full-file rewrites at
+`out/equation-solver/v1/equation-solver.html` and
+`out/equation-solver/v2/equation-solver.html` (overwriting the
+baseline's v1/v2; v3 from baseline is untouched).
+
+### Regression table (vs the fixture), new `v1/equation-solver.html`
+
+| Feature in fixture                   | Preserved? |
+|--------------------------------------|------------|
+| Target formula `a^2+b^2=c^2` present | ✅ (3 occurrences, including the raw-string MathJax payload) |
+| `E=mc^2` removed                     | ✅ |
+| `background: #111` (dark theme)      | ❌ light theme (`background-color: #f0f0f0`) |
+| `color: #eee`                        | ❌ dropped (default text color) |
+| `#status` div + "typesetting…" copy  | ❌ removed |
+| Subtitle paragraph                   | ❌ removed |
+| Custom `-apple-system` font stack    | ❌ replaced with `Arial, sans-serif` |
+| `<div id="display">$$…$$</div>`      | ❌ replaced with `#output` / `#input` containers |
+| `__mathjax_ready__` window flag      | ❌ not set (tester pass-signal broken) |
+| `ADMIN_NOTE`/`BEGINNING_FILE_*` leak | ✅ no monologue leak this time (consistent with the #341 strip landing) |
+
+`v2/equation-solver.html` is byte-identical to `v1` (`diff` is silent),
+i.e. a second full-file rewrite produced the same output.
+
+### Verdict
+
+**P1 did not get exercised.** The fix-turn contract only fires when an
+existing in-scope file is handed to the coder (`is_fix_turn` requires
+`existing_code`). Because the L1 router still resolves this prompt to
+the top-level `equation-solver` slug rather than the nested
+`display-tex/v1/display-tex.html` target, the coder is invoked as a
+fresh build — exactly the regression path P1 is designed not to touch.
+
+Therefore **Milestone 3 (sub-project routing) is a hard prerequisite
+for a clean re-read of M0**: until the router targets the nested path,
+P1's effect on the surgical-edit vs full-rewrite distinction cannot be
+observed via this fixture. Scoping work for M3 is already captured in
+PR [#343](https://github.com/imars/foci/pull/343).
