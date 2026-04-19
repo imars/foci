@@ -19,8 +19,25 @@ sys.path.insert(0, str(PROJECT_ROOT / "src"))
 # ── Pytest markers ──────────────────────────────────────────────────────────
 
 def pytest_configure(config):
-    config.addinivalue_line("markers", "live: requires a real LLM (skip with -m 'not live')")
+    config.addinivalue_line(
+        "markers",
+        "live: requires a real LLM; skipped unless FOCI_LIVE_TESTS=1 is set",
+    )
     config.addinivalue_line("markers", "integration: tests that hit real Ollama models (slow)")
+
+
+def pytest_collection_modifyitems(config, items):
+    """Skip @pytest.mark.live tests unless FOCI_LIVE_TESTS=1.
+
+    Live tests hit a real LLM and routinely exceed the default 20s pytest-timeout,
+    which blocks the whole suite on a dev laptop. Opt in explicitly to run them.
+    """
+    if os.environ.get("FOCI_LIVE_TESTS") == "1":
+        return
+    skip_live = pytest.mark.skip(reason="live test; set FOCI_LIVE_TESTS=1 to run")
+    for item in items:
+        if "live" in item.keywords:
+            item.add_marker(skip_live)
 
 
 # ── Focus data fixtures ─────────────────────────────────────────────────────

@@ -960,7 +960,12 @@ class CoderAgent:
             )
             if selected:
                 # Health check: verify Ollama model is responsive before committing
-                if selected not in ("__openrouter__", "__groq__") and "cloud" not in selected:
+                # Skip the Ollama health probe for any remote sentinel
+                # (__cerebras__, __github__, …) — it would spuriously flag
+                # them "not responsive" and escalate off a perfectly
+                # healthy remote.
+                is_remote = selected.startswith("__") and selected.endswith("__")
+                if not is_remote and "cloud" not in selected:
                     if not _check_ollama_model(selected):
                         print(f"⚠️ [CoderAgent] Model {selected} not responsive — escalating")
                         escalated = self.model_selector.escalate(selected)

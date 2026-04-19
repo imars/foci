@@ -306,14 +306,16 @@ class PARuntime:
         workflow.add_node("planner", self.planner_node)
         workflow.add_node("researcher", self.researcher_node)
         workflow.add_node("architect", self.architect_node)
+        workflow.add_node("analyst", self.analyst_node)
         workflow.add_node("coder", self.coder_node)
         workflow.add_node("tester", self.tester_node)
         workflow.add_node("executor", self.executor_node)
         workflow.add_node("loki_intervention", self.loki_intervention_node)
         workflow.set_entry_point("planner")
-        workflow.add_conditional_edges("planner", self._route_next, {"planner": "planner", "researcher": "researcher", "architect": "architect", "coder": "coder", "tester": "tester", "executor": "executor", END: END})
-        workflow.add_conditional_edges("researcher", self._route_next, {"planner": "planner", "researcher": "researcher", "architect": "architect", "coder": "coder", END: END})
+        workflow.add_conditional_edges("planner", self._route_next, {"planner": "planner", "researcher": "researcher", "architect": "architect", "analyst": "analyst", "coder": "coder", "tester": "tester", "executor": "executor", END: END})
+        workflow.add_conditional_edges("researcher", self._route_next, {"planner": "planner", "researcher": "researcher", "architect": "architect", "analyst": "analyst", "coder": "coder", END: END})
         workflow.add_conditional_edges("architect", self._route_next, {"planner": "planner", "coder": "coder", END: END})
+        workflow.add_conditional_edges("analyst", self._route_next, {"planner": "planner", "coder": "coder", END: END})
         workflow.add_conditional_edges("coder", self._route_next, {"planner": "planner", "coder": "coder", "tester": "tester", "executor": "executor", END: END})
         workflow.add_conditional_edges("tester", self._route_next, {"planner": "planner", "coder": "coder", "tester": "tester", "loki_intervention": "loki_intervention", "executor": "executor", END: END})
         workflow.add_conditional_edges("loki_intervention", self._route_next, {"coder": "coder", "tester": "tester", END: END})
@@ -522,11 +524,41 @@ class PARuntime:
             f"messages={len(state.get('messages', []) or [])}")
         messages = state.get("messages", [])
         latest_query = messages[-1].content if messages else ""
-        if self._is_complex_query(latest_query):
-            next_role = "researcher"
-        else:
-            next_role = _BOOTSTRAP["heuristic_routing"]["default_after_planner"]
-        response = f"NEXT_STEP: Analyze query and route accordingly\nREASON: Hybrid ChromaDB routing applied\nASSIGNED_ROLE: {next_role}\nNEXT_FOCUS_ID: {state.get('current_focus_id')}"
+
+        # Delegate routing to PlannerAgent — unlocks the full role set
+        # (researcher/architect/analyst/coder/tester/executor/planner/END)
+        # via LLM judgment. Fall back to the old heuristic only when no
+        # LLM is wired up (mock mode / CI without credentials).
+        use_heuristic = self.planner is None or getattr(self.planner, "use_mock", False)
+        if not use_heuristic:
+            try:
+                response, next_role = self.planner.plan(state, state.get("focus_manifest", {}))
+            except Exception as e:
+                print(f"⚠️ [PA.planner_node] PlannerAgent failed: {e} — heuristic fallback")
+                use_heuristic = True
+
+        if use_heuristic:
+            if self._is_complex_query(latest_query):
+                next_role = "researcher"
+            else:
+                next_role = _BOOTSTRAP["heuristic_routing"]["default_after_planner"]
+            response = (
+                f"NEXT_STEP: Analyze query and route accordingly\n"
+                f"REASON: Hybrid ChromaDB routing applied\n"
+                f"ASSIGNED_ROLE: {next_role}\n"
+                f"NEXT_FOCUS_ID: {state.get('current_focus_id')}"
+            )
+
+        # Invariants — trust the planner's role choice but enforce pipeline
+        # preconditions that it can't know about from state alone.
+        architect_calls = state.get("architect_calls", 0)
+        coder_runs = state.get("coder_runs", 0)
+        if architect_calls >= 1 and coder_runs == 0 and next_role != "coder":
+            print(f"[PA] Just completed Architect → overriding {next_role} → CODER (no early END)")
+            next_role = "coder"
+        elif str(next_role).lower() == "end" and not state.get("success", False):
+            print("[PA] Planner picked END without success flag → routing to coder instead")
+            next_role = "coder"
 
         # === EMERGENCY LOOP-BREAKER (precautionary redundancy with planner.py) ===
         if "Hybrid ChromaDB routing applied" in response:
@@ -544,6 +576,43 @@ class PARuntime:
         state["cycles"] = state.get("cycles", 0) + 1
         self.vector_memory.add([latest_query], [{"type": "user_query", "cycle": state["cycles"]}])
         return self._carry_preferences(state, {"messages": [AIMessage(content=response)], "next_role": next_role, "llm_stats": updated_stats, "cycles": state["cycles"], "consecutive_routing": state.get("consecutive_routing", 0)})
+
+    def analyst_node(self, state: AgentState) -> Dict[str, Any]:
+        print("[PA] 📊 ANALYST invoked (full node)")
+        messages = state.get("messages", [])
+        query = state.get("user_query") or (messages[-1].content if messages else "")
+        query_lower = query.lower()
+
+        # Infer scope from context — matches runtime_nodes.analyst_node
+        scope = "full"
+        if "signal" in query_lower:
+            scope = "signals"
+        elif "task" in query_lower or "history" in query_lower:
+            scope = "tasks"
+        elif "cpu" in query_lower or "memory" in query_lower or "disk" in query_lower:
+            scope = "system"
+        elif "reflect" in query_lower or "pattern" in query_lower:
+            scope = "reflections"
+
+        try:
+            from src.agents.analyst import AnalystAgent
+            analyst = AnalystAgent(signal_bus=self.signal_bus, llm=self.llm_provider.llm)
+            report = analyst.analyze(query=query, scope=scope)
+            response = f"ANALYST REPORT:\n{report}\nReturning to planner for next decision."
+            next_role = "planner"
+        except Exception as e:
+            print(f"⚠️ Analyst error: {e}")
+            response = f"Analyst unavailable ({e}) — returning to planner."
+            next_role = "planner"
+
+        updated_stats = self._update_llm_stats(state)
+        state["cycles"] = state.get("cycles", 0) + 1
+        return self._carry_preferences(state, {
+            "messages": [AIMessage(content=response)],
+            "next_role": next_role,
+            "llm_stats": updated_stats,
+            "cycles": state["cycles"],
+        })
 
     def researcher_node(self, state: AgentState) -> Dict[str, Any]:
         print("[PA] 🔬 RESEARCHER invoked (full node)")
