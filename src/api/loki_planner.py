@@ -20,6 +20,14 @@ class LokiActionPlan:
     # intent was detected for this turn. See SCHEDULE_GUIDANCE in the
     # system prompt below for the expected shape.
     schedule: Optional[Dict[str, Any]] = None
+    # Session-scoped "current project" slug carried forward from the
+    # last successful pipeline build. Populated by plan() when
+    # run_pipeline=true AND build_outcomes has a last_successful_slug.
+    # _generate_task_slug honors it below extract_pinned_slug but above
+    # the LLM pick, so a bare "fix that bug" follow-up lands in the
+    # same out/<slug>/ as the prior build. Not emitted by the LLM —
+    # this is a runtime-injected field.
+    slug_hint: Optional[str] = None
 
 
 SYSTEM_PROMPT = """You are Loki, an intelligent AI agent orchestrator. You GET THINGS DONE. Given a user message, decide what to do.
@@ -325,6 +333,25 @@ def plan(user_prompt: str, conversation_history: List[Dict],
     system = SYSTEM_PROMPT.format(proactivity=proactivity, context=context)
     prompt = f"{system}\n\nUser: {user_prompt}"
 
+    # Session-scoped "current project" slug. Pulled out once so it can
+    # be stamped onto the parsed plan below whenever the planner says
+    # run_pipeline=true — see the stamp block after _parse_plan.
+    last_successful_slug: Optional[str] = None
+    if isinstance(build_outcomes, dict):
+        raw = build_outcomes.get("last_successful_slug")
+        if isinstance(raw, str) and raw:
+            last_successful_slug = raw
+
+    def _stamp(plan_obj: LokiActionPlan) -> LokiActionPlan:
+        # Only carry the slug forward on build turns. Chat-only turns
+        # don't spawn a pipeline, so the hint would be wasted context.
+        # _generate_task_slug still lets an explicit out/<slug>/ path
+        # win via extract_pinned_slug, so this hint is a soft default.
+        if plan_obj.run_pipeline and last_successful_slug \
+                and not plan_obj.slug_hint:
+            plan_obj.slug_hint = last_successful_slug
+        return plan_obj
+
     try:
         # focus_024 inc.3 — opt-in streaming path. When the caller
         # supplied a stream_fn AND streaming.enabled AND the provider
@@ -345,7 +372,7 @@ def plan(user_prompt: str, conversation_history: List[Dict],
             # (chunks don't always carry usage_metadata); the atomic
             # agent_message emitted downstream is what consumers rely on.
             text = streamed_text.strip()
-            return _parse_plan(text)
+            return _stamp(_parse_plan(text))
 
         response = llm.invoke(prompt)
         # focus_019 inc.1 — accumulate token usage into llm_stats
@@ -356,7 +383,7 @@ def plan(user_prompt: str, conversation_history: List[Dict],
         except Exception:
             pass
         text = response.content.strip()
-        return _parse_plan(text)
+        return _stamp(_parse_plan(text))
     except Exception as e:
         print(f"⚠️ [Loki Planner] LLM call failed: {type(e).__name__}: {e}")
         # focus_020 inc.2 — surface the failure as a structured AgentError
