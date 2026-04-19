@@ -84,11 +84,39 @@ priority_sambanova:
   - Meta-Llama-3.2-3B-Instruct       # Fast 3B fallback
 
 priority_github:
-  - openai/gpt-4o                    # GPT-4o, strong all-rounder
-  - openai/gpt-4.1                   # GPT-4.1, long-context
-  - openai/o3-mini                   # o3 reasoning (mini tier)
-  - xai/grok-3                       # Grok 3 via GitHub Models
-  - meta/llama-3.3-70b-instruct      # 70B fallback
+  # Full list of models confirmed accessible by probe on 2026-04-19.
+  # Ordered roughly by utility for code-gen + chat; rate-limit tier is noted.
+  # Removed from the previous list: openai/o3-mini (403, paid tier only).
+  # ── Large, strong generalists ──────────────────────────────
+  - openai/gpt-4.1                                 # 1M ctx, strongest all-rounder (high tier)
+  - openai/gpt-4o                                  # fast multimodal (high tier)
+  - xai/grok-3                                     # Grok 3 (custom tier)
+  - meta/llama-4-maverick-17b-128e-instruct-fp8    # Llama 4 MoE (high tier)
+  - meta/llama-3.3-70b-instruct                    # 70B OSS (high tier)
+  - meta/meta-llama-3.1-405b-instruct              # 405B OSS (high tier)
+  - deepseek/deepseek-v3-0324                      # coding-strong OSS (high tier)
+  - cohere/cohere-command-r-plus-08-2024           # RAG/tools (high tier)
+  # ── Coding / reasoning specialists ─────────────────────────
+  - mistral-ai/codestral-2501                      # code-specialized (low tier)
+  - deepseek/deepseek-r1-0528                      # R1 reasoning, latest (custom tier)
+  - deepseek/deepseek-r1                           # R1 reasoning (custom tier)
+  - microsoft/phi-4-mini-reasoning                 # lightweight math/reasoning (low tier)
+  # ── Mid — fast + cheap ─────────────────────────────────────
+  - openai/gpt-4.1-mini                            # cheap/fast (low tier)
+  - openai/gpt-4o-mini                             # cheap/fast multimodal (low tier)
+  - xai/grok-3-mini                                # reasoning-focused mini (custom tier)
+  - meta/llama-4-scout-17b-16e-instruct            # 10M-token ctx (high tier)
+  - cohere/cohere-command-a                        # efficient agentic (low tier)
+  - mistral-ai/mistral-medium-2505                 # strong generalist (low tier)
+  - mistral-ai/mistral-small-2503                  # 128k multimodal (low tier)
+  # ── Small — lowest latency / fallback ──────────────────────
+  - openai/gpt-4.1-nano                            # nano, lowest latency (low tier)
+  - meta/meta-llama-3.1-8b-instruct                # 8B fallback (low tier)
+  - microsoft/phi-4-mini-instruct                  # 3.8B SLM (low tier)
+  - mistral-ai/ministral-3b                        # 3B edge-class (low tier)
+  - cohere/cohere-command-r-08-2024                # Command R (low tier)
+  # ── Vision ─────────────────────────────────────────────────
+  - meta/llama-3.2-90b-vision-instruct             # 90B vision (high tier)
 
 priority_deepseek:
   - deepseek-chat                    # DeepSeek V3 (deepseek-chat endpoint)
