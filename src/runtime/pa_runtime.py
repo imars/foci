@@ -430,7 +430,8 @@ class PARuntime:
             return False
         return True
 
-    def _generate_task_slug(self, user_query: str) -> str:
+    def _generate_task_slug(self, user_query: str,
+                            slug_hint: Optional[str] = None) -> str:
         """Generate a short kebab-case project slug from the user query.
 
         Pipeline versioning is handled separately by ``output_version``
@@ -439,11 +440,14 @@ class PARuntime:
         ``out/foo-v1/v1/foo-v1.html`` and user mentions like
         ``out/foo/`` silently miss.
 
-        When the prompt names an existing ``out/<slug>/...`` path, that
-        mention is authoritative and short-circuits the LLM pick.
-        Without this, an iterative "fix that — the file is at
-        out/equation-solver/v1/equation-solver.html" lands in a fresh
-        slug derived from the correction's keywords.
+        Precedence (highest → lowest):
+        1. ``extract_pinned_slug`` — explicit ``out/<slug>/`` path in
+           the prompt. An authoritative user mention always wins.
+        2. ``slug_hint`` — session-scoped "current project" slug carried
+           forward by the planner from the last successful build. Wins
+           over the LLM pick so conversational follow-ups like
+           "fix that bug" stay on the same project.
+        3. LLM pick, then keyword fallback.
         """
         import re as _re
         from src.skills.slug_resolver import extract_pinned_slug
@@ -452,6 +456,13 @@ class PARuntime:
             pinned = _strip_version_suffix(pinned)
             print(f"📁 [PA] Task slug (path-pinned): {pinned}")
             return pinned
+        if slug_hint:
+            hint_clean = _re.sub(r'[^a-z0-9-]', '-', str(slug_hint).lower())
+            hint_clean = _re.sub(r'-+', '-', hint_clean).strip('-')[:30]
+            hint_clean = _strip_version_suffix(hint_clean)
+            if hint_clean and len(hint_clean) >= 2:
+                print(f"📁 [PA] Task slug (carried): {hint_clean}")
+                return hint_clean
         # Try LLM first
         try:
             result = self.llm_provider.get_llm(remote=True).invoke(
@@ -485,7 +496,8 @@ class PARuntime:
                   target_files: Optional[list] = None,
                   self_modify_worktree: Optional[str] = None,
                   workspace_id: Optional[str] = None,
-                  workspace_root: Optional[str] = None) -> Tuple[str, AgentState]:
+                  workspace_root: Optional[str] = None,
+                  slug_hint: Optional[str] = None) -> Tuple[str, AgentState]:
         """Build the initial AgentState for a new pipeline task.
 
         target_mode / target_files are the self-modify pipeline mode
@@ -506,7 +518,7 @@ class PARuntime:
         # pollute the LLM context and cause failures on subsequent runs.
         initial_messages = [HumanMessage(content=user_query)]
         saved_stats = self.memory.get("llm_stats", {"calls": 0, "model": self.model_name, "total_tokens": 0})
-        task_slug = self._generate_task_slug(user_query)
+        task_slug = self._generate_task_slug(user_query, slug_hint=slug_hint)
         # If this slug already has a prior versioned file on disk, pin
         # the extension to match — a follow-up "add counter + break timer"
         # to an existing HTML pomodoro must land in the same .html, not

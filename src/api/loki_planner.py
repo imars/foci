@@ -26,6 +26,14 @@ class LokiActionPlan:
     # results in context, up to MAX_LOOKUP_ROUNDS. See loki_tools for
     # the available tool surface.
     lookups: List[Dict[str, Any]] = field(default_factory=list)
+    # Session-scoped "current project" slug carried forward from the
+    # last successful pipeline build. Populated by plan() when
+    # run_pipeline=true AND build_outcomes has a last_successful_slug.
+    # _generate_task_slug honors it below extract_pinned_slug but above
+    # the LLM pick, so a bare "fix that bug" follow-up lands in the
+    # same out/<slug>/ as the prior build. Not emitted by the LLM —
+    # this is a runtime-injected field.
+    slug_hint: Optional[str] = None
 
 
 # Cap on how many lookup rounds the planner can chain before being forced
@@ -635,6 +643,42 @@ def plan(user_prompt: str, conversation_history: List[Dict],
     tool_results: List[Dict[str, Any]] = []
     last_plan: Optional[LokiActionPlan] = None
 
+    # Slug carry-forward (#330): if the prior pipeline run in this session
+    # produced an output, stamp the next build's plan with that slug so
+    # bare follow-ups ("fix that bug") don't spawn a fresh slug. Soft
+    # default — explicit out/<slug>/ paths in the prompt still win via
+    # extract_pinned_slug.
+    last_successful_slug: Optional[str] = None
+    if build_outcomes:
+        raw = build_outcomes.get("last_successful_slug")
+        if isinstance(raw, str) and raw:
+            last_successful_slug = raw
+
+    def _stamp(plan_obj: LokiActionPlan) -> LokiActionPlan:
+        if plan_obj.run_pipeline and last_successful_slug \
+                and not plan_obj.slug_hint:
+            plan_obj.slug_hint = last_successful_slug
+        return plan_obj
+
+    # Session-scoped "current project" slug. Pulled out once so it can
+    # be stamped onto the parsed plan below whenever the planner says
+    # run_pipeline=true — see the stamp block after _parse_plan.
+    last_successful_slug: Optional[str] = None
+    if isinstance(build_outcomes, dict):
+        raw = build_outcomes.get("last_successful_slug")
+        if isinstance(raw, str) and raw:
+            last_successful_slug = raw
+
+    def _stamp(plan_obj: LokiActionPlan) -> LokiActionPlan:
+        # Only carry the slug forward on build turns. Chat-only turns
+        # don't spawn a pipeline, so the hint would be wasted context.
+        # _generate_task_slug still lets an explicit out/<slug>/ path
+        # win via extract_pinned_slug, so this hint is a soft default.
+        if plan_obj.run_pipeline and last_successful_slug \
+                and not plan_obj.slug_hint:
+            plan_obj.slug_hint = last_successful_slug
+        return plan_obj
+
     try:
         for round_idx in range(MAX_LOOKUP_ROUNDS + 1):
             is_final_round = (round_idx == MAX_LOOKUP_ROUNDS)
@@ -668,7 +712,7 @@ def plan(user_prompt: str, conversation_history: List[Dict],
                 # tried to emit — they won't be executed.
                 if is_final_round and last_plan.lookups:
                     last_plan.lookups = []
-                return last_plan
+                return _stamp(last_plan)
 
             # Execute requested lookups and feed results back next round.
             # Notify the caller (runtime) so it can surface progress to the
@@ -687,7 +731,8 @@ def plan(user_prompt: str, conversation_history: List[Dict],
 
         # Defensive: loop should always return inside, but if it falls
         # through (e.g. MAX_LOOKUP_ROUNDS is 0), surface whatever we have.
-        return last_plan or LokiActionPlan(reply="I'm here — what can I help you with?")
+        return _stamp(last_plan) if last_plan else LokiActionPlan(
+            reply="I'm here — what can I help you with?")
     except Exception as e:
         print(f"⚠️ [Loki Planner] LLM call failed: {type(e).__name__}: {e}")
         # focus_020 inc.2 — surface the failure as a structured AgentError
