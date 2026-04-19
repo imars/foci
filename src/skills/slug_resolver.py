@@ -18,7 +18,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 
 # Matches an `out/<slug>` reference inside a user prompt. The slug
@@ -29,6 +29,20 @@ from typing import List, Tuple
 # full path (explicit build-target naming).
 _OUT_PATH_RE = re.compile(
     r"\bout/([a-z0-9][a-z0-9-]*)(/[^\s)>\"'`]*)?(?=[\s)>\"'`]|$)"
+)
+
+# Matches `out/<app>/<sub>/[v<N>/]<file>` where <sub> is NOT a `v<digits>`
+# version segment. Group names mirror the sub-project design note §4.
+# The `(?!v\d+)` lookahead is what distinguishes a sub-project from a
+# top-level versioned build: `out/foo/v1/foo.html` is top-level
+# (no sub-project); `out/foo/display-tex/v1/display-tex.html` is nested.
+_SUB_PATH_RE = re.compile(
+    r"\bout/"
+    r"(?P<app>[a-z0-9][a-z0-9-]*)/"
+    r"(?!v\d+(?:/|\b))"
+    r"(?P<sub>[a-z0-9][a-z0-9-]*)/"
+    r"(?:v(?P<version>\d+)/)?"
+    r"(?P<basename>[^\s)>\"'`/]+)"
 )
 
 
@@ -74,6 +88,115 @@ def extract_pinned_slug(prompt: str,
         if has_tail:
             return slug
     return ""
+
+
+@dataclass
+class PinnedFile:
+    """A nested `out/<app>/<sub>/…` reference extracted from a prompt.
+
+    Returned by ``extract_pinned_file``. The four fields are independent
+    dimensions of the path template described in
+    ``docs/design/sub_project_routing.md`` §3:
+
+      out / app / sub / f"v{version}" / basename
+
+    ``version`` is optional because the user may or may not name a
+    specific version. ``existed`` records whether the full path
+    resolved to a real file on disk at extraction time — the caller
+    uses this as the "is the user pointing at a prior build?" signal.
+    """
+    app: str
+    sub: str
+    version: Optional[int]
+    basename: str
+    existed: bool
+
+
+def extract_pinned_file(prompt: str,
+                        out_root: Path = Path("out")) -> Optional[PinnedFile]:
+    """Return the nested `out/<app>/<sub>/…` reference in ``prompt``.
+
+    Extends ``extract_pinned_slug`` one segment deeper so a prompt like
+    ``In out/equation-solver/display-tex/v1/display-tex.html, change X``
+    resolves to ``(app="equation-solver", sub="display-tex",
+    version=1, basename="display-tex.html")`` — enabling the coder to
+    edit the nested file in place rather than rebuilding the top-level
+    app. See ``docs/design/sub_project_routing.md`` §4.
+
+    Returns ``None`` when the prompt names no sub-project path, or when
+    the only match is a prose false-positive (the full path must exist
+    on disk). Top-level references like ``out/foo/v1/foo.html`` are
+    deliberately not matched — the ``(?!v\\d+)`` guard in
+    ``_SUB_PATH_RE`` keeps those in the single-segment regime handled
+    by ``extract_pinned_slug``.
+
+    Later matches win on multi-mention prompts, mirroring
+    ``extract_pinned_slug``'s corrective-prompt handling.
+    """
+    if not prompt:
+        return None
+    matches = list(_SUB_PATH_RE.finditer(prompt))
+    if not matches:
+        return None
+    for m in reversed(matches):
+        app = m.group("app")
+        sub = m.group("sub")
+        raw_version = m.group("version")
+        version = int(raw_version) if raw_version else None
+        basename = m.group("basename")
+        # Build the candidate path and check existence. A match that
+        # doesn't resolve to a real file is almost certainly prose
+        # (stack trace quotes, documentation snippets) rather than a
+        # fix directive — skip it so the slug picker can do its thing.
+        candidate = out_root / app / sub
+        if version is not None:
+            candidate = candidate / f"v{version}" / basename
+        else:
+            candidate = candidate / basename
+        existed = candidate.is_file()
+        if existed:
+            return PinnedFile(app=app, sub=sub, version=version,
+                              basename=basename, existed=True)
+    return None
+
+
+def versioned_dir(task_slug: str,
+                  sub_project: Optional[str],
+                  version: int,
+                  out_root: str = "out") -> str:
+    """Return the string form of ``out/<task_slug>/<sub?>/v<N>``.
+
+    Single source of truth for the versioned-directory path template
+    used by pa_runtime and coder write/read sites. The sub-project
+    segment is inserted between the app slug and the version dir;
+    absent a sub-project, the layout is identical to the pre-M3
+    ``out/<slug>/v<N>`` convention. See
+    ``docs/design/sub_project_routing.md`` §3.
+    """
+    parts = [out_root]
+    if task_slug:
+        parts.append(task_slug)
+    if sub_project:
+        parts.append(sub_project)
+    parts.append(f"v{version}")
+    return "/".join(parts)
+
+
+def project_dir(task_slug: str,
+                sub_project: Optional[str],
+                out_root: str = "out") -> str:
+    """Return ``out/<task_slug>/<sub?>`` — the unversioned project root.
+
+    Used for symlinks and git-commit scope: the "latest" symlink and
+    per-project commit live at the project root, one level above the
+    ``v<N>`` version dirs.
+    """
+    parts = [out_root]
+    if task_slug:
+        parts.append(task_slug)
+    if sub_project:
+        parts.append(sub_project)
+    return "/".join(parts)
 
 
 @dataclass

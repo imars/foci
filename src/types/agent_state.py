@@ -35,6 +35,22 @@ class AgentState(TypedDict):
     current_step_index: Optional[int]              # Which build step we're on (0-based)
     current_step: Optional[Dict[str, str]]         # The active step dict {step, test}
     task_slug: Optional[str]                         # Short project name for output subfolder (e.g. "rubiks-cube")
+    # Sub-project segment (M3) — set when add_task resolves a prompt
+    # naming a nested out/<app>/<sub>/… path via extract_pinned_file.
+    # Inserted between task_slug and the v<N> version dir, so the coder
+    # reads/writes at out/<task_slug>/<sub_project>/v<N>/<target_filename>
+    # instead of the top-level out/<task_slug>/v<N>/… layout. See
+    # docs/design/sub_project_routing.md §3.
+    sub_project: Optional[str]
+    # First-turn fix-turn signal (M3). Set by add_task when a sub-project
+    # extraction hit an existing file on disk — i.e. the prompt is
+    # "change X in this existing file", not "build a fresh X". Without
+    # this, is_incremental in coder.py requires tester_feedback or a
+    # prior step_idx, which is never true on the first turn of a
+    # session, so the first turn falls through to INITIAL BUILD (full
+    # rewrite) and the fixture gets wiped before the fix-turn contract
+    # can fire on subsequent iterations.
+    iterative_refinement: Optional[bool]
     output_version: Optional[int]                    # Current output version (1, 2, 3...) — increments on each coder write
     model_preference: Optional[str]                  # User-requested model constraint: "local", "cloud", or specific model name
     coding_mode: Optional[str]                       # User-requested coding mode: "diff" (snippet-based) or "full" (full-file)
@@ -64,16 +80,9 @@ class AgentState(TypedDict):
     # is set, so the planner and coder know what's in the target repo.
     workspace_tree: Optional[str]                       # Condensed file tree from git ls-files
     workspace_summary: Optional[str]                    # Key file summaries (README, configs)
-    # Iterative refinement: true when this pipeline run is editing an
-    # existing versioned file at out/{task_slug}/v{N}/, false for fresh
-    # builds. Set in init_state by detecting a prior versioned source
-    # file for the slug. Read by CoderAgent.run() to gate whether to
-    # use surgical tool-mode edits (preserve unchanged code) vs full
-    # rewrites. Conv3 E2E (2026-04-19) showed this flag was always
-    # False because nothing set it, so user-driven fix turns always
-    # full-rewrote and dropped adjacent code. See coder.py near
-    # is_iterative_refinement read for the downstream consumer.
-    iterative_refinement: Optional[bool]
+    # (iterative_refinement field is declared above near sub_project; the
+    # M3 docstring there subsumes the conv3 E2E discovery this branch
+    # documented separately.)
     # Observation-log correlation (M0). When the pipeline is dispatched
     # from the API layer, this carries the session_id so L2 node
     # observations can cross-join with L1 events under the same session.
