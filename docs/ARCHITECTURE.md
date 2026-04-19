@@ -74,13 +74,33 @@ Most agents load configuration from a companion `.yaml` file (no hard-coded prom
 ## Pipeline Flow
 
 ```
-User prompt → Planner → Researcher → Architect → Coder → Tester → Output
-                 ↑                                   |         |
-                 |                    (model escalation)       |
-                 └──────────── (retry on failure) ─────────────┘
+User prompt
+    │
+    ▼
+loki_planner.plan()  ──────────────► chat reply (no dispatch)
+    │
+    ├── prose-keyword intent ──► Writer
+    │                              │
+    │                              ▼
+    │                          load voice (identity + style guide injected;
+    │                          tuning forks NOT injected — used post-draft)
+    │                              │
+    │                              ▼
+    │                       Turn 1: draft  ──► Turn 2: self-check rewrite
+    │                              │              │
+    │                              │              ▼
+    │                              │       embed-rerank vs tuning forks
+    │                              │       (plagiarism + drift detection)
+    │                              ▼
+    │                       FileSkill.write(target_file) → Output
+    │
+    └── code/build intent ──► Planner → Researcher → Architect → Coder → Tester → Output
+                                  ↑                                 │         │
+                                  │                  (model escalation)       │
+                                  └──────────── (retry on failure) ───────────┘
 ```
 
-The Planner decides which agents are needed and routes accordingly. Loop-breakers prevent infinite cycles. On step advance, tester validates first before invoking coder. Coder skips execution when pipeline already succeeded.
+Level-1 Loki is chat-first: every prompt goes through [loki_planner.plan](src/api/loki_planner.py) (focus_018), which returns either a direct chat reply or a dispatch instruction. Prose-keyword prompts (write, draft, article, dispatch, op-ed, blurb, README) route to **Writer** with a priority override (focus_025) and never reach the code pipeline; runtime_wrapper executes the two-turn draft → self-check → file-write flow. For code/build intent, the Planner decides which agents are needed and routes accordingly. Loop-breakers prevent infinite cycles. On step advance, tester validates first before invoking coder. Coder skips execution when the pipeline already succeeded. When the target file is inside `loki-site/`, Coder prepends [loki-site/DESIGN.md](loki-site/DESIGN.md) to its prompt (focus_027) so self_modify runs match hand-fix output.
 
 ## Code Generation Modes (Key Finding)
 
@@ -165,7 +185,7 @@ Multi-turn refinement within a single session allows progressive improvement of 
 
 ## Parallel Provider Racing
 
-The `LLMProvider` in `src/runtime/llm_provider.py` supports 7 free/low-cost cloud providers: OpenRouter, Cerebras, Mistral, Google, NVIDIA, DeepInfra, and Cloudflare. On each request, multiple providers are raced in parallel (configurable race count, default 3). The first successful response wins and remaining futures are cancelled. On failure, the system falls back sequentially through remaining providers before reaching MockLLM.
+The `LLMProvider` in `src/runtime/llm_provider.py` fans out across 24+ wired providers: GitHub Models (24 access-verified models), Groq, OpenRouter, Cerebras, Mistral, Google, NVIDIA, DeepInfra, Cloudflare, SambaNova, DeepSeek, Cohere, xAI Grok (`grok-4`, `grok-4-fast-reasoning`, `grok-4-fast-non-reasoning`), and Anthropic. On each request, multiple providers are raced in parallel (configurable race count, default 3). The first successful response wins and remaining futures are cancelled. On failure, the system falls back sequentially through remaining providers before reaching MockLLM. `provider_health` session-disables any provider that returns a permanent 402/403 (so a single bad token never poisons the rotation), and CoderAgent escalates to the remote tier before churning through small local models on hard tasks.
 
 Priority lists and race settings are configured in `config/model_priority.yaml`.
 
@@ -340,6 +360,9 @@ There are 24 focus blueprints in [config/meta/](config/meta/):
 | 022 | agents_as_markdown | MarkdownAgent loader (config/agents/*.md with frontmatter) |
 | 023 | tool_use_streaming | partial_message events with live token coalescing |
 | 024 | deferred_followups | Fleet-wide token accounting + markdown boot + streaming opt-in |
+| 025 | writer_agent | Writer markdown agent + planner prose-routing override + two-turn dispatch |
+| 026 | voice_pipeline | voices/ layout + VoiceRegistry + ensemble + tuning-fork plagiarism + drift detection |
+| 027 | loki_site_design_pipeline | DESIGN.md context injection for loki-site/* + news template/article split |
 
 See [docs/project.yaml](docs/project.yaml) `focus_catalog` for one-line summaries.
 
