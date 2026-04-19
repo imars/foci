@@ -1,0 +1,78 @@
+name: focus_025
+version: "0.1.0"
+codename: writer_agent
+last_updated: "2026-04-19"
+author: systems_architect
+
+purpose: |
+  None of the existing agents (coder, analyst, researcher) produce
+  voiced prose. Loki should be writing daily — articles, dispatches,
+  op-eds, showcase blurbs — without going through the code pipeline.
+  This focus introduces Writer: a markdown-defined general-purpose
+  prose agent (config/agents/writer.md) that takes a task + voice
+  selector + content-type and produces ready-to-publish prose. It
+  builds directly on focus_022 (agents-as-markdown) — Writer is the
+  first non-trivial markdown agent in the fleet — and is the
+  prerequisite for focus_026 (multi-voice pipeline).
+
+inputs:
+  - name: increment
+    type: integer
+    description: "1..3 — each independently releasable."
+
+outputs:
+  - name: writer_agent
+    type: markdown
+    description: "config/agents/writer.md — universal-rules + register table + format contract for prose generation."
+  - name: planner_routing
+    type: surface
+    description: "loki_planner registers Writer with a priority override: prose-keyword prompts route to writer, never to the code pipeline."
+  - name: writer_dispatch
+    type: surface
+    description: "runtime_wrapper writer dispatch branch — two-turn flow (draft → self-check → write file) with target_file / style_guide_path / content_type extraction."
+
+workflow:
+  - increment_1_writer_markdown:
+      goal: "Author config/agents/writer.md as a complete markdown agent: universal rules (no throat-clearing, specifics over abstractions, active voice, never AI self-reference), register table per content-type, output format contract (markdown / html / plain), tuning-fork discipline."
+      touches:
+        - config/agents/writer.md (new)
+      ship_criteria:
+        - "Universal rules cover: brevity, specifics, active voice, no corporate filler, no sycophantic openers, no meta-commentary, no AI self-reference."
+        - "Register table specifies sentence length + mood per content-type (op-ed, dispatch, editorial, showcase, readme, email, commit-message, note)."
+        - "Output format contract distinguishes markdown / html / plain, with byline rules for op-ed / editorial / dispatch."
+        - "Tuning-fork discipline section instructs the model to resonate against, not reproduce, example passages."
+
+  - increment_2_planner_routing:
+      goal: "Loki planner routes prose-intent prompts to Writer instead of the code pipeline."
+      touches:
+        - src/api/loki_planner.py
+      ship_criteria:
+        - "Available-agents list includes Writer with a clear capability description."
+        - "Priority override: prompts containing prose keywords (write, draft, article, dispatch, op-ed, blurb, README) route to writer regardless of other matchers."
+        - "Code pipeline is never selected for pure-prose tasks."
+        - "Test covers prose-keyword routing across all 8 register types."
+
+  - increment_3_writer_dispatch:
+      goal: "Runtime wrapper executes the Writer two-turn flow: draft → self-check → write to file."
+      touches:
+        - src/api/runtime_wrapper.py
+      ship_criteria:
+        - "Writer dispatch branch in _execute_action handles writer actions end-to-end."
+        - "Heuristic auto-injects/augments a writer action when the user prompt contains prose keywords."
+        - "Extracts target_file, style_guide_path, content_type, byline, today date from key=value pairs in the prompt."
+        - "Two-turn flow: turn 1 produces a draft, turn 2 applies self-check rewrite, then writes the result to target_file."
+        - "Specifics are preserved across the dispatch (regression covered: fafe10e — prior bug stripped them on hand-off)."
+
+safety_constraints:
+  - "Writer never runs against the code pipeline — its dispatch branch is exclusive."
+  - "Writer must not invent fake specifics (no 'a developer I know', no fabricated citations); the universal rules forbid this and the self-check enforces it."
+  - "If target_file is provided, the file write goes through FileSkill with the standard permission matrix — Writer cannot bypass per-skill ALLOW/ASK/DENY."
+
+metrics:
+  - "Routing accuracy: prose-keyword prompts route to Writer in 100% of test cases."
+  - "Dispatch latency: draft + self-check + file write completes in a single user turn (no pipeline detour)."
+  - "Specific preservation: regression test covers extraction-and-pass-through of named entities from user prompt to draft."
+
+dependencies:
+  - focus_022  # markdown agent loader
+  - focus_018  # loki_planner is the routing surface

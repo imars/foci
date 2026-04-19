@@ -249,6 +249,18 @@ class PARuntime:
         """
         from src.utils.llm_utils import is_source_extension
         lower = text.lower()
+        # Explicit-HTML-file signals short-circuit before the lang_extensions
+        # scan. A prompt like "single self-contained HTML file … use MathJax
+        # to render LaTeX" otherwise matches '.tex' (keyword "latex") before
+        # the web-keyword check ever fires, and the pipeline then writes a
+        # LaTeX document when the user asked for an HTML app. These tokens
+        # are file-format declarations, not rendering-library mentions.
+        explicit_html_signals = (
+            "html file", ".html", "self-contained html",
+            "single-file html", "standalone html", "mathjax",
+        )
+        if any(sig in lower for sig in explicit_html_signals):
+            return ".html"
         lang_ext = _BOOTSTRAP.get("lang_extensions", {})
         for ext, keywords in lang_ext.items():
             if any(kw in lower for kw in keywords):
@@ -1028,6 +1040,28 @@ class PARuntime:
         if next_role == "coder":
             # Tester is routing back to coder with feedback — pass it through state
             tester_feedback = response
+
+            # Extension override: a "wrong extension" verdict ("Output .X
+            # instead") must retarget the coder's output filename, or the
+            # pipeline will keep writing to the original .tex/.go/etc
+            # across v2…v5 because target_filename was pinned at
+            # add_task() time. Swaps the extension on target_filename
+            # while preserving the base name.
+            import re as _re_ext
+            ext_match = _re_ext.search(
+                r"Output (\.[A-Za-z0-9]+) instead", response)
+            if ext_match:
+                new_ext = ext_match.group(1).lower()
+                from src.utils.llm_utils import is_source_extension
+                old_filename = state.get("target_filename", "")
+                if old_filename and is_source_extension(new_ext):
+                    from pathlib import Path as _Path_ext
+                    new_filename = _Path_ext(old_filename).stem + new_ext
+                    if new_filename != old_filename:
+                        print(
+                            f"[PA] 🔀 Tester extension override: "
+                            f"{old_filename} → {new_filename}")
+                        state["target_filename"] = new_filename
 
             # Detect same-error death spiral → escalate to Loki intervention
             current_error_sig = response.split("\n")[0][:100]

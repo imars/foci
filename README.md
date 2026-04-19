@@ -38,6 +38,10 @@ Foci enables groups of AI agents to form temporary, tightly scoped swarms that w
 - **Remote Triggers** -- `POST /api/triggers/inbound` with HMAC verification + optional IMAP poller so external systems can spawn sessions unattended
 - **Agents as Markdown** -- Author new agent roles as `config/agents/*.md` files with YAML frontmatter; auto-registered at boot with no code round-trip
 - **Tool-Use Streaming** -- `partial_message` PipelineEvents stream LLM tokens inline with live coalescing in the PipelineLog
+- **Writer Agent** -- General-purpose prose agent (`config/agents/writer.md`) with universal rules + per-content-type register table; `loki_planner` routes prose-keyword prompts to Writer, never the code pipeline
+- **Voice Pipeline** -- Multi-voice generation under `voices/<name>/` (identity files + STYLE.md + TUNING_FORKS.md + voice.yaml). Identity + style injected per draft; tuning forks embedded post-draft for plagiarism + drift detection. Single-candidate, n-candidate ensemble, and round-robin multi-voice modes. Ships TEMPLATE/ + loki/ + naturalist/
+- **Loki-Site Design Pipeline** -- Hand-authored `loki-site/DESIGN.md` codifies design tokens / page shell / widget pattern / anti-patterns; CoderAgent injects DESIGN.md when target is inside `loki-site/` so self_modify runs reach hand-fix parity. `news.html` split into template + per-article markdown
+- **Provider Fan-Out** -- 24+ providers raced in parallel: SambaNova, GitHub Models (24 access-verified), DeepSeek, Cohere, xAI Grok (grok-4, grok-4-fast-reasoning, grok-4-fast-non-reasoning), Groq, OpenRouter, HuggingFace. `provider_health` session-disables on permanent 402/403 errors; coder escalates to the remote tier before churning small local models
 
 ## Quick Start
 
@@ -71,7 +75,7 @@ See [docs/QUICKSTART.md](docs/QUICKSTART.md) for detailed setup.
 - [Quick Start](docs/QUICKSTART.md) -- Installation and first run
 - [Architecture](docs/ARCHITECTURE.md) -- System design and agent pipeline
 - [CLI Reference](docs/CLI.md) -- All modes, flags, and endpoints
-- [Protocol Definition](docs/project.yaml) -- Complete living protocol (v2.6.0), including the 24-focus catalog
+- [Protocol Definition](docs/project.yaml) -- Complete living protocol (v2.7.0), including the 27-focus catalog
 
 ## License
 

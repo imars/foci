@@ -1,0 +1,99 @@
+name: focus_026
+version: "0.1.0"
+codename: voice_pipeline
+last_updated: "2026-04-19"
+author: systems_architect
+
+purpose: |
+  Writer (focus_025) needs a way to embody more than one voice. Each
+  voice is a directory under voices/ — identity files, a style guide,
+  tuning forks, and a thin voice.yaml pointer. The pipeline injects
+  identity + style every draft, but never injects tuning forks (doing
+  so causes verbatim reproduction). Tuning forks are embedded once
+  and used post-draft to detect plagiarism (high cosine similarity)
+  and off-voice drift (low similarity to same-content-type fork).
+  Adds standalone single-voice generation, multi-candidate ensemble
+  with reranking, and multi-voice round-robin so Loki can sound like
+  Loki, the naturalist, or a future contributor without code changes.
+
+inputs:
+  - name: increment
+    type: integer
+    description: "1..4 — each independently releasable."
+
+outputs:
+  - name: voice_registry
+    type: module
+    description: "src/voices/voice.py + src/voices/__init__.py — VoiceRegistry that discovers voices/<name>/voice.yaml at boot."
+  - name: voices_dir
+    type: directory
+    description: "voices/<name>/ with identity files, STYLE.md, TUNING_FORKS.md, voice.yaml. Ships TEMPLATE/ + loki/ + naturalist/ out of the box."
+  - name: writer_pipeline
+    type: module
+    description: "src/agents/writer_pipeline.py — WriterService.draft(WriterRequest) with single, ensemble, and multi-voice modes."
+  - name: drift_detection
+    type: surface
+    description: "Tuning-fork embeddings + cosine similarity check; rejects drafts that paraphrase a fork too closely or wander too far from any same-type fork."
+
+workflow:
+  - increment_1_voice_directory_layout:
+      goal: "Define the voices/ directory layout and ship it with TEMPLATE + loki + naturalist."
+      touches:
+        - voices/README.md (new)
+        - voices/TEMPLATE/{identity.md,STYLE.md,TUNING_FORKS.md,voice.yaml} (new)
+        - voices/loki/voice.yaml (new — points at existing Loki.yaml + önd.yaml + loki-site/VOICE.md + VOICE_TUNING_FORKS.md)
+        - voices/naturalist/{identity.md,STYLE.md,TUNING_FORKS.md,voice.yaml} (new — second voice to prove the abstraction)
+      ship_criteria:
+        - "voice.yaml schema covers: name, display_name, description, identity_files (list), style_guide_path, tuning_forks_path, byline_template, bylined_types, factual_types, burned_phrases, burned_topics, model_hint."
+        - "TEMPLATE/ is a working copy a user can `cp -r` to bootstrap a new voice."
+        - "Loki's existing Loki.yaml + önd.yaml + loki-site/VOICE.md are referenced as-is — no migration."
+        - "Documentation in voices/README.md covers what a voice is, how to author one, and the burned_phrases / tuning-fork distinction."
+
+  - increment_2_voice_registry_and_writer_service:
+      goal: "Discover voices at boot; expose WriterService.draft(WriterRequest) for single-voice generation."
+      touches:
+        - src/voices/voice.py (new)
+        - src/voices/__init__.py (new)
+        - src/agents/writer_pipeline.py (new)
+      ship_criteria:
+        - "VoiceRegistry.list_available() returns all voice names by scanning voices/*/voice.yaml."
+        - "VoiceRegistry.get(name) returns a Voice with resolved identity files + style guide + tuning forks."
+        - "WriterRequest carries: task, voice, content_type, target_file, n_candidates, today, byline."
+        - "Single-candidate path injects identity + style + caller context; tuning forks are NOT injected."
+        - "First-line burned_phrases match rejects exact echoes before the embedding check runs."
+
+  - increment_3_ensemble_and_drift_detection:
+      goal: "Multi-candidate generation with reranking against tuning-fork embeddings."
+      touches:
+        - src/agents/writer_pipeline.py
+      ship_criteria:
+        - "n_candidates>1 generates N drafts in parallel; ranks by composite score (style adherence + on-voice + non-plagiarised)."
+        - "Cosine similarity to nearest same-content-type tuning fork rejects drafts above a plagiarism threshold."
+        - "Cosine similarity below an off-voice threshold to ANY same-content-type fork flags drift; the candidate loses ranking."
+        - "Embedding cache (tuning forks embedded once) keeps reranking under 200ms for n_candidates<=5."
+
+  - increment_4_multi_voice_dispatch:
+      goal: "Allow a single Writer call to round-robin across multiple voices for a multi-author piece."
+      touches:
+        - src/agents/writer_pipeline.py
+        - src/api/runtime_wrapper.py
+      ship_criteria:
+        - "WriterRequest accepts voices: list[str]; pipeline dispatches each section to the named voice."
+        - "Per-voice byline survives into the rendered output."
+        - "CLI: `python -m src.agents.writer_pipeline --voice <name> --content-type <type> --task <...>` runs end-to-end."
+
+safety_constraints:
+  - "Tuning forks MUST never be injected into the draft prompt — verified by a test that asserts the prompt does not contain any fork passage."
+  - "burned_phrases and burned_topics are voice-authored; the pipeline trusts them and rejects matches without LLM intervention."
+  - "Voice identity files are read-only at runtime; the writer pipeline never writes to voices/."
+  - "Failed embedding lookups (e.g. provider down) degrade to first-line burned-phrase check + register validation; the pipeline never silently produces unranked output."
+
+metrics:
+  - "At least 2 voices ship in the repo (loki, naturalist) and one TEMPLATE."
+  - "Plagiarism detection catches verbatim fork passages in 100% of seeded test cases."
+  - "Drift detection flags off-voice drafts in ≥80% of seeded test cases without false-positives on legitimate Loki output."
+  - "End-to-end draft (identity + style + N=3 ensemble + rerank) completes in a single conversational turn."
+
+dependencies:
+  - focus_025  # writer agent
+  - focus_022  # markdown loader (writer.md is the underlying agent)
