@@ -2888,7 +2888,7 @@ class EventEmittingRuntime(PARuntime):
 
     def _append_build_outcome(
         self, session_id: Optional[str], task_id: str,
-        prompt: str, status: str,
+        prompt: str, status: str, slug: Optional[str] = None,
     ) -> None:
         """Append a pipeline outcome to the per-session ledger.
 
@@ -2898,6 +2898,12 @@ class EventEmittingRuntime(PARuntime):
         pomodoro E2E: 3/3 build turns failed, Loki still described the
         output file as written). No-op when ``session_id`` is None —
         ad-hoc pipeline runs don't need the ledger.
+
+        ``slug`` records the task_slug produced for the run. It's the
+        anchor for conversational slug-stickiness (2026-04-19 finding):
+        when a follow-up prompt has no explicit ``out/<slug>/`` path,
+        the planner carries the last successful slug forward so edits
+        land on the existing app instead of spawning a fresh slug.
         """
         if not session_id:
             return
@@ -2909,6 +2915,7 @@ class EventEmittingRuntime(PARuntime):
                 "task_id": task_id[:12],
                 "status": status,
                 "prompt": (prompt or "")[:200],
+                "slug": (slug or "")[:64],
                 "ts": time.time(),
             })
             mem.set(key, ledger[-self._BUILD_OUTCOMES_CAP:])
@@ -2931,12 +2938,16 @@ class EventEmittingRuntime(PARuntime):
               "failed": int,
               "recent_failures": [{"task_id","prompt","status"}, ...],
               "last_build": {"path","bytes","lines"} | None,
+              "last_successful_slug": Optional[str],
             }
         ``recent_failures`` is capped at the last 3 so the context stays
         small. ``last_build`` is populated from the most recent successful
         pipeline's output path (stat'd live from disk) so "how big is the
         file you just wrote?" questions can be answered from context
-        without the LLM hallucinating a number.
+        without the LLM hallucinating a number. ``last_successful_slug``
+        is the slug of the most recent ``status == "complete"`` entry
+        (if any); consumed by the planner to carry the "current project"
+        slug forward across turns.
         """
         if not session_id:
             return None
@@ -2962,12 +2973,18 @@ class EventEmittingRuntime(PARuntime):
             if e.get("status") in ("failed", "cancelled", "error")
         ][-3:]
         last_build = self._last_build_stat(session_id) if succeeded else None
+        last_successful_slug: Optional[str] = None
+        for entry in reversed(ledger):
+            if entry.get("status") == "complete" and entry.get("slug"):
+                last_successful_slug = entry.get("slug")
+                break
         return {
             "attempts": len(ledger),
             "succeeded": succeeded,
             "failed": failed,
             "recent_failures": recent_failures,
             "last_build": last_build,
+            "last_successful_slug": last_successful_slug,
         }
 
     def _last_build_stat(
@@ -3499,6 +3516,7 @@ class EventEmittingRuntime(PARuntime):
                     target_files=(
                         workspace_target_files
                         if workspace_target_files else None),
+                    slug_hint=action_plan.slug_hint,
                 ))
                 return task_id  # Return immediately — user can keep chatting
 
@@ -3617,7 +3635,8 @@ class EventEmittingRuntime(PARuntime):
                                        coding_mode: str = None,
                                        target_mode: Optional[str] = None,
                                        target_files: Optional[List[str]] = None,
-                                       workspace_id: Optional[str] = None) -> None:
+                                       workspace_id: Optional[str] = None,
+                                       slug_hint: Optional[str] = None) -> None:
         """Run the full pipeline in background. User chat stays responsive.
 
         target_mode / target_files carry the self-modify flag from
@@ -3724,6 +3743,13 @@ class EventEmittingRuntime(PARuntime):
             # at graph.invoke time — Increment 1 proved that post-hoc
             # init_state[key] = val doesn't survive LangGraph's channel
             # propagation.
+            # slug_hint is only meaningful for sandbox runs. In-place
+            # and workspace-bound modes overwrite target_filename anyway
+            # (to target_files[0]); carrying a hint there would just be
+            # noise in the logs.
+            effective_slug_hint = slug_hint if not (
+                target_mode == "in_place" or workspace_id
+            ) else None
             _, init_state = self.add_task(
                 query,
                 target_mode=target_mode,
@@ -3731,6 +3757,7 @@ class EventEmittingRuntime(PARuntime):
                 self_modify_worktree=sm_worktree_path,
                 workspace_id=workspace_id,
                 workspace_root=workspace_root,
+                slug_hint=effective_slug_hint,
             )
 
             # Only enter iterative mode if the new task is related to the prior one.
@@ -3958,8 +3985,20 @@ class EventEmittingRuntime(PARuntime):
             # context so session recaps can't claim a build succeeded
             # when every pipeline task this session errored. Keyed by
             # session_id, capped at 50 entries.
+            outcome_slug = ""
+            try:
+                if isinstance(result, dict):
+                    outcome_slug = str(result.get("task_slug") or "")
+                if not outcome_slug:
+                    outcome_slug = str(
+                        init_state.get("task_slug", "")
+                        if isinstance(init_state, dict) else ""
+                    )
+            except Exception:
+                outcome_slug = ""
             self._append_build_outcome(
-                ctx.session_id, task_id, query, status)
+                ctx.session_id, task_id, query, status,
+                slug=outcome_slug or None)
             # Persist pipeline events to session store so they survive
             # page reloads. The UI also persists via POST /sessions/{id}/events,
             # but that only works if the browser was watching the SSE stream.
