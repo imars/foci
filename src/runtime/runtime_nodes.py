@@ -33,23 +33,17 @@ def planner_node(runtime, state: AgentState) -> Dict[str, Any]:
         else:
             raise
 
-    resp_lower = response.lower()
     architect_calls = state.get("architect_calls", 0)
     coder_runs = state.get("coder_runs", 0)
 
-    # AFTER ARCHITECT: always force coder (prevent planner early termination)
-    if architect_calls >= 1 and coder_runs == 0:
-        print("[PA] Just completed Architect → forcing CODER (no early END)")
+    # Trust the planner's declared role. Only override for genuine invariants:
+    #   1. Architect just ran but coder hasn't — forbid early termination.
+    #   2. END is only legal once `success` is set.
+    if architect_calls >= 1 and coder_runs == 0 and next_role != "coder":
+        print(f"[PA] Just completed Architect → overriding {next_role} → CODER (no early END)")
         next_role = "coder"
-    elif any(k in resp_lower for k in ["call architect", "architect needed", "decompose this", "upscale required"]):
-        next_role = "architect"
-    elif any(k in resp_lower for k in ["analyst", "system health", "system analysis", "diagnostics", "observe system"]):
-        next_role = "analyst"
-    elif any(k in resp_lower for k in ["research", "api research", "best practices research"]):
-        next_role = "researcher"
-    elif any(k in resp_lower for k in ["complete", "done", "finished", "success", "end"]) and state.get("success", False):
-        next_role = "END"
-    else:
+    elif next_role.lower() == "end" and not state.get("success", False):
+        print("[PA] Planner picked END without success flag → routing to coder instead")
         next_role = "coder"
 
     updated_stats = runtime._update_llm_stats(state)

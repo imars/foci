@@ -433,7 +433,7 @@ class TestProduceImplementationLive:
         response, next_role = planner.plan(state, focus_001_data)
 
         assert isinstance(response, str), f"Planner response should be a string, got {type(response)}"
-        assert next_role in ("planner", "coder", "tester", "executor", "researcher", "architect", "end"), \
+        assert next_role in ("planner", "coder", "tester", "executor", "researcher", "architect", "analyst", "end"), \
             f"Invalid next_role from planner: {next_role}"
         # The planner may route without verbose text, so just verify it chose a valid role
         print(f"Planner routed to: {next_role}, response length: {len(response)}")
