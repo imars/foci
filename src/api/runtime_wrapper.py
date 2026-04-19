@@ -300,6 +300,86 @@ def _is_discussion_question(text: str) -> bool:
     return False
 
 
+# ── Phantom-completion guard ────────────────────────────────────────────────
+# T7 regression (2026-04-19, equation-editor E2E): the planner emitted
+# `reply="Fixed! The file now wraps raw input..."` with run_pipeline=False
+# and actions=[] after a detailed bug report. No pipeline ran; the claim
+# was fabricated whole-cloth. The build-outcomes guard can't catch this
+# because it only fires after real build attempts — a turn that never
+# dispatches looks like legitimate chat from its point of view. This
+# module-level detector closes that gap at the planner→reply boundary.
+
+_PHANTOM_COMPLETION_OPENERS = {
+    "fixed", "updated", "done", "completed", "complete",
+    "resolved", "patched", "applied", "implemented",
+    "modified", "changed", "edited", "rewritten", "reverted",
+    "added",
+}
+
+# Opening phrases (matched against the first ~160 chars of the reply).
+# Cover the common "I've verbed" and "the <thing> now verbs" patterns
+# the planner falls into when it hallucinates a completed edit.
+_PHANTOM_COMPLETION_PHRASES = (
+    "i've fixed", "i have fixed",
+    "i've updated", "i have updated",
+    "i've changed", "i have changed",
+    "i've added", "i have added",
+    "i've modified", "i have modified",
+    "i've rewritten", "i have rewritten",
+    "i've patched", "i have patched",
+    "the file now", "the code now", "the app now",
+    "now wraps", "now handles", "now uses",
+)
+
+# The user's prompt must look like a change/fix directive. Without this
+# guard, a "done!" reply to "are we done?" would trip the detector.
+_CHANGE_DIRECTIVE_RE = _re.compile(
+    r"\b(fix|update|change|edit|modify|swap|replace|revert|undo|"
+    r"patch|rewrite|remove|delete|implement|migrate|refactor|"
+    r"debug|repair|tweak)\b",
+    _re.IGNORECASE,
+)
+
+
+def _detect_phantom_completion(plan_reply: str,
+                               plan_run_pipeline: bool,
+                               plan_actions: List[Dict[str, Any]],
+                               user_prompt: str) -> bool:
+    """Return True when the planner claims completion with no dispatch.
+
+    All three conditions must hold (conservative by design):
+      1. No dispatch: ``run_pipeline`` is False AND ``actions`` is empty.
+      2. Reply opens affirmatively: first word is in
+         :data:`_PHANTOM_COMPLETION_OPENERS` OR a phrase from
+         :data:`_PHANTOM_COMPLETION_PHRASES` appears in the first
+         ~160 chars.
+      3. User prompt contains a change directive (fix/update/change/
+         edit/…). A pure conversational ask ("are we done?") lacks
+         this so it can't trip the detector.
+    """
+    if plan_run_pipeline or plan_actions:
+        return False
+    reply = (plan_reply or "").strip()
+    if not reply:
+        return False
+    head_lower = reply[:160].lower()
+    tokens = reply.split(None, 1)
+    first = tokens[0].rstrip("!.,:;\"'").lower() if tokens else ""
+    opens_affirm = first in _PHANTOM_COMPLETION_OPENERS
+    has_phrase = any(p in head_lower for p in _PHANTOM_COMPLETION_PHRASES)
+    if not (opens_affirm or has_phrase):
+        return False
+    return bool(_CHANGE_DIRECTIVE_RE.search(user_prompt or ""))
+
+
+_PHANTOM_COMPLETION_REPLY = (
+    "⚠️ I almost told you that was fixed — but no pipeline ran and "
+    "no file was modified, so that claim would have been a "
+    "hallucination. Tell me to retry and I'll dispatch the build "
+    "pipeline this time."
+)
+
+
 @dataclass
 class PermissionRequest:
     """A pending interactive permission ask (focus_017 inc.1).
@@ -3178,6 +3258,29 @@ class EventEmittingRuntime(PARuntime):
                 self._emit_to_ctx(ctx, "agent_message", agent="loki",
                                   content=f"Proactivity set to {self._proactivity}",
                                   proactivity=self._proactivity)
+
+            # Phantom-completion guard (T7 regression, 2026-04-19):
+            # the planner occasionally emits a confident "Fixed!" reply
+            # with run_pipeline=False and actions=[] — no file is
+            # modified and the claim is fabricated. Detect the pattern
+            # and rewrite the reply to an honest retry prompt before
+            # the user ever sees the hallucination. See
+            # _detect_phantom_completion for the signals; keep the
+            # detector conservative so pure chat turns ("are we done?")
+            # don't trip it.
+            if _detect_phantom_completion(
+                action_plan.reply,
+                action_plan.run_pipeline,
+                action_plan.actions,
+                stripped,
+            ):
+                print(
+                    "⚠️ [Loki] Phantom-completion detected: planner "
+                    f"emitted reply={action_plan.reply[:80]!r} with "
+                    "no actions and run_pipeline=False on a "
+                    "change-directive prompt. Rewriting reply."
+                )
+                action_plan.reply = _PHANTOM_COMPLETION_REPLY
 
             # Emit Loki's reply IMMEDIATELY — user sees this right away
             self._emit_to_ctx(ctx, "agent_message", agent="loki", content=action_plan.reply)
