@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>display-tex tester</title>
+  <style>
+    body { background: #111; color: #eee; font-family: monospace; padding: 2rem; }
+    .pass { color: #9f9; }
+    .fail { color: #f99; }
+    iframe { width: 100%; height: 300px; margin-top: 1rem; border: 1px solid #333; }
+  </style>
+</head>
+<body>
+  <h1>display-tex acceptance tester</h1>
+  <p>Loads <code>display-tex.html</code> in an iframe, waits for MathJax
+  to mark itself ready, then asserts a <code>&lt;mjx-math&gt;</code>
+  element was inserted into the DOM.</p>
+  <div id="out">running…</div>
+  <iframe id="frame" src="display-tex.html"></iframe>
+  <script>
+    const out = document.getElementById("out");
+    const frame = document.getElementById("frame");
+
+    const deadline = Date.now() + 10_000;
+
+    function report(pass, msg) {
+      out.className = pass ? "pass" : "fail";
+      out.textContent = (pass ? "PASS: " : "FAIL: ") + msg;
+    }
+
+    function probe() {
+      const w = frame.contentWindow;
+      if (!w) { return schedule(); }
+      const doc = w.document;
+      if (!doc) { return schedule(); }
+      if (!w.__mathjax_ready__) {
+        if (Date.now() > deadline) {
+          return report(false, "MathJax did not signal ready within 10s");
+        }
+        return schedule();
+      }
+      const mjx = doc.querySelector("mjx-math");
+      if (!mjx) {
+        return report(false, "MathJax ready but no <mjx-math> element was rendered");
+      }
+      report(true, `rendered <mjx-math> with ${mjx.children.length} children`);
+    }
+
+    function schedule() { setTimeout(probe, 100); }
+    frame.addEventListener("load", schedule);
+  </script>
+</body>
+</html>
