@@ -121,11 +121,44 @@ def _build_context(conversation_history: List[Dict], notes: List[str],
                    deferred: List[Dict], last_result: Optional[str] = None,
                    reflections_text: str = "",
                    scheduled_jobs: Optional[List[Dict]] = None,
-                   last_error: Optional[Dict] = None) -> str:
+                   last_error: Optional[Dict] = None,
+                   build_outcomes: Optional[Dict[str, Any]] = None) -> str:
     parts = []
     env_summary = _get_environment_summary()
     if env_summary:
         parts.append(env_summary)
+    # Build-outcomes guard: if every pipeline run in this session
+    # errored, tell Loki verbatim. The pomodoro E2E exposed a
+    # hallucinated success summary at session end — Loki confidently
+    # described a file it had never written. Rendering attempts /
+    # succeeded / failed as hard facts in the prompt forces honesty
+    # on recap turns ("what did we build?") without relying on the
+    # LLM to re-derive it from event history.
+    if build_outcomes:
+        attempts = build_outcomes.get("attempts", 0)
+        succeeded = build_outcomes.get("succeeded", 0)
+        failed = build_outcomes.get("failed", 0)
+        lines = [
+            f"Pipeline builds this session: attempts={attempts}, "
+            f"succeeded={succeeded}, failed={failed}."
+        ]
+        if attempts > 0 and succeeded == 0:
+            lines.append(
+                "IMPORTANT: every build this session FAILED. "
+                "Do NOT claim any file was built, written, or produced. "
+                "Do NOT describe hypothetical output as if it exists. "
+                "If the user asks what you built, say the builds failed "
+                "and offer to retry or diagnose."
+            )
+        rf = build_outcomes.get("recent_failures") or []
+        if rf:
+            lines.append("Recent failed builds:")
+            for f in rf:
+                lines.append(
+                    f"  - [{f.get('status', '?')}] "
+                    f"{f.get('task_id', '?')[:8]}: "
+                    f"{(f.get('prompt') or '')[:120]}")
+        parts.append("\n".join(lines))
     # focus_020 inc.4 — surface the last structured AgentError so Loki
     # can branch on .kind without grepping content. Only the most recent
     # error is shown; cleared once a subsequent non-error turn lands.
@@ -250,7 +283,8 @@ def plan(user_prompt: str, conversation_history: List[Dict],
          proactivity: int, llm, last_result: Optional[str] = None,
          scheduled_jobs: Optional[List[Dict]] = None,
          last_error: Optional[Dict] = None,
-         stream_fn=None) -> LokiActionPlan:
+         stream_fn=None,
+         build_outcomes: Optional[Dict[str, Any]] = None) -> LokiActionPlan:
     """Generate a Loki action plan for the given user prompt."""
     # Run reflection analysis (heuristic, no LLM, fast)
     reflections_text = ""
@@ -264,7 +298,8 @@ def plan(user_prompt: str, conversation_history: List[Dict],
     context = _build_context(conversation_history, notes, deferred, last_result,
                              reflections_text=reflections_text,
                              scheduled_jobs=scheduled_jobs,
-                             last_error=last_error)
+                             last_error=last_error,
+                             build_outcomes=build_outcomes)
     system = SYSTEM_PROMPT.format(proactivity=proactivity, context=context)
     prompt = f"{system}\n\nUser: {user_prompt}"
 
