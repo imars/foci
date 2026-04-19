@@ -3909,6 +3909,12 @@ class EventEmittingRuntime(PARuntime):
             effective_slug_hint = slug_hint if not (
                 target_mode == "in_place" or workspace_id
             ) else None
+            # Thread correlation ids through add_task so they're in
+            # init_state at graph.invoke time — the Increment 1 finding
+            # is that post-hoc init_state[key] = val doesn't survive
+            # LangGraph channel propagation; these must be constructor
+            # args on add_task. L2 nodes read them off state to stamp
+            # observation records.
             _, init_state = self.add_task(
                 query,
                 target_mode=target_mode,
@@ -3917,6 +3923,8 @@ class EventEmittingRuntime(PARuntime):
                 workspace_id=workspace_id,
                 workspace_root=workspace_root,
                 slug_hint=effective_slug_hint,
+                session_id=ctx.session_id,
+                api_task_id=task_id,
             )
 
             # Only enter iterative mode if the new task is related to the prior one.

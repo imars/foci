@@ -64,3 +64,12 @@ class AgentState(TypedDict):
     # is set, so the planner and coder know what's in the target repo.
     workspace_tree: Optional[str]                       # Condensed file tree from git ls-files
     workspace_summary: Optional[str]                    # Key file summaries (README, configs)
+    # Observation-log correlation (M0). When the pipeline is dispatched
+    # from the API layer, this carries the session_id so L2 node
+    # observations can cross-join with L1 events under the same session.
+    # Null for direct `python -m src.main` runs that bypass the API.
+    session_id: Optional[str]
+    # The API-layer task_id (distinct from the inner pipeline task_id
+    # set by add_task). Populated when the caller wants L2 events to
+    # correlate against the outer id the client sees.
+    api_task_id: Optional[str]

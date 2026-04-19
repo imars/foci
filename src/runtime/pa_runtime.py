@@ -498,7 +498,9 @@ class PARuntime:
                   self_modify_worktree: Optional[str] = None,
                   workspace_id: Optional[str] = None,
                   workspace_root: Optional[str] = None,
-                  slug_hint: Optional[str] = None) -> Tuple[str, AgentState]:
+                  slug_hint: Optional[str] = None,
+                  session_id: Optional[str] = None,
+                  api_task_id: Optional[str] = None) -> Tuple[str, AgentState]:
         """Build the initial AgentState for a new pipeline task.
 
         target_mode / target_files are the self-modify pipeline mode
@@ -575,6 +577,9 @@ class PARuntime:
             "touched_files": [],
             "workspace_tree": None,
             "workspace_summary": None,
+            # Observation-log correlation (M0).
+            "session_id": session_id,
+            "api_task_id": api_task_id,
         }
         # Inject ingested workspace context if available
         if workspace_id:
@@ -611,7 +616,8 @@ class PARuntime:
                     "self_modify_worktree",
                     "workspace_id", "workspace_root",
                     "touched_files",
-                    "workspace_tree", "workspace_summary"):
+                    "workspace_tree", "workspace_summary",
+                    "session_id", "api_task_id"):
             val = state.get(key)
             if val is not None:
                 result[key] = val
@@ -905,6 +911,7 @@ class PARuntime:
         manifest_yaml = yaml.dump(manifest, default_flow_style=False)
         _obs_record(
             Layer.L2, EventType.ARCHITECT_DECOMPOSITION,
+            session_id=state.get("session_id"),
             turn_id=state.get("task_id"),
             project_slug=state.get("task_slug"),
             payload={
@@ -913,6 +920,7 @@ class PARuntime:
                 "cycles": state["cycles"],
                 "manifest_yaml_bytes": len(manifest_yaml or ""),
                 "target_mode": state.get("target_mode") or "sandbox",
+                "api_task_id": state.get("api_task_id"),
             },
         )
         return self._carry_preferences(state, {"messages": [AIMessage(content=response)], "next_role": _BOOTSTRAP["heuristic_routing"]["after_architect"], "llm_stats": updated_stats, "generated_manifest": manifest, "architect_artifact": manifest_yaml, "cycles": state["cycles"], **step_state})
@@ -955,6 +963,7 @@ class PARuntime:
         coder_result = {"messages": [AIMessage(content=response)], "next_role": next_role, "llm_stats": updated_stats, "cycles": state["cycles"], "output_version": state.get("output_version", 0), "produced_artifacts": state.get("produced_artifacts", []), "source_code": state.get("source_code"), "current_model": state.get("current_model", "")}
         _obs_record(
             Layer.L2, EventType.CODER_RUN,
+            session_id=state.get("session_id"),
             turn_id=state.get("task_id"),
             project_slug=state.get("task_slug"),
             payload={
@@ -969,6 +978,7 @@ class PARuntime:
                 "response_length": len(response or ""),
                 "produced_artifacts_count": len(state.get("produced_artifacts") or []),
                 "touched_files_count": len(state.get("touched_files") or []),
+                "api_task_id": state.get("api_task_id"),
             },
         )
         # Pass through build step state
@@ -1208,6 +1218,7 @@ class PARuntime:
             result["last_tester_error"] = error_line
         _obs_record(
             Layer.L2, EventType.TESTER_VERDICT,
+            session_id=state.get("session_id"),
             turn_id=state.get("task_id"),
             project_slug=state.get("task_slug"),
             payload={
@@ -1225,6 +1236,7 @@ class PARuntime:
                 "build_steps_total": (
                     len(state.get("build_steps") or []) or None
                 ),
+                "api_task_id": state.get("api_task_id"),
             },
         )
         return self._carry_preferences(state, result)
