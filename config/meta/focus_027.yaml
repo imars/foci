@@ -1,0 +1,81 @@
+name: focus_027
+version: "0.1.0"
+codename: loki_site_design_pipeline
+last_updated: "2026-04-19"
+author: systems_architect
+
+purpose: |
+  loki-site is the public face of Foci. Self_modify runs against
+  loki-site/* repeatedly produced off-brand pages: hallucinated
+  palette values, Font Awesome launchers where rune marks belong,
+  invented marketing copy ("Easy Integration / Customizable / Secure"),
+  ~10 LLM-truncated CSS/HTML lines per file. The fix is a hand-
+  authored DESIGN.md that codifies the design tokens, page shell,
+  widget pattern, and anti-patterns — and a context-injection rule
+  that prepends DESIGN.md to the coder prompt whenever the target
+  is inside loki-site/. After this lands, self_modify runs against
+  loki-site/* match what a hand-fix would produce.
+
+inputs:
+  - name: increment
+    type: integer
+    description: "1..3 — each independently releasable."
+
+outputs:
+  - name: design_doc
+    type: markdown
+    description: "loki-site/DESIGN.md — design tokens, page shell, widget pattern, anti-patterns, scripted-playback rules."
+  - name: context_injection
+    type: surface
+    description: "CoderAgent prepends DESIGN.md to its prompt when the target file is inside loki-site/."
+  - name: news_template_split
+    type: refactor
+    description: "loki-site/news.html split into a stable template + per-article markdown so daily content updates can't overwrite the page shell."
+
+workflow:
+  - increment_1_design_md:
+      goal: "Hand-author loki-site/DESIGN.md with everything the coder needs to produce on-brand pages."
+      touches:
+        - loki-site/DESIGN.md (new)
+      ship_criteria:
+        - "Design tokens section enumerates: JetBrains Mono body, Cinzel display, Noto Sans Runic for runes, GitHub-dark palette + Loki pink accent (with hex values pulled from src/input.css)."
+        - "Page shell section shows the canonical <head> + nav + footer block."
+        - "Widget pattern section covers: rune launcher (ᛚᛟ), accessible panel (role=dialog, aria-live, Esc closes, focus management), scripted conversation pattern."
+        - "Anti-patterns section lists: Font Awesome icons where runes belong, invented marketing features, fake LokiWidget.init SDK code, auto-open panels, Unicode escapes in source."
+        - "Cross-references loki-site/src/input.css (palette truth) and VOICE.md (prose)."
+
+  - increment_2_coder_context_injection:
+      goal: "When the coder's target is inside loki-site/, prepend DESIGN.md to the prompt."
+      touches:
+        - src/agents/coder.py
+      ship_criteria:
+        - "Targets matching loki-site/** trigger DESIGN.md injection (verbatim, before the task description)."
+        - "Targets outside loki-site/ are unaffected — zero token cost when the coder is working on src/, tests/, etc."
+        - "Injection is deterministic and does not require a runtime flag; on-brand output is the default for loki-site work."
+        - "Tester validation grows to flag invented palette values and Font Awesome launchers as build-failures, not warnings."
+
+  - increment_3_news_template_split:
+      goal: "Make news.html a template that renders per-article markdown, so a daily content run can never overwrite the page shell."
+      touches:
+        - loki-site/news.html (refactor)
+        - loki-site/articles/*.md (new layout)
+        - scripts/build_news.* (new or updated)
+      ship_criteria:
+        - "news.html contains the page shell + a templated article block; no article content lives in HTML."
+        - "Each article is a markdown file under loki-site/articles/ with front-matter (title, date, byline, slug)."
+        - "Build step renders all articles into the template at deploy time."
+        - "A bad daily run that emits raw markdown into news.html is now structurally impossible — the failure mode that triggered the 1bf0d76 / 46e4d85 revert chain cannot recur."
+
+safety_constraints:
+  - "DESIGN.md is the source of truth for loki-site visual language. Coder must never invent palette values; tester rejects unknown hex codes that don't appear in src/input.css."
+  - "Article files in loki-site/articles/ are append-only at the directory level — the news template build never deletes existing markdown."
+  - "Context injection is one-way: the coder cannot edit DESIGN.md as a side-effect of a content task."
+
+metrics:
+  - "Self_modify runs against loki-site/* match hand-fix output on at least 3 distinct page types (showcase, dispatch, embedded-demo)."
+  - "Zero recurrences of the news.html-overwrite failure mode after the template split."
+  - "DESIGN.md injection adds <2KB to the coder prompt; only loki-site/* targets pay the cost."
+
+dependencies:
+  - focus_016  # editing primitives — coder needs surgical tool mode for in-place edits
+  - focus_025  # writer agent — prose is dispatched separately, design pipeline only owns visual / structural correctness
