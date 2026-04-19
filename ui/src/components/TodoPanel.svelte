@@ -1,12 +1,21 @@
 <!--
   TodoPanel — per-session intra-work todo list.
 
-  Separate from Focus (contract) and reflection journal (post-hoc). User
-  writes only in this increment; agents never mutate. Readable by the
-  Analyst through GET /api/sessions/{id}/todos (same read-only surface).
+  Two write paths coexist:
+    * User edits (this form) — CRUD via /api/sessions/{id}/todos.
+    * Agent writes (L1 planner seed + L2 pa_runtime phase transitions)
+      — atomic replace via PUT /api/sessions/{id}/todos. Agents stream
+      todo_state_change SSE events carrying the full `after` list, so
+      the panel reflects pipeline progress live.
+
+  Shape supports both: `content` (imperative, from the writer API) and
+  `text` (legacy, from the CRUD API) mirror each other. `active_form`
+  is the present-continuous label shown while a todo is in_progress.
+  `owner` is the layer/agent that wrote the todo (planner, pa_runtime,
+  or empty for user-typed).
 -->
 <script>
-  import { activeSessionId } from '../lib/stores.js';
+  import { activeSessionId, events } from '../lib/stores.js';
   import {
     fetchSessionTodos,
     createSessionTodo,
@@ -18,6 +27,9 @@
   let draft = $state('');
   let loading = $state(false);
   let error = $state(null);
+  // Cursor into the events store: only newer todo_state_change events
+  // drive updates, so initial mount doesn't replay the whole history.
+  let eventsCursor = 0;
 
   async function refresh(sessionId) {
     if (!sessionId) {
@@ -37,7 +49,36 @@
   }
 
   $effect(() => {
+    // Reset the cursor to end-of-stream on session switch — we just
+    // refetched the authoritative list via refresh(), so older
+    // todo_state_change events would only replay stale state.
+    eventsCursor = $events.length;
     refresh($activeSessionId);
+  });
+
+  // Agent-driven live updates: whenever new events land, scan for the
+  // latest todo_state_change that matches this session and apply its
+  // `after` list. Cheap — only the delta since eventsCursor is walked.
+  $effect(() => {
+    const sid = $activeSessionId;
+    if (!sid) return;
+    const list = $events;
+    if (list.length <= eventsCursor) return;
+    let latest = null;
+    for (let i = eventsCursor; i < list.length; i++) {
+      const e = list[i];
+      if (
+        e.event_type === 'todo_state_change'
+        && e.metadata
+        && e.metadata.session_id === sid
+      ) {
+        latest = e;
+      }
+    }
+    eventsCursor = list.length;
+    if (latest && Array.isArray(latest.metadata.after)) {
+      todos = latest.metadata.after;
+    }
   });
 
   async function addTodo() {
@@ -84,12 +125,29 @@
     pending: '○',
     in_progress: '◐',
     done: '●',
+    completed: '●',
   };
   const STATUS_COLOR = {
     pending: 'var(--text-muted, #8b949e)',
     in_progress: 'var(--warning, #d29922)',
     done: 'var(--success, #3fb950)',
+    completed: 'var(--success, #3fb950)',
   };
+
+  // Label rule — Claude-Code-style: imperative when idle, present-
+  // continuous while actively running. Falls back to `text` for
+  // legacy user-typed todos that don't carry `content`/`active_form`.
+  function todoLabel(todo) {
+    if (todo.status === 'in_progress' && todo.active_form) {
+      return todo.active_form;
+    }
+    return todo.content || todo.text || '';
+  }
+
+  // "done" and "completed" both represent a closed todo.
+  function isDone(status) {
+    return status === 'done' || status === 'completed';
+  }
 </script>
 
 <section class="todo-panel">
@@ -98,7 +156,7 @@
       Todos
     </h3>
     <span class="text-[10px] text-[var(--text-muted)]">
-      {todos.filter(t => t.status === 'done').length}/{todos.length}
+      {todos.filter(t => isDone(t.status)).length}/{todos.length}
     </span>
   </header>
 
@@ -141,21 +199,30 @@
         {#each todos as todo (todo.id)}
           <li
             class="flex items-center gap-2 text-[11px] group"
-            class:done-row={todo.status === 'done'}
+            class:done-row={isDone(todo.status)}
           >
             <button
               onclick={() => cycleStatus(todo)}
               class="shrink-0 w-4 text-center font-mono"
-              style="color: {STATUS_COLOR[todo.status]}"
+              style="color: {STATUS_COLOR[todo.status] || STATUS_COLOR.pending}"
               title={todo.status}
               aria-label="cycle status from {todo.status}"
-            >{STATUS_GLYPH[todo.status]}</button>
+            >{STATUS_GLYPH[todo.status] || STATUS_GLYPH.pending}</button>
 
             <span
               class="flex-1 truncate"
-              class:line-through={todo.status === 'done'}
-              style:opacity={todo.status === 'done' ? '0.55' : '1'}
-            >{todo.text}</span>
+              class:line-through={isDone(todo.status)}
+              style:opacity={isDone(todo.status) ? '0.55' : '1'}
+            >{todoLabel(todo)}</span>
+
+            {#if todo.owner}
+              <span
+                class="shrink-0 text-[9px] uppercase tracking-wide px-1 rounded
+                       bg-[var(--bg-primary,#0d1117)] text-[var(--text-muted)]
+                       border border-[var(--border,#30363d)]"
+                title="Written by {todo.owner}"
+              >{todo.owner}</span>
+            {/if}
 
             <button
               onclick={() => removeTodo(todo)}
