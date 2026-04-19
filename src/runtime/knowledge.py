@@ -392,11 +392,21 @@ def promote_draft(domain_name: str) -> Path:
     return prod_path
 
 
-def apply_tester_checks(content: str, query: str) -> list[str]:
+def apply_tester_checks(content: str, query: str,
+                        filename: str | None = None) -> list[str]:
     """Run knowledge-driven tester checks against file content.
-    Returns list of issue strings (empty = all passed)."""
+    Returns list of issue strings (empty = all passed).
+
+    When `filename` is provided, checks may be scoped to specific file
+    extensions via the optional `only_when_ext` field (list of lowercase
+    extensions including the dot, e.g. [".tex"]). This prevents a
+    LaTeX-domain check like `\\documentclass must exist` from firing on
+    an HTML file whose JS strings happen to contain backslash-commands
+    such as \\frac or \\sum (MathJax input).
+    """
     issues = []
     query_lower = query.lower()
+    file_ext = Path(filename).suffix.lower() if filename else None
     for check in get_tester_checks(query):
         pattern = check.get("pattern", "")
         error = check.get("error", "Knowledge check failed.")
@@ -405,6 +415,15 @@ def apply_tester_checks(content: str, query: str) -> list[str]:
         only_when = check.get("only_when_query_has", [])
         if only_when and not any(kw in query_lower for kw in only_when):
             continue
+
+        # Skip checks scoped to file extensions the current file isn't.
+        # If the filename isn't known, fall back to content-sniff
+        # (i.e. run the check).
+        only_when_ext = check.get("only_when_ext", [])
+        if only_when_ext and file_ext is not None:
+            allowed = {e.lower() for e in only_when_ext}
+            if file_ext not in allowed:
+                continue
 
         found = bool(re.search(pattern, content))
 
