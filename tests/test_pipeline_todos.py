@@ -2,7 +2,7 @@
 
 per_concept_sub_projects.md §6.5 item 3 — Claude-Code-style todos.
 Covers the L1 seed (planner dispatch) and the L2 phase transitions
-(plan/build/verify), exercised without booting the full PARuntime.
+keyed on agent name, exercised without booting the full PARuntime.
 """
 from unittest.mock import MagicMock
 
@@ -52,9 +52,16 @@ def _todo_events(bus):
     ]
 
 
+def _statuses(store, session_id):
+    return {
+        t["content"]: t["status"]
+        for t in store.list_todos(session_id)
+    }
+
+
 # --- L1 seed ---------------------------------------------------------------
 
-def test_seed_pipeline_todos_writes_plan_build_verify(fresh_store, monkeypatch):
+def test_seed_pipeline_todos_writes_three_agent_todos(fresh_store, monkeypatch):
     session = fresh_store.create()
     rt, ctx, bus = _build_runtime(monkeypatch, session["id"])
 
@@ -62,16 +69,16 @@ def test_seed_pipeline_todos_writes_plan_build_verify(fresh_store, monkeypatch):
 
     todos = fresh_store.list_todos(session["id"])
     assert [t["content"] for t in todos] == [
-        "Plan the build",
-        "Build the output",
-        "Verify the output",
+        "Run the architect",
+        "Run the coder",
+        "Run the tester",
     ]
     assert all(t["status"] == "pending" for t in todos)
     assert all(t["owner"] == "planner" for t in todos)
     assert [t["active_form"] for t in todos] == [
-        "Planning the build",
-        "Building the output",
-        "Verifying the output",
+        "Running the architect",
+        "Running the coder",
+        "Running the tester",
     ]
 
 
@@ -94,76 +101,103 @@ def test_seed_pipeline_todos_emits_observation_event(fresh_store, monkeypatch):
 def test_seed_pipeline_todos_without_session_is_noop(fresh_store, monkeypatch):
     rt, ctx, bus = _build_runtime(monkeypatch, session_id=None)
     rt._seed_pipeline_todos(ctx)
-    # No crash; no emit.
     assert _todo_events(bus) == []
 
 
-# --- L2 transitions --------------------------------------------------------
+# --- _transition_todo semantics -------------------------------------------
 
-def test_transition_plan_to_in_progress(fresh_store, monkeypatch):
+def test_transition_architect_to_in_progress(fresh_store, monkeypatch):
     session = fresh_store.create()
     rt, ctx, bus = _build_runtime(monkeypatch, session["id"])
     rt._seed_pipeline_todos(ctx)
     bus.emit.reset_mock()
 
-    rt._transition_todo(ctx, "plan", "in_progress")
+    rt._transition_todo(ctx, "architect", "in_progress")
 
-    todos = fresh_store.list_todos(session["id"])
-    statuses = {t["content"]: t["status"] for t in todos}
-    assert statuses["Plan the build"] == "in_progress"
-    assert statuses["Build the output"] == "pending"
-    assert statuses["Verify the output"] == "pending"
-    # Emitted exactly one observation event.
+    statuses = _statuses(fresh_store, session["id"])
+    assert statuses["Run the architect"] == "in_progress"
+    assert statuses["Run the coder"] == "pending"
+    assert statuses["Run the tester"] == "pending"
     assert len(_todo_events(bus)) == 1
 
 
-def test_transition_advances_and_closes_previous_phase(fresh_store, monkeypatch):
+def test_transition_invariant_coerces_prior_in_progress(fresh_store, monkeypatch):
+    """If a prior agent's in_progress leaked through, a new in_progress
+    advance coerces it to done — belt-and-braces guard for the
+    at-most-one invariant."""
     session = fresh_store.create()
     rt, ctx, bus = _build_runtime(monkeypatch, session["id"])
     rt._seed_pipeline_todos(ctx)
-    rt._transition_todo(ctx, "plan", "in_progress")
+    rt._transition_todo(ctx, "architect", "in_progress")
 
-    # Moving to build in_progress must close plan → done automatically.
-    rt._transition_todo(ctx, "build", "in_progress")
+    # Skip the architect-done close and jump to coder in_progress.
+    rt._transition_todo(ctx, "coder", "in_progress")
 
-    statuses = {
-        t["content"]: t["status"]
-        for t in fresh_store.list_todos(session["id"])
-    }
-    assert statuses["Plan the build"] == "done"
-    assert statuses["Build the output"] == "in_progress"
-    assert statuses["Verify the output"] == "pending"
+    statuses = _statuses(fresh_store, session["id"])
+    assert statuses["Run the architect"] == "done"
+    assert statuses["Run the coder"] == "in_progress"
 
 
-def test_transition_verify_completed_marks_done(fresh_store, monkeypatch):
+def test_full_sequence_leaves_all_done(fresh_store, monkeypatch):
     session = fresh_store.create()
     rt, ctx, bus = _build_runtime(monkeypatch, session["id"])
     rt._seed_pipeline_todos(ctx)
-    rt._transition_todo(ctx, "plan", "in_progress")
-    rt._transition_todo(ctx, "plan", "done")
-    rt._transition_todo(ctx, "build", "in_progress")
-    rt._transition_todo(ctx, "build", "done")
-    rt._transition_todo(ctx, "verify", "in_progress")
-    rt._transition_todo(ctx, "verify", "done")
+    rt._transition_todo(ctx, "architect", "in_progress")
+    rt._transition_todo(ctx, "architect", "done")
+    rt._transition_todo(ctx, "coder", "in_progress")
+    rt._transition_todo(ctx, "coder", "done")
+    rt._transition_todo(ctx, "tester", "in_progress")
+    rt._transition_todo(ctx, "tester", "done")
 
-    statuses = [
-        t["status"] for t in fresh_store.list_todos(session["id"])
-    ]
-    # All three phases should be closed.
+    statuses = [t["status"] for t in fresh_store.list_todos(session["id"])]
+    assert statuses == ["done", "done", "done"]
+
+
+def test_tester_fail_then_coder_retry_keeps_invariant(fresh_store, monkeypatch):
+    """Tester fail → coder retry re-opens the coder todo; tester re-open
+    on its next turn re-opens the tester todo. At no point are two
+    todos simultaneously in_progress."""
+    session = fresh_store.create()
+    rt, ctx, bus = _build_runtime(monkeypatch, session["id"])
+    rt._seed_pipeline_todos(ctx)
+
+    def assert_one_in_progress():
+        ips = [
+            t for t in fresh_store.list_todos(session["id"])
+            if t["status"] == "in_progress"
+        ]
+        assert len(ips) <= 1, f"invariant violated: {ips}"
+
+    rt._transition_todo(ctx, "architect", "in_progress")
+    assert_one_in_progress()
+    rt._transition_todo(ctx, "architect", "done")
+    rt._transition_todo(ctx, "coder", "in_progress")
+    assert_one_in_progress()
+    rt._transition_todo(ctx, "coder", "done")
+    rt._transition_todo(ctx, "tester", "in_progress")
+    assert_one_in_progress()
+    rt._transition_todo(ctx, "tester", "done")  # fail verdict, still closes
+    rt._transition_todo(ctx, "coder", "in_progress")  # retry
+    assert_one_in_progress()
+    rt._transition_todo(ctx, "coder", "done")
+    rt._transition_todo(ctx, "tester", "in_progress")
+    assert_one_in_progress()
+    rt._transition_todo(ctx, "tester", "done")
+
+    statuses = [t["status"] for t in fresh_store.list_todos(session["id"])]
     assert statuses == ["done", "done", "done"]
 
 
 def test_transition_on_empty_todos_is_noop(fresh_store, monkeypatch):
     session = fresh_store.create()
     rt, ctx, bus = _build_runtime(monkeypatch, session["id"])
-    # Never seeded.
-    rt._transition_todo(ctx, "plan", "in_progress")
+    rt._transition_todo(ctx, "architect", "in_progress")
 
     assert fresh_store.list_todos(session["id"]) == []
     assert _todo_events(bus) == []
 
 
-def test_transition_unknown_phase_is_noop(fresh_store, monkeypatch):
+def test_transition_unknown_agent_is_noop(fresh_store, monkeypatch):
     session = fresh_store.create()
     rt, ctx, bus = _build_runtime(monkeypatch, session["id"])
     rt._seed_pipeline_todos(ctx)
@@ -171,9 +205,7 @@ def test_transition_unknown_phase_is_noop(fresh_store, monkeypatch):
 
     rt._transition_todo(ctx, "does-not-exist", "in_progress")
 
-    statuses = [
-        t["status"] for t in fresh_store.list_todos(session["id"])
-    ]
+    statuses = [t["status"] for t in fresh_store.list_todos(session["id"])]
     assert statuses == ["pending", "pending", "pending"]
     assert _todo_events(bus) == []
 
@@ -183,10 +215,118 @@ def test_transition_completed_alias_canonicalizes_to_done(fresh_store, monkeypat
     rt, ctx, bus = _build_runtime(monkeypatch, session["id"])
     rt._seed_pipeline_todos(ctx)
 
-    rt._transition_todo(ctx, "plan", "completed")
+    rt._transition_todo(ctx, "architect", "completed")
 
-    plan = next(
+    arch = next(
         t for t in fresh_store.list_todos(session["id"])
-        if t["content"] == "Plan the build"
+        if t["content"] == "Run the architect"
     )
-    assert plan["status"] == "done"
+    assert arch["status"] == "done"
+
+
+# --- Node-override wiring (L2 hooks) --------------------------------------
+
+def test_architect_node_flips_architect_todo(fresh_store, monkeypatch):
+    """architect_node: Run the architect goes in_progress → done."""
+    session = fresh_store.create()
+    rt, ctx, bus = _build_runtime(monkeypatch, session["id"])
+    rt._seed_pipeline_todos(ctx)
+
+    from langchain_core.messages import AIMessage
+    from src.api.runtime_wrapper import PARuntime
+    monkeypatch.setattr(
+        PARuntime, "architect_node",
+        lambda self, state: {
+            "messages": [AIMessage(content="ok")],
+            "build_steps": [],
+            "architect_artifact": None,
+        },
+    )
+    monkeypatch.setattr(rt, "_check_cancelled", lambda state: False)
+    monkeypatch.setattr(rt, "_maybe_enforce_plan_approval", lambda s, r: None)
+
+    rt.architect_node({"messages": []})
+
+    statuses = _statuses(fresh_store, session["id"])
+    assert statuses["Run the architect"] == "done"
+    assert statuses["Run the coder"] == "pending"
+    assert statuses["Run the tester"] == "pending"
+
+
+def test_coder_node_flips_coder_todo(fresh_store, monkeypatch):
+    session = fresh_store.create()
+    rt, ctx, bus = _build_runtime(monkeypatch, session["id"])
+    rt._seed_pipeline_todos(ctx)
+    # architect already closed
+    rt._transition_todo(ctx, "architect", "done")
+
+    from langchain_core.messages import AIMessage
+    from src.api.runtime_wrapper import PARuntime
+    monkeypatch.setattr(
+        PARuntime, "coder_node",
+        lambda self, state: {
+            "messages": [AIMessage(content="coded")],
+            "output_version": state.get("output_version", 0),
+        },
+    )
+    monkeypatch.setattr(rt, "_check_cancelled", lambda state: False)
+
+    rt.coder_node({"messages": [], "output_version": 0})
+
+    statuses = _statuses(fresh_store, session["id"])
+    # coder_node opens and closes the coder todo in one turn.
+    assert statuses["Run the coder"] == "done"
+    assert statuses["Run the tester"] == "pending"
+
+
+def test_tester_node_flips_tester_todo_on_pass(fresh_store, monkeypatch):
+    session = fresh_store.create()
+    rt, ctx, bus = _build_runtime(monkeypatch, session["id"])
+    rt._seed_pipeline_todos(ctx)
+    rt._transition_todo(ctx, "architect", "done")
+    rt._transition_todo(ctx, "coder", "done")
+
+    from langchain_core.messages import AIMessage
+    from src.api.runtime_wrapper import PARuntime
+    monkeypatch.setattr(
+        PARuntime, "tester_node",
+        lambda self, state: {
+            "messages": [AIMessage(content="VALIDATION PASSED")],
+            "success": True,
+            "next_role": "END",
+        },
+    )
+    monkeypatch.setattr(rt, "_check_cancelled", lambda state: False)
+
+    rt.tester_node({"messages": []})
+
+    statuses = _statuses(fresh_store, session["id"])
+    assert statuses["Run the tester"] == "done"
+
+
+def test_tester_node_fail_also_closes_tester_todo(fresh_store, monkeypatch):
+    """A failing tester still finished its turn → todo closes. The
+    orchestrator re-opens it on the retry via coder_node → tester_node."""
+    session = fresh_store.create()
+    rt, ctx, bus = _build_runtime(monkeypatch, session["id"])
+    rt._seed_pipeline_todos(ctx)
+    rt._transition_todo(ctx, "architect", "done")
+    rt._transition_todo(ctx, "coder", "done")
+
+    from langchain_core.messages import AIMessage
+    from src.api.runtime_wrapper import PARuntime
+    monkeypatch.setattr(
+        PARuntime, "tester_node",
+        lambda self, state: {
+            "messages": [AIMessage(content="validation failed")],
+            "success": False,
+            "next_role": "coder",
+        },
+    )
+    monkeypatch.setattr(rt, "_check_cancelled", lambda state: False)
+    monkeypatch.setattr(rt, "_emit_agent_error", lambda *a, **k: None)
+
+    rt.tester_node({"messages": []})
+
+    statuses = _statuses(fresh_store, session["id"])
+    assert statuses["Run the tester"] == "done"
