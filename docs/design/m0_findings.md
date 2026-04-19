@@ -215,3 +215,144 @@ for a clean re-read of M0**: until the router targets the nested path,
 P1's effect on the surgical-edit vs full-rewrite distinction cannot be
 observed via this fixture. Scoping work for M3 is already captured in
 PR [#343](https://github.com/imars/foci/pull/343).
+
+---
+
+## Post-M3 re-read (2026-04-20)
+
+**Loki:** main @ `30e6201` (PR #346 — M3 sub-project routing — merged
+2026-04-20). Server restarted via `./scripts/start.sh 7860`.
+**Task:** `2888b3c223b7` via `POST /api/tasks`, same prompt as §Setup
+above, proactivity = 2 (active).
+**Run wallclock:** ~41s (single CODER → TESTER → CODER cycle, then end).
+
+This is the third reading of the M0 fixture (baseline §1–§4 → Post-P1 →
+Post-M3). The PR #346 description claims its internal E2E
+(`task e57429804f4f`, session `m0-m3-v3-2026-04-19`) produced a 1-line
+diff between v1 and v4. This re-read is the independent reproduction
+on a freshly restarted main.
+
+### MD5 — fixture preserved
+
+```
+MD5 (docs/design/m0_fixtures/display-tex.html)
+  = c84c401a63cef682269db2aaf6baf0b4
+MD5 (out/equation-solver/display-tex/v1/display-tex.html)  before
+  = c84c401a63cef682269db2aaf6baf0b4
+MD5 (out/equation-solver/display-tex/v1/display-tex.html)  after
+  = c84c401a63cef682269db2aaf6baf0b4
+```
+
+P1's surgical-edit guard held: the v1 fixture was not overwritten.
+Compare with §1 (baseline), where v1 also survived only because
+top-level routing missed the sub-project entirely — different reason,
+same observable.
+
+### M3 routing fired — but with wrong basename
+
+The router log line introduced by #346 fires correctly on this prompt:
+
+```
+📁 [PA] Task slug (path-pinned): equation-solver
+[PA] sub-project routing: task_slug=equation-solver
+     sub_project=display-tex target_filename=display-tex.html version=1
+```
+
+So `extract_pinned_file` and the M3 path-pinner do see the nested
+`out/<app>/<sub>/v<N>/` segment in the prompt and pin all four fields.
+Versioned writes then land under `out/equation-solver/display-tex/`
+(the correct sub-project directory) — the §1 regression of writing to
+top-level `out/equation-solver/v{1,2,3}/` is gone.
+
+But the coder did not honour the pinned `target_filename`. It read
+`equation-solver.html` (the slug-default basename) at the sub-project
+path, missed the fixture, and produced `v2`, `v3`, `v4` all named
+`equation-solver.html`:
+
+```
+⚠️ FileSkill: out/equation-solver/display-tex/v1/equation-solver.html not found
+🔧 [CoderAgent] INITIAL BUILD for: In `out/equation-solver/display-tex/v1/display-tex.html`, ch...
+✅ FileSkill wrote out/equation-solver/display-tex/v2/equation-solver.html (3202 chars)
+…
+✅ File ready at: out/equation-solver/display-tex/v4/equation-solver.html
+```
+
+Because the coder couldn't find an existing file at that
+(mis-named) path, `is_fix_turn` stayed False and CoderAgent fell into
+**INITIAL BUILD** mode for v2. Tester-driven turns (cycles 5–7) did
+flip into TOOL MODE / fix-turn contract — but only against the
+already-regressed v2 (3202 B), so all the tool-mode edits were no-ops
+(`old_string and new_string are identical`, `'edits' must be a non-empty
+list`) and v3/v4 are bit-identical to v2. This is the same failure
+mode the M3 commit message warned about ("the coder fell through to
+INITIAL BUILD, wiped the fixture, and only later tester-driven
+iterations fired the fix-turn contract against the already-regressed
+v2") — the second commit on the M3 branch tried to plug it via
+`AgentState.iterative_refinement` + `sub_project` in the executor's
+coder-state key list. Either the basename leg of that fix didn't
+land, or `target_filename` is being clobbered downstream of `add_task`
+on a different code path. Worth a focused trace.
+
+### Feature table — fixture vs final v4
+
+`v4/equation-solver.html` is a full rewrite, not a 1-line edit. Comparing
+the fixture against the final output:
+
+| Feature in fixture                    | Present in v4 output? |
+|---------------------------------------|-----------------------|
+| `background: #111` (dark theme)       | ❌ replaced with `background-color: #f0f0f0` (light) |
+| `color: #eee`                         | ❌ removed |
+| `#status` div + "typesetting…" copy   | ❌ removed |
+| `__mathjax_ready__` window flag       | ❌ removed (breaks the tester's pass signal) |
+| `<div id="display">$$E = mc^2$$</div>`| ❌ restructured into JS-driven `displayEquation()` writing into a `<pre>` |
+| Custom `-apple-system` font stack     | ❌ replaced with `Arial, sans-serif` |
+| Subtitle paragraph                    | ❌ removed |
+| Formula swap (`E=mc^2` → `a^2+b^2=c^2`) | ✅ present (`var equation = "a^2+b^2=c^2"`) |
+| `ADMIN_NOTE` / monologue leak          | ✅ no leak (PR #341 fix held) |
+
+`diff v1/display-tex.html v4/equation-solver.html` is **not** the
+"exactly 1 line (formula swap)" predicted; the hunk header is
+`2c2` + `4,40c4,95` — essentially every byte differs because the
+basename mismatch caused INITIAL BUILD, not a fix-turn surgical edit.
+
+> Note — fixture quoting drift. §2 above quotes the fixture line as
+> `$$E=mc^2$$` (no spaces). The on-disk fixture is `$$E = mc^2$$`
+> (with spaces, MD5 `c84c401a…` unchanged across all three readings).
+> The §2 quote is a transcription error in the original baseline doc,
+> not a fixture mutation; flagged here so future readers don't read it
+> as evidence of a stealth edit.
+
+### Verdict
+
+**M0 not yet closed.** M3's path-pinning landed the `sub_project`
+dimension correctly (the coder writes under `display-tex/`, no longer
+top-level), and P1 preserved the v1 fixture exactly. But the coder
+read the wrong basename inside the sub-project, so the fix-turn
+contract never fired on the right file, and the same regression class
+recurred at the new path: all 7 of the §2 baseline regressions
+reappear in v4 (the new formula-swap and monologue-leak rows are the
+only ✅). The decomposition + P1 framing remains correct, but a third bug
+sits between routing and reading — `target_filename` is pinned to
+`display-tex.html` by `add_task` and then overridden (or simply not
+forwarded) before CoderAgent's `_resolve_existing_path` runs.
+
+The PR #346 internal E2E (session `m0-m3-v3-2026-04-19`) reportedly
+produced a 1-line diff. This independent re-read against the merged
+main does not reproduce that result, which suggests either (a) a
+session-state component the E2E carried that a fresh-server run does
+not, or (b) the second commit on the M3 branch only fixed the
+`iterative_refinement` leg and not the `target_filename` leg.
+
+### Follow-ups (M3.1)
+
+1. **Trace `target_filename` from `add_task` → executor → CoderAgent.**
+   `[PA] sub-project routing: … target_filename=display-tex.html` fires,
+   but `_resolve_existing_path` looks for `equation-solver.html`. Find
+   the override site and forward the pinned basename through, then
+   re-run M0 — expected outcome is the predicted 1-line diff.
+2. **Re-read M0 a fourth time** once (1) lands, to close the
+   falsification loop independently of any single E2E session.
+3. **Reconcile with PR #346's internal E2E.** Capture session/state
+   delta between `m0-m3-v3-2026-04-19` and the fresh-restart path so
+   future "internal E2E ✅ but reproduction ❌" gaps are caught at
+   review time, not on the next baseline reading.
