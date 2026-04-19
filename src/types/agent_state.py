@@ -64,3 +64,13 @@ class AgentState(TypedDict):
     # is set, so the planner and coder know what's in the target repo.
     workspace_tree: Optional[str]                       # Condensed file tree from git ls-files
     workspace_summary: Optional[str]                    # Key file summaries (README, configs)
+    # Iterative refinement: true when this pipeline run is editing an
+    # existing versioned file at out/{task_slug}/v{N}/, false for fresh
+    # builds. Set in init_state by detecting a prior versioned source
+    # file for the slug. Read by CoderAgent.run() to gate whether to
+    # use surgical tool-mode edits (preserve unchanged code) vs full
+    # rewrites. Conv3 E2E (2026-04-19) showed this flag was always
+    # False because nothing set it, so user-driven fix turns always
+    # full-rewrote and dropped adjacent code. See coder.py near
+    # is_iterative_refinement read for the downstream consumer.
+    iterative_refinement: Optional[bool]

@@ -526,6 +526,19 @@ class PARuntime:
         prior_ext = self._detect_prior_extension(task_slug)
         ext = self._infer_extension(user_query, existing_extension=prior_ext)
         target_filename = f"{task_slug}{ext}"
+        # Iterative refinement signal: a prior versioned file exists for
+        # this slug, so the user is asking us to edit an existing project
+        # rather than build a fresh one. Read by CoderAgent.run() to
+        # route through surgical tool-mode edits (preserves adjacent
+        # code) instead of a full rewrite. Without this, conv3 E2E
+        # showed the coder dropping/commenting out unrelated lines on
+        # every "fix this one bug" turn.
+        is_iterative_refinement = prior_ext is not None
+        if is_iterative_refinement:
+            print(
+                f"[PA] Iterative refinement detected for slug={task_slug} "
+                f"(prior_ext={prior_ext}) — coder will use surgical edits"
+            )
         # In-place mode: the coder edits allowlisted files, so the
         # target_filename must be one of them (not a fresh task_slug
         # derived from the prompt). Use the first allowlist entry as
@@ -574,6 +587,7 @@ class PARuntime:
             "touched_files": [],
             "workspace_tree": None,
             "workspace_summary": None,
+            "iterative_refinement": is_iterative_refinement,
         }
         # Inject ingested workspace context if available
         if workspace_id:
