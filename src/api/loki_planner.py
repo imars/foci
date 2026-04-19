@@ -158,6 +158,27 @@ def _build_context(conversation_history: List[Dict], notes: List[str],
                     f"  - [{f.get('status', '?')}] "
                     f"{f.get('task_id', '?')[:8]}: "
                     f"{(f.get('prompt') or '')[:120]}")
+        # Last successful build's file stats (live from disk). Lets
+        # Loki answer "how big is that file?" questions directly without
+        # hallucinating a size. Observed on equation-solver.html: the
+        # task_complete event carried 1880 chars, but when the user
+        # asked "how big is the file you just wrote?" Loki invented
+        # "1,024 lines" (actual: 91 lines / 1880 bytes) because the
+        # metadata wasn't in the prompt.
+        lb = build_outcomes.get("last_build")
+        if lb and lb.get("path"):
+            size_part = (f"{lb['bytes']} bytes"
+                         if lb.get("bytes") is not None else "? bytes")
+            line_part = (f"{lb['lines']} lines"
+                         if lb.get("lines") is not None else "lines=?")
+            lines.append(
+                f"Last successful build (live filesystem stat):\n"
+                f"  path: {lb['path']}\n"
+                f"  {size_part}, {line_part}\n"
+                f"  Use these numbers verbatim if the user asks about "
+                f"file size, length, byte count, or line count — do NOT "
+                f"guess. If the user asks about a DIFFERENT file, say "
+                f"you'll need to read it.")
         parts.append("\n".join(lines))
     # focus_020 inc.4 — surface the last structured AgentError so Loki
     # can branch on .kind without grepping content. Only the most recent

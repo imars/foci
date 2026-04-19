@@ -2913,9 +2913,13 @@ class EventEmittingRuntime(PARuntime):
               "succeeded": int,
               "failed": int,
               "recent_failures": [{"task_id","prompt","status"}, ...],
+              "last_build": {"path","bytes","lines"} | None,
             }
         ``recent_failures`` is capped at the last 3 so the context stays
-        small.
+        small. ``last_build`` is populated from the most recent successful
+        pipeline's output path (stat'd live from disk) so "how big is the
+        file you just wrote?" questions can be answered from context
+        without the LLM hallucinating a number.
         """
         if not session_id:
             return None
@@ -2940,12 +2944,51 @@ class EventEmittingRuntime(PARuntime):
             for e in ledger
             if e.get("status") in ("failed", "cancelled", "error")
         ][-3:]
+        last_build = self._last_build_stat(session_id) if succeeded else None
         return {
             "attempts": len(ledger),
             "succeeded": succeeded,
             "failed": failed,
             "recent_failures": recent_failures,
+            "last_build": last_build,
         }
+
+    def _last_build_stat(
+        self, session_id: Optional[str],
+    ) -> Optional[Dict[str, Any]]:
+        """Return {path, bytes, lines} for the last successful build.
+
+        Reads the path from the ``loki_last_output_path`` memory key
+        (already set by ``_save_pipeline_result`` on every successful
+        completion) and stats the file live. Returning live metadata is
+        the whole point — a cached number could be wrong if the file
+        was edited or deleted between turns. Returns None if the path
+        is missing or unreadable.
+        """
+        try:
+            mem = self._get_memory()
+            path = mem.get(
+                self._ctx_key("loki_last_output_path", session_id), "")
+        except Exception:
+            return None
+        if not path:
+            return None
+        try:
+            from pathlib import Path
+            p = Path(path)
+            if not p.is_file():
+                return None
+            size = p.stat().st_size
+            # Cap line-count work so a pathological artifact can't
+            # stall the planner. 10MB is way past the sandbox's
+            # real output sizes.
+            if size > 10_000_000:
+                return {"path": str(p), "bytes": size, "lines": None}
+            with p.open("rb") as f:
+                lines = sum(1 for _ in f)
+            return {"path": str(p), "bytes": size, "lines": lines}
+        except Exception:
+            return None
 
     async def run_task(
         self,
