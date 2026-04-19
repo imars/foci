@@ -167,32 +167,60 @@ class PARuntime:
             print(f"⚠️ [PARuntime] markdown agent loader skipped: {exc}")
         print(f"✅ [PARuntime] Initialized in {mode.upper()} mode with REAL ChromaDB + hybrid semantic routing")
 
-    def _infer_extension(self, text: str) -> str:
-        """Infer output file extension from task description keywords.
-        Language map loaded from pa_runtime.yaml (lang_extensions)."""
-        lower = text.lower()
-        # Check for explicit language keywords BEFORE pdf/web/game heuristics
-        # (e.g., "Ruby web scraper" should be .rb, not .html;
-        #  "use TEX then output a pdf" should be .tex, not .py)
+    def _detect_prior_extension(self, task_slug: str) -> str | None:
+        """Return the extension of the most recent prior file for ``task_slug``.
+
+        Inspects ``out/{task_slug}/v{N}/`` for the highest N containing a
+        source-code file, and returns that file's extension. Used by
+        ``_infer_extension`` as an authoritative override for follow-up
+        turns — the pipeline has already committed to a language for
+        this slug, and the next turn should stay in the same file.
+        Returns None if no prior versioned output is found.
+        """
         from src.utils.llm_utils import is_source_extension
-        lang_ext = _BOOTSTRAP.get("lang_extensions", {})
-        for ext, keywords in lang_ext.items():
-            if any(kw in lower for kw in keywords):
-                if is_source_extension(ext):
-                    return ext
-                print(f"⚠️ [PA] Keyword matched non-source extension "
-                      f"'{ext}' — ignoring, will continue inference")
-        # PDF requests need a Python script to generate the PDF
-        # (checked after lang_extensions so .tex beats .py when both present)
-        if "pdf" in lower:
-            return ".py"
-        web_keywords = _BOOTSTRAP.get("web_keywords", [])
-        game_web_keywords = _BOOTSTRAP.get("game_web_keywords", [])
-        game_web_exclusions = _BOOTSTRAP.get("game_web_exclusions", [])
-        if any(kw in lower for kw in web_keywords):
-            return ".html"
-        if any(kw in lower for kw in game_web_keywords) and not any(kw in lower for kw in game_web_exclusions):
-            return ".html"
+        if not task_slug:
+            return None
+        slug_dir = self.out_dir / task_slug
+        if not slug_dir.is_dir():
+            return None
+        version_dirs: list[tuple[int, Path]] = []
+        for p in slug_dir.iterdir():
+            if p.is_dir() and p.name.startswith("v") and p.name[1:].isdigit():
+                version_dirs.append((int(p.name[1:]), p))
+        if not version_dirs:
+            return None
+        version_dirs.sort(reverse=True)
+        for _, vdir in version_dirs:
+            for f in vdir.iterdir():
+                if f.is_file() and not f.is_symlink():
+                    ext = f.suffix.lower()
+                    if is_source_extension(ext):
+                        return ext
+        return None
+
+    def _infer_extension(self, text: str, existing_extension: str | None = None) -> str:
+        """Infer output file extension from task description keywords.
+        Language map loaded from pa_runtime.yaml (lang_extensions).
+
+        When ``existing_extension`` is provided, it short-circuits all
+        keyword and LLM inference — a prior file on disk is the
+        authoritative signal for follow-up turns. Keyword pick is still
+        computed (cheaply) to log drift.
+        """
+        from src.utils.llm_utils import is_source_extension
+        if existing_extension and is_source_extension(existing_extension.lower()):
+            pinned = existing_extension.lower()
+            # Cheap keyword drift check — no LLM, just report mismatch
+            keyword_pick = self._keyword_extension_pick(text)
+            if keyword_pick and keyword_pick != pinned:
+                print(f"[PA] 🔗 Extension pinned to prior file: {pinned} "
+                      f"(keyword inference would have picked {keyword_pick})")
+            else:
+                print(f"[PA] 🔗 Extension pinned to prior file: {pinned}")
+            return pinned
+        keyword_pick = self._keyword_extension_pick(text)
+        if keyword_pick:
+            return keyword_pick
         # LLM fallback — ask the model what extension to use
         try:
             llm = self.llm_provider.get_llm(remote=True)
@@ -203,6 +231,32 @@ class PARuntime:
         except Exception as e:
             print(f"[PA] ⚠️ LLM extension inference failed ({e})")
         return ".py"
+
+    def _keyword_extension_pick(self, text: str) -> str | None:
+        """Pure keyword/heuristic extension pick (no LLM, no disk).
+        Returns the first matching extension or None if nothing matches.
+        Factored out of ``_infer_extension`` so drift can be reported
+        cheaply when a prior-file override is in effect.
+        """
+        from src.utils.llm_utils import is_source_extension
+        lower = text.lower()
+        lang_ext = _BOOTSTRAP.get("lang_extensions", {})
+        for ext, keywords in lang_ext.items():
+            if any(kw in lower for kw in keywords):
+                if is_source_extension(ext):
+                    return ext
+                print(f"⚠️ [PA] Keyword matched non-source extension "
+                      f"'{ext}' — ignoring, will continue inference")
+        if "pdf" in lower:
+            return ".py"
+        web_keywords = _BOOTSTRAP.get("web_keywords", [])
+        game_web_keywords = _BOOTSTRAP.get("game_web_keywords", [])
+        game_web_exclusions = _BOOTSTRAP.get("game_web_exclusions", [])
+        if any(kw in lower for kw in web_keywords):
+            return ".html"
+        if any(kw in lower for kw in game_web_keywords) and not any(kw in lower for kw in game_web_exclusions):
+            return ".html"
+        return None
 
     def _learn_extension(self, ext: str, query: str) -> None:
         """Persist a newly discovered extension to pa_runtime.yaml so future
@@ -407,7 +461,12 @@ class PARuntime:
         initial_messages = [HumanMessage(content=user_query)]
         saved_stats = self.memory.get("llm_stats", {"calls": 0, "model": self.model_name, "total_tokens": 0})
         task_slug = self._generate_task_slug(user_query)
-        ext = self._infer_extension(user_query)
+        # If this slug already has a prior versioned file on disk, pin
+        # the extension to match — a follow-up "add counter + break timer"
+        # to an existing HTML pomodoro must land in the same .html, not
+        # in a fresh .go file because the prompt lost the "html" keyword.
+        prior_ext = self._detect_prior_extension(task_slug)
+        ext = self._infer_extension(user_query, existing_extension=prior_ext)
         target_filename = f"{task_slug}{ext}"
         # In-place mode: the coder edits allowlisted files, so the
         # target_filename must be one of them (not a fresh task_slug
