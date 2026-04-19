@@ -46,6 +46,66 @@ class TestExtractCode:
         # Should return None or empty since there's no real content
         assert result is None or result.strip() == ""
 
+    def test_tool_narration_wrapping_html(self):
+        """ADMIN_NOTE/FILE_CONTENT/END_WRITE narration leaked into v1 on
+        task 348787d000e0 — the preamble was concatenated before
+        <!DOCTYPE html> and written to disk. Strip it."""
+        text = (
+            "ADMIN_NOTE: I am about to read the repository status, "
+            "then edit the file exactly as requested.\n\n"
+            "BEGINNING_FILE_READ: out/equation-solver/v1/foo.html\n"
+            "END_READ\n\n"
+            "BEGINNING_FILE_WRITE: out/equation-solver/v1/foo.html\n"
+            "FILE_CONTENT:\n"
+            "<!DOCTYPE html>\n<html><body>hello</body></html>\n"
+            "END_WRITE\n\n"
+            "BEGINNING_GIT_COMMIT: feat: update\n"
+            "END_COMMIT\n\n"
+            "BEGINNING_GIT_STATUS\n"
+            "END_STATUS\n"
+        )
+        result = _extract_code(text)
+        assert result is not None
+        assert result.startswith("<!DOCTYPE html>")
+        assert "ADMIN_NOTE" not in result
+        assert "END_WRITE" not in result
+        assert "BEGINNING_GIT_COMMIT" not in result
+
+    def test_tool_narration_wrapping_python(self):
+        """FILE_CONTENT: followed by a Python script returns just the Python."""
+        text = (
+            "ADMIN_NOTE: writing the file now.\n"
+            "BEGINNING_FILE_WRITE: app.py\n"
+            "FILE_CONTENT:\n"
+            "def foo():\n    return 42\n"
+            "END_WRITE\n"
+        )
+        result = _extract_code(text)
+        assert result is not None
+        assert result.startswith("def foo():")
+        assert "FILE_CONTENT" not in result
+        assert "END_WRITE" not in result
+        assert "ADMIN_NOTE" not in result
+
+    def test_tool_narration_no_file_content_marker(self):
+        """Narration without FILE_CONTENT: still strips via body-start scan."""
+        text = (
+            "ADMIN_NOTE: here's the file.\n"
+            "<!DOCTYPE html>\n<html><body>ok</body></html>\n"
+            "END_WRITE\n"
+        )
+        result = _extract_code(text)
+        assert result is not None
+        assert result.startswith("<!DOCTYPE html>")
+        assert "ADMIN_NOTE" not in result
+        assert "END_WRITE" not in result
+
+    def test_no_narration_passthrough_unchanged(self):
+        """Well-formed input without narration markers is unaffected."""
+        text = "<!DOCTYPE html>\n<html>\n<body>hi</body>\n</html>"
+        result = _extract_code(text)
+        assert result == text
+
 
 # ---------------------------------------------------------------------------
 # Content validation
