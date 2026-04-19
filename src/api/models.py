@@ -110,6 +110,29 @@ class TodoResponse(BaseModel):
     status: str
     created_at: float
     updated_at: float
+    # Agent-writer fields (Claude-Code-style todos, per_concept_sub_projects §6.5).
+    # Optional so pre-existing user-written todos persist without migration.
+    content: Optional[str] = None
+    active_form: Optional[str] = None
+    owner: Optional[str] = None
+    sub_project: Optional[str] = None
+
+
+class TodoItemInput(BaseModel):
+    """One todo in the atomic-replace body."""
+    content: Optional[str] = None  # imperative; falls back to `text`
+    text: Optional[str] = None  # legacy alias for `content`
+    active_form: Optional[str] = None  # present-continuous
+    status: str = "pending"  # pending | in_progress | done|completed
+    id: Optional[str] = None  # pass existing id to preserve created_at
+    owner: Optional[str] = None
+    sub_project: Optional[str] = None
+
+
+class TodoReplaceBody(BaseModel):
+    """PUT /api/sessions/{id}/todos — atomic full-list replace."""
+    todos: list[TodoItemInput]
+    owner: Optional[str] = None
 
 
 # --- Spawn-task chip models (focus_014 increment 2) ---

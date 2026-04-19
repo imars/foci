@@ -164,10 +164,24 @@ class SessionStore:
 
     # --- Per-session todo list (focus_011 increment 2) ---
     # Todo shape: {id, text, status, created_at, updated_at}
-    # status ∈ {"pending", "in_progress", "done"}
+    # + optional {content, active_form, owner, sub_project} for agent-written todos
+    #   (per_concept_sub_projects §6.5 item 3 — Claude-Code-style todos).
+    # status ∈ {"pending", "in_progress", "done"};  "completed" accepted as alias
+    # on input and canonicalized to "done" so the on-disk vocabulary does not
+    # fork. `text` and `content` mirror each other for back-compat: the legacy
+    # UI reads `text`, the new writer API speaks `content`/`active_form`.
     # Intra-session work unit, separate from Focus contract and reflection journal.
 
     _TODO_STATUSES = ("pending", "in_progress", "done")
+
+    @staticmethod
+    def _canonical_status(status):
+        # type: (Optional[str]) -> Optional[str]
+        if status is None:
+            return None
+        if status == "completed":
+            return "done"
+        return status
 
     def list_todos(self, session_id):
         # type: (str) -> Optional[List[dict]]
@@ -179,6 +193,7 @@ class SessionStore:
 
     def add_todo(self, session_id, text, status="pending"):
         # type: (str, str, str) -> Optional[dict]
+        status = self._canonical_status(status) or "pending"
         if status not in self._TODO_STATUSES:
             status = "pending"
         text = (text or "").strip()
@@ -215,8 +230,9 @@ class SessionStore:
                     stripped = text.strip()
                     if stripped:
                         todo["text"] = stripped
-                if status is not None and status in self._TODO_STATUSES:
-                    todo["status"] = status
+                canonical = self._canonical_status(status)
+                if canonical is not None and canonical in self._TODO_STATUSES:
+                    todo["status"] = canonical
                 todo["updated_at"] = time.time()
                 session["updated_at"] = todo["updated_at"]
                 self._save(data)
@@ -237,6 +253,72 @@ class SessionStore:
                 self._save(data)
                 return True
         return False
+
+    # --- Atomic full-list replace (Claude-Code-style writer API) ---
+    #
+    # Agents send the whole list each time; the store persists it. Invariants:
+    #   - at most one todo may be status="in_progress"
+    #   - each input must carry at least `content` (or legacy `text`)
+    # Existing todos are matched by `id` so their `created_at` is preserved
+    # across replaces; new todos get fresh ids. Returns the normalized list
+    # (with both `text` and `content`/`active_form` populated), or None if
+    # the session is missing. Raises ValueError if the invariant is violated.
+
+    def replace_todos(self, session_id, todos, owner=""):
+        # type: (str, list, str) -> Optional[List[dict]]
+        if not isinstance(todos, list):
+            raise ValueError("todos must be a list")
+        in_progress = [t for t in todos if self._canonical_status(
+            (t or {}).get("status")) == "in_progress"]
+        if len(in_progress) > 1:
+            raise ValueError(
+                "at most one todo may be in_progress; got "
+                f"{len(in_progress)}"
+            )
+        data = self._load()
+        session = data["sessions"].get(session_id)
+        if session is None:
+            return None
+        now = time.time()
+        existing_by_id = {t["id"]: t for t in session.get("todos", [])}
+        normalized = []  # type: List[dict]
+        for raw in todos:
+            if not isinstance(raw, dict):
+                continue
+            content = (raw.get("content") or raw.get("text") or "").strip()
+            if not content:
+                continue
+            active_form = (raw.get("active_form") or content).strip()
+            status = self._canonical_status(raw.get("status")) or "pending"
+            if status not in self._TODO_STATUSES:
+                status = "pending"
+            todo_id = raw.get("id")
+            if todo_id and todo_id in existing_by_id:
+                prev = existing_by_id[todo_id]
+                created_at = prev.get("created_at", now)
+            else:
+                todo_id = str(uuid.uuid4())[:8]
+                created_at = now
+            todo = {
+                "id": todo_id,
+                "text": content,
+                "content": content,
+                "active_form": active_form,
+                "status": status,
+                "created_at": created_at,
+                "updated_at": now,
+            }
+            todo_owner = raw.get("owner") or owner or ""
+            if todo_owner:
+                todo["owner"] = todo_owner
+            sub_project = raw.get("sub_project")
+            if sub_project:
+                todo["sub_project"] = sub_project
+            normalized.append(todo)
+        session["todos"] = normalized
+        session["updated_at"] = now
+        self._save(data)
+        return list(normalized)
 
     # --- Spawn-task chips (focus_014 increment 2) ---
     # Each chip is a proposed out-of-scope task the user can accept

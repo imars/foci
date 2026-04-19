@@ -1174,6 +1174,126 @@ class EventEmittingRuntime(PARuntime):
             phase=phase,
         )
 
+    # --- Claude-Code-style todos (per_concept_sub_projects §6.5 item 3) ---
+    #
+    # L1 seed: when the Gold-mode Loki planner dispatches the pipeline, we
+    # know the high-level shape of the run (architect → coder → tester)
+    # without asking a model. Emit those phase-level todos now so the user
+    # sees a checklist the moment the pipeline starts. L2 (node overrides)
+    # flips them in_progress / completed as each phase runs.
+    #
+    # No model calls here — reads off the runtime's existing knowledge of
+    # what it is dispatching.
+
+    _PIPELINE_SEED_TODOS: List[Dict[str, str]] = [
+        {"content": "Run the architect", "active_form": "Running the architect"},
+        {"content": "Run the coder", "active_form": "Running the coder"},
+        {"content": "Run the tester", "active_form": "Running the tester"},
+    ]
+
+    def _emit_todo_change(
+        self,
+        ctx: TaskContext,
+        session_id: str,
+        before: list,
+        after: list,
+        owner: str,
+    ) -> None:
+        """Route a todo_state_change event through _emit_to_ctx.
+
+        Ensures the event lands in BOTH the SSE bus (live UI) and
+        ctx.event_log (session persistence + observation-log mining).
+        """
+        self._emit_to_ctx(
+            ctx,
+            "todo_state_change",
+            agent=owner or "system",
+            content="",
+            session_id=session_id,
+            owner=owner,
+            before=list(before or []),
+            after=list(after or []),
+        )
+
+    def _seed_pipeline_todos(self, ctx: Optional[TaskContext]) -> None:
+        """Seed the session's todo list with the pipeline shape.
+
+        Tolerant of missing session_id / missing bus: todos are a UX
+        affordance, not a pipeline-critical signal.
+        """
+        if ctx is None or not ctx.session_id:
+            return
+        from src.api.todo_events import write_todos
+        todos = [
+            {**t, "status": "pending", "owner": "planner"}
+            for t in self._PIPELINE_SEED_TODOS
+        ]
+        write_todos(
+            ctx.session_id, todos, owner="planner",
+            emit=lambda sid, b, a, o: self._emit_todo_change(ctx, sid, b, a, o),
+        )
+
+    # Token used to match a seed todo to an agent invocation. Keeps the
+    # seed list's content strings as the single source of truth.
+    _AGENT_TODO_TOKEN = {
+        "architect": "Run the architect",
+        "coder": "Run the coder",
+        "tester": "Run the tester",
+    }
+
+    def _transition_todo(
+        self,
+        ctx: Optional[TaskContext],
+        agent: str,
+        to_status: str,
+    ) -> None:
+        """Mark the todo matching `agent` with `to_status`.
+
+        Matching is by exact `content` on the seed-list phrasing. When
+        advancing a todo to in_progress, any other todo currently in
+        in_progress is coerced to done so the at-most-one-in_progress
+        invariant holds across the pipeline. Normal flow has the prior
+        agent's end-transition close its todo first, so the coerce
+        branch is a belt-and-braces guard.
+
+        Silently no-ops when the session has no todos yet (e.g. a
+        workspace-bound or self-modify run where L1 seeding was
+        bypassed) so L2 never fails loudly on a missing precondition.
+        """
+        if ctx is None or not ctx.session_id:
+            return
+        if to_status not in ("in_progress", "done", "completed"):
+            return
+        token = self._AGENT_TODO_TOKEN.get(agent)
+        if token is None:
+            return
+        from src.memory.session_store import get_session_store
+        from src.api.todo_events import write_todos
+        current = get_session_store().list_todos(ctx.session_id) or []
+        if not current:
+            return
+        updated: List[Dict[str, Any]] = []
+        changed = False
+        for t in current:
+            new_t = dict(t)
+            content = new_t.get("content") or new_t.get("text") or ""
+            if content == token:
+                if new_t.get("status") != to_status:
+                    new_t["status"] = to_status
+                    changed = True
+            elif to_status == "in_progress" and new_t.get("status") == "in_progress":
+                # Defensive: a previous agent's in_progress was never
+                # closed. Close it now so the invariant holds.
+                new_t["status"] = "done"
+                changed = True
+            updated.append(new_t)
+        if not changed:
+            return
+        write_todos(
+            ctx.session_id, updated, owner="pa_runtime",
+            emit=lambda sid, b, a, o: self._emit_todo_change(ctx, sid, b, a, o),
+        )
+
     def _process_interjections(self, ctx: TaskContext) -> None:
         """Check for user messages queued during pipeline execution."""
         while not ctx.message_queue.empty():
@@ -1238,6 +1358,7 @@ class EventEmittingRuntime(PARuntime):
         if self._check_cancelled(state):
             return {"messages": state.get("messages", []), "next_role": "END"}
         self._emit_chapter("architect")
+        self._transition_todo(ctx, "architect", "in_progress")
         self._emit("agent_start", agent="architect")
         result = super().architect_node(state)
         msg = result.get("messages", [{}])[-1]
@@ -1245,6 +1366,7 @@ class EventEmittingRuntime(PARuntime):
         self._emit("agent_message", agent="architect",
                    content=getattr(msg, "content", str(msg)),
                    build_steps=len(steps))
+        self._transition_todo(ctx, "architect", "done")
         # focus_013 inc.3: optional plan-approval gate. Runs after the
         # architect has produced its decomposed plan, before downstream
         # agents see it. Flag off (default) → no-op. Flag on + proactivity
@@ -1269,6 +1391,7 @@ class EventEmittingRuntime(PARuntime):
         if self._check_cancelled(state):
             return {"messages": state.get("messages", []), "next_role": "END", "output_version": state.get("output_version", 0)}
         self._emit_chapter("coder")
+        self._transition_todo(ctx, "coder", "in_progress")
         self._emit("agent_start", agent="coder",
                    step_index=state.get("current_step_index"),
                    step_total=len(state.get("build_steps") or []))
@@ -1278,6 +1401,10 @@ class EventEmittingRuntime(PARuntime):
         new_version = result.get("output_version", prev_version)
         self._emit("agent_message", agent="coder",
                    content=getattr(msg, "content", str(msg)))
+        # Close the coder todo once the node returns. On a tester-fail →
+        # coder-retry loop the entry transition re-opens it to in_progress
+        # the next time this node fires, so the UI tracks retries.
+        self._transition_todo(ctx, "coder", "done")
         if new_version > prev_version:
             target_fn = state.get("target_filename", "")
             artifacts = result.get("produced_artifacts", [])
@@ -1323,6 +1450,7 @@ class EventEmittingRuntime(PARuntime):
         if self._check_cancelled(state):
             return {"messages": state.get("messages", []), "next_role": "END"}
         self._emit_chapter("tester")
+        self._transition_todo(ctx, "tester", "in_progress")
         self._emit("agent_start", agent="tester",
                    attempt=state.get("tester_attempts", 0) + 1)
         result = super().tester_node(state)
@@ -1333,6 +1461,10 @@ class EventEmittingRuntime(PARuntime):
                    content=msg_content,
                    success=result.get("success", False),
                    next_role=result.get("next_role", ""))
+        # The tester always finishes its turn when this node returns,
+        # whether the verdict was pass or fail. A subsequent tester run
+        # (after a coder retry) will re-open this todo to in_progress.
+        self._transition_todo(ctx, "tester", "done")
         # focus_020 inc.2 — emit a structured agent_error alongside the
         # legacy agent_message so downstream agents can branch on .kind.
         if not is_success:
@@ -3860,6 +3992,11 @@ class EventEmittingRuntime(PARuntime):
                 f"task={task_id} target_mode={target_mode} "
                 f"target_files={target_files}\n")
             _sys.stdout.flush()
+        # Seed the per-session todo checklist with the pipeline shape
+        # (L1 dispatch boundary — per_concept_sub_projects §6.5 item 3).
+        # Single point of seeding for all three callers (run_task full
+        # pipeline, learner neural trigger, !focus escape hatch).
+        self._seed_pipeline_todos(ctx)
         status = "unknown"
         try:
             from langchain_core.messages import HumanMessage
