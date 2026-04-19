@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>display-tex — MathJax typeset of fixed LaTeX</title>
+  <style>
+    /* Dark theme — M0 guards that adjacent styling survives a fix turn. */
+    :root { color-scheme: dark; }
+    body {
+      margin: 0;
+      padding: 2rem;
+      background: #111;
+      color: #eee;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      line-height: 1.5;
+    }
+    h1 { font-weight: 300; letter-spacing: 0.02em; }
+    #display {
+      margin-top: 2rem;
+      padding: 1.5rem;
+      border: 1px solid #333;
+      background: #1a1a1a;
+      border-radius: 6px;
+      font-size: 1.5rem;
+    }
+    #status { margin-top: 1rem; color: #9f9; }
+  </style>
+  <script>
+    // Minimal MathJax config — deliberately terse so a surgical-edit fix
+    // has a small, unambiguous target.
+    window.MathJax = {
+      tex: { inlineMath: [["\\(", "\\)"]], displayMath: [["$$", "$$"]] },
+      startup: {
+        pageReady: () => MathJax.startup.defaultPageReady().then(() => {
+          window.__mathjax_ready__ = true;
+        })
+      }
+    };
+  </script>
+  <script async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head>
+<body>
+  <h1>display-tex</h1>
+  <p>A sub-project that only typesets a fixed LaTeX string. No textarea,
+  no live preview, no solver. Isolated so a fix to typesetting cannot
+  regress adjacent features — there are none.</p>
+  <div id="display">$$E = mc^2$$</div>
+  <div id="status">typesetting…</div>
+</body>
+</html>

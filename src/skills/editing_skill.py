@@ -56,6 +56,46 @@ class EditMatchError(EditError):
 class EditingSkill:
     """Facade over Read / Edit / Grep / Glob primitives."""
 
+    def __init__(self) -> None:
+        # Per-turn Read-before-Edit tracking (P1: docs/design/per_concept_sub_projects.md §6.5).
+        # When `_require_read_before_edit` is True, `edit_file` refuses
+        # any path that hasn't been observed by `read_file` (or marked via
+        # `mark_read`) during the current turn. `begin_turn` resets the set;
+        # `end_turn` deactivates the gate. Callers that aren't running in
+        # fix-turn mode leave the gate off and retain historical behaviour.
+        self._turn_reads: set[str] = set()
+        self._require_read_before_edit: bool = False
+
+    # ------------------------------------------------------------------
+    # Read-before-Edit turn tracking
+    # ------------------------------------------------------------------
+
+    def _normalise_path(self, path: str | os.PathLike) -> str:
+        p = Path(path).expanduser()
+        try:
+            return str(p.resolve(strict=False))
+        except Exception:
+            return str(p)
+
+    def begin_turn(self, require_read: bool = True) -> None:
+        """Start a new turn; enable Read-before-Edit enforcement."""
+        self._turn_reads = set()
+        self._require_read_before_edit = bool(require_read)
+
+    def end_turn(self) -> None:
+        """End the current turn; clear reads and disable enforcement."""
+        self._turn_reads = set()
+        self._require_read_before_edit = False
+
+    def mark_read(self, path: str | os.PathLike) -> None:
+        """Record that `path` was read this turn (used when content was
+        loaded through a non-skill codepath but the coder runtime wants
+        to document the read for gate purposes)."""
+        self._turn_reads.add(self._normalise_path(path))
+
+    def has_read(self, path: str | os.PathLike) -> bool:
+        return self._normalise_path(path) in self._turn_reads
+
     # ------------------------------------------------------------------
     # Read
     # ------------------------------------------------------------------
@@ -89,6 +129,9 @@ class EditingSkill:
             raw = p.read_text(encoding="utf-8", errors="replace")
         except Exception as exc:
             return f"# read_file: unable to read {p}: {exc}"
+
+        # Record the read for Read-before-Edit enforcement.
+        self.mark_read(p)
 
         limit = limit if limit is not None else DEFAULT_READ_LIMIT_LINES
         limit = max(1, min(int(limit), MAX_READ_LIMIT_LINES))
@@ -275,6 +318,18 @@ class EditingSkill:
             raise EditError("new_string must be a string")
         if old_string == new_string:
             raise EditError("old_string and new_string are identical — no-op requested")
+
+        # Read-before-Edit gate (P1: docs/design/per_concept_sub_projects.md §6.5).
+        # When the turn has activated enforcement, refuse any path that
+        # hasn't been passed through read_file or mark_read first. The
+        # coder runtime is expected to issue an explicit read so the
+        # model's attention lands on the current state before mutating.
+        if self._require_read_before_edit and not self.has_read(path):
+            raise EditError(
+                f"edit_file: Read-before-Edit gate — {path} has not "
+                f"been read this turn. Call read_file first so the "
+                f"edit is against the current on-disk content."
+            )
 
         # Permission gate (destructive_local). Flag-off path is a fast
         # no-op inside enforce(); PermissionDenied bubbles up so the
