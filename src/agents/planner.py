@@ -48,8 +48,8 @@ class PlannerAgent:
 
         if self.use_mock or self.llm is None:
             fallback_id = hashlib.md5(f"fallback-{time.time()}".encode()).hexdigest()[:12]
-            response = f"NEXT_STEP: Route based on manifest\nREASON: Coordinator fallback\nASSIGNED_ROLE: architect\nNEXT_FOCUS_ID: {fallback_id}"
-            return response, "architect"
+            response = f"NEXT_STEP: Route based on manifest\nREASON: Coordinator fallback\nASSIGNED_ROLE: coder\nNEXT_FOCUS_ID: {fallback_id}"
+            return response, "coder"
 
         try:
             response = self.chain.invoke({
@@ -75,11 +75,31 @@ class PlannerAgent:
                 pass
             print("✅ [Planner] Coordinator decision made")
         except Exception as e:
-            print(f"⚠️ Planner error: {e} — fallback to architect")
+            print(f"⚠️ Planner error: {e} — fallback to coder")
             fallback_id = hashlib.md5(f"fallback-{time.time()}".encode()).hexdigest()[:12]
-            response = f"NEXT_STEP: Create rich manifest\nREASON: Safe coordinator fallback\nASSIGNED_ROLE: architect\nNEXT_FOCUS_ID: {fallback_id}"
+            response = f"NEXT_STEP: Implement manifest directly\nREASON: Safe coordinator fallback (planner LLM unavailable)\nASSIGNED_ROLE: coder\nNEXT_FOCUS_ID: {fallback_id}"
+
+        # Parse the LLM's declared role first; fall back to coder only if
+        # parsing fails. Valid roles mirror planner.yaml and runtime_graph.
+        VALID_ROLES = (
+            "planner", "researcher", "architect", "analyst",
+            "coder", "tester", "executor", "end",
+        )
+        next_role = "coder"
+        if "ASSIGNED_ROLE:" in response:
+            try:
+                tail = response.split("ASSIGNED_ROLE:", 1)[1].strip()
+                token = tail.split()[0] if tail else ""
+                role_part = token.strip(" .,:;\"'`<>").lower()
+                if role_part in VALID_ROLES:
+                    next_role = role_part
+            except Exception:
+                pass
 
         # === EMERGENCY LOOP-BREAKER ===
+        # Only trips on the specific pathological routing pattern we observed
+        # in production. Preserves the LLM's role choice unless we've seen
+        # 3 consecutive hits, then forces executor to break the cycle.
         if "Hybrid ChromaDB routing applied" in response or "route accordingly" in response.lower():
             self.consecutive_routing += 1
             if self.consecutive_routing >= 3:
@@ -87,19 +107,8 @@ class PlannerAgent:
                 response += "\nLOOP-BREAKER ACTIVATED: Forcing executor to prevent infinite routing loop."
                 next_role = "executor"
                 self.consecutive_routing = 0
-            else:
-                next_role = "researcher"
         else:
             self.consecutive_routing = 0
-            next_role = "coder"
-
-        if "ASSIGNED_ROLE:" in response:
-            try:
-                role_part = response.split("ASSIGNED_ROLE:")[1].strip().split()[0].lower()
-                if role_part in ("planner", "coder", "tester", "executor", "researcher", "architect", "end"):
-                    next_role = role_part
-            except Exception:
-                pass
 
         print(f"✅ [Planner] Routing to {next_role.upper()} (coordinator decision)")
         return response, next_role
