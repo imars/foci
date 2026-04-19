@@ -733,8 +733,10 @@ class LLMProvider:
         # === SAFE SUBSET TOOLS FOR REMOTE LLM (real @tool objects) ===
         safe_tools = []
         try:
+            from pathlib import Path
             from src.skills.git_skill import git_status
             from src.skills.file_skill import get_file_skill
+            from src.skills.slug_resolver import resolve_out_path
 
             file_skill = get_file_skill()
 
@@ -745,12 +747,51 @@ class LLMProvider:
 
             @tool
             def safe_list_files(directory: str = "out") -> list:
-                """List files in directory (read-only)."""
+                """List files in directory (read-only).
+
+                If the directory is under ``out/`` and doesn't exist,
+                falls back to a slug-aware resolver that fuzzy-matches
+                the mentioned basename against real task slug dirs
+                (e.g. ``out/pomodoro`` → ``out/pomodoro-timer``). A
+                correction notice is prepended as the first entry so
+                callers don't silently trust a rewritten path.
+                """
+                p = Path(directory)
+                if p.exists() and p.is_dir():
+                    return file_skill.list_files(directory)
+                # Only apply resolver to paths rooted at out/ (or a
+                # bare slug which the resolver treats as out/<slug>).
+                resolved = resolve_out_path(directory)
+                if resolved.corrected and resolved.path.is_dir():
+                    names = [f.name for f in resolved.path.iterdir()
+                             if f.is_file()]
+                    return [resolved.correction_note] + names
                 return file_skill.list_files(directory)
 
             @tool
             def safe_read_file(filename: str, directory: str = "out") -> str:
-                """Read file content (read-only)."""
+                """Read file content (read-only).
+
+                Applies the same slug-aware fallback as safe_list_files
+                when the literal ``directory`` misses. The correction
+                note is prepended to the file content on a rewrite.
+                """
+                literal = Path(directory) / filename
+                if literal.exists():
+                    content = file_skill.read_file(filename, directory)
+                    return content or "File not found"
+                # Resolve the full path (directory + filename) so the
+                # resolver can weigh the whole mention, then split out
+                # the tail filename for the read call.
+                mention = str(Path(directory) / filename)
+                resolved = resolve_out_path(mention)
+                if resolved.corrected and resolved.path.exists():
+                    try:
+                        body = resolved.path.read_text(
+                            encoding="utf-8", errors="replace")
+                        return f"{resolved.correction_note}\n\n{body}"
+                    except OSError:
+                        pass
                 content = file_skill.read_file(filename, directory)
                 return content or "File not found"
 

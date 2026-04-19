@@ -34,6 +34,15 @@ from src.types.agent_state import AgentState
 # inline megabytes of raw sources into their prompts. Full report is still
 # persisted to VectorMemory + DbSkill by researcher_node, so nothing is lost.
 
+def _strip_version_suffix(slug: str) -> str:
+    """Drop a trailing ``-v\\d+`` suffix from a slug.
+
+    Pipeline versioning is handled by ``output_version`` and the
+    ``v{N}/`` layout; a slug-level ``-v1`` is always a bug.
+    """
+    return re.sub(r'-v\d+$', '', slug or '').strip('-')
+
+
 def _load_isolated_research_flag() -> bool:
     """Read `research.isolated` from config/config.yaml. Default False."""
     try:
@@ -410,17 +419,29 @@ class PARuntime:
         return True
 
     def _generate_task_slug(self, user_query: str) -> str:
-        """Generate a short kebab-case project slug from the user query."""
+        """Generate a short kebab-case project slug from the user query.
+
+        Pipeline versioning is handled separately by ``output_version``
+        and the ``v{N}/`` subdirectory layout — the slug must NOT carry
+        a ``-v1``/``-v2`` suffix or the disk layout becomes
+        ``out/foo-v1/v1/foo-v1.html`` and user mentions like
+        ``out/foo/`` silently miss.
+        """
         import re as _re
         # Try LLM first
         try:
             result = self.llm_provider.get_llm(remote=True).invoke(
-                f"Generate a 1-3 word kebab-case project name for this task. Reply with ONLY the slug, nothing else. No quotes, no explanation.\nTask: {user_query}"
+                "Generate a 1-3 word kebab-case project name for this "
+                "task. Reply with ONLY the slug, nothing else. No "
+                "quotes, no explanation. Do NOT include a version "
+                "suffix like -v1 or -v2.\n"
+                f"Task: {user_query}"
             )
             raw = result.content.strip().strip('"\'`').lower()
             # Sanitize: keep only lowercase letters, digits, hyphens
             slug = _re.sub(r'[^a-z0-9-]', '-', raw)
             slug = _re.sub(r'-+', '-', slug).strip('-')[:30]
+            slug = _strip_version_suffix(slug)
             if slug and len(slug) >= 2:
                 print(f"📁 [PA] Task slug (LLM): {slug}")
                 return slug
@@ -431,8 +452,9 @@ class PARuntime:
         stop = {"a", "an", "the", "of", "for", "to", "and", "in", "on", "with", "produce", "create", "build", "make", "implement", "write", "generate"}
         key = [w for w in words if w not in stop][:3]
         slug = "-".join(key) if key else "project"
+        slug = _strip_version_suffix(slug)
         print(f"📁 [PA] Task slug (fallback): {slug}")
-        return slug[:30]
+        return slug[:30] or "project"
 
     def add_task(self, user_query: str, focus_manifest: Any = None,
                   target_mode: Optional[str] = None,
