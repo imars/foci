@@ -597,11 +597,13 @@ class CoderAgent:
                 return content
             return None
         task_slug = st.get("task_slug", "")
+        sub_project = st.get("sub_project") or None
         version = st.get("output_version", 0)
+        from src.skills.slug_resolver import versioned_dir, project_dir
         if task_slug and version > 0:
-            directory = f"out/{task_slug}/v{version}"
+            directory = versioned_dir(task_slug, sub_project, version)
         elif task_slug:
-            directory = f"out/{task_slug}"
+            directory = project_dir(task_slug, sub_project)
         else:
             directory = "out"
         content = self.file_skill.read_file(filename, directory=directory)
@@ -628,11 +630,13 @@ class CoderAgent:
                 return (Path(worktree) / filename).resolve()
             return (Path(__file__).resolve().parent.parent.parent / filename).resolve()
         task_slug = st.get("task_slug", "")
+        sub_project = st.get("sub_project") or None
         version = st.get("output_version", 0)
+        from src.skills.slug_resolver import versioned_dir, project_dir
         if task_slug and version > 0:
-            base = Path("out") / task_slug / f"v{version}"
+            base = Path(versioned_dir(task_slug, sub_project, version))
         elif task_slug:
-            base = Path("out") / task_slug
+            base = Path(project_dir(task_slug, sub_project))
         else:
             base = Path("out")
         return (base / filename).resolve()
@@ -1608,10 +1612,12 @@ class CoderAgent:
             return self._write_workspace_and_return(
                 state, target_filename, content, current_model)
         task_slug = state.get("task_slug", "")
+        sub_project = state.get("sub_project") or None
         version = (state.get("output_version") or 0) + 1
+        from src.skills.slug_resolver import versioned_dir as _versioned_dir, project_dir as _project_dir
         try:
             if task_slug:
-                version_dir = f"out/{task_slug}/v{version}"
+                version_dir = _versioned_dir(task_slug, sub_project, version)
             else:
                 version_dir = "out"
             output_path = self.file_skill.write_file(filename=target_filename, content=content, directory=version_dir)
@@ -1657,9 +1663,13 @@ class CoderAgent:
                 print(f"⏭️ [CoderAgent] Skipping execution (build step {step_idx + 1}/{len(build_steps)}, not final)")
             exec_artifacts = exec_result["artifacts"]
 
-            # Update root symlink: out/{slug}/{file} → v{N}/{file}
+            # Update root symlink: out/{slug}/{sub?}/{file} → v{N}/{file}
+            # With sub_project set, the symlink and version dir both
+            # live under out/<slug>/<sub>/, so the relative target
+            # below (`v{N}/{file}`) still resolves correctly.
             if task_slug:
-                root_link = Path(f"out/{task_slug}/{target_filename}")
+                project_root = Path(_project_dir(task_slug, sub_project))
+                root_link = project_root / target_filename
                 relative_target = Path(f"v{version}/{target_filename}")
                 if root_link.is_symlink() or root_link.exists():
                     root_link.unlink()
@@ -1668,7 +1678,7 @@ class CoderAgent:
                 # Also symlink any produced artifacts
                 for artifact in exec_artifacts:
                     art_name = Path(artifact).name
-                    art_link = Path(f"out/{task_slug}/{art_name}")
+                    art_link = project_root / art_name
                     art_target = Path(f"v{version}/{art_name}")
                     if art_link.is_symlink() or art_link.exists():
                         art_link.unlink()
@@ -1676,7 +1686,7 @@ class CoderAgent:
             if task_slug:
                 git_commit(
                     f"{self.config['commit_message_prefix']} {target_filename}",
-                    paths=[f"out/{task_slug}/"],
+                    paths=[f"{_project_dir(task_slug, sub_project)}/"],
                 )
             else:
                 print(f"⚠️ [CoderAgent] Sandbox write has no task_slug — skipping commit to avoid sweeping unrelated edits")

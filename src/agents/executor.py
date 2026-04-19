@@ -154,6 +154,12 @@ class ExecutorAgent:
         coder_state: AgentState = {
             "messages": messages + [HumanMessage(content=task_msg)],
             "task_slug": state.get("task_slug", ""),
+            # Sub-project routing (M3): the executor filters state keys
+            # before handing them to the coder; sub_project MUST be
+            # forwarded so _read_existing_file, _resolve_existing_path,
+            # and _write_and_return use the nested out/<app>/<sub>/v<N>/
+            # layout instead of the pre-M3 top-level path.
+            "sub_project": state.get("sub_project"),
             "output_version": state.get("output_version", 0),
             "target_filename": target_filename,
             "build_steps": state.get("build_steps"),
