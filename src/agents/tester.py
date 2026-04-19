@@ -376,8 +376,11 @@ class TesterAgent:
 
         all_issues.extend(self._check_completeness(content, target_filename, user_query))
 
-        # Domain-specific checks from config/knowledge/*.yaml (applies to ALL file types)
-        knowledge_issues = apply_tester_checks(content, user_query)
+        # Domain-specific checks from config/knowledge/*.yaml. The filename
+        # is passed so extension-scoped checks (e.g. LaTeX's \documentclass
+        # must-exist) don't fire on HTML files that happen to embed LaTeX
+        # fragments like \frac/\sum inside JS strings for MathJax.
+        knowledge_issues = apply_tester_checks(content, user_query, target_filename)
         all_issues.extend(knowledge_issues)
 
         # Validation coverage safeguard: if no checks actually apply to this file type

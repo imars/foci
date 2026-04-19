@@ -42,11 +42,16 @@ coder_rules:
   - "Output ONLY the .tex source code — no explanations, no markdown fences, no Python wrappers."
 
 tester_checks:
+  # All LaTeX checks are scoped to .tex files via only_when_ext. This
+  # prevents them from firing on HTML files that happen to embed LaTeX
+  # fragments (e.g. \frac, \sum) inside JS strings for MathJax rendering.
   - pattern: "\\\\documentclass"
     must_exist: true
     only_when_query_has:
       - "latex"
       - "tex"
+    only_when_ext:
+      - ".tex"
     error: "LaTeX file must start with \\documentclass."
 
   - pattern: "\\\\begin\\{document\\}"
@@ -54,6 +59,8 @@ tester_checks:
     only_when_query_has:
       - "latex"
       - "tex"
+    only_when_ext:
+      - ".tex"
     error: "LaTeX file must contain \\begin{document}."
 
   - pattern: "\\\\end\\{document\\}"
@@ -61,6 +68,8 @@ tester_checks:
     only_when_query_has:
       - "latex"
       - "tex"
+    only_when_ext:
+      - ".tex"
     error: "LaTeX file must end with \\end{document}."
 
   - pattern: "placeholder\\.com|placehold\\.it|placekitten|example\\.jpg|example\\.png"
@@ -68,6 +77,8 @@ tester_checks:
     only_when_query_has:
       - "latex"
       - "tex"
+    only_when_ext:
+      - ".tex"
     error: "Do not reference placeholder or non-existent image files. Only include \\includegraphics for images that actually exist."
 
   - pattern: "\\\\usepackage.*amsmath"
@@ -76,4 +87,6 @@ tester_checks:
       - "math"
       - "formula"
       - "equation"
+    only_when_ext:
+      - ".tex"
     error: "Math documents should include \\usepackage{amsmath} for proper math typesetting."
