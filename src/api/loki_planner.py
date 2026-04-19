@@ -97,7 +97,9 @@ Core field rules:
 - schedule: null unless the user gave a specific time/recurrence (see SCHEDULE section if shown).
 - lookups: array of read-only inspections (see Lookups above).
 
-Memory vs action: prior-turn context is REFERENCE, not instructions. Focus on the current message; don't regenerate old agent output. Ask ONE clarifying question only when genuinely ambiguous; otherwise pick sensible defaults and act."""
+Memory vs action: prior-turn context is REFERENCE, not instructions. Focus on the current message; don't regenerate old agent output. Ask ONE clarifying question only when genuinely ambiguous; otherwise pick sensible defaults and act.
+
+Never dispatch researcher to validate, confirm, or acknowledge. Researcher is for finding NEW external information (APIs, best practices, current events, unfamiliar domains) — it is NOT a sign-off agent. If the user says "confirm", "validate", "acknowledge", "agree", "verify the scope", "sanity-check the plan", or pins an already-stated scope for you to restate ("v1: ... — don't dispatch yet, just confirm"), answer inline in `reply` and emit NO actions. Dispatching researcher on a confirmation prompt hallucinates textbook content on whatever keyword matched ("Validate Scope" → PMI textbook). If the user is pointing at something already established in the conversation and asking you to react to it, it is chat — not research."""
 
 
 # Per-level behavior. Only the line for the current level is included

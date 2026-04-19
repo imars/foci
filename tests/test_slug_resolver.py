@@ -167,11 +167,23 @@ def test_pin_last_valid_mention_wins_on_corrective_prompt(pinned_out):
     assert extract_pinned_slug(prompt, Path("out")) == "equation-solver"
 
 
-def test_pin_ignores_slug_whose_dir_does_not_exist(pinned_out):
+def test_pin_honors_aspirational_full_path_on_first_build(pinned_out):
+    # T3 regression (2026-04-19): on the first build of a new project,
+    # the user named `out/brand-new-thing/v1/brand-new-thing.html`
+    # explicitly but the slug LLM ignored the path and picked keywords
+    # from surrounding text. A trailing path segment signals explicit
+    # build-target naming, which is authoritative even before the dir
+    # exists.
     prompt = "write it to out/brand-new-thing/v1/brand-new-thing.html"
-    # brand-new-thing has no existing dir, so we refuse to pin and let
-    # the LLM slug picker run. Otherwise the first mention of any path
-    # would lock in a fresh slug forever.
+    assert (extract_pinned_slug(prompt, Path("out"))
+            == "brand-new-thing")
+
+
+def test_pin_ignores_bare_mention_of_nonexistent_slug(pinned_out):
+    # Without a trailing path segment, a bare mention could be a typo.
+    # Let the LLM slug picker run; don't lock in a fresh slug from a
+    # passing mention.
+    prompt = "maybe we call it out/brand-new-thing"
     assert extract_pinned_slug(prompt, Path("out")) == ""
 
 
@@ -180,9 +192,19 @@ def test_pin_returns_empty_when_no_out_path_mentioned(pinned_out):
     assert extract_pinned_slug(prompt, Path("out")) == ""
 
 
-def test_pin_returns_empty_when_out_root_missing(tmp_path, monkeypatch):
+def test_pin_honors_full_path_when_out_root_missing(tmp_path, monkeypatch):
+    # Aspirational-path pinning is authoritative regardless of
+    # filesystem state — the pipeline creates out/<slug>/ on first
+    # build anyway. Only a BARE mention (no tail) needs a real dir
+    # as a sanity check; a full path is explicit intent.
     monkeypatch.chdir(tmp_path)  # no out/ dir
     prompt = "edit out/anything/file.html"
+    assert extract_pinned_slug(prompt, Path("out")) == "anything"
+
+
+def test_pin_returns_empty_when_out_root_missing_and_bare(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)  # no out/ dir
+    prompt = "edit out/anything please"
     assert extract_pinned_slug(prompt, Path("out")) == ""
 
 
