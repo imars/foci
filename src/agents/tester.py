@@ -21,6 +21,27 @@ except Exception:
     _CONFIG = {"validation": {"html": {}, "python": {}, "max_iterations": 5}}
 
 
+_FENCE_WRAP_RE = re.compile(
+    r"^\s*```[^\n]*\n(.*?)\n```\s*\Z", re.DOTALL)
+
+
+def _contains_closing_html(content: str) -> bool:
+    """Robust </html> presence check.
+
+    Tolerates trailing whitespace/newlines/BOM and a surrounding
+    markdown code fence (``` ... ```), so a well-formed file isn't
+    falsely flagged as truncated just because it survived an extractor
+    that left a wrapper or trailing whitespace behind.
+    """
+    if not content:
+        return False
+    text = content.lstrip("\ufeff").strip()
+    m = _FENCE_WRAP_RE.match(text)
+    if m:
+        text = m.group(1).strip()
+    return "</html>" in text.lower()
+
+
 class TesterAgent:
     """Validates output files and provides incremental build guidance.
     Routes back to coder with specific next-step instructions."""
@@ -60,7 +81,7 @@ class TesterAgent:
         if is_html:
             if html_cfg.get("require_doctype", True) and "<!DOCTYPE" not in content.upper()[:50]:
                 issues.append("Missing <!DOCTYPE html> at the start.")
-            if html_cfg.get("require_closing_html", True) and "</html>" not in content:
+            if html_cfg.get("require_closing_html", True) and not _contains_closing_html(content):
                 issues.append("HTML is truncated — missing </html>. Output the COMPLETE file.")
             issues.extend(self._check_js_syntax(content, filename))
             if html_cfg.get("reject_unsafe_form_buttons", True):

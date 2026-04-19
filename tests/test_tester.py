@@ -6,7 +6,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from src.agents.tester import TesterAgent
+from src.agents.tester import TesterAgent, _contains_closing_html
 from tests.conftest import (
     VALID_COUNTER_HTML,
     TRUNCATED_HTML,
@@ -40,6 +40,14 @@ class TestStructuralChecks:
         issues = tester._check_structural(VALID_COUNTER_HTML, "counter.html", "counter")
         assert issues == []
 
+    def test_closing_html_with_trailing_newline(self, tester):
+        # Files read from disk typically end in \n — must not be flagged
+        # as truncated.
+        content = VALID_COUNTER_HTML + "\n"
+        issues = tester._check_structural(content, "counter.html", "counter")
+        assert not any("truncated" in i.lower() or "missing </html>" in i
+                       for i in issues)
+
     def test_markdown_fence_detected(self, tester):
         content = "```html\n<!DOCTYPE html><html></html>\n```"
         issues = tester._check_structural(content, "page.html", "make a page")
@@ -52,6 +60,33 @@ class TestStructuralChecks:
     def test_valid_python_passes(self, tester):
         issues = tester._check_structural(VALID_PYTHON, "fib.py", "fibonacci")
         assert issues == []
+
+
+# ---------------------------------------------------------------------------
+# Closing-</html> helper — tolerant presence check
+# ---------------------------------------------------------------------------
+
+class TestContainsClosingHtml:
+    def test_trailing_newline(self):
+        assert _contains_closing_html("<html>hi</html>\n")
+
+    def test_trailing_whitespace(self):
+        assert _contains_closing_html("<html>hi</html>  \n  \t")
+
+    def test_bom_prefix(self):
+        assert _contains_closing_html("\ufeff<html>hi</html>\n")
+
+    def test_wrapped_in_code_fence(self):
+        assert _contains_closing_html("```html\n<html>hi</html>\n```")
+
+    def test_wrapped_in_bare_fence(self):
+        assert _contains_closing_html("```\n<html>hi</html>\n```\n")
+
+    def test_missing_close_tag(self):
+        assert not _contains_closing_html("<html>hi</body>\n")
+
+    def test_empty(self):
+        assert not _contains_closing_html("")
 
 
 # ---------------------------------------------------------------------------

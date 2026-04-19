@@ -213,6 +213,26 @@ def _extract_code(text: str) -> str | None:
     return _sanitize_cjk(cleaned) if cleaned else None
 
 
+_FENCE_WRAP_RE = re.compile(
+    r"^\s*```[^\n]*\n(.*?)\n```\s*\Z", re.DOTALL)
+
+
+def _contains_closing_html(content: str) -> bool:
+    """Robust </html> presence check (see tester._contains_closing_html).
+
+    Tolerates trailing whitespace/newlines/BOM and a surrounding
+    markdown code fence so a well-formed file isn't falsely flagged as
+    truncated by a wrapper that survived extraction.
+    """
+    if not content:
+        return False
+    text = content.lstrip("\ufeff").strip()
+    m = _FENCE_WRAP_RE.match(text)
+    if m:
+        text = m.group(1).strip()
+    return "</html>" in text.lower()
+
+
 def _validate_content(content: str, filename: str, config: dict) -> tuple[bool, str]:
     """Validate generated content. Returns (is_valid, feedback_message)."""
     val_cfg = config.get("iteration", {}).get("validation", {})
@@ -225,7 +245,7 @@ def _validate_content(content: str, filename: str, config: dict) -> tuple[bool, 
         min_bytes = val_cfg.get("html_min_bytes", 200)
         if len(content) < min_bytes:
             return False, f"HTML is too short ({len(content)} bytes, need {min_bytes}+)."
-        if val_cfg.get("html_require_closing", True) and "</html>" not in content:
+        if val_cfg.get("html_require_closing", True) and not _contains_closing_html(content):
             return False, "HTML is truncated — missing </html> closing tag."
         # Reject Python-wrapped HTML that slipped through extraction
         first_line = content.strip().split("\n", 1)[0].strip()
