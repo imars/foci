@@ -45,6 +45,12 @@
       "runtimeExecutable": "/Users/ian/.pyenv/versions/3.11.0/bin/python3",
       "runtimeArgs": ["-m", "http.server", "8003", "--directory", "/Users/ian/dev/projects/agents/foci/Claude/.claude/worktrees/unruffled-franklin-e0284b/out/tip-calculator/v1"],
       "port": 8003
+    },
+    {
+      "name": "todo-preview",
+      "runtimeExecutable": "/Users/ian/.pyenv/versions/3.11.0/bin/python3",
+      "runtimeArgs": ["-m", "http.server", "8004", "--directory", "/Users/ian/dev/projects/agents/foci/Claude/.claude/worktrees/unruffled-franklin-e0284b/out/to-do-lister/v2"],
+      "port": 8004
     }
   ]
 }
