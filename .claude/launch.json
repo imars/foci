@@ -61,7 +61,7 @@
     {
       "name": "eqn-preview",
       "runtimeExecutable": "/Users/ian/.pyenv/versions/3.11.0/bin/python3",
-      "runtimeArgs": ["-m", "http.server", "8006", "--directory", "/Users/ian/dev/projects/agents/foci/Claude/.claude/worktrees/unruffled-franklin-e0284b/out/equation-solver/v1"],
+      "runtimeArgs": ["-m", "http.server", "8006", "--directory", "/Users/ian/dev/projects/agents/foci/Claude/.claude/worktrees/unruffled-franklin-e0284b/out/mathjax-preview/v3"],
       "port": 8006
     }
   ]
