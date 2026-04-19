@@ -120,6 +120,30 @@ def test_env_var_overrides_root(tmp_path, monkeypatch):
         reset_default_writer()
 
 
+def test_default_root_uses_slate_data_dir(monkeypatch):
+    """Default writer lives under `data/observations/` for the default slate."""
+    monkeypatch.delenv("FOCI_OBSERVATION_ROOT", raising=False)
+    from src.config.slate import set_slate
+    set_slate("default")
+    try:
+        w = ObservationWriter()
+        assert w.root == Path("data") / "observations"
+    finally:
+        set_slate("default")
+
+
+def test_default_root_follows_active_slate(monkeypatch):
+    """Switching slate routes observations into the slate's data dir."""
+    monkeypatch.delenv("FOCI_OBSERVATION_ROOT", raising=False)
+    from src.config.slate import set_slate
+    w = ObservationWriter()
+    set_slate("unit-test-slate")
+    try:
+        assert w.root == Path("data/slates/unit-test-slate/observations")
+    finally:
+        set_slate("default")
+
+
 # ── record() must never raise ─────────────────────────────────────
 
 def test_record_swallows_writer_failure(tmp_path, capsys):

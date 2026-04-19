@@ -29,10 +29,16 @@ from typing import Any, Dict, Optional, Union
 
 SCHEMA_VERSION = 1
 
-# Default root. Override via FOCI_OBSERVATION_ROOT env var or
-# set_default_writer(). Kept out of src/ so the log is cleanly
-# retention-scoped alongside other pipeline artifacts.
-DEFAULT_OBSERVATION_ROOT = Path("out/observations")
+# Default subdirectory under the active slate's data root. Sits
+# alongside sessions.json so retention policy
+# (feedback_session_retention.md) applies uniformly — observations
+# reference session archives via raw_ref. The full path is resolved
+# at write-time via slate_data_dir() so a `--slate` switch before
+# singleton creation routes observations into the correct slate.
+DEFAULT_OBSERVATION_SUBDIR = "observations"
+
+# Legacy alias; prefer DEFAULT_OBSERVATION_SUBDIR + slate_data_dir().
+DEFAULT_OBSERVATION_ROOT = Path("data") / DEFAULT_OBSERVATION_SUBDIR
 
 
 class Layer(str, enum.Enum):
@@ -125,13 +131,26 @@ class ObservationWriter:
     """
 
     def __init__(self, root: Optional[Union[str, Path]] = None):
+        # An explicit root or the env override is resolved once and
+        # pinned. The default (None, no env) defers resolution to
+        # write-time so `--slate` switches route into the right place.
         env_root = os.environ.get("FOCI_OBSERVATION_ROOT")
         if root is not None:
-            self.root = Path(root)
+            self._pinned_root: Optional[Path] = Path(root)
         elif env_root:
-            self.root = Path(env_root)
+            self._pinned_root = Path(env_root)
         else:
-            self.root = Path(DEFAULT_OBSERVATION_ROOT)
+            self._pinned_root = None
+
+    @property
+    def root(self) -> Path:
+        if self._pinned_root is not None:
+            return self._pinned_root
+        try:
+            from src.config.slate import slate_data_dir
+            return slate_data_dir() / DEFAULT_OBSERVATION_SUBDIR
+        except Exception:
+            return Path(DEFAULT_OBSERVATION_ROOT)
 
     def path_for(self, when: Optional[datetime] = None) -> Path:
         when = when or datetime.now(timezone.utc)
