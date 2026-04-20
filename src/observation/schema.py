@@ -244,8 +244,29 @@ def record(
     This is the single entry point callers use. If the writer throws
     for any reason (disk full, perms, serialization oddity) it is
     logged to stderr and the call returns silently.
+
+    When ``project_slug`` / ``sub_project`` are omitted but the active
+    ``call_context`` carries them, the context values are used.
+    ``LLMWrapper`` emits ``provider_call`` records from a site that
+    has no ``state`` in scope — without the fallback those rows would
+    stay untagged even when the enclosing pipeline is clearly
+    sub-project-bound. Explicit kwargs always win over the context.
     """
     try:
+        if project_slug is None or sub_project is None:
+            try:
+                from src.observation.call_context import get_call_context
+                ctx = get_call_context()
+                if project_slug is None:
+                    ctx_proj = ctx.get("project_slug")
+                    if ctx_proj:
+                        project_slug = ctx_proj
+                if sub_project is None:
+                    ctx_sub = ctx.get("sub_project")
+                    if ctx_sub:
+                        sub_project = ctx_sub
+            except Exception:
+                pass
         obs = Observation(
             timestamp=utcnow(),
             layer=layer.value if isinstance(layer, Layer) else str(layer),
