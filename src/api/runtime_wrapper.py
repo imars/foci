@@ -797,6 +797,14 @@ class EventEmittingRuntime(PARuntime):
                 self._maybe_transition_parent_chip(ctx.session_id, metadata)
             except Exception:
                 pass
+            # Heimdall M0: if the session originated from a channel
+            # (webhook stashed `session:<sid>:channel` metadata), close
+            # the loop by posting the final reply back through the
+            # channel adapter. Best-effort; never blocks task teardown.
+            try:
+                self._maybe_reply_to_channel(ctx.session_id, metadata)
+            except Exception:
+                pass
 
     # --- Interactive permission prompt (focus_017 inc.1+2) ---
 
@@ -881,6 +889,74 @@ class EventEmittingRuntime(PARuntime):
             store.mark_chip_completed(parent_sid, chip_id)
         else:
             store.mark_chip_failed(parent_sid, chip_id)
+
+    def _maybe_reply_to_channel(self, session_id: str,
+                                 metadata: Dict[str, Any]) -> None:
+        """If the session has Heimdall channel metadata, send the
+        task's final reply back through the channel adapter.
+
+        Closes the M0 round-trip for Telegram (and any future adapter
+        that stashes the same shape): the webhook writes
+        `session:<sid>:channel = {channel, thread_id,
+        reply_to_message_id}` when it spawns the task; task_complete
+        reads it here and posts the reply.
+
+        No-op for sessions that didn't come from a channel (e.g.
+        web-UI tasks), sessions whose metadata names a channel the
+        registry doesn't know, and sessions where the reply body is
+        empty. Errors are swallowed — this path must not block
+        pipeline teardown or mask the original task result.
+        """
+        content = str(metadata.get("content") or "").strip()
+        if not content:
+            return
+        from src.memory.session_store import get_session_store
+        store = get_session_store()
+        meta = store.get_setting(f"session:{session_id}:channel")
+        if not isinstance(meta, dict):
+            return
+        channel = str(meta.get("channel") or "")
+        target = str(meta.get("thread_id") or "")
+        if not channel or not target:
+            return
+        reply_to = meta.get("reply_to_message_id") or None
+
+        from src.channels.registry import get_channel_registry
+        adapter = get_channel_registry().get_adapter(channel)
+        if adapter is None:
+            return
+
+        # adapter.send is async. Schedule onto the running loop; fall
+        # back to a dedicated worker if we're on a thread without one
+        # (pipeline background threads), matching the ergonomics of
+        # TelegramSkill.send's sync wrapper.
+        import asyncio
+
+        async def _do_send():
+            try:
+                await adapter.send(
+                    target=target, content=content,
+                    reply_to_message_id=(str(reply_to) if reply_to else None),
+                )
+            except Exception:
+                pass  # swallowed per method contract
+
+        try:
+            loop = asyncio.get_event_loop()
+        except RuntimeError:
+            loop = None
+        if loop is not None and loop.is_running():
+            loop.create_task(_do_send())
+            return
+        import threading
+
+        def _runner():
+            try:
+                asyncio.run(_do_send())
+            except Exception:
+                pass
+
+        threading.Thread(target=_runner, daemon=True).start()
 
     def _emit(self, event_type: str, agent: str = "", content: str = "", **metadata) -> None:
         """Emit to current thread's task bus (backward compat for node overrides)."""

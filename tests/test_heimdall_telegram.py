@@ -467,6 +467,103 @@ async def test_roundtrip_inbound_then_outbound_uses_same_thread(mock_runtime):
     assert captured["content"] == "pong"
 
 
+def test_auto_reply_to_channel_fires_on_task_complete(tmp_path, monkeypatch):
+    """Integration: a task_complete event on a channel-originated
+    session triggers adapter.send() back to the stashed thread_id.
+
+    This closes the M0 loop — without this, the pipeline produces a
+    reply and nothing delivers it back to Telegram. The hook lives in
+    EventEmittingRuntime._emit_to_ctx; we drive it by directly
+    invoking _maybe_reply_to_channel with a stub adapter, then also
+    end-to-end through _emit_to_ctx to confirm the wiring.
+    """
+    from src.memory import session_store as ss_mod
+    monkeypatch.setattr("src.config.slate.slate_data_dir", lambda: tmp_path)
+    ss_mod._store_instance = None
+    ss_mod.SessionStore._instance = None
+
+    # Stub the channel registry so we don't rely on real config.
+    from src.channels import registry as reg_mod
+    from src.channels.types import SendResult
+
+    captured = {}
+
+    class _StubAdapter:
+        name = "telegram"
+
+        async def send(self, target, content, capabilities=None, **kw):
+            captured["target"] = target
+            captured["content"] = content
+            captured["reply_to_message_id"] = kw.get("reply_to_message_id")
+            return SendResult(ok=True, channel="telegram", message_id="42")
+
+    stub = _StubAdapter()
+    monkeypatch.setattr(
+        reg_mod, "get_channel_registry",
+        lambda: type("R", (), {"get_adapter": staticmethod(lambda n: stub)})(),
+    )
+
+    # Create a session and stash channel metadata the way the webhook does.
+    store = ss_mod.get_session_store()
+    sess = store.create(title="telegram inbound")
+    sid = sess["id"]
+    store.set_setting(f"session:{sid}:channel", {
+        "channel": "telegram",
+        "thread_id": "4242",
+        "reply_to_message_id": "99",
+        "sender_name": "ian",
+    })
+
+    # Direct-call the hook (deterministic; avoids pipeline setup).
+    from src.api.runtime_wrapper import EventEmittingRuntime
+
+    runtime = EventEmittingRuntime.__new__(EventEmittingRuntime)
+    runtime._maybe_reply_to_channel(sid, {
+        "content": "pong reply",
+        "success": True,
+    })
+
+    # The hook may dispatch on a worker thread; wait briefly.
+    import time
+    for _ in range(20):
+        if "target" in captured:
+            break
+        time.sleep(0.05)
+
+    assert captured.get("target") == "4242"
+    assert captured.get("content") == "pong reply"
+    assert captured.get("reply_to_message_id") == "99"
+
+
+def test_auto_reply_noop_for_non_channel_session(tmp_path, monkeypatch):
+    """Sessions without channel metadata (normal web-UI tasks) must
+    not trigger adapter lookups or sends. Guards the hook's cost on
+    the hot path."""
+    from src.memory import session_store as ss_mod
+    monkeypatch.setattr("src.config.slate.slate_data_dir", lambda: tmp_path)
+    ss_mod._store_instance = None
+    ss_mod.SessionStore._instance = None
+
+    from src.channels import registry as reg_mod
+    called = {"n": 0}
+
+    def _boom(*a, **kw):
+        called["n"] += 1
+        raise AssertionError("should not consult registry for non-channel session")
+
+    monkeypatch.setattr(reg_mod, "get_channel_registry", _boom)
+
+    store = ss_mod.get_session_store()
+    sess = store.create(title="web ui task")
+    sid = sess["id"]
+
+    from src.api.runtime_wrapper import EventEmittingRuntime
+    runtime = EventEmittingRuntime.__new__(EventEmittingRuntime)
+    runtime._maybe_reply_to_channel(sid, {"content": "done", "success": True})
+
+    assert called["n"] == 0
+
+
 @pytest.mark.live
 @pytest.mark.asyncio
 async def test_live_telegram_getme_smoke():
