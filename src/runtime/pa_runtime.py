@@ -27,7 +27,7 @@ from src.agents.tester import TesterAgent
 from src.agents.researcher import ResearcherAgent
 from src.agents.architect import ArchitectAgent
 from src.types.agent_state import AgentState
-from src.observation import EventType, Layer, record as _obs_record
+from src.observation import EventType, Layer, call_context, record as _obs_record
 
 # === Isolated Researcher (focus_012 increment 3) ===
 # Optional: strip the full research report down to a bounded summary before
@@ -864,7 +864,13 @@ class PARuntime:
         print(f"[PA] 🧠 Architecting: {latest_query[:80]}...")
         try:
             research_report = state.get("research_report")
-            result = self.architect.process(latest_query, command="upscale", research_report=research_report)
+            with call_context(
+                caller="architect",
+                session_id=state.get("session_id"),
+                turn_id=state.get("api_task_id") or state.get("task_id"),
+                pipeline_task_id=state.get("task_id"),
+            ) as _arch_usage:
+                result = self.architect.process(latest_query, command="upscale", research_report=research_report)
             manifest_str = result["generated_focuses"][0] if result.get("generated_focuses") else "{}"
             try:
                 manifest = yaml.safe_load(manifest_str)
@@ -874,6 +880,7 @@ class PARuntime:
             print(f"⚠️ [PA] Architect connection error: {type(e).__name__} — using safe fallback")
             manifest = {"name": "focus_fallback"}
             result = {"generated_focuses": ["name: focus_fallback"]}
+            _arch_usage = None
         response = f"Focus manifest generated: {manifest.get('name', 'unknown')}"
         updated_stats = self._update_llm_stats(state)
         state["cycles"] = state.get("cycles", 0) + 1
@@ -966,6 +973,12 @@ class PARuntime:
                 "manifest_yaml_bytes": len(manifest_yaml or ""),
                 "target_mode": state.get("target_mode") or "sandbox",
                 "pipeline_task_id": state.get("task_id"),
+                # Event-level token totals — alternate linkage path per design.
+                # Zero when architect fell through the exception branch or the
+                # provider SDK didn't surface usage.
+                "input_tokens": int((_arch_usage or {}).get("input_tokens") or 0),
+                "output_tokens": int((_arch_usage or {}).get("output_tokens") or 0),
+                "provider": (_arch_usage or {}).get("provider"),
             },
         )
         return self._carry_preferences(state, {"messages": [AIMessage(content=response)], "next_role": _BOOTSTRAP["heuristic_routing"]["after_architect"], "llm_stats": updated_stats, "generated_manifest": manifest, "architect_artifact": manifest_yaml, "cycles": state["cycles"], **step_state})
@@ -992,7 +1005,13 @@ class PARuntime:
                 "cycles": state.get("cycles", 0),
             }
         manifest = state.get("generated_manifest") or state.get("focus_manifest") or {}
-        response, next_role = self.executor.execute(state, manifest)
+        with call_context(
+            caller="coder",
+            session_id=state.get("session_id"),
+            turn_id=state.get("api_task_id") or state.get("task_id"),
+            pipeline_task_id=state.get("task_id"),
+        ) as _coder_usage:
+            response, next_role = self.executor.execute(state, manifest)
         updated_stats = self._update_llm_stats(state)
         state["cycles"] = state.get("cycles", 0) + 1
 
@@ -1024,6 +1043,9 @@ class PARuntime:
                 "produced_artifacts_count": len(state.get("produced_artifacts") or []),
                 "touched_files_count": len(state.get("touched_files") or []),
                 "pipeline_task_id": state.get("task_id"),
+                "input_tokens": int(_coder_usage.get("input_tokens") or 0),
+                "output_tokens": int(_coder_usage.get("output_tokens") or 0),
+                "provider": _coder_usage.get("provider"),
             },
         )
         # Pass through build step state
@@ -1140,7 +1162,13 @@ class PARuntime:
         print("[PA] 🧪 TESTER invoked")
         self._route_agent_llm(self.tester, state)
         manifest = state.get("generated_manifest") or state.get("focus_manifest") or {}
-        response, next_role = self.tester.test(state, manifest)
+        with call_context(
+            caller="tester",
+            session_id=state.get("session_id"),
+            turn_id=state.get("api_task_id") or state.get("task_id"),
+            pipeline_task_id=state.get("task_id"),
+        ) as _tester_usage:
+            response, next_role = self.tester.test(state, manifest)
         updated_stats = self._update_llm_stats(state)
         state["cycles"] = state.get("cycles", 0) + 1
         state["tester_attempts"] = state.get("tester_attempts", 0) + 1
@@ -1284,6 +1312,9 @@ class PARuntime:
                     len(state.get("build_steps") or []) or None
                 ),
                 "pipeline_task_id": state.get("task_id"),
+                "input_tokens": int(_tester_usage.get("input_tokens") or 0),
+                "output_tokens": int(_tester_usage.get("output_tokens") or 0),
+                "provider": _tester_usage.get("provider"),
             },
         )
         return self._carry_preferences(state, result)
