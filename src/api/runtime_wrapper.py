@@ -1295,6 +1295,104 @@ class EventEmittingRuntime(PARuntime):
             emit=lambda sid, b, a, o: self._emit_todo_change(ctx, sid, b, a, o),
         )
 
+    # --- Multi-page (M1) todos (per_concept_sub_projects §7 M1) -----------
+    #
+    # A multi-page run seeds one todo per page + one for composition. Unlike
+    # the single-pipeline architect/coder/tester triple, which the pipeline
+    # shape knows in advance, the multi-page list is manifest-driven — so
+    # seeding takes the manifest as input and the transition helper matches
+    # on the sub_project slug, not the agent name.
+
+    _MULTIPAGE_TODO_TEMPLATE = "Build the {slug} page"
+    _COMPOSITION_TODO = "Compose the landing page + shared shell"
+
+    def _multipage_todo_content(self, sub_project: str,
+                                composition_slug: str) -> str:
+        if sub_project == composition_slug:
+            return self._COMPOSITION_TODO
+        return self._MULTIPAGE_TODO_TEMPLATE.format(slug=sub_project)
+
+    def _seed_multi_page_todos(self, ctx: Optional[TaskContext],
+                                manifest: "MultiPageManifest") -> None:
+        """Seed one todo per page + one for the composition step.
+
+        Orthogonal to ``_seed_pipeline_todos`` — callers pick one based on
+        whether the dispatch is single-pipeline or multi-page. The
+        multi-page path bypasses architect/coder/tester seed todos
+        because each sub-project run opens its own phase internally;
+        exposing them at the outer checklist would be noisy.
+        """
+        if ctx is None or not ctx.session_id:
+            return
+        from src.api.todo_events import write_todos
+        todos = []
+        for page in manifest.pages:
+            todos.append({
+                "content": self._multipage_todo_content(
+                    page.slug, manifest.composition_slug),
+                "active_form": f"Building the {page.slug} page",
+                "status": "pending",
+                "owner": "planner",
+            })
+        todos.append({
+            "content": self._COMPOSITION_TODO,
+            "active_form": "Composing the landing page + shared shell",
+            "status": "pending",
+            "owner": "planner",
+        })
+        write_todos(
+            ctx.session_id, todos, owner="planner",
+            emit=lambda sid, b, a, o: self._emit_todo_change(
+                ctx, sid, b, a, o),
+        )
+
+    def _transition_multi_page_todo(
+        self,
+        ctx: Optional[TaskContext],
+        sub_project: str,
+        to_status: str,
+        composition_slug: str = "composition",
+    ) -> None:
+        """Flip the sub_project's todo.
+
+        Canonicalises ``completed`` → ``done`` to match the
+        single-pipeline helper. Also enforces the at-most-one
+        in_progress invariant across the whole multi-page checklist.
+        """
+        if ctx is None or not ctx.session_id:
+            return
+        canonical = "done" if to_status == "completed" else to_status
+        if canonical not in ("in_progress", "done"):
+            return
+        target_content = self._multipage_todo_content(
+            sub_project, composition_slug)
+        from src.memory.session_store import get_session_store
+        from src.api.todo_events import write_todos
+        current = get_session_store().list_todos(ctx.session_id) or []
+        if not current:
+            return
+        updated: List[Dict[str, Any]] = []
+        changed = False
+        for t in current:
+            new_t = dict(t)
+            content = new_t.get("content") or new_t.get("text") or ""
+            if content == target_content:
+                if new_t.get("status") != canonical:
+                    new_t["status"] = canonical
+                    changed = True
+            elif canonical == "in_progress" \
+                    and new_t.get("status") == "in_progress":
+                new_t["status"] = "done"
+                changed = True
+            updated.append(new_t)
+        if not changed:
+            return
+        write_todos(
+            ctx.session_id, updated, owner="pa_runtime",
+            emit=lambda sid, b, a, o: self._emit_todo_change(
+                ctx, sid, b, a, o),
+        )
+
     def _process_interjections(self, ctx: TaskContext) -> None:
         """Check for user messages queued during pipeline execution."""
         while not ctx.message_queue.empty():
@@ -4056,6 +4154,83 @@ class EventEmittingRuntime(PARuntime):
                 f"task={task_id} target_mode={target_mode} "
                 f"target_files={target_files}\n")
             _sys.stdout.flush()
+        # Multi-page (M1) intent detection — see
+        # per_concept_sub_projects §7 M1. Fires only for user-explicit
+        # phrasing ("build a 3-page … at out/<app>/ with a, b, c");
+        # any prompt that doesn't match all three guards in
+        # ``detect_multi_page_intent`` falls through to the normal
+        # single-pipeline path. Suppressed for self-modify / workspace
+        # runs since those modes edit existing files and the fan-out
+        # semantics don't apply. Iterative sessions skip detection too
+        # so a "add a gallery page" follow-up on a prior single-page
+        # build doesn't accidentally spawn a new multi-page run.
+        _mp_has_prior_build = bool(
+            self._get_memory().get(
+                self._ctx_key("loki_last_source", ctx.session_id), ""))
+        if (target_mode != "in_place"
+                and not workspace_id
+                and not _mp_has_prior_build):
+            try:
+                from src.skills.multi_page import detect_multi_page_intent
+                _mp_manifest = detect_multi_page_intent(query)
+            except Exception as _mp_exc:
+                print(
+                    f"⚠️ [Pipeline] multi-page detection failed: "
+                    f"{_mp_exc} — falling back to single pipeline")
+                _mp_manifest = None
+            if _mp_manifest is not None:
+                print(
+                    f"🧩 [Pipeline] Multi-page build detected → "
+                    f"app={_mp_manifest.app_slug} "
+                    f"pages={[p.slug for p in _mp_manifest.pages]}")
+                status = "unknown"
+                result: Dict[str, Any] = {}
+                init_state: Dict[str, Any] = {}
+                try:
+                    result = await self._run_multi_page_inline(
+                        _mp_manifest, query, task_id, ctx, task_start)
+                    status = (
+                        "complete" if result.get("success") else "failed")
+                    self._save_pipeline_result(
+                        result, session_id=ctx.session_id)
+                except BaseException as _mp_err:
+                    status = "failed"
+                    _exc_type = type(_mp_err).__name__
+                    _exc_str = str(_mp_err) or "(empty exception message)"
+                    _tb_tail = _tb.format_exc()[-2000:]
+                    print(
+                        f"❌ [Pipeline] multi-page task={task_id} failed "
+                        f"with {_exc_type}: {_exc_str}\n{_tb_tail}")
+                    self._emit_to_ctx(
+                        ctx, "error", agent="system",
+                        content=f"{_exc_type}: {_exc_str}",
+                        traceback_tail=_tb_tail,
+                        task_id=task_id,
+                    )
+                finally:
+                    self._record_task(task_id, query, status,
+                                      "loki → multi_page", task_start)
+                    self._append_build_outcome(
+                        ctx.session_id, task_id, query, status,
+                        slug=_mp_manifest.app_slug)
+                    if ctx.session_id and ctx.event_log:
+                        try:
+                            from src.memory.session_store import (
+                                get_session_store,
+                            )
+                            get_session_store().append_events(
+                                ctx.session_id, ctx.event_log)
+                            print(
+                                f"💾 [Pipeline] Persisted "
+                                f"{len(ctx.event_log)} events to session "
+                                f"{ctx.session_id}")
+                        except Exception as pe:
+                            print(
+                                f"⚠️ [Pipeline] Failed to persist "
+                                f"events: {pe}")
+                    self._teardown_bus(task_id, ctx)
+                return
+
         # Seed the per-session todo checklist with the pipeline shape
         # (L1 dispatch boundary — per_concept_sub_projects §6.5 item 3).
         # Single point of seeding for all three callers (run_task full
@@ -4513,6 +4688,220 @@ class EventEmittingRuntime(PARuntime):
                 except Exception as pe:
                     print(f"⚠️ [Pipeline] Failed to persist events: {pe}")
             self._teardown_bus(task_id, ctx)
+
+    async def _run_multi_page_inline(
+        self,
+        manifest,
+        query: str,
+        task_id: str,
+        ctx: TaskContext,
+        task_start: float,
+    ) -> Dict[str, Any]:
+        """Fan out per-page pipelines then run composition (M1).
+
+        Called from ``_run_pipeline_background`` when multi-page intent
+        is detected. Returns a dict with ``success`` / ``output_file``
+        keys so the outer ``finally`` block can persist outcomes
+        consistently with the single-pipeline path. All per-page and
+        composition runs share the outer ``ctx`` so their events land
+        on the same SSE bus; per-run ``call_context`` stamps
+        ``sub_project`` on every observation the inner pipeline emits.
+        """
+        from src.skills.multi_page import (
+            build_page_query,
+            build_composition_query,
+        )
+        from src.observation import call_context as _call_ctx
+
+        self._seed_multi_page_todos(ctx, manifest)
+        self._emit_to_ctx(
+            ctx, "agent_message", agent="system",
+            content=(
+                f"🧩 Multi-page build: {len(manifest.pages)} page(s) "
+                f"+ composition for out/{manifest.app_slug}/"
+            ),
+            app_slug=manifest.app_slug,
+            page_slugs=[p.slug for p in manifest.pages],
+            composition_slug=manifest.composition_slug,
+        )
+
+        _obs_record(
+            Layer.L2, EventType.ARCHITECT_DECOMPOSITION,
+            session_id=ctx.session_id,
+            turn_id=task_id,
+            project_slug=manifest.app_slug,
+            payload={
+                "decomposition": "multi_page",
+                "pages": [p.slug for p in manifest.pages],
+                "composition_slug": manifest.composition_slug,
+                "page_count": len(manifest.pages),
+                "source": "user_explicit_regex",
+            },
+        )
+
+        results: Dict[str, Dict[str, Any]] = {}
+        any_failure = False
+
+        async def _run_sub(sub_slug: str, sub_query: str,
+                           target_filename: str,
+                           scope: str) -> Dict[str, Any]:
+            nonlocal any_failure
+            self._transition_multi_page_todo(
+                ctx, sub_slug, "in_progress",
+                composition_slug=manifest.composition_slug)
+            self._emit_to_ctx(
+                ctx, "agent_start", agent="system",
+                content=f"🧱 Building sub-project '{sub_slug}' ({scope})",
+                sub_project=sub_slug,
+                app_slug=manifest.app_slug,
+            )
+            _, init_state = self.add_task(
+                sub_query,
+                session_id=ctx.session_id,
+                api_task_id=task_id,
+                pin_task_slug=manifest.app_slug,
+                pin_sub_project=sub_slug,
+                pin_target_filename=target_filename,
+                pin_output_version=0,
+                pin_iterative_refinement=False,
+            )
+
+            def _run_with_context():
+                self._thread_task_id.value = task_id
+                try:
+                    from src.skills.permissions import set_thread_session
+                    _ctx = self._task_contexts.get(task_id)
+                    set_thread_session(
+                        _ctx.session_id if _ctx else None)
+                except Exception:
+                    pass
+                # Stamp sub_project on every observation emitted inside
+                # the inner pipeline (architect/coder/tester records).
+                with _call_ctx(
+                    session_id=ctx.session_id,
+                    turn_id=task_id,
+                    pipeline_task_id=init_state.get("task_id"),
+                    project_slug=manifest.app_slug,
+                    sub_project=sub_slug,
+                ):
+                    return self.run(init_state)
+
+            try:
+                sub_result = await asyncio.to_thread(_run_with_context)
+            except Exception as sub_exc:
+                any_failure = True
+                self._emit_to_ctx(
+                    ctx, "error", agent="system",
+                    content=(
+                        f"Sub-project '{sub_slug}' crashed: "
+                        f"{type(sub_exc).__name__}: {sub_exc}"),
+                    sub_project=sub_slug,
+                )
+                self._transition_multi_page_todo(
+                    ctx, sub_slug, "done",
+                    composition_slug=manifest.composition_slug)
+                return {"success": False,
+                        "error": str(sub_exc),
+                        "sub_project": sub_slug}
+
+            sub_success = bool(sub_result.get("success"))
+            if not sub_success:
+                any_failure = True
+            _obs_record(
+                Layer.L1, EventType.BUILD_OUTCOME,
+                session_id=ctx.session_id,
+                turn_id=task_id,
+                project_slug=manifest.app_slug,
+                sub_project=sub_slug,
+                payload={
+                    "success": sub_success,
+                    "target_mode": "sandbox",
+                    "output_file": sub_result.get("output_file", ""),
+                    "tester_attempts": sub_result.get(
+                        "tester_attempts"),
+                    "cycles": sub_result.get("cycles"),
+                    "output_version": sub_result.get("output_version"),
+                    "multi_page_role": (
+                        "composition"
+                        if sub_slug == manifest.composition_slug
+                        else "page"),
+                },
+                raw_ref=(
+                    f"session:{ctx.session_id}"
+                    if ctx.session_id else None
+                ),
+            )
+            self._transition_multi_page_todo(
+                ctx, sub_slug, "done",
+                composition_slug=manifest.composition_slug)
+            self._emit_to_ctx(
+                ctx, "agent_message", agent="system",
+                content=(
+                    f"{'✅' if sub_success else '⚠️'} "
+                    f"Sub-project '{sub_slug}' → "
+                    f"{sub_result.get('output_file', '(no file)')}"),
+                sub_project=sub_slug,
+                success=sub_success,
+            )
+            return sub_result
+
+        # 1. Pages — dispatch sequentially (parallel is L2 follow-up).
+        for page in manifest.pages:
+            page_query = build_page_query(manifest, page)
+            results[page.slug] = await _run_sub(
+                page.slug, page_query, page.filename, page.scope)
+
+        # 2. Composition — always fires, even if a page failed, so the
+        #    user sees a landing page that links to whatever pages did
+        #    land. The composition's inputs are the page files; a
+        #    missing page means a broken link, not a crashed composer.
+        comp_spec = manifest.composition_spec
+        comp_query = build_composition_query(manifest)
+        _obs_record(
+            Layer.L2, EventType.COMPOSITION_STEP,
+            session_id=ctx.session_id,
+            turn_id=task_id,
+            project_slug=manifest.app_slug,
+            sub_project=manifest.composition_slug,
+            payload={
+                "pages_completed": sum(
+                    1 for p in manifest.pages
+                    if results.get(p.slug, {}).get("success")),
+                "pages_total": len(manifest.pages),
+                "composition_filename": comp_spec.filename,
+            },
+        )
+        results[manifest.composition_slug] = await _run_sub(
+            manifest.composition_slug, comp_query,
+            comp_spec.filename, comp_spec.scope)
+
+        overall_success = (
+            not any_failure
+            and results.get(manifest.composition_slug, {}).get("success", False)
+        )
+        final_output = results.get(
+            manifest.composition_slug, {}).get("output_file", "")
+        self._emit_to_ctx(
+            ctx, "task_complete", agent="system",
+            content=final_output,
+            success=overall_success,
+            task_id=task_id,
+            app_slug=manifest.app_slug,
+            sub_projects_built=list(results.keys()),
+        )
+        return {
+            "success": overall_success,
+            "output_file": final_output,
+            "task_slug": manifest.app_slug,
+            "sub_project": manifest.composition_slug,
+            "multi_page": True,
+            "sub_project_results": {
+                k: {
+                    "success": v.get("success", False),
+                    "output_file": v.get("output_file", ""),
+                } for k, v in results.items()
+            },
+        }
 
     async def _run_pipeline(self, query: str,
                              target_mode: Optional[str] = None,

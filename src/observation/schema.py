@@ -93,11 +93,14 @@ class EventType(str, enum.Enum):
 class Observation:
     """One row in the observation log.
 
-    If the sub-project proposal (per_concept_sub_projects.md) lands
-    later, add `sub_project` as a new optional field under
-    `schema_version = 2` — v1 readers ignore unknown keys, so no
-    migration is required. Reserving the slot pre-emptively was the
-    wrong default.
+    `sub_project` (schema_version >= 2) identifies a nested slice
+    under `project_slug` — one per page for multi-page apps
+    (per_concept_sub_projects.md §7 M1), `composition` for the
+    landing-page assembly step, or None for flat single-project
+    builds. Miners can group events by (project_slug, sub_project)
+    to measure per-sub-project outcomes without re-deriving from
+    output paths. v1 readers ignore unknown keys so the field is
+    safe to add additively.
     """
     timestamp: str                              # ISO 8601 UTC (ends with Z)
     layer: str                                  # Layer.value
@@ -106,6 +109,7 @@ class Observation:
     session_id: Optional[str] = None            # from session_store when available
     turn_id: Optional[str] = None               # API task_id when available; falls back to pipeline task_id; null for L0
     project_slug: Optional[str] = None          # out/<slug>/ slug when known
+    sub_project: Optional[str] = None           # nested slice under project_slug (M1 multi-page)
     payload: Dict[str, Any] = field(default_factory=dict)
     raw_ref: Optional[str] = None               # pointer to session archive
 
@@ -228,6 +232,7 @@ def record(
     session_id: Optional[str] = None,
     turn_id: Optional[str] = None,
     project_slug: Optional[str] = None,
+    sub_project: Optional[str] = None,
     payload: Optional[Dict[str, Any]] = None,
     raw_ref: Optional[str] = None,
 ) -> None:
@@ -236,8 +241,21 @@ def record(
     This is the single entry point callers use. If the writer throws
     for any reason (disk full, perms, serialization oddity) it is
     logged to stderr and the call returns silently.
+
+    When ``sub_project`` is omitted but the active call_context carries
+    one, the context value is used — multi-page fan-out (M1) sets the
+    context per sub-project run so ``record()`` calls deep inside
+    agent code self-stamp without plumbing.
     """
     try:
+        if sub_project is None:
+            try:
+                from src.observation.call_context import get_call_context
+                ctx_sub = get_call_context().get("sub_project")
+                if ctx_sub:
+                    sub_project = ctx_sub
+            except Exception:
+                pass
         obs = Observation(
             timestamp=utcnow(),
             layer=layer.value if isinstance(layer, Layer) else str(layer),
@@ -248,6 +266,7 @@ def record(
             session_id=session_id,
             turn_id=turn_id,
             project_slug=project_slug,
+            sub_project=sub_project,
             payload=dict(payload or {}),
             raw_ref=raw_ref,
         )

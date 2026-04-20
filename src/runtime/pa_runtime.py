@@ -501,7 +501,12 @@ class PARuntime:
                   workspace_root: Optional[str] = None,
                   slug_hint: Optional[str] = None,
                   session_id: Optional[str] = None,
-                  api_task_id: Optional[str] = None) -> Tuple[str, AgentState]:
+                  api_task_id: Optional[str] = None,
+                  pin_task_slug: Optional[str] = None,
+                  pin_sub_project: Optional[str] = None,
+                  pin_target_filename: Optional[str] = None,
+                  pin_output_version: Optional[int] = None,
+                  pin_iterative_refinement: Optional[bool] = None) -> Tuple[str, AgentState]:
         """Build the initial AgentState for a new pipeline task.
 
         target_mode / target_files are the self-modify pipeline mode
@@ -510,6 +515,17 @@ class PARuntime:
         graph.invoke time — that's the fix for the Increment 1
         finding that post-hoc init_state[key] = val assignments
         were being dropped by LangGraph channel propagation.
+
+        The ``pin_*`` kwargs force-pin the sub-project routing fields
+        without requiring the user prompt to mention the nested path.
+        Added for the M1 multi-page orchestrator
+        (per_concept_sub_projects §7): each per-page pipeline run
+        dispatches with a synthesised prompt that doesn't match
+        ``extract_pinned_file`` (the target file doesn't exist yet on
+        the first build), so the orchestrator passes the routing
+        tuple directly here. All five ``pin_*`` flow into init_state
+        at graph.invoke time alongside target_mode — same
+        LangGraph-propagation reasoning.
         """
         task_id = uuid.uuid4().hex[:12]
         focus_branch = f"agent/focus-{task_id}"
@@ -578,6 +594,21 @@ class PARuntime:
             print(
                 f"[PA] workspace mode: target_filename="
                 f"{target_filename} (from target_files[0])")
+        # M1 multi-page pin-overrides. Applied last so they beat every
+        # derivation branch above — the orchestrator passes them when
+        # it explicitly knows which sub-project + filename to build,
+        # and the extractor-based routing can't see it because the
+        # target file doesn't exist yet (fresh build).
+        if pin_task_slug is not None:
+            task_slug = pin_task_slug
+        if pin_sub_project is not None:
+            sub_project = pin_sub_project
+        if pin_target_filename is not None:
+            target_filename = pin_target_filename
+        if pin_output_version is not None:
+            pinned_version = pin_output_version
+        if pin_iterative_refinement is not None:
+            pinned_is_fix = bool(pin_iterative_refinement)
         # Ensure output subdirectory exists (sandbox mode); in-place
         # mode doesn't use out/{slug}/ but the dir creation is idempotent.
         # Sub-project routing adds a nested segment under the app dir.

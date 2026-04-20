@@ -175,16 +175,22 @@ def test_call_context_restores_on_exception():
     assert "caller" not in get_call_context()
 
 
-def test_observation_has_no_sub_project_field():
-    """sub_project was removed — additive change in v2 if it ever lands."""
+def test_observation_has_sub_project_field_v2():
+    """M1 multi-page lands the sub_project slot additively — see
+    docs/design/per_concept_sub_projects.md §7 M1 task 7. Default is
+    None so pre-M1 call sites don't change behaviour."""
     obs = Observation(
         timestamp=utcnow(),
         layer="L1",
         event_type="user_utterance",
     )
-    assert not hasattr(obs, "sub_project")
+    assert hasattr(obs, "sub_project")
+    assert obs.sub_project is None
     line = obs.to_jsonl()
-    assert "sub_project" not in line
+    # Field appears in the JSONL (serialized as null) — miners can
+    # rely on key presence to distinguish "pre-M1" rows (which won't
+    # parse the key at all) from "post-M1, not sub-projected" rows.
+    assert "sub_project" in line
 
 
 def test_observation_json_is_single_line():
