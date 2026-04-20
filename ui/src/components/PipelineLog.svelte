@@ -11,7 +11,6 @@
     pinLike,
     pinDislike,
     clearReaction,
-    setReactionMemo,
     activeSweeps,
     runSweep,
     promoteSweepVariant,
@@ -1183,7 +1182,7 @@
                       src={variant.preview_url}
                       title={variant.palette_name}
                       loading="lazy"
-                      sandbox="allow-same-origin"
+                      sandbox=""
                     ></iframe>
                     <span class="thumb-label">{variant.palette_name}</span>
                   </button>

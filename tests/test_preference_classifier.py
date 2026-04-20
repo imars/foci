@@ -86,6 +86,31 @@ def test_classifier_skips_none_class():
     assert classify_preference(llm, "what time is it?") is None
 
 
+def test_prefilter_skips_plain_chat():
+    """The regex prefilter keeps the classifier from running on plain
+    chat turns. No LLM call should happen when no preference keywords
+    are present.
+    """
+    llm = MagicMock()
+    llm.invoke = MagicMock()
+    assert classify_preference(llm, "what time is it?") is None
+    assert classify_preference(llm, "hello there") is None
+    assert classify_preference(llm, "can you show me the tests?") is None
+    llm.invoke.assert_not_called()
+
+
+def test_prefilter_lets_preference_keywords_through():
+    """Messages with preference markers DO reach the LLM."""
+    llm = _mock_llm(
+        '{"class":"version_pin","version":1,"feature":null,"confidence":0.95}')
+    for message in ["v1 was better", "keep the dark theme",
+                    "I hated v3", "get rid of the Solve button",
+                    "revert to the previous version"]:
+        llm.invoke.reset_mock()
+        classify_preference(llm, message)
+        assert llm.invoke.called, f"prefilter blocked: {message!r}"
+
+
 def test_classifier_survives_llm_exception():
     llm = MagicMock()
     llm.invoke = MagicMock(side_effect=RuntimeError("boom"))

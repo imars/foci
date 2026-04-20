@@ -968,10 +968,26 @@ class CoderAgent:
         if not task_slug:
             return ""
         sub_project = state.get("sub_project") or None
+        # Prefer an explicit out_root from state; fall back to the
+        # file_skill's out_dir when it's a real path (string or Path);
+        # finally, the module default. Guarding against MagicMocks
+        # matters for unit tests that stub file_skill — without the
+        # check the Mock leaks into the loader and path joins break.
+        out_root: str | None = None
+        raw = state.get("out_root")
+        if isinstance(raw, (str, Path)):
+            out_root = str(raw)
+        if not out_root:
+            out_dir = getattr(getattr(self, "file_skill", None), "out_dir", None)
+            if isinstance(out_dir, (str, Path)):
+                out_root = str(out_dir)
         try:
             from src.skills.likes import load_preferences, load_reactions
-            prefs = load_preferences(task_slug, sub_project=sub_project)
-            reactions = load_reactions(task_slug, sub_project=sub_project)
+            kwargs: dict[str, object] = {"sub_project": sub_project}
+            if out_root:
+                kwargs["out_root"] = out_root
+            prefs = load_preferences(task_slug, **kwargs)
+            reactions = load_reactions(task_slug, **kwargs)
         except Exception as exc:   # noqa: BLE001
             print(f"⚠️ [CoderAgent] preferences load failed: {exc}")
             return ""

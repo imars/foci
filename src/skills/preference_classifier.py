@@ -28,6 +28,38 @@ from typing import Optional
 from src.utils.llm_utils import safe_invoke
 
 
+# Cheap regex prefilter (review finding: classifier ran on every user
+# message and added ~300ms to plain chat turns). If the message has
+# none of these signal words, the LLM call is skipped — roughly 80% of
+# casual turns never reach the classifier. False-negatives (a
+# preference expressed without any of these words) are rare enough to
+# accept; the user's explicit heart/dislike click remains the
+# authoritative path.
+_PREFILTER_RE = re.compile(
+    r"""(?ix)
+    \b(?:
+        better | worse | best | worst | prefer | preferred |
+        keep | kept | keeping | preserve |
+        like | liked | love | loved | nice |
+        hate | hated | awful | ugly | bad |
+        avoid | remove | drop | lose | dropped |
+        revert | rollback | back\s*to |
+        don'?t\s+(?:want|like) | get\s+rid |
+        v\d+ | version\s*\d+
+    )\b
+    """
+)
+
+
+def _looks_like_preference(message: str) -> bool:
+    """Cheap keyword prefilter. Returns True when the message is
+    plausibly a preference utterance worth running the classifier on.
+    """
+    if not message:
+        return False
+    return bool(_PREFILTER_RE.search(message))
+
+
 _CLASSIFY_PROMPT = """\
 You classify a single user message for preference signals about a
 software project the user is iterating on. Decide one of:
@@ -117,6 +149,9 @@ def classify_preference(llm,
     timeout, parse failure, or low-confidence classification.
     """
     if not user_message or len(user_message.strip()) < 3:
+        return None
+    if not _looks_like_preference(user_message):
+        # Prefilter skipped it — no LLM call at all.
         return None
     prompt = _CLASSIFY_PROMPT.format(query=user_message[:500])
     try:

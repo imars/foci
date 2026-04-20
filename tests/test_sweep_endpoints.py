@@ -87,6 +87,51 @@ def test_promote_missing_variant_404(out_root):
     assert exc.value.status_code == 404
 
 
+def test_sweep_endpoint_with_sub_project(out_root):
+    """The sub_project query param is honoured end-to-end: the sweep
+    reads the nested base and writes variants under the nested tree.
+    """
+    from src.api.server import run_sweep
+    sub_dir = out_root / "app" / "display-tex" / "v1"
+    sub_dir.mkdir(parents=True)
+    (sub_dir / "display-tex.html").write_text(SAMPLE)
+    result = _run(run_sweep("app", {"count": 3}, sub_project="display-tex"))
+    assert result["sub_project"] == "display-tex"
+    assert result["base_version"] == 1
+    # Variants live under the nested tree.
+    for v in result["variants"]:
+        assert "/app/display-tex/sweeps/" in v["preview_url"]
+
+
+def test_rejects_path_traversal_in_sub_project(out_root):
+    from src.api.server import run_sweep
+    with pytest.raises(HTTPException) as exc:
+        _run(run_sweep("foo", sub_project="../../etc"))
+    assert exc.value.status_code == 400
+
+
+def test_rejects_path_traversal_in_batch_id(out_root):
+    from src.api.server import get_sweep_batch, promote_sweep_variant
+    with pytest.raises(HTTPException) as exc:
+        _run(get_sweep_batch("foo", "../../../etc/passwd"))
+    assert exc.value.status_code == 400
+    with pytest.raises(HTTPException) as exc2:
+        _run(promote_sweep_variant("foo", "../../bad", 1))
+    assert exc2.value.status_code == 400
+
+
+def test_batch_id_unique_under_rapid_sweeps(out_root):
+    """Running two sweeps back-to-back must not collide on the same
+    directory. The nanosecond + random suffix guarantees distinct ids
+    even when wall-clock seconds match.
+    """
+    from src.api.server import run_sweep
+    _mk_version(out_root, "foo", 1)
+    batch1 = _run(run_sweep("foo", {"count": 2}))
+    batch2 = _run(run_sweep("foo", {"count": 2}))
+    assert batch1["batch_id"] != batch2["batch_id"]
+
+
 def test_get_sweep_batch_reload(out_root):
     from src.api.server import run_sweep, get_sweep_batch
     _mk_version(out_root, "foo", 1)

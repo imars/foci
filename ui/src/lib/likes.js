@@ -103,22 +103,6 @@ export async function pinDislike(slug, version, subProject = null, reason = null
   return await fetchReactions(slug, subProject);
 }
 
-/**
- * Update just the memo on whichever reaction currently sits on
- * ``v{version}``. Re-pinning with reason is easier than a PATCH since
- * the backend is idempotent; pick like or dislike based on the current
- * cached reaction kind.
- */
-export async function setReactionMemo(slug, version, subProject, reason) {
-  const kind = reactionKind(slug, subProject, version);
-  if (kind === 'like') {
-    return pinLike(slug, version, subProject, reason);
-  }
-  if (kind === 'dislike') {
-    return pinDislike(slug, version, subProject, reason);
-  }
-  return null;  // can't memo a Neutral version
-}
 
 /**
  * Clear whatever reaction is on ``v{version}`` (return to Neutral).

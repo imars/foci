@@ -434,13 +434,46 @@ async def serve_output(path: str):
 
 # --- Project likes + preferences (design: docs/design/per_version_likes.md) ---
 
-_SLUG_RE = __import__("re").compile(r"^[a-z0-9][a-z0-9-]*$")
+_re = __import__("re")
+_SLUG_RE = _re.compile(r"^[a-z0-9][a-z0-9-]*$")
+# Sub-project slugs follow the same alphabet as top-level slugs — the
+# slug picker emits kebab-case. A path-traversal attempt like
+# ``?sub_project=../other-project`` would not match and is rejected at
+# the endpoint boundary. Empty / None is allowed (top-level projects).
+_SUB_PROJECT_RE = _re.compile(r"^[a-z0-9][a-z0-9-]*$")
+# Sweep batch ids are generated server-side as ``<axis>-<digits>`` (see
+# ``src/skills/sweeps.py``). Restricting to that shape at the boundary
+# blocks a client sending ``batch_id=../../etc`` into path joins.
+_BATCH_ID_RE = _re.compile(r"^[a-z]+-[A-Za-z0-9]+$")
 
 
 def _validate_slug(slug: str) -> str:
     if not _SLUG_RE.match(slug or ""):
         raise HTTPException(status_code=400, detail=f"Invalid slug: {slug!r}")
     return slug
+
+
+def _validate_sub_project(sub_project: str | None) -> str | None:
+    """Reject path-traversal attempts in the ``sub_project`` query param.
+
+    ``None`` / empty falls through unchanged (top-level projects).
+    Anything else must match the slug alphabet — the slug picker never
+    emits anything else, so legitimate callers aren't affected.
+    """
+    if sub_project is None or sub_project == "":
+        return None
+    if not _SUB_PROJECT_RE.match(sub_project):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid sub_project: {sub_project!r}")
+    return sub_project
+
+
+def _validate_batch_id(batch_id: str) -> str:
+    if not _BATCH_ID_RE.match(batch_id or ""):
+        raise HTTPException(status_code=400,
+                            detail=f"Invalid batch_id: {batch_id!r}")
+    return batch_id
 
 
 def _out_root_str() -> str:
@@ -479,6 +512,7 @@ async def pin_like(slug: str, version: int, body: dict | None = None,
     """
     from src.skills.likes import save_like
     _validate_slug(slug)
+    sub_project = _validate_sub_project(sub_project)
     if version < 1:
         raise HTTPException(status_code=400, detail="version must be >= 1")
     from src.skills.slug_resolver import versioned_dir
@@ -500,6 +534,7 @@ async def unpin_like(slug: str, version: int, sub_project: str | None = None):
     """
     from src.skills.likes import load_like, remove_like
     _validate_slug(slug)
+    sub_project = _validate_sub_project(sub_project)
     current = load_like(slug, sub_project=sub_project,
                         out_root=_out_root_str())
     if current is not None and current.base_version != f"v{version}":
@@ -521,6 +556,7 @@ async def get_likes(slug: str, sub_project: str | None = None):
     """
     from src.skills.likes import load_like
     _validate_slug(slug)
+    sub_project = _validate_sub_project(sub_project)
     like = load_like(slug, sub_project=sub_project,
                      out_root=_out_root_str())
     if like is None:
@@ -542,6 +578,7 @@ async def pin_dislike(slug: str, version: int, body: dict | None = None,
     """
     from src.skills.likes import save_dislike
     _validate_slug(slug)
+    sub_project = _validate_sub_project(sub_project)
     if version < 1:
         raise HTTPException(status_code=400, detail="version must be >= 1")
     from src.skills.slug_resolver import versioned_dir
@@ -567,6 +604,7 @@ async def clear_version_reaction(slug: str, version: int,
     """
     from src.skills.likes import clear_reaction, load_reactions
     _validate_slug(slug)
+    sub_project = _validate_sub_project(sub_project)
     removed = clear_reaction(slug, version, sub_project=sub_project,
                              out_root=_out_root_str())
     reactions = load_reactions(slug, sub_project=sub_project,
@@ -587,6 +625,7 @@ async def get_reactions(slug: str, sub_project: str | None = None):
     """
     from src.skills.likes import load_reactions
     _validate_slug(slug)
+    sub_project = _validate_sub_project(sub_project)
     reactions = load_reactions(slug, sub_project=sub_project,
                                out_root=_out_root_str())
     return reactions.to_json()
@@ -601,6 +640,7 @@ async def get_preferences(slug: str, sub_project: str | None = None):
     """
     from src.skills.likes import load_preferences
     _validate_slug(slug)
+    sub_project = _validate_sub_project(sub_project)
     prefs = load_preferences(slug, sub_project=sub_project,
                              out_root=_out_root_str())
     return prefs.to_json()
@@ -617,6 +657,7 @@ async def post_preference(slug: str, body: dict,
     """
     from src.skills.likes import add_preference
     _validate_slug(slug)
+    sub_project = _validate_sub_project(sub_project)
     entry = (body or {}).get("entry")
     kind = (body or {}).get("kind", "preserve")
     if not entry or not isinstance(entry, str):
@@ -635,6 +676,7 @@ async def delete_preference(slug: str, entry: str,
     """Remove an entry from both lists (idempotent)."""
     from src.skills.likes import remove_preference
     _validate_slug(slug)
+    sub_project = _validate_sub_project(sub_project)
     if not entry:
         raise HTTPException(status_code=400, detail="entry required")
     prefs = remove_preference(slug, entry, sub_project=sub_project,
@@ -663,6 +705,7 @@ async def run_sweep(slug: str, body: dict | None = None,
     """
     from src.skills.sweeps import run_palette_sweep
     _validate_slug(slug)
+    sub_project = _validate_sub_project(sub_project)
     body = body or {}
     axis = (body.get("axis") or "palette").lower()
     if axis != "palette":
@@ -705,6 +748,8 @@ async def get_sweep_batch(slug: str, batch_id: str,
     """
     from src.skills.sweeps import load_batch
     _validate_slug(slug)
+    sub_project = _validate_sub_project(sub_project)
+    _validate_batch_id(batch_id)
     batch = load_batch(slug, batch_id, sub_project=sub_project,
                        out_root=_out_root_str())
     if batch is None:
@@ -725,6 +770,8 @@ async def promote_sweep_variant(slug: str, batch_id: str,
     """
     from src.skills.sweeps import promote_variant
     _validate_slug(slug)
+    sub_project = _validate_sub_project(sub_project)
+    _validate_batch_id(batch_id)
     if variant_version < 1:
         raise HTTPException(status_code=400,
                             detail="variant_version must be >= 1")

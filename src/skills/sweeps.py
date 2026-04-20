@@ -22,6 +22,7 @@ different `_PALETTES`-style table + different variable-name set.
 from __future__ import annotations
 
 import re
+import secrets
 import time
 from dataclasses import dataclass, asdict
 from pathlib import Path
@@ -267,7 +268,10 @@ def run_palette_sweep(slug: str,
             f"Base v{base_v}/{filename} has no :root CSS variables. "
             "Sweep requires hoisting colours into :root first.")
     palettes = _PALETTES[: count] if count else _PALETTES
-    batch_id = f"palette-{int(time.time())}"
+    # batch_id shape: ``<axis>-<timestamp_ns><rand4>`` — ns resolution
+    # plus a 4-char random suffix closes the same-second double-click
+    # collision window without making the id unwieldy.
+    batch_id = f"palette-{time.time_ns()}{secrets.token_hex(2)}"
     variants: list[SweepVariant] = []
     for idx, palette in enumerate(palettes, start=1):
         # Intersect palette values with the base's actual :root vars —
