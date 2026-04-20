@@ -115,6 +115,9 @@ class MinerReport:
     token_ceiling: int
     aborted: bool = False
     abort_reason: Optional[str] = None
+    # schema v2 — rolled up from EventType.PROVIDER_CALL events. Empty
+    # list if the window has no provider_call events (logs predate v2).
+    provider_spend: List["ProviderSpendRow"] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -418,6 +421,83 @@ def corpus_stats(events: List[Dict[str, Any]], summaries: List[SessionSummary]) 
         "failure_count": sum(1 for s in summaries if s.final_success is False),
         "in_progress_count": sum(1 for s in summaries if s.final_success is None),
     }
+
+
+# ---------------------------------------------------------------------------
+# Provider-level token spend — schema v2, EventType.PROVIDER_CALL.
+# Pre-LLM mechanical rollup. Not fed to Claude; rendered directly in the
+# report so the reader can see per-provider cost without a dashboard scrape.
+# ---------------------------------------------------------------------------
+
+@dataclass
+class ProviderSpendRow:
+    provider: str
+    model: Optional[str]
+    caller: Optional[str]
+    calls: int
+    ok: int
+    rate_limit: int
+    other_failures: int
+    input_tokens: int
+    output_tokens: int
+    cache_read_tokens: int
+    cache_creation_tokens: int
+    sessions: int
+    latency_ms_avg: int
+
+
+def provider_spend_stats(events: List[Dict[str, Any]]) -> List[ProviderSpendRow]:
+    """Aggregate ``provider_call`` events by (provider, model, caller).
+
+    Rows are sorted by total tokens desc so the heavy callers surface
+    first. Empty input returns an empty list — the renderer handles that
+    as "no provider_call events in this window".
+    """
+    calls_by_key: Dict[Tuple[str, str, str], List[Dict[str, Any]]] = defaultdict(list)
+    sessions_by_key: Dict[Tuple[str, str, str], set] = defaultdict(set)
+    for e in events:
+        if e.get("event_type") != "provider_call":
+            continue
+        p = e.get("payload") or {}
+        key = (
+            str(p.get("provider") or "(unknown)"),
+            str(p.get("model") or "(unknown)"),
+            str(p.get("caller") or "(unattributed)"),
+        )
+        calls_by_key[key].append(p)
+        sid = e.get("session_id")
+        if sid:
+            sessions_by_key[key].add(sid)
+
+    rows: List[ProviderSpendRow] = []
+    for key, payloads in calls_by_key.items():
+        provider, model, caller = key
+        ok = sum(1 for p in payloads if p.get("status") == "ok")
+        rl = sum(1 for p in payloads if p.get("status") == "rate_limit")
+        other = len(payloads) - ok - rl
+        in_tok = sum(int(p.get("input_tokens") or 0) for p in payloads)
+        out_tok = sum(int(p.get("output_tokens") or 0) for p in payloads)
+        cr = sum(int(p.get("cache_read_tokens") or 0) for p in payloads)
+        cc = sum(int(p.get("cache_creation_tokens") or 0) for p in payloads)
+        latencies = [int(p.get("latency_ms") or 0) for p in payloads if p.get("latency_ms") is not None]
+        avg_lat = int(sum(latencies) / len(latencies)) if latencies else 0
+        rows.append(ProviderSpendRow(
+            provider=provider,
+            model=model if model != "(unknown)" else None,
+            caller=caller if caller != "(unattributed)" else None,
+            calls=len(payloads),
+            ok=ok,
+            rate_limit=rl,
+            other_failures=other,
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            cache_read_tokens=cr,
+            cache_creation_tokens=cc,
+            sessions=len(sessions_by_key.get(key, set())),
+            latency_ms_avg=avg_lat,
+        ))
+    rows.sort(key=lambda r: -(r.input_tokens + r.output_tokens))
+    return rows
 
 
 # ---------------------------------------------------------------------------
@@ -761,6 +841,7 @@ def run_miner(
         token_ceiling=token_ceiling,
         aborted=aborted,
         abort_reason=abort_reason,
+        provider_spend=provider_spend_stats(events),
     )
 
 
@@ -797,6 +878,36 @@ def render_report(report: MinerReport, summaries: List[SessionSummary]) -> str:
         et = ", ".join(f"`{k}`×{v}" for k, v in sorted(c["event_type_counts"].items(), key=lambda x: -x[1]))
         lines.append(f"- Event mix: {et}")
     lines.append("")
+
+    # Provider-level token spend (schema v2). Mechanical rollup over
+    # EventType.PROVIDER_CALL events. Quiet when the window has none —
+    # pre-v2 logs don't carry these rows and we don't want to crowd the
+    # report with an empty table.
+    if report.provider_spend:
+        lines.append("## Provider-level token spend\n")
+        lines.append("_Per-call telemetry from `EventType.PROVIDER_CALL` (schema v2). Zero-token rows mean the SDK didn't surface a usage block (e.g. Cloudflare, HF endpoint, some Ollama builds) — not that the call was free._\n")
+        lines.append("| provider | model | caller | calls | ok | rate_limit | other_fail | in | out | cache_rd | cache_wr | sessions | avg ms |")
+        lines.append("|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+        tot_in = tot_out = tot_cr = tot_cc = tot_calls = tot_rl = 0
+        for r in report.provider_spend:
+            lines.append(
+                f"| `{r.provider}` | `{r.model or '—'}` | `{r.caller or '—'}` | "
+                f"{r.calls:,} | {r.ok:,} | {r.rate_limit:,} | {r.other_failures:,} | "
+                f"{r.input_tokens:,} | {r.output_tokens:,} | "
+                f"{r.cache_read_tokens:,} | {r.cache_creation_tokens:,} | "
+                f"{r.sessions:,} | {r.latency_ms_avg:,} |"
+            )
+            tot_in += r.input_tokens
+            tot_out += r.output_tokens
+            tot_cr += r.cache_read_tokens
+            tot_cc += r.cache_creation_tokens
+            tot_calls += r.calls
+            tot_rl += r.rate_limit
+        lines.append(
+            f"| **total** | | | **{tot_calls:,}** | | **{tot_rl:,}** | | "
+            f"**{tot_in:,}** | **{tot_out:,}** | **{tot_cr:,}** | **{tot_cc:,}** | | |"
+        )
+        lines.append("")
 
     # Per-category token spend.
     lines.append("## Per-category token spend\n")
