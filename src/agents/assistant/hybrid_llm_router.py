@@ -9,6 +9,7 @@ from typing import Literal, Dict, Any
 from langgraph.graph import StateGraph, END
 from langchain_core.messages import BaseMessage
 from src.runtime.llm_provider import LLMProvider
+from src.observation import call_context
 
 class HybridLLMRouter:
     def __init__(self):
@@ -45,7 +46,8 @@ Answer with EXACTLY this JSON (no extra text):
 {{"category": "exploratory_help|idea_development|concrete_build|explicit_focus", "confidence": 0.0-1.0, "summary": "one-line topic"}}'''
 
         try:
-            response = self.remote_llm.invoke(prompt)
+            with call_context(caller="hybrid_router"):
+                response = self.remote_llm.invoke(prompt)
             text = response.content.strip()
 
             if text.startswith("```json"):
