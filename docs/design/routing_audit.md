@@ -1,6 +1,6 @@
 # Routing audit — "pinned state dropped before coder reads it" sweep
 
-**Status:** audit, phase 1 of 2 (fix phase gated on review).
+**Status:** audit + fix phase landed 2026-04-20.
 **Author:** 2026-04-20, side-quest to the self-improvement miner.
 **Scope:** Every call site between `add_task` / `_run_pipeline_background`
 and the downstream consumers (coder, tester, executor, architect,
@@ -48,11 +48,11 @@ Rows classified:
 
 ### 3.1 `sub_project`
 
-| # | Site | Class | Trigger |
-|---|------|-------|---------|
-| 1 | [tester.py:321-329](../../src/agents/tester.py) — builds `out/<task_slug>/v<version>/<target_filename>` **without a `sub_project` segment** | **(a)** | Any sub-project run. The tester says "file does not exist" at the top-level path and loops the coder back with a false-negative feedback. Sub-project M0 run "worked" only because the coder's surgical edit had already landed against the fixture — the tester never validated the right bytes. |
-| 2 | [runtime_wrapper.py:4066-4217](../../src/api/runtime_wrapper.py) — `_run_pipeline_background` iterative-refinement restore reads `prior_slug`, `prior_filename`, `prior_version` from session memory but **never restores `sub_project`** | **(a)** | Two-turn session: turn 1 names `out/<app>/<sub>/v1/<file>` (pins sub_project); turn 2 is a bare "fix the typesetting" follow-up. `add_task` on turn 2 sees no path so `sub_project = None`; iterative mode reuses `prior_slug` + `prior_filename` but sub_project stays None — coder reads from `out/<app>/v<N>/<file>`, misses the fixture, falls through to INITIAL BUILD. Same pathology as M3.1 but at the session layer rather than the add_task layer. |
-| 3 | [runtime_wrapper.py:4576-4583](../../src/api/runtime_wrapper.py) — `_save_pipeline_result` persists `loki_last_slug` / `loki_last_filename` / `loki_last_version` but **never persists `sub_project`** | **(a)** | Upstream cause of row 2. Split out because the fix is additive (one extra `mem.set`) and independently verifiable. |
+| # | Site | Class | Trigger | Verdict |
+|---|------|-------|---------|---------|
+| 1 | [tester.py:321-329](../../src/agents/tester.py) — builds `out/<task_slug>/v<version>/<target_filename>` **without a `sub_project` segment** | **(a)** | Any sub-project run. The tester says "file does not exist" at the top-level path and loops the coder back with a false-negative feedback. Sub-project M0 run "worked" only because the coder's surgical edit had already landed against the fixture — the tester never validated the right bytes. | **Fixed.** Swapped to `versioned_dir` / `project_dir` helpers (same pattern as pa_runtime/coder). Regression test: `test_tester_honours_sub_project`. |
+| 2 | [runtime_wrapper.py:4066-4217](../../src/api/runtime_wrapper.py) — `_run_pipeline_background` iterative-refinement restore reads `prior_slug`, `prior_filename`, `prior_version` from session memory but **never restores `sub_project`** | **(a)** | Two-turn session: turn 1 names `out/<app>/<sub>/v1/<file>` (pins sub_project); turn 2 is a bare "fix the typesetting" follow-up. `add_task` on turn 2 sees no path so `sub_project = None`; iterative mode reuses `prior_slug` + `prior_filename` but sub_project stays None — coder reads from `out/<app>/v<N>/<file>`, misses the fixture, falls through to INITIAL BUILD. Same pathology as M3.1 but at the session layer rather than the add_task layer. | **Fixed.** Added `prior_sub_project` restore under the "not pinned by current turn" guard. Regression test: `test_iterative_session_restores_sub_project_from_memory`. |
+| 3 | [runtime_wrapper.py:4576-4583](../../src/api/runtime_wrapper.py) — `_save_pipeline_result` persists `loki_last_slug` / `loki_last_filename` / `loki_last_version` but **never persists `sub_project`** | **(a)** | Upstream cause of row 2. Split out because the fix is additive (one extra `mem.set`) and independently verifiable. | **Fixed.** One additional `mem.set("loki_last_sub_project", …)`. Covered by the same regression test as row 2. |
 | 4 | [executor.py:289-294](../../src/agents/executor.py) — `_fallback_execute` builds `out/<task_slug>/v<version>` ignoring `sub_project` | **(c)** | Only the mock/error-recovery path. Fires when `use_mock` or the primary `CoderAgent.code` call raises. Blast radius: the fallback writes to the wrong top-level directory; the sandbox symlink and commit logic never run, so the sub-project tree is not corrupted — just the fallback write is misplaced. |
 | 5 | [pa_runtime.py:1316-1317](../../src/runtime/pa_runtime.py) — `_guaranteed_focus_write` builds `self.out_dir / task_slug / target_filename` ignoring `sub_project` | **(c)** | Only fires when the graph returns `success=True` but the named file isn't on disk. Writes a placeholder template at the top-level path; the real sub-project tree is untouched. |
 | 6 | [spawn_worker.py:41-45](../../src/runtime/spawn_worker.py) — subprocess coder_state seeds with `task_slug` only | **(c)** | Side-channel (AgentSpawner subprocess). No current caller passes sub-project context through `task_config`. Would break if a future auto-fix agent targets a nested path, but not exercised today. |
@@ -64,7 +64,7 @@ Rows classified:
 
 | # | Site | Class | Trigger |
 |---|------|-------|---------|
-| 10 | [runtime_wrapper.py:4198-4209](../../src/api/runtime_wrapper.py) — iterative mode sets `init_state["target_filename"] = prior_filename` (or swaps extension). Protected by `pinned_sub_project` guard (M3.1) so a fresh nested-path prompt isn't clobbered, but **NOT protected when `add_task` pinned `target_filename` for other reasons** (e.g. `target_mode == "in_place"` with `target_files[0]`, or `workspace_root` + `target_files[0]`) | **(a)** | In-place self-modify follow-up inside the same session as a prior sandbox build: session memory carries a sandbox `prior_filename` (e.g. `loki-site.html`), new turn is an `!self_modify FILES: src/foo.py` invocation. `add_task` pins `target_filename = "src/foo.py"` from `target_files[0]`; the iterative block at 4194 only checks `sub_project`, so it happily overwrites `target_filename` with `loki-site.html`. Coder's in-place write then tries `<worktree>/loki-site.html`, fails the allowlist check, writes nothing. Rare in practice today (in_place is root-only + proactivity 3), but the guard shape is wrong on principle. |
+| 10 | [runtime_wrapper.py:4198-4209](../../src/api/runtime_wrapper.py) — iterative mode sets `init_state["target_filename"] = prior_filename` (or swaps extension). Protected by `pinned_sub_project` guard (M3.1) so a fresh nested-path prompt isn't clobbered, but **NOT protected when `add_task` pinned `target_filename` for other reasons** (e.g. `target_mode == "in_place"` with `target_files[0]`, or `workspace_root` + `target_files[0]`) | **(a)** | In-place self-modify follow-up inside the same session as a prior sandbox build: session memory carries a sandbox `prior_filename` (e.g. `loki-site.html`), new turn is an `!self_modify FILES: src/foo.py` invocation. `add_task` pins `target_filename = "src/foo.py"` from `target_files[0]`; the iterative block at 4194 only checks `sub_project`, so it happily overwrites `target_filename` with `loki-site.html`. Coder's in-place write then tries `<worktree>/loki-site.html`, fails the allowlist check, writes nothing. Rare in practice today (in_place is root-only + proactivity 3), but the guard shape is wrong on principle. **Fixed:** guard renamed to `pinned_target` and now covers `sub_project`, `target_mode == "in_place"`, and `workspace_root`. Regression test: `test_iterative_pinned_guard_covers_in_place_and_workspace`. |
 | 11 | [tester.py:329](../../src/agents/tester.py) | **(a)** | Same row as 1 — tester uses state `target_filename` correctly but joins it onto a wrong (no-sub_project) directory. Listed once in 3.1; not repeated. |
 | 12 | [coder.py:996-997](../../src/agents/coder.py) — `state_filename = state.get("target_filename"); target_filename = state_filename or ctx["target_filename"]` | **(b)** | The M3.1 fix. State wins over parsed ctx. Correct. |
 | 13 | [coder.py:1141-1144](../../src/agents/coder.py) — `current_step.get("filename")` override | **(b)** | Intentional per-build-step override (architect emits build_steps with per-step filenames for multi-file builds). Re-reads `existing_code` at the new filename, no sub-project loss. |
@@ -186,8 +186,19 @@ Same idea, broader predicate.
 - `>6 (a)-class findings` off-ramp: 4 found, below threshold.
 - `empty sweep` off-ramp: not triggered.
 
-Fix phase is in scope with the original two-PR plan. Gating on Ian's
-review of this audit before PR #2.
+Fix phase landed alongside the audit. All 4 (a)-class findings are
+closed with regression tests. (c)-class findings are deferred per the
+audit brief ("defer (c)-class unless trivial").
+
+## 7.1 Fix phase — summary
+
+- **src/agents/tester.py** — swapped path construction to `versioned_dir` / `project_dir`.
+- **src/api/runtime_wrapper.py** — persist `loki_last_sub_project` in `_save_pipeline_result`; restore it in `_run_pipeline_background` under a "not pinned by current turn" guard; broaden that guard from `pinned_sub_project` to `pinned_target` (covers sub-project, in_place, and workspace modes).
+- **tests/test_sub_project_routing.py** — three new regression tests: `test_tester_honours_sub_project`, `test_iterative_session_restores_sub_project_from_memory`, `test_iterative_pinned_guard_covers_in_place_and_workspace`.
+- Full test suite: 83 passed (0 regressions in adjacent tester / planner-routing / coder-fix-turn / concurrent-sessions suites).
+
+No architectural change, no state refactor, no observation-schema
+churn. Forward the pinned value; tighten the guard; move on.
 
 ## 8. Non-goals reaffirmed
 

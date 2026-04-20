@@ -224,3 +224,112 @@ def test_coder_read_missing_sub_project_fallback(m0_fixture):
     content = coder._read_existing_file("flat-app.html", state)
     assert content is not None
     assert "xxx" in content
+
+
+def test_tester_honours_sub_project(m0_fixture):
+    """Routing audit row 1: tester path construction must honour sub_project.
+
+    Before the fix, TesterAgent built ``out/<task_slug>/v<N>/`` with
+    no sub-project segment, so every sub-project run's tester said
+    "file does not exist" and looped the coder back with a
+    false-negative verdict. The M0 post-M3.1 re-read "worked" only
+    because the coder's surgical edit had already landed — the
+    tester's verdict was incidental.
+    """
+    from src.agents.tester import TesterAgent
+
+    tester = TesterAgent.__new__(TesterAgent)
+    tester.config = {
+        "validation": {"supported_filetypes": [".html", ".htm", ".py"]}
+    }
+    tester.max_iterations = 5
+    tester.signal_bus = None
+
+    state = {
+        "task_slug": "equation-solver",
+        "sub_project": "display-tex",
+        "output_version": 1,
+        "target_filename": "display-tex.html",
+        "user_query": "change E=mc^2 to a^2+b^2=c^2",
+        "messages": [],
+        "tester_attempts": 0,
+    }
+    response, next_role = tester.test(state, {})
+    # We don't care whether the file passes validation — only that the
+    # tester reached the nested fixture rather than reporting "file
+    # does not exist" at the wrong path.
+    assert "does not exist" not in response, (
+        f"tester should have found out/equation-solver/display-tex/"
+        f"v1/display-tex.html, got: {response[:200]}")
+
+
+def test_iterative_session_restores_sub_project_from_memory(tmp_path, monkeypatch):
+    """Routing audit rows 2+3: sub_project must survive session carry.
+
+    Two-turn scenario: turn 1 names a nested path (sub_project pinned);
+    turn 2 is a bare follow-up with no path mention. The iterative
+    restore in ``_run_pipeline_background`` must rehydrate sub_project
+    from session memory so the coder reads from the nested layout
+    rather than the top-level one.
+
+    We verify the two halves of the fix at the source level: the save
+    site persists ``loki_last_sub_project`` and the restore site reads
+    + applies it under the "not pinned_target" guard.
+    """
+    import re
+    from pathlib import Path as _P
+    src = (_P(__file__).resolve().parent.parent
+           / "src/api/runtime_wrapper.py").read_text(encoding="utf-8")
+
+    # 1. _save_pipeline_result persists sub_project.
+    assert re.search(
+        r'mem\.set\([\s\S]{0,120}loki_last_sub_project[\s\S]{0,120}'
+        r'result\.get\(["\']sub_project["\']\)',
+        src), (
+        "_save_pipeline_result must persist sub_project so the next "
+        "turn's iterative-mode block can restore it")
+
+    # 2. _run_pipeline_background reads the prior value.
+    assert re.search(
+        r'prior_sub_project\s*=\s*mem\.get\([\s\S]{0,120}'
+        r'loki_last_sub_project',
+        src), (
+        "iterative-mode block must read loki_last_sub_project from "
+        "session memory")
+
+    # 3. And applies it when the current turn hasn't already pinned one.
+    assert re.search(
+        r'if\s+prior_sub_project\s+and\s+not\s+init_state\.get\('
+        r'["\']sub_project["\']\s*\)\s*:[\s\S]{0,120}'
+        r'init_state\[["\']sub_project["\']\]\s*=\s*prior_sub_project',
+        src), (
+        "iterative-mode block must restore sub_project onto init_state "
+        "when the current turn didn't re-name a nested path")
+
+
+def test_iterative_pinned_guard_covers_in_place_and_workspace():
+    """Routing audit row 10: the pinned_target guard must cover
+    in_place and workspace-bound modes too.
+
+    Before the fix, the guard at 4194 only checked sub_project. A
+    ``!self_modify FILES: src/foo.py`` turn that followed a sandbox
+    build in the same session got its pinned ``target_filename``
+    (target_files[0]) clobbered by the prior sandbox filename,
+    causing the in-place write to fail the allowlist check.
+    """
+    import re
+    from pathlib import Path as _P
+    src = (_P(__file__).resolve().parent.parent
+           / "src/api/runtime_wrapper.py").read_text(encoding="utf-8")
+    # Find the iterative-mode block and confirm the guard references
+    # all three pinning reasons (sub_project / in_place / workspace_root).
+    block_match = re.search(
+        r"pinned_target\s*=[\s\S]{0,400}",
+        src)
+    assert block_match, (
+        "iterative-mode guard should be named pinned_target (was "
+        "pinned_sub_project before the routing audit fix)")
+    block = block_match.group(0)
+    assert 'sub_project' in block
+    assert 'in_place' in block
+    assert 'workspace_root' in block
