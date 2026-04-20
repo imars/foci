@@ -213,7 +213,9 @@ class SimpleMemory:
                 "and verbatim agent boilerplate.\n\n"
                 f"MESSAGES:\n{joined}\n\nROLLING SUMMARY:"
             )
-            resp = provider.llm.invoke(prompt)
+            from src.observation import call_context
+            with call_context(caller="rolling_summary"):
+                resp = provider.llm.invoke(prompt)
             text = getattr(resp, "content", None) or str(resp)
             return (text or "").strip()[:4000]
         except Exception as exc:  # noqa: BLE001

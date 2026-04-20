@@ -1,6 +1,7 @@
 # src/utils/llm_utils.py
 """Shared LLM utilities — safe invocation with timeout, complexity classification, token estimation."""
 import concurrent.futures
+import contextvars
 
 
 def extract_token_usage(response) -> dict:
@@ -141,8 +142,14 @@ def safe_invoke(invocable, input_arg, timeout_seconds: int = 60):
     LLM calls, not just loki_planner. Extraction failures are silent
     no-ops (proven safe in focus_019 tests).
     """
+    # ThreadPoolExecutor workers start with an empty contextvars frame,
+    # so call_context(caller=…) set by the submitting thread would be
+    # lost and provider_call events emitted from inside invocable.invoke
+    # would carry caller=None. Copy the parent context per submit — same
+    # pattern as _race_providers in llm_provider.py.
     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-        future = pool.submit(invocable.invoke, input_arg)
+        worker_ctx = contextvars.copy_context()
+        future = pool.submit(worker_ctx.run, invocable.invoke, input_arg)
         try:
             response = future.result(timeout=timeout_seconds)
         except concurrent.futures.TimeoutError:

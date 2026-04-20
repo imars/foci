@@ -466,13 +466,14 @@ class PARuntime:
                 return hint_clean
         # Try LLM first
         try:
-            result = self.llm_provider.get_llm(remote=True).invoke(
-                "Generate a 1-3 word kebab-case project name for this "
-                "task. Reply with ONLY the slug, nothing else. No "
-                "quotes, no explanation. Do NOT include a version "
-                "suffix like -v1 or -v2.\n"
-                f"Task: {user_query}"
-            )
+            with call_context(caller="slug_generator"):
+                result = self.llm_provider.get_llm(remote=True).invoke(
+                    "Generate a 1-3 word kebab-case project name for this "
+                    "task. Reply with ONLY the slug, nothing else. No "
+                    "quotes, no explanation. Do NOT include a version "
+                    "suffix like -v1 or -v2.\n"
+                    f"Task: {user_query}"
+                )
             raw = result.content.strip().strip('"\'`').lower()
             # Sanitize: keep only lowercase letters, digits, hyphens
             slug = _re.sub(r'[^a-z0-9-]', '-', raw)

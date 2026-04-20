@@ -22,7 +22,7 @@ from src.api.loki_planner import plan as loki_plan, LokiActionPlan
 from src.scheduler.engine import SchedulerEngine
 from src.scheduler.store import JobStore
 from src.skills.scheduler_skill import SchedulerSkill
-from src.observation import EventType, Layer, record as _obs_record
+from src.observation import EventType, Layer, call_context, record as _obs_record
 
 
 def _extract_uid(task: str) -> str | None:
@@ -3087,11 +3087,15 @@ class EventEmittingRuntime(PARuntime):
             return self._emit_partial_tokens(
                 chunk_iter, agent="loki",
             )
-        return await asyncio.to_thread(
-            loki_plan, user_prompt, history, notes, deferred,
-            self._proactivity, llm, last_result, scheduled_jobs,
-            last_error, _stream_fn, build_outcomes,
-        )
+        # asyncio.to_thread propagates the current contextvars.Context into
+        # the worker thread, so call_context(caller=…) set here survives
+        # into loki_plan()'s llm.invoke inside the thread.
+        with call_context(caller="loki_planner", session_id=session_id):
+            return await asyncio.to_thread(
+                loki_plan, user_prompt, history, notes, deferred,
+                self._proactivity, llm, last_result, scheduled_jobs,
+                last_error, _stream_fn, build_outcomes,
+            )
 
     # === Message interjection (user sends while pipeline runs) ===
 
