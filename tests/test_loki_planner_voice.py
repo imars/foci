@@ -126,6 +126,17 @@ def test_planner_prompt_bans_help_desk_question_tail():
     assert "help-desk question" in p
 
 
+def test_planner_prompt_bans_self_declared_mythology():
+    """Second-smoke calibration: "I'm a master of chaos" appeared in
+    a live reply — the LLM announcing the archetype instead of
+    embodying it. The preamble now names this specific costume-y
+    phrase and the show-don't-announce rule so the LLM lets the
+    reply DO the trickery instead of labelling itself."""
+    p = _run_plan().last_prompt
+    assert "master of chaos" in p
+    assert "Show, don't announce" in p or "show, don't announce" in p.lower()
+
+
 # ── orchestration must still work ──────────────────────────────────
 
 def test_voice_injection_does_not_break_orchestration_rules():
