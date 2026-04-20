@@ -2,6 +2,7 @@
 import json
 import re
 import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Dict, Any, Optional, Tuple
@@ -782,6 +783,19 @@ def plan(user_prompt: str, conversation_history: List[Dict],
     # iteration so persona register holds across lookup rounds.
     persona = _load_voice_persona(voice) if voice else ""
 
+    # Wall-clock baseline for latency telemetry. See
+    # docs/design/loki_voice_critique_vs_fewshot.md Q1 — three voice
+    # mechanisms differ primarily in round-trip cost, and we need
+    # production numbers before picking one.
+    _t_plan_start = time.perf_counter()
+    _llm_ms = 0.0
+    _streamed = False
+    _voice_label = voice or "none"
+    # Updated to the final composed prompt's length per-round inside
+    # the loop below — see "_prompt_tokens_approx = len(prompt) // 4"
+    # after each prompt assembly.
+    _prompt_tokens_approx = 0
+
     # Session-scoped "current project" slug. Pulled out once so it can
     # be stamped onto the parsed plan below whenever the planner says
     # run_pipeline=true — see the stamp block after _parse_plan.
@@ -800,6 +814,53 @@ def plan(user_prompt: str, conversation_history: List[Dict],
                 and not plan_obj.slug_hint:
             plan_obj.slug_hint = last_successful_slug
         return plan_obj
+
+    _emitted = [False]
+
+    def _emit_timing() -> None:
+        if _emitted[0]:
+            return
+        _emitted[0] = True
+        total_ms = (time.perf_counter() - _t_plan_start) * 1000.0
+        print(
+            f"⏱️ [Loki Planner] total={total_ms:.0f}ms "
+            f"llm={_llm_ms:.0f}ms voice={_voice_label} "
+            f"streamed={_streamed} prompt~{_prompt_tokens_approx} tok"
+        )
+        try:
+            from src.utils.llm_utils import accumulate_planner_timing
+            accumulate_planner_timing(
+                total_ms=total_ms, llm_ms=_llm_ms,
+                voice=_voice_label, streamed=_streamed,
+                prompt_tokens_approx=_prompt_tokens_approx,
+            )
+        except Exception:
+            pass
+        try:
+            from src.runtime.signal_bus import get_signal_bus
+            from src.types.signals import AgentSignal
+            get_signal_bus().emit(AgentSignal(
+                signal_type="planner_timing",
+                severity="low",
+                source_agent="loki",
+                title=f"planner turn {total_ms:.0f}ms "
+                      f"(llm {_llm_ms:.0f}ms, voice={_voice_label})",
+                description=(
+                    f"Loki planner call: total_plan_ms={total_ms:.1f} "
+                    f"llm_call_ms={_llm_ms:.1f} voice={_voice_label} "
+                    f"streamed={_streamed} "
+                    f"prompt_tokens_approx={_prompt_tokens_approx}"
+                ),
+                context={
+                    "total_plan_ms": total_ms,
+                    "llm_call_ms": _llm_ms,
+                    "voice": _voice_label,
+                    "streamed": _streamed,
+                    "prompt_tokens_approx": _prompt_tokens_approx,
+                },
+            ))
+        except Exception:
+            pass
 
     try:
         for round_idx in range(MAX_LOOKUP_ROUNDS + 1):
@@ -824,6 +885,11 @@ def plan(user_prompt: str, conversation_history: List[Dict],
             if persona:
                 system = persona + "\n" + system
             prompt = f"{system}\n\nUser: {user_prompt}"
+            # Update prompt-token estimate to the FINAL composed prompt
+            # so latency telemetry reflects what actually went on the
+            # wire (the bare-prompt baseline computed above is wrong
+            # once persona + composed sections are added).
+            _prompt_tokens_approx = len(prompt) // 4
 
             # Stream only on the round we expect to be final (round 0 if
             # the planner doesn't ask for lookups, or the explicit final
@@ -831,7 +897,12 @@ def plan(user_prompt: str, conversation_history: List[Dict],
             # tokens are typically a JSON lookup request, not user-facing
             # text.
             this_stream = stream_fn if (round_idx == 0 or is_final_round) else None
+            _t_llm = time.perf_counter()
             text = _invoke_planner_llm(prompt, llm, this_stream)
+            _llm_ms += (time.perf_counter() - _t_llm) * 1000.0
+            if this_stream is not None and _streaming_enabled() \
+                    and hasattr(llm, "stream"):
+                _streamed = True
             last_plan = _parse_plan(text)
 
             if is_final_round or not last_plan.lookups:
@@ -839,7 +910,10 @@ def plan(user_prompt: str, conversation_history: List[Dict],
                 # tried to emit — they won't be executed.
                 if is_final_round and last_plan.lookups:
                     last_plan.lookups = []
-                return _stamp(last_plan)
+                try:
+                    return _stamp(last_plan)
+                finally:
+                    _emit_timing()
 
             # Execute requested lookups and feed results back next round.
             # Notify the caller (runtime) so it can surface progress to the
@@ -858,8 +932,11 @@ def plan(user_prompt: str, conversation_history: List[Dict],
 
         # Defensive: loop should always return inside, but if it falls
         # through (e.g. MAX_LOOKUP_ROUNDS is 0), surface whatever we have.
-        return _stamp(last_plan) if last_plan else LokiActionPlan(
-            reply="I'm here — what can I help you with?")
+        try:
+            return _stamp(last_plan) if last_plan else LokiActionPlan(
+                reply="I'm here — what can I help you with?")
+        finally:
+            _emit_timing()
     except Exception as e:
         print(f"⚠️ [Loki Planner] LLM call failed: {type(e).__name__}: {e}")
         # focus_020 inc.2 — surface the failure as a structured AgentError
@@ -881,6 +958,9 @@ def plan(user_prompt: str, conversation_history: List[Dict],
             ))
         except Exception:
             pass
-        return LokiActionPlan(
-            reply="I'm here — what can I help you with?",
-        )
+        try:
+            return LokiActionPlan(
+                reply="I'm here — what can I help you with?",
+            )
+        finally:
+            _emit_timing()

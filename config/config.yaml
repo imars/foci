@@ -118,3 +118,21 @@ spawner:
   max_in_process: 4
   max_subprocess: 2
   subprocess_timeout: 300
+
+# Heimdall channels (docs/design/heimdall.md, M0).
+# One subkey per channel adapter registered under src/channels/<name>/.
+# `enabled: false` + an empty allowlist = no-op — an adapter that is
+# disabled here also 404s on its webhook route, so the bot handle stays
+# discoverable-but-inert. Each channel's subkey schema lives in
+# src/channels/<name>/config.yaml; see src/channels/telegram/README.md
+# for the Telegram operator runbook (BotFather → setWebhook).
+#
+# M0 ships Telegram only; attempting to add a second channel without
+# exercising M1's EmailSkill port is a protocol-shape risk — stop and
+# check heimdall.md §6 first.
+channels:
+  telegram:
+    enabled: false
+    bot_token: ""          # or via env TELEGRAM_BOT_TOKEN
+    webhook_secret: ""     # echoed by Telegram in X-Telegram-Bot-Api-Secret-Token
+    allowed_senders: []    # list of Telegram user ids (int or str); M0 hard-requires non-empty to receive
