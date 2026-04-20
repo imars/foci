@@ -797,6 +797,14 @@ class EventEmittingRuntime(PARuntime):
                 self._maybe_transition_parent_chip(ctx.session_id, metadata)
             except Exception:
                 pass
+            # Heimdall M0: if the session originated from a channel
+            # (webhook stashed `session:<sid>:channel` metadata), close
+            # the loop by posting the final reply back through the
+            # channel adapter. Best-effort; never blocks task teardown.
+            try:
+                self._maybe_reply_to_channel(ctx.session_id, content, metadata)
+            except Exception:
+                pass
 
     # --- Interactive permission prompt (focus_017 inc.1+2) ---
 
@@ -881,6 +889,95 @@ class EventEmittingRuntime(PARuntime):
             store.mark_chip_completed(parent_sid, chip_id)
         else:
             store.mark_chip_failed(parent_sid, chip_id)
+
+    def _maybe_reply_to_channel(self, session_id: str,
+                                 content: str,
+                                 metadata: Dict[str, Any]) -> None:
+        """If the session has Heimdall channel metadata, send the
+        task's final reply back through the channel adapter.
+
+        Closes the M0 round-trip for Telegram (and any future adapter
+        that stashes the same shape): the webhook writes
+        `session:<sid>:channel = {channel, thread_id,
+        reply_to_message_id}` when it spawns the task; task_complete
+        reads it here and posts the reply.
+
+        `content` is the task_complete event's body (the final reply);
+        `metadata` is currently unused but kept on the signature for
+        future per-channel flags (e.g. a `suppress_reply` hint set by
+        an agent). No-op for sessions that didn't come from a channel
+        (e.g. web-UI tasks), sessions whose metadata names a channel
+        the registry doesn't know, and sessions where the reply body
+        is empty. Errors are swallowed — this path must not block
+        pipeline teardown or mask the original task result.
+        """
+        body = str(content or "").strip()
+        if not body:
+            return
+        from src.memory.session_store import get_session_store
+        store = get_session_store()
+        meta = store.get_setting(f"session:{session_id}:channel")
+        if not isinstance(meta, dict):
+            return
+        channel = str(meta.get("channel") or "")
+        target = str(meta.get("thread_id") or "")
+        if not channel or not target:
+            return
+        reply_to = meta.get("reply_to_message_id") or None
+
+        from src.channels.registry import get_channel_registry
+        adapter = get_channel_registry().get_adapter(channel)
+        if adapter is None:
+            return
+
+        # adapter.send is async. Schedule onto the running loop; fall
+        # back to a dedicated worker if we're on a thread without one
+        # (pipeline background threads), matching the ergonomics of
+        # TelegramSkill.send's sync wrapper.
+        import asyncio
+
+        async def _do_send():
+            try:
+                result = await adapter.send(
+                    target=target, content=body,
+                    reply_to_message_id=(str(reply_to) if reply_to else None),
+                )
+                if not getattr(result, "ok", False):
+                    # Visible failure signal — the error itself is still
+                    # not raised (pipeline teardown must not block), but
+                    # an operator-inspectable line is cheap and catches
+                    # revoked tokens / rate limits / chat-not-found.
+                    print(f"⚠️ [channel-reply] {channel}.send not ok: "
+                          f"{getattr(result, 'error', '?')}")
+            except Exception as exc:  # noqa: BLE001
+                print(f"⚠️ [channel-reply] {channel}.send failed: "
+                      f"{type(exc).__name__}: {exc}")
+
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if loop is not None:
+            # Hold a reference so the task isn't GC'd mid-flight —
+            # asyncio.create_task's handle is weakly referenced per
+            # the 3.11+ docs, and a fire-and-forget task that the
+            # caller drops can be collected before it runs.
+            if not hasattr(self, "_channel_reply_tasks"):
+                self._channel_reply_tasks = set()
+            task = loop.create_task(_do_send())
+            self._channel_reply_tasks.add(task)
+            task.add_done_callback(self._channel_reply_tasks.discard)
+            return
+        import threading
+
+        def _runner():
+            try:
+                asyncio.run(_do_send())
+            except Exception as exc:  # noqa: BLE001
+                print(f"⚠️ [channel-reply] thread-runner failed: "
+                      f"{type(exc).__name__}: {exc}")
+
+        threading.Thread(target=_runner, daemon=True).start()
 
     def _emit(self, event_type: str, agent: str = "", content: str = "", **metadata) -> None:
         """Emit to current thread's task bus (backward compat for node overrides)."""
