@@ -21,8 +21,10 @@ import json
 import os
 import re
 import sys
+import tempfile
 import time
-from dataclasses import dataclass, field, asdict
+import uuid
+from dataclasses import dataclass, asdict
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
@@ -154,7 +156,11 @@ _VERSION_RE = re.compile(r"/v(\d+)/")
 
 def _run_once(task_id: str, variant: str, prompt: str,
               timeout_s: int) -> RunResult:
-    session_id = f"bench-{task_id}-{variant}-{int(time.time())}"
+    # uuid suffix — `int(time.time())` can collide if two variants submit
+    # within the same wall-clock second (happens on --tasks smoke runs).
+    session_id = (
+        f"bench-{task_id}-{variant}-{int(time.time())}-{uuid.uuid4().hex[:8]}"
+    )
     result = RunResult(task_id=task_id, variant=variant, prompt=prompt)
 
     t0 = time.time()
@@ -202,6 +208,12 @@ def _run_once(task_id: str, variant: str, prompt: str,
                 break
             if etype == "stream_end":
                 break
+            # Wall-clock cap. The urllib `timeout` on _http_get_sse is a
+            # per-read inactivity timeout, so a slow-but-steady stream
+            # can push total wall-clock past `timeout_s` (observed
+            # conways-life/default at 908s vs 900s cap). We accept the
+            # small overshoot rather than hard-killing a nearly-finished
+            # run — the next iteration of the event loop will catch it.
             if time.time() - t0 > timeout_s:
                 result.error = f"timeout after {timeout_s}s"
                 break
@@ -222,6 +234,9 @@ def _run_once(task_id: str, variant: str, prompt: str,
         # vN in the path is the tester-iteration proxy. If max_attempt
         # was captured from an agent_message, prefer that; otherwise
         # use the version number as the canonical iteration count.
+        # Caveat: publisher versioning correlates with tester cycles
+        # but is not identical — a tester retry that doesn't trigger
+        # a re-publish will not bump vN. Treat this as a lower bound.
         vm = _VERSION_RE.search(out_path)
         if vm and not result.iterations:
             try:
@@ -328,7 +343,8 @@ def run_benchmark(task_ids: list[str], timeout_s: int,
     return results
 
 
-_PARTIAL_JSON = REPORT_DIR / ".partial_results.json"
+# Scratch state, not a deliverable — keep out of the docs dir.
+_PARTIAL_JSON = Path(tempfile.gettempdir()) / "foci-bench.partial.json"
 
 
 def _dump_partial(results: list[RunResult]) -> None:
@@ -362,8 +378,59 @@ def _summarise(r: RunResult) -> None:
 # ---------- Reporting -----------------------------------------------------
 
 
-def write_report(results: list[RunResult], report_path: Path,
-                 json_path: Path) -> None:
+def score_results(
+    results: list[RunResult],
+    by_task: Optional[dict[str, dict[str, RunResult]]] = None,
+) -> tuple[int, int, int]:
+    """Tally (lisp_wins, default_wins, ties) from a flat results list.
+
+    Win = tester accepted; tie-breaker on both-pass is fewer iterations.
+    Factored out of write_raw_report so it can be tested without touching
+    the filesystem. Callers that already grouped results by task_id can
+    pass `by_task` to skip the rebuild.
+    """
+    if by_task is None:
+        by_task = {}
+        for r in results:
+            by_task.setdefault(r.task_id, {})[r.variant] = r
+
+    lisp_wins = 0
+    default_wins = 0
+    ties = 0
+    for pair in by_task.values():
+        L = pair.get("lisp")
+        D = pair.get("default")
+        if not (L and D):
+            continue
+        if L.success and not D.success:
+            lisp_wins += 1
+        elif D.success and not L.success:
+            default_wins += 1
+        elif L.success and D.success:
+            li = L.iterations or 999
+            di = D.iterations or 999
+            if li < di:
+                lisp_wins += 1
+            elif di < li:
+                default_wins += 1
+            else:
+                ties += 1
+        else:
+            ties += 1
+    return lisp_wins, default_wins, ties
+
+
+# Report-split policy (addresses review on PR #387):
+#   - Machine writes `<stem>_raw.md` — table + tallies only, NO verdict.
+#     The scoring function can't see output quality (planner-trace
+#     verbiage in `.lisp` files, HTML-in-`.lisp`, planner routing
+#     false-positives), so auto-generating a promote/keep recommendation
+#     contradicts quality analysis a human would do by reading the files.
+#   - Human authors `<stem>_analysis.md` — the verdict lives there.
+#   - Runner never overwrites the analysis file. If only a raw file is
+#     present, the human adds analysis alongside.
+def write_raw_report(results: list[RunResult], report_path: Path,
+                     json_path: Path) -> None:
     report_path.parent.mkdir(parents=True, exist_ok=True)
 
     # Save raw JSON for reproducibility.
@@ -388,7 +455,7 @@ def write_report(results: list[RunResult], report_path: Path,
 
     rows = []
     rows.append(
-        "| task | lisp pass | default pass | lisp iters | default iters | "
+        "| task | lisp pass | default pass | lisp iters[^iters] | default iters[^iters] | "
         "lisp loc | default loc | lisp wall(s) | default wall(s) | notes |"
     )
     rows.append(
@@ -396,31 +463,10 @@ def write_report(results: list[RunResult], report_path: Path,
         "----------|-------------|--------------|------------------|-------|"
     )
 
-    lisp_wins = 0
-    default_wins = 0
-    ties = 0
-
     for task_id in (t["id"] for t in TASKS):
         pair = by_task.get(task_id, {})
         L = pair.get("lisp")
         D = pair.get("default")
-        # Outcome tally — pass-beats-fail first, else fewer iterations.
-        if L and D:
-            if L.success and not D.success:
-                lisp_wins += 1
-            elif D.success and not L.success:
-                default_wins += 1
-            elif L.success and D.success:
-                li = L.iterations or 999
-                di = D.iterations or 999
-                if li < di:
-                    lisp_wins += 1
-                elif di < li:
-                    default_wins += 1
-                else:
-                    ties += 1
-            else:
-                ties += 1  # both failed
 
         notes_bits: list[str] = []
         if L and L.language_routed != "lisp":
@@ -440,20 +486,16 @@ def write_report(results: list[RunResult], report_path: Path,
             f"{_fmt(L, 'wall_time_s')} | {_fmt(D, 'wall_time_s')} | {notes} |"
         )
 
-    total = lisp_wins + default_wins + ties
-    if total and lisp_wins > default_wins and lisp_wins >= max(2, total // 2):
-        verdict = "PROMOTE Lisp to default"
-    elif total and default_wins >= lisp_wins:
-        verdict = "KEEP Lisp as opt-in (default pipeline matches or beats it)"
-    else:
-        verdict = "INCONCLUSIVE — rerun with more tasks"
+    lisp_wins, default_wins, ties = score_results(results, by_task=by_task)
 
     header = [
-        f"# Lisp coder prompt A/B — {datetime.now():%Y-%m-%d}",
+        f"# Lisp coder prompt A/B — raw — {datetime.now():%Y-%m-%d}",
         "",
-        "PR #371 added an optional `language=\"lisp\"` route that prepends a",
-        "bottom-up Lisp variant of the coder prompt. This benchmark is the",
-        "decision gate for promoting Lisp to the default target.",
+        "Machine-generated by `scripts/bench_lisp_vs_default.py`. Tallies below",
+        "are tester-pass + iteration counts only — **not** a quality verdict.",
+        "The scoring function can't see planner-trace verbiage, HTML-in-`.lisp`,",
+        "or wrong-language routing. A human reads the outputs and writes the",
+        "verdict in the sibling `_analysis.md` file.",
         "",
         f"**Commit under test:** `{_git_head()}`",
         f"**Loki base:** `{LOKI_BASE}`",
@@ -464,28 +506,28 @@ def write_report(results: list[RunResult], report_path: Path,
     ]
     trailer = [
         "",
-        "## Scoring",
+        "[^iters]: Iteration count is taken from `attempt N/M` messages when",
+        "    available, otherwise from the `vN` segment of the output path.",
+        "    Publisher versioning correlates with tester cycles but isn't",
+        "    identical — a tester retry that doesn't trigger a re-publish",
+        "    won't bump `vN`. Treat this column as a lower bound.",
         "",
-        f"- Lisp wins: **{lisp_wins}**",
-        f"- Default wins: **{default_wins}**",
+        "## Tallies (raw)",
+        "",
+        f"- Lisp tester-pass wins: **{lisp_wins}**",
+        f"- Default tester-pass wins: **{default_wins}**",
         f"- Ties (both pass same iters, or both fail): **{ties}**",
         "",
-        "A win = tester accepted. Tie-breaker on success: fewer iterations.",
-        "",
-        "## Recommendation",
-        "",
-        f"**{verdict}.**",
-        "",
-        "This PR only delivers the measurement — flipping the default is a",
-        "follow-up if the recommendation reads *promote*.",
+        "Tie-breaker on both-pass: fewer iterations. These are signal-not-verdict;",
+        "see the `_analysis.md` companion for the human read.",
         "",
     ]
 
     report_path.write_text(
         "\n".join(header + rows + trailer), encoding="utf-8",
     )
-    print(f"\n📝 report: {report_path}")
-    print(f"📊 json:   {json_path}")
+    print(f"\n📝 raw report: {report_path}")
+    print(f"📊 json:       {json_path}")
 
 
 def _git_head() -> str:
@@ -553,9 +595,11 @@ def main() -> int:
         return 0
 
     stamp = args.report_stamp or datetime.now().strftime("%Y-%m-%d")
-    report_path = REPORT_DIR / f"lisp_vs_default_{stamp}.md"
+    # Raw/machine output goes to `_raw.md`. The human-authored verdict
+    # lives in `_analysis.md` (see write_raw_report docstring).
+    report_path = REPORT_DIR / f"lisp_vs_default_{stamp}_raw.md"
     json_path = REPORT_DIR / f"lisp_vs_default_{stamp}.json"
-    write_report(results, report_path, json_path)
+    write_raw_report(results, report_path, json_path)
     return 0
 
 
