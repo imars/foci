@@ -1,0 +1,11 @@
+# src/agents/coder_promotions.yaml
+#
+# Auto-managed by src/learner/promotions.py — do not hand-edit.
+# Milestone 2 of docs/design/self_improvement_loop.md.
+#
+# Each entry is an invariant promoted from a miner report. The resolver
+# in src/agents/coder.py appends them to the coder's system prompt as a
+# single "Invariants (promoted)" block. Entries accumulate; they are
+# removed only if a superseding miner observation invalidates them.
+
+invariants: []
