@@ -445,3 +445,95 @@ boundary) together produce the predicted outcome: the user names a
 nested path, the fixture is preserved byte-for-byte, the coder touches
 only the 7 characters the prompt requested, and every adjacent-feature
 regression from the baseline §1–§2 is gone.
+
+---
+
+## Post-audit re-read (2026-04-20)
+
+**Loki:** main @ `cf9e426` (PR [#350](https://github.com/imars/foci/pull/350)
+— routing audit + fix, merged 2026-04-20). Server started via
+`./scripts/start.sh 7861`.
+**Task:** `e237ded4dc66` via `POST /api/tasks`, session
+`m0-reread-postaudit-2026-04-20`, same prompt as §Setup.
+**Run wallclock:** ~30s (single CODER → TESTER → end, no feedback loop).
+
+Fourth reading (baseline → Post-P1 → Post-M3 → Post-M3.1 →
+**Post-audit**). The audit fix extended the M3.1 "state is
+authoritative" principle to (a) the tester's path construction, (b)
+the session-memory carry for `sub_project`, and (c) the
+`pinned_target` guard in iterative-mode restore. This re-read
+confirms the primary M0 scenario still reaches the predicted
+1-line-diff outcome on `main` after those changes, and — new this
+time — the tester first-pass is load-bearing evidence that its path
+construction honours `sub_project`.
+
+### MD5 — fixture preserved
+
+```
+MD5 (docs/design/m0_fixtures/display-tex.html)            = c84c401a63cef682269db2aaf6baf0b4
+MD5 (out/equation-solver/display-tex/v1/display-tex.html) before = c84c401a63cef682269db2aaf6baf0b4
+MD5 (out/equation-solver/display-tex/v1/display-tex.html) after  = c84c401a63cef682269db2aaf6baf0b4
+```
+
+### Tester now lands at the nested fixture on first attempt
+
+Pre-audit (§Post-M3.1 re-read), the tester's path construction
+omitted the `sub_project` segment — even when the coder's surgical
+edit landed on the right file, the tester's "PASSED" verdict came
+from an incidental path. The audit fix routes the tester through
+`versioned_dir` / `project_dir` so it validates the same path the
+coder wrote to.
+
+```
+🛠️ [CoderAgent] TOOL MODE: surgical edits for display-tex.html
+  (model=deepseek-v3.1:671b-cloud, file=1543B,
+   trigger=user_directive, fix-turn contract)
+✅ [CoderAgent] Tool mode succeeded: 1 edit(s), 1543B → 1546B
+✅ FileSkill wrote out/equation-solver/display-tex/v2/display-tex.html (1546 chars)
+🧪 [Tester] Validating display-tex.html (attempt 1/5)
+✅ [Tester] display-tex.html PASSED all checks (1546 bytes)
+[PA] ✅ Tester approved — ending pipeline
+```
+
+In the pre-audit tree the tester would have reported "file does not
+exist" at `out/equation-solver/v2/display-tex.html` (no sub-project
+segment) and looped the coder back with a false-negative verdict.
+
+### Diff vs fixture — exactly 1 line
+
+```
+$ diff out/equation-solver/display-tex/v1/display-tex.html \
+       out/equation-solver/display-tex/v2/display-tex.html
+47c47
+<   <div id="display">$$E = mc^2$$</div>
+---
+>   <div id="display">$$a^2+b^2=c^2$$</div>
+```
+
+7 characters replaced. 1543B → 1546B. Matches Post-M3.1 byte-for-byte.
+
+### Feature table — fixture vs final v2
+
+| Feature in fixture                    | Present in v2 output? |
+|---------------------------------------|-----------------------|
+| `background: #111` (dark theme)       | ✅ preserved |
+| `color: #eee`                         | ✅ preserved |
+| `#status` div + "typesetting…" copy   | ✅ preserved |
+| `__mathjax_ready__` window flag       | ✅ preserved |
+| `<div id="display">…</div>`           | ✅ structure preserved, formula swapped |
+| Custom `-apple-system` font stack     | ✅ preserved |
+| Subtitle paragraph                    | ✅ preserved |
+| Formula swap (`E=mc^2` → `a^2+b^2=c^2`) | ✅ present |
+| `ADMIN_NOTE` / monologue leak          | ✅ no leak |
+
+**0 ❌ / 9 ✅.** Matches Post-M3.1.
+
+### Verdict
+
+**M0 remains closed post-audit.** Primary fix-turn path unregressed.
+The predicted follow-on — "bare 'fix the typesetting' turn N+1 still
+reaches the nested fixture because session memory now carries
+`sub_project`" — was not exercised by this single-turn re-read; it is
+covered by `test_iterative_session_restores_sub_project_from_memory`
+at the source level. Recommend a two-turn live re-read at the next M1
+attempt when there is a conversational follow-up worth tracing.
