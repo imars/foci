@@ -8,6 +8,7 @@ Original line count: 348 → updated line count: 378 (30 lines added for recreat
 """
 import os
 import concurrent.futures
+import contextvars
 import threading
 import json
 import urllib.request
@@ -163,11 +164,17 @@ def _race_providers(provider_specs: list, messages: list, kwargs: dict, timeout:
 
     health = ProviderHealthRegistry.get_instance()
     futures_map = {}  # future -> (name, llm, start_time)
+    # ThreadPoolExecutor workers start with an empty contextvars context,
+    # so call_context(caller=…) set by the submitting thread would be
+    # lost and every raced provider_call would emit with caller=None.
+    # Give each worker a fresh copy of the parent context — Context.run
+    # can't be re-entered, so one copy per submit.
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(provider_specs)) as pool:
             for name, llm in provider_specs:
                 start_t = time.time()
-                future = pool.submit(llm.invoke, messages, **kwargs)
+                worker_ctx = contextvars.copy_context()
+                future = pool.submit(worker_ctx.run, llm.invoke, messages, **kwargs)
                 futures_map[future] = (name, llm, start_t)
 
             for future in concurrent.futures.as_completed(futures_map, timeout=timeout):
