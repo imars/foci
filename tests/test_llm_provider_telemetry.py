@@ -193,6 +193,53 @@ def test_emit_never_raises(tmp_writer, monkeypatch):
         reset_default_writer()
 
 
+def test_race_propagates_call_context_to_worker_threads(tmp_writer):
+    """Regression: ThreadPoolExecutor workers start with an empty
+    contextvars frame, so call_context(caller=…) set before _race_providers
+    used to be lost — every raced provider_call emitted caller=None.
+    The race path now copies the parent context per-worker via
+    contextvars.copy_context(), so the caller tag survives the thread
+    hop."""
+    from langchain_core.messages import AIMessage
+    from src.runtime.llm_provider import _race_providers
+
+    class FakeLLM:
+        def __init__(self, name):
+            self.model = f"fake-{name}"
+
+        def invoke(self, messages, **kwargs):   # noqa: ARG002
+            # Emit from inside the worker thread — exactly where the
+            # real wrapper would. Without context propagation, the
+            # context would be empty here and caller would be None.
+            from src.runtime.llm_provider import _emit_provider_call
+            msg = AIMessage(
+                content="ok",
+                usage_metadata={"input_tokens": 7, "output_tokens": 3, "total_tokens": 10},
+            )
+            _emit_provider_call(provider="fake", model=self.model,
+                                result=msg, latency_ms=1.0)
+            return msg
+
+    with call_context(caller="coder", session_id="s", turn_id="t",
+                      pipeline_task_id="pipe"):
+        race_result = _race_providers(
+            [("fake1", FakeLLM("1"))], [], {}, timeout=5,
+        )
+    assert race_result is not None
+
+    events = [
+        json.loads(l)
+        for l in tmp_writer.path_for().read_text().strip().splitlines()
+    ]
+    # Worker thread emitted at least one provider_call event; all such
+    # events must carry the caller tag set on the submitting thread.
+    pc_events = [e for e in events if e["event_type"] == "provider_call"]
+    assert pc_events, "expected at least one provider_call event"
+    for e in pc_events:
+        assert e["payload"]["caller"] == "coder"
+        assert e["payload"]["pipeline_task_id"] == "pipe"
+
+
 def test_emit_failure_event_carries_error_type(tmp_writer):
     """Primary-provider failures in _generate emit a row with status and
     error_type set so the miner can see rate-limit incidence before
