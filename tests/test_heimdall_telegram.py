@@ -518,10 +518,7 @@ def test_auto_reply_to_channel_fires_on_task_complete(tmp_path, monkeypatch):
     from src.api.runtime_wrapper import EventEmittingRuntime
 
     runtime = EventEmittingRuntime.__new__(EventEmittingRuntime)
-    runtime._maybe_reply_to_channel(sid, {
-        "content": "pong reply",
-        "success": True,
-    })
+    runtime._maybe_reply_to_channel(sid, "pong reply", {"success": True})
 
     # The hook may dispatch on a worker thread; wait briefly.
     import time
@@ -559,7 +556,7 @@ def test_auto_reply_noop_for_non_channel_session(tmp_path, monkeypatch):
 
     from src.api.runtime_wrapper import EventEmittingRuntime
     runtime = EventEmittingRuntime.__new__(EventEmittingRuntime)
-    runtime._maybe_reply_to_channel(sid, {"content": "done", "success": True})
+    runtime._maybe_reply_to_channel(sid, "done", {"success": True})
 
     assert called["n"] == 0
 

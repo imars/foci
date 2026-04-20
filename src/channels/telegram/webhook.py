@@ -91,29 +91,36 @@ def build_router(get_runtime: Callable[[], Any]) -> APIRouter:
             return {"status": "blocked"}
 
         runtime = get_runtime()
+
+        # M0 race fix: `runtime.run_task` inside `spawn_from_trigger`
+        # launches the pipeline in a background asyncio task and
+        # returns immediately. Reply-only tasks can complete before
+        # the awaited `spawn_from_trigger` returns here, so the
+        # `task_complete` → `_maybe_reply_to_channel` hook reads the
+        # session store *before* we've had a chance to stash the
+        # channel metadata. Create the session + stash metadata
+        # BEFORE the task fires so the hook always finds it.
+        from src.memory.session_store import get_session_store
+        store = get_session_store()
+        sess = store.create(
+            title=f"channel:telegram: {event.sender_name or event.sender_id}",
+        )
+        session_id = sess["id"]
+        _attach_channel_metadata(store, session_id, {
+            "channel": "telegram",
+            "thread_id": event.thread_id,
+            "reply_to_message_id": event.channel_msg_id,
+            "sender_name": event.sender_name,
+        })
+
         rec = await spawn_from_trigger(
             runtime,
             source="channel:telegram",
             prompt=event.text,
             from_addr=f"telegram:{event.sender_id}",
             subject=event.sender_name,
+            session_id=session_id,
         )
-        # Stash the thread handle on the session so the planner's
-        # TelegramSkill can find where to reply. We write through the
-        # session store's generic metadata channel — no schema change.
-        try:
-            if rec.session_id:
-                from src.memory.session_store import get_session_store
-                store = get_session_store()
-                _attach_channel_metadata(store, rec.session_id, {
-                    "channel": "telegram",
-                    "thread_id": event.thread_id,
-                    "reply_to_message_id": event.channel_msg_id,
-                    "sender_name": event.sender_name,
-                })
-        except Exception:
-            # Metadata is best-effort — the trigger still spawned.
-            pass
         return {
             "status": rec.status,
             "trigger_id": rec.id,
@@ -137,23 +144,10 @@ def _normalised_allowlist(raw: Any) -> List[str]:
 
 def _attach_channel_metadata(store: Any, session_id: str,
                               meta: Dict[str, Any]) -> None:
-    """Write channel metadata onto the session without requiring a
-    dedicated column — uses whatever generic setter is available on
-    the session store. On a store that doesn't expose one, we silently
-    skip (the outbound skill falls back to the chat_id carried through
-    the pipeline by the planner prompt).
+    """Persist channel metadata via the session store's generic
+    settings KV — no schema change on SessionStore. The key
+    `session:<sid>:channel` is namespaced so future adapters share
+    the same slot without collision, and `_maybe_reply_to_channel`
+    reads the same key on task_complete to close the loop.
     """
-    for attr in ("set_metadata", "set_setting", "update_metadata"):
-        fn = getattr(store, attr, None)
-        if callable(fn):
-            try:
-                fn(session_id, "channel", meta)
-                return
-            except TypeError:
-                try:
-                    fn(f"session:{session_id}:channel", meta)
-                    return
-                except Exception:
-                    continue
-            except Exception:
-                continue
+    store.set_setting(f"session:{session_id}:channel", meta)

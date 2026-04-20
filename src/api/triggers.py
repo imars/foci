@@ -160,6 +160,7 @@ async def spawn_from_trigger(
     prompt: str,
     from_addr: str = "",
     subject: str = "",
+    session_id: Optional[str] = None,
 ) -> TriggerRecord:
     """Record a trigger and fire runtime.run_task() for the extracted prompt.
 
@@ -167,6 +168,12 @@ async def spawn_from_trigger(
     BEFORE this is invoked. At proactivity 0 (silent) the trigger is
     recorded with status 'blocked' and no task is spawned, per the
     focus_018 chat-first baseline.
+
+    `session_id` is optional — when provided, the trigger spawns into
+    the caller's pre-created session (Heimdall channel adapters use
+    this to stash channel metadata on the session before the pipeline
+    can emit task_complete, closing a race window). When omitted, a
+    fresh session is created as before.
     """
     from src.memory.session_store import get_session_store
     ledger = TriggerLedger.get()
@@ -186,13 +193,16 @@ async def spawn_from_trigger(
                        error="silent mode — trigger recorded but not dispatched")
         return rec
 
-    # Spawn a dedicated session so the trigger's history stays isolated.
     try:
         store = get_session_store()
-        sess = store.create(title=f"{source}: {subject or prompt[:40]}")
-        task_id = await runtime.run_task(prompt, session_id=sess["id"])
+        if session_id:
+            sid = session_id
+        else:
+            sess = store.create(title=f"{source}: {subject or prompt[:40]}")
+            sid = sess["id"]
+        task_id = await runtime.run_task(prompt, session_id=sid)
         ledger.update(rec.id, status="spawned",
-                       task_id=task_id, session_id=sess["id"])
+                       task_id=task_id, session_id=sid)
     except Exception as exc:
         ledger.update(rec.id, status="failed", error=str(exc)[:400])
     # Re-read the record with the final fields.

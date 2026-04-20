@@ -802,7 +802,7 @@ class EventEmittingRuntime(PARuntime):
             # the loop by posting the final reply back through the
             # channel adapter. Best-effort; never blocks task teardown.
             try:
-                self._maybe_reply_to_channel(ctx.session_id, metadata)
+                self._maybe_reply_to_channel(ctx.session_id, content, metadata)
             except Exception:
                 pass
 
@@ -891,6 +891,7 @@ class EventEmittingRuntime(PARuntime):
             store.mark_chip_failed(parent_sid, chip_id)
 
     def _maybe_reply_to_channel(self, session_id: str,
+                                 content: str,
                                  metadata: Dict[str, Any]) -> None:
         """If the session has Heimdall channel metadata, send the
         task's final reply back through the channel adapter.
@@ -901,14 +902,17 @@ class EventEmittingRuntime(PARuntime):
         reply_to_message_id}` when it spawns the task; task_complete
         reads it here and posts the reply.
 
-        No-op for sessions that didn't come from a channel (e.g.
-        web-UI tasks), sessions whose metadata names a channel the
-        registry doesn't know, and sessions where the reply body is
-        empty. Errors are swallowed — this path must not block
+        `content` is the task_complete event's body (the final reply);
+        `metadata` is currently unused but kept on the signature for
+        future per-channel flags (e.g. a `suppress_reply` hint set by
+        an agent). No-op for sessions that didn't come from a channel
+        (e.g. web-UI tasks), sessions whose metadata names a channel
+        the registry doesn't know, and sessions where the reply body
+        is empty. Errors are swallowed — this path must not block
         pipeline teardown or mask the original task result.
         """
-        content = str(metadata.get("content") or "").strip()
-        if not content:
+        body = str(content or "").strip()
+        if not body:
             return
         from src.memory.session_store import get_session_store
         store = get_session_store()
@@ -935,7 +939,7 @@ class EventEmittingRuntime(PARuntime):
         async def _do_send():
             try:
                 await adapter.send(
-                    target=target, content=content,
+                    target=target, content=body,
                     reply_to_message_id=(str(reply_to) if reply_to else None),
                 )
             except Exception:
