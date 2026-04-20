@@ -1,8 +1,10 @@
 """Loki Action Planner — LLM-powered orchestration of Foci agents."""
 import json
 import re
+import threading
 from dataclasses import dataclass, field
-from typing import List, Dict, Any, Optional
+from pathlib import Path
+from typing import List, Dict, Any, Optional, Tuple
 
 
 @dataclass
@@ -28,6 +30,85 @@ class LokiActionPlan:
     # same out/<slug>/ as the prior build. Not emitted by the LLM —
     # this is a runtime-injected field.
     slug_hint: Optional[str] = None
+
+
+# Persona preamble — prepended to SYSTEM_PROMPT at plan() time. The
+# block is composed from the active voice's identity_files (same
+# source the writer pipeline uses — voices/<name>/voice.yaml), so the
+# chat/planner voice and the writer voice share one source of truth.
+# Without this, the planner's LLM reply collapses into generic-bot
+# register ("Welcome to Loki! What would you like to do today?"),
+# which directly contradicts Loki.yaml's `voice.never` list.
+_PERSONA_PREAMBLE_HEADER = (
+    "You are Loki. The block below is your identity — voice, humor, "
+    "values, quirks. Speak in this voice in every `reply` you emit, "
+    "including short greetings. Avoid corporate-bot filler "
+    "(\"Welcome to…\", \"What would you like to do today?\", "
+    "\"How can I assist you?\") — those violate the `voice.never` "
+    "list. Keep orchestration decisions (which agents to dispatch, "
+    "run_pipeline, schedule, etc.) exactly as instructed in the "
+    "sections that follow; the persona shapes HOW you reply, not "
+    "WHETHER you route."
+)
+
+_persona_lock = threading.Lock()
+# Cache: (voice_name, tuple of (path, mtime)) -> block string. Mtime
+# tuple lets us re-read when any identity file on disk changes without
+# needing a process restart.
+_persona_cache: Dict[str, Tuple[Tuple[Tuple[str, float], ...], str]] = {}
+
+
+def _load_voice_persona(voice_name: str = "loki") -> str:
+    """Return the persona preamble for `voice_name`, or "" on failure.
+
+    Loads via VoiceRegistry (same code path the writer uses) and
+    concatenates the voice's identity_files. Cached per voice by
+    (path, mtime) so edits to Loki.yaml / önd.yaml are picked up
+    without a process restart. Any failure — missing voice, missing
+    files, YAML parse errors — yields "" and the planner falls back
+    to the bare SYSTEM_PROMPT (i.e. the previous behavior).
+    """
+    try:
+        from src.voices import VoiceRegistry
+        voice = VoiceRegistry.load(voice_name)
+    except Exception as exc:
+        print(f"⚠️ [Loki Planner] voice '{voice_name}' unavailable: {exc}")
+        return ""
+    files = tuple(voice.identity_files)
+    if not files:
+        # Degenerate voice: no identity files. Fall back to just the
+        # description so the LLM at least sees the voice label.
+        desc = (voice.description or "").strip()
+        return (
+            f"{_PERSONA_PREAMBLE_HEADER}\n\n"
+            f"--- voice:{voice.name} ---\n"
+            f"Display name: {voice.display_name}\n"
+            f"Description: {desc}\n"
+        ) if desc else ""
+    stamps: List[Tuple[str, float]] = []
+    for p in files:
+        try:
+            stamps.append((p, Path(p).stat().st_mtime))
+        except OSError:
+            stamps.append((p, 0.0))
+    stamps_tuple = tuple(stamps)
+    with _persona_lock:
+        cached = _persona_cache.get(voice.name)
+        if cached is not None and cached[0] == stamps_tuple:
+            return cached[1]
+    parts = [_PERSONA_PREAMBLE_HEADER]
+    for p in files:
+        try:
+            parts.append(
+                f"--- {p} ---\n"
+                + Path(p).read_text(encoding="utf-8")
+            )
+        except Exception as exc:
+            parts.append(f"--- {p} ---\n[could not read: {exc}]")
+    block = "\n\n".join(parts) + "\n"
+    with _persona_lock:
+        _persona_cache[voice.name] = (stamps_tuple, block)
+    return block
 
 
 SYSTEM_PROMPT = """You are Loki, an intelligent AI agent orchestrator. You GET THINGS DONE. Given a user message, decide what to do.
@@ -315,8 +396,19 @@ def plan(user_prompt: str, conversation_history: List[Dict],
          scheduled_jobs: Optional[List[Dict]] = None,
          last_error: Optional[Dict] = None,
          stream_fn=None,
-         build_outcomes: Optional[Dict[str, Any]] = None) -> LokiActionPlan:
-    """Generate a Loki action plan for the given user prompt."""
+         build_outcomes: Optional[Dict[str, Any]] = None,
+         voice: Optional[str] = None) -> LokiActionPlan:
+    """Generate a Loki action plan for the given user prompt.
+
+    `voice`: name of a voice in voices/<name>/voice.yaml whose
+    identity files should be prepended to the system prompt. Default
+    None = no persona injection (the bare orchestration prompt, which
+    is what most test callers want). Production callers that render
+    the plan's `reply` back to a human (web UI, Telegram, email) pass
+    `voice="loki"` so the conversational reply carries the trickster
+    register instead of generic-bot boilerplate. Voice load failures
+    are non-fatal — the planner falls back to bare SYSTEM_PROMPT.
+    """
     # Run reflection analysis (heuristic, no LLM, fast)
     reflections_text = ""
     try:
@@ -332,6 +424,16 @@ def plan(user_prompt: str, conversation_history: List[Dict],
                              last_error=last_error,
                              build_outcomes=build_outcomes)
     system = SYSTEM_PROMPT.format(proactivity=proactivity, context=context)
+    # Prepend the caller-selected voice's identity block. Kept outside
+    # the .format() call so curly braces in identity YAMLs are never
+    # misread as format placeholders. Opt-in per call: voice=None
+    # means no injection (test callers, background introspection).
+    # Voice load failure yields an empty block and the planner
+    # degrades to bare SYSTEM_PROMPT.
+    if voice:
+        persona = _load_voice_persona(voice)
+        if persona:
+            system = persona + "\n" + system
     prompt = f"{system}\n\nUser: {user_prompt}"
 
     # Session-scoped "current project" slug. Pulled out once so it can

@@ -3091,10 +3091,15 @@ class EventEmittingRuntime(PARuntime):
         # the worker thread, so call_context(caller=…) set here survives
         # into loki_plan()'s llm.invoke inside the thread.
         with call_context(caller="loki_planner", session_id=session_id):
+            # voice="loki" opts into persona injection so the reply
+            # string Loki emits to humans (web UI + Heimdall channels
+            # like Telegram) carries the trickster register from
+            # voices/loki/voice.yaml instead of generic-bot filler.
+            # The orchestration rules are unchanged.
             return await asyncio.to_thread(
                 loki_plan, user_prompt, history, notes, deferred,
                 self._proactivity, llm, last_result, scheduled_jobs,
-                last_error, _stream_fn, build_outcomes,
+                last_error, _stream_fn, build_outcomes, "loki",
             )
 
     # === Message interjection (user sends while pipeline runs) ===
