@@ -550,17 +550,25 @@ class PARuntime:
                 pinned_version = pinned.version
                 # A nested path that resolves to an existing file is a
                 # fix-turn by construction — "change X in this file".
-                # Mark iterative_refinement so the coder's is_incremental
-                # check fires even on the first session turn (no
-                # tester_feedback, no prior step_idx). This is what
-                # lets the fix-turn contract (PR #337) see existing_code
-                # non-empty and route through surgical edits.
                 pinned_is_fix = True
                 print(
                     f"[PA] sub-project routing: task_slug={task_slug} "
                     f"sub_project={sub_project} "
                     f"target_filename={target_filename} "
                     f"version={pinned_version}")
+        # Iterative refinement signal: pinned-fix turns (M3) OR a prior
+        # versioned file exists for this slug. Read by CoderAgent.run()
+        # to gate surgical tool-mode edits (preserves adjacent code).
+        # Without this, conv3 E2E showed the coder dropping/commenting
+        # out unrelated lines on every "fix this one bug" turn; the
+        # M3 path catches the same property for nested-path fix turns
+        # before any v_N exists.
+        is_iterative_refinement = pinned_is_fix or (prior_ext is not None)
+        if is_iterative_refinement and not pinned_is_fix:
+            print(
+                f"[PA] Iterative refinement detected for slug={task_slug} "
+                f"(prior_ext={prior_ext}) — coder will use surgical edits"
+            )
         # In-place mode: the coder edits allowlisted files, so the
         # target_filename must be one of them (not a fresh task_slug
         # derived from the prompt). Use the first allowlist entry as
@@ -606,7 +614,7 @@ class PARuntime:
             # output_version counter at the named version so _write_and_return
             # writes v{N+1} and _read_existing_file reads v{N} first.
             "output_version": pinned_version if pinned_version else 0,
-            "iterative_refinement": pinned_is_fix,
+            "iterative_refinement": is_iterative_refinement,
             "model_preference": None,
             "coding_mode": None,
             "target_mode": target_mode,

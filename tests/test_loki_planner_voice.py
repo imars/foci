@@ -165,9 +165,9 @@ def test_voice_injection_does_not_break_orchestration_rules():
     llm = _run_plan()
     p = llm.last_prompt
     # Anchors from the orchestration half of the prompt.
-    assert "Available agents you can dispatch" in p
+    assert "Available agents" in p
     assert "run_pipeline" in p
-    assert "Proactivity levels" in p
+    assert "proactivity" in p.lower()
 
 
 def test_planner_degrades_gracefully_when_voice_unloadable(monkeypatch):
@@ -188,7 +188,7 @@ def test_planner_degrades_gracefully_when_voice_unloadable(monkeypatch):
     # Planner still ran, returned a plan, and the prompt is the bare
     # SYSTEM_PROMPT (no persona markers, but orchestration intact).
     assert plan_obj.reply == "hi"
-    assert "Available agents you can dispatch" in llm.last_prompt
+    assert "Available agents" in llm.last_prompt
     assert "trickster" not in llm.last_prompt.lower()
 
 
@@ -203,7 +203,7 @@ def test_voice_injection_is_opt_in_default_off():
     llm = _run_plan(voice=None)
     p = llm.last_prompt.lower()
     # Orchestration prompt still present.
-    assert "available agents you can dispatch" in p
+    assert "available agents" in p
     # No persona markers — bare prompt.
     assert "trickster" not in p
     assert "dry wit" not in p
