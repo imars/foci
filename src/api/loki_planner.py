@@ -872,6 +872,42 @@ def plan(user_prompt: str, conversation_history: List[Dict],
         except Exception:
             pass
 
+    def _maybe_apply_preference(plan_obj: LokiActionPlan) -> LokiActionPlan:
+        """Implicit preference recognition (design §2.7).
+
+        One extra classifier pass per user message, auto-applying to
+        the sidecars on the active project. Silent on failure — the
+        user's explicit heart/dislike clicks remain the authoritative
+        path. Gated by ``last_successful_slug`` + the cheap regex
+        prefilter inside ``classify_preference``.
+        """
+        if not last_successful_slug:
+            return plan_obj
+        try:
+            from src.skills.preference_classifier import (
+                apply_signal, classify_preference)
+            signal = classify_preference(llm, user_prompt)
+            if signal is None:
+                return plan_obj
+            applied = apply_signal(signal, last_successful_slug)
+            if applied is None:
+                return plan_obj
+            ver = applied.get("version")
+            feat = applied.get("feature")
+            detail = ""
+            if ver:
+                detail += f" v{ver}"
+            if feat:
+                detail += f" ({feat})"
+            print(f"[Loki] ♥ preference recognised: "
+                  f"{applied.get('action')} on "
+                  f"{applied.get('slug')}{detail}")
+            if hasattr(plan_obj, "preference_applied"):
+                plan_obj.preference_applied = applied
+        except Exception as exc:    # noqa: BLE001
+            print(f"⚠️ [Loki] preference classifier failed: {exc}")
+        return plan_obj
+
     try:
         for round_idx in range(MAX_LOOKUP_ROUNDS + 1):
             is_final_round = (round_idx == MAX_LOOKUP_ROUNDS)
@@ -921,7 +957,7 @@ def plan(user_prompt: str, conversation_history: List[Dict],
                 if is_final_round and last_plan.lookups:
                     last_plan.lookups = []
                 try:
-                    return _stamp(last_plan)
+                    return _maybe_apply_preference(_stamp(last_plan))
                 finally:
                     _emit_timing()
 
@@ -943,8 +979,9 @@ def plan(user_prompt: str, conversation_history: List[Dict],
         # Defensive: loop should always return inside, but if it falls
         # through (e.g. MAX_LOOKUP_ROUNDS is 0), surface whatever we have.
         try:
-            return _stamp(last_plan) if last_plan else LokiActionPlan(
-                reply="I'm here — what can I help you with?")
+            return _maybe_apply_preference(
+                _stamp(last_plan) if last_plan else LokiActionPlan(
+                    reply="I'm here — what can I help you with?"))
         finally:
             _emit_timing()
     except Exception as e:

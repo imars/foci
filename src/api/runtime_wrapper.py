@@ -4618,10 +4618,23 @@ class EventEmittingRuntime(PARuntime):
                     sm_session.__exit__(None, None, None)
 
             status = "complete"
+            # Carry task_slug / sub_project / output_version into the
+            # task_complete metadata so the UI's heart indicator knows
+            # which project/version this event refers to. Design:
+            # docs/design/per_version_likes.md §2.5.
+            _result_slug = (result.get("task_slug")
+                            if isinstance(result, dict) else None)
+            _result_sub = (result.get("sub_project")
+                           if isinstance(result, dict) else None)
+            _result_ver = (result.get("output_version")
+                           if isinstance(result, dict) else None)
             self._emit_to_ctx(ctx, "task_complete", agent="system",
                               content=result.get("output_file", ""),
                               success=result.get("success", False),
-                              task_id=task_id)
+                              task_id=task_id,
+                              task_slug=_result_slug,
+                              sub_project=_result_sub,
+                              output_version=_result_ver)
             _obs_record(
                 Layer.L1, EventType.BUILD_OUTCOME,
                 session_id=ctx.session_id,

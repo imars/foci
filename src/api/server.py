@@ -445,6 +445,358 @@ async def serve_output(path: str):
     return FileResponse(file_path, media_type=media_types.get(suffix, "application/octet-stream"))
 
 
+# --- Project likes + preferences (design: docs/design/per_version_likes.md) ---
+
+_re = __import__("re")
+_SLUG_RE = _re.compile(r"^[a-z0-9][a-z0-9-]*$")
+# Sub-project slugs follow the same alphabet as top-level slugs — the
+# slug picker emits kebab-case. A path-traversal attempt like
+# ``?sub_project=../other-project`` would not match and is rejected at
+# the endpoint boundary. Empty / None is allowed (top-level projects).
+_SUB_PROJECT_RE = _re.compile(r"^[a-z0-9][a-z0-9-]*$")
+# Sweep batch ids are generated server-side as ``<axis>-<digits>`` (see
+# ``src/skills/sweeps.py``). Restricting to that shape at the boundary
+# blocks a client sending ``batch_id=../../etc`` into path joins.
+_BATCH_ID_RE = _re.compile(r"^[a-z]+-[A-Za-z0-9]+$")
+
+
+def _validate_slug(slug: str) -> str:
+    if not _SLUG_RE.match(slug or ""):
+        raise HTTPException(status_code=400, detail=f"Invalid slug: {slug!r}")
+    return slug
+
+
+def _validate_sub_project(sub_project: str | None) -> str | None:
+    """Reject path-traversal attempts in the ``sub_project`` query param.
+
+    ``None`` / empty falls through unchanged (top-level projects).
+    Anything else must match the slug alphabet — the slug picker never
+    emits anything else, so legitimate callers aren't affected.
+    """
+    if sub_project is None or sub_project == "":
+        return None
+    if not _SUB_PROJECT_RE.match(sub_project):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid sub_project: {sub_project!r}")
+    return sub_project
+
+
+def _validate_batch_id(batch_id: str) -> str:
+    if not _BATCH_ID_RE.match(batch_id or ""):
+        raise HTTPException(status_code=400,
+                            detail=f"Invalid batch_id: {batch_id!r}")
+    return batch_id
+
+
+def _out_root_str() -> str:
+    return str(OUT_DIR)
+
+
+def _extract_reason(body: dict | None) -> str | None:
+    """Pull an optional free-form ``reason`` string from a JSON body.
+
+    Used by the like/dislike endpoints to accept a long-press memo
+    from the UI (design §2.5 addendum). Empty or whitespace-only
+    strings normalise to None so the sidecar stays clean. Length
+    capped at 500 chars — sidecar is for short annotations, not
+    essays.
+    """
+    if not isinstance(body, dict):
+        return None
+    raw = body.get("reason")
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    return text[:500]
+
+
+@app.post("/api/projects/{slug}/versions/{version}/like")
+async def pin_like(slug: str, version: int, body: dict | None = None,
+                   sub_project: str | None = None):
+    """Pin ``v{version}`` of ``<slug>`` as the base for next iteration.
+
+    Idempotent: re-calling with a different version moves the pin
+    (most-recent-liked wins). Optional body ``{"reason": "…"}`` attaches
+    a short memo (long-press affordance in the UI, or auto-filled by
+    the preference classifier from the user's utterance).
+    """
+    from src.skills.likes import save_like
+    _validate_slug(slug)
+    sub_project = _validate_sub_project(sub_project)
+    if version < 1:
+        raise HTTPException(status_code=400, detail="version must be >= 1")
+    from src.skills.slug_resolver import versioned_dir
+    vdir = Path(versioned_dir(slug, sub_project, version, _out_root_str()))
+    if not vdir.is_dir():
+        raise HTTPException(status_code=404,
+                            detail=f"Version not found: {vdir}")
+    reason = _extract_reason(body)
+    like = save_like(slug, version, sub_project=sub_project,
+                     reason=reason, out_root=_out_root_str())
+    return {"status": "pinned", "like": like.to_json()}
+
+
+@app.delete("/api/projects/{slug}/versions/{version}/like")
+async def unpin_like(slug: str, version: int, sub_project: str | None = None):
+    """Unpin. The ``version`` path arg is informational — we always have
+    a single pin per project — but we accept it so the heart UI can
+    post to the same path shape it uses for pin.
+    """
+    from src.skills.likes import load_like, remove_like
+    _validate_slug(slug)
+    sub_project = _validate_sub_project(sub_project)
+    current = load_like(slug, sub_project=sub_project,
+                        out_root=_out_root_str())
+    if current is not None and current.base_version != f"v{version}":
+        raise HTTPException(
+            status_code=409,
+            detail=(f"Pin is on {current.base_version}, not v{version}. "
+                    "Unpin idempotent; refetch /likes and retry if needed."))
+    removed = remove_like(slug, sub_project=sub_project,
+                          out_root=_out_root_str())
+    return {"status": "unpinned" if removed else "noop"}
+
+
+@app.get("/api/projects/{slug}/likes")
+async def get_likes(slug: str, sub_project: str | None = None):
+    """Return the current pin for ``<slug>`` or 404 when none.
+
+    Thin convenience over ``/reactions`` for callers that only care
+    about the liked base version.
+    """
+    from src.skills.likes import load_like
+    _validate_slug(slug)
+    sub_project = _validate_sub_project(sub_project)
+    like = load_like(slug, sub_project=sub_project,
+                     out_root=_out_root_str())
+    if like is None:
+        raise HTTPException(status_code=404, detail="No pin")
+    return like.to_json()
+
+
+@app.post("/api/projects/{slug}/versions/{version}/dislike")
+async def pin_dislike(slug: str, version: int, body: dict | None = None,
+                      sub_project: str | None = None):
+    """Mark ``v{version}`` of ``<slug>`` as explicitly rejected.
+
+    Dislikes contribute a ``must_avoid`` negative signal to the next
+    coder fix turn and exclude the version from base resolution. Any
+    number of dislikes may coexist (unlike likes which are single).
+    Setting a dislike on a currently-liked version replaces the like.
+    Optional body ``{"reason": "…"}`` attaches a short memo (long-press
+    affordance in the UI or classifier-derived).
+    """
+    from src.skills.likes import save_dislike
+    _validate_slug(slug)
+    sub_project = _validate_sub_project(sub_project)
+    if version < 1:
+        raise HTTPException(status_code=400, detail="version must be >= 1")
+    from src.skills.slug_resolver import versioned_dir
+    vdir = Path(versioned_dir(slug, sub_project, version, _out_root_str()))
+    if not vdir.is_dir():
+        raise HTTPException(status_code=404,
+                            detail=f"Version not found: {vdir}")
+    reason = _extract_reason(body)
+    reactions = save_dislike(slug, version, sub_project=sub_project,
+                             reason=reason, out_root=_out_root_str())
+    return {"status": "disliked", "reactions": reactions.to_json()}
+
+
+@app.delete("/api/projects/{slug}/versions/{version}/reaction")
+async def clear_version_reaction(slug: str, version: int,
+                                 sub_project: str | None = None):
+    """Clear whatever reaction is on ``v{version}`` (returns Neutral).
+
+    Idempotent. Whether the version had a like or a dislike, this
+    endpoint removes it. Prefer this over the legacy ``DELETE .../like``
+    path for the three-way Neutral/Like/Dislike UI — a single DELETE
+    call covers both directions.
+    """
+    from src.skills.likes import clear_reaction, load_reactions
+    _validate_slug(slug)
+    sub_project = _validate_sub_project(sub_project)
+    removed = clear_reaction(slug, version, sub_project=sub_project,
+                             out_root=_out_root_str())
+    reactions = load_reactions(slug, sub_project=sub_project,
+                               out_root=_out_root_str())
+    return {
+        "status": "cleared" if removed else "noop",
+        "reactions": reactions.to_json(),
+    }
+
+
+@app.get("/api/projects/{slug}/reactions")
+async def get_reactions(slug: str, sub_project: str | None = None):
+    """Return all reactions for a project (liked + disliked versions).
+
+    Always 200. ``reactions`` is a dict keyed by version string; empty
+    dict when no reactions exist. This is the canonical endpoint the
+    three-way UI polls; ``/likes`` is the narrow read-only view.
+    """
+    from src.skills.likes import load_reactions
+    _validate_slug(slug)
+    sub_project = _validate_sub_project(sub_project)
+    reactions = load_reactions(slug, sub_project=sub_project,
+                               out_root=_out_root_str())
+    return reactions.to_json()
+
+
+@app.get("/api/projects/{slug}/preferences")
+async def get_preferences(slug: str, sub_project: str | None = None):
+    """Return ``must_preserve`` + ``must_avoid`` for a project.
+
+    Always 200 with (possibly empty) lists — preferences are a soft
+    contract, not a required resource.
+    """
+    from src.skills.likes import load_preferences
+    _validate_slug(slug)
+    sub_project = _validate_sub_project(sub_project)
+    prefs = load_preferences(slug, sub_project=sub_project,
+                             out_root=_out_root_str())
+    return prefs.to_json()
+
+
+@app.post("/api/projects/{slug}/preferences")
+async def post_preference(slug: str, body: dict,
+                          sub_project: str | None = None):
+    """Add a ``must_preserve`` or ``must_avoid`` entry.
+
+    Body: ``{"entry": "dark theme", "kind": "preserve" | "avoid"}``.
+    Contradiction handling is in the skill layer — adding "dark theme"
+    as ``avoid`` when it's currently in ``must_preserve`` moves it.
+    """
+    from src.skills.likes import add_preference
+    _validate_slug(slug)
+    sub_project = _validate_sub_project(sub_project)
+    entry = (body or {}).get("entry")
+    kind = (body or {}).get("kind", "preserve")
+    if not entry or not isinstance(entry, str):
+        raise HTTPException(status_code=400, detail="entry required")
+    if kind not in ("preserve", "avoid"):
+        raise HTTPException(status_code=400,
+                            detail="kind must be 'preserve' or 'avoid'")
+    prefs = add_preference(slug, entry, kind=kind, sub_project=sub_project,
+                           out_root=_out_root_str())
+    return prefs.to_json()
+
+
+@app.delete("/api/projects/{slug}/preferences")
+async def delete_preference(slug: str, entry: str,
+                            sub_project: str | None = None):
+    """Remove an entry from both lists (idempotent)."""
+    from src.skills.likes import remove_preference
+    _validate_slug(slug)
+    sub_project = _validate_sub_project(sub_project)
+    if not entry:
+        raise HTTPException(status_code=400, detail="entry required")
+    prefs = remove_preference(slug, entry, sub_project=sub_project,
+                              out_root=_out_root_str())
+    return prefs.to_json()
+
+
+# --- Coder-free parameter sweeps (design §2.6) ---
+
+@app.post("/api/projects/{slug}/sweep")
+async def run_sweep(slug: str, body: dict | None = None,
+                    sub_project: str | None = None):
+    """Render a batch of design variants for ``<slug>`` without calling
+    the coder.
+
+    Body (all optional):
+      - ``axis``: ``"palette"`` (default — only axis in M1.5).
+      - ``base_version``: integer version to sweep from; defaults to
+        the liked version, or the highest-numbered version on disk.
+      - ``count``: cap on the number of variants; default is the full
+        curated palette library (~12).
+
+    Returns a ``SweepBatch`` JSON payload. Thumbnails should be rendered
+    by loading ``variant.preview_url`` in an iframe or screenshotting
+    via Playwright on the client.
+    """
+    from src.skills.sweeps import run_palette_sweep
+    _validate_slug(slug)
+    sub_project = _validate_sub_project(sub_project)
+    body = body or {}
+    axis = (body.get("axis") or "palette").lower()
+    if axis != "palette":
+        raise HTTPException(status_code=400,
+                            detail=f"Unsupported sweep axis: {axis!r}. "
+                                   "M1.5 supports only 'palette'.")
+    base_version = body.get("base_version")
+    if base_version is not None:
+        try:
+            base_version = int(base_version)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400,
+                                detail="base_version must be an integer")
+    count = body.get("count")
+    if count is not None:
+        try:
+            count = int(count)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400,
+                                detail="count must be an integer")
+    try:
+        batch = run_palette_sweep(
+            slug, sub_project=sub_project,
+            base_version=base_version, count=count,
+            out_root=_out_root_str(),
+        )
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except ValueError as e:
+        # No :root vars — surface as 409 so the UI can offer a hoist.
+        raise HTTPException(status_code=409, detail=str(e))
+    return batch.to_json()
+
+
+@app.get("/api/projects/{slug}/sweeps/{batch_id}")
+async def get_sweep_batch(slug: str, batch_id: str,
+                          sub_project: str | None = None):
+    """Reload a previously-generated sweep batch (e.g. after a client
+    refresh). Returns 404 when the batch has been removed.
+    """
+    from src.skills.sweeps import load_batch
+    _validate_slug(slug)
+    sub_project = _validate_sub_project(sub_project)
+    _validate_batch_id(batch_id)
+    batch = load_batch(slug, batch_id, sub_project=sub_project,
+                       out_root=_out_root_str())
+    if batch is None:
+        raise HTTPException(status_code=404, detail="Batch not found")
+    return batch.to_json()
+
+
+@app.post(
+    "/api/projects/{slug}/sweeps/{batch_id}/variants/{variant_version}/promote"
+)
+async def promote_sweep_variant(slug: str, batch_id: str,
+                                variant_version: int,
+                                sub_project: str | None = None):
+    """Copy a sweep variant into a new top-level version and auto-pin it.
+
+    Returns ``{"new_version": N+1, "like": <Like JSON>}``. The next
+    fix turn sees the liked version as the base.
+    """
+    from src.skills.sweeps import promote_variant
+    _validate_slug(slug)
+    sub_project = _validate_sub_project(sub_project)
+    _validate_batch_id(batch_id)
+    if variant_version < 1:
+        raise HTTPException(status_code=400,
+                            detail="variant_version must be >= 1")
+    try:
+        result = promote_variant(slug, batch_id, variant_version,
+                                 sub_project=sub_project,
+                                 out_root=_out_root_str())
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    return result
+
+
 # --- Session API endpoints ---
 
 @app.get("/api/sessions", response_model=list[SessionResponse])

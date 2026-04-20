@@ -944,8 +944,18 @@ class CoderAgent:
                                    existing_code: str, tester_feedback: str,
                                    current_step: dict = None,
                                    research_context: str = "",
+                                   state: dict = None,
                                    language: str | None = None) -> str:
-        """Build a prompt that asks the LLM to extend/fix existing code."""
+        """Build a prompt that asks the LLM to extend/fix existing code.
+
+        When ``state`` carries a ``task_slug``, per-project preferences
+        (``.preferences.json`` — must_preserve/must_avoid) and
+        per-version dislikes (``.likes.json`` reactions of kind
+        ``dislike``) are injected as a USER PREFERENCES block. Design:
+        docs/design/per_version_likes.md §2.3 item 1, §2.7.
+        ``language`` optionally selects a Lisp-bottom-up guidance
+        block; see coder.yaml:lisp_prompt.
+        """
         prompt_parts = [INCREMENTAL_PROMPT or TEXT_EXTRACTION_PROMPT]
         lang_block = _language_guidance(language)
         if lang_block:
@@ -956,6 +966,9 @@ class CoderAgent:
         loki_site_block = self._loki_site_context(target_filename)
         if loki_site_block:
             prompt_parts.append(loki_site_block)
+        prefs_block = self._user_preferences_context(state)
+        if prefs_block:
+            prompt_parts.append(prefs_block)
         if research_context:
             prompt_parts.append(f"\n=== RESEARCH FINDINGS (use this data for content) ===\n{research_context}\n=== END RESEARCH FINDINGS ===")
         step_ctx = self._step_context(current_step)
@@ -970,6 +983,72 @@ class CoderAgent:
             prompt_parts.append(f"\nTESTER FEEDBACK (fix these specific issues):\n{tester_feedback}")
         prompt_parts.append(f"\nOutput the COMPLETE updated file. Include ALL existing code plus your fixes/additions. Do NOT rewrite or replace existing functions.")
         return "\n".join(prompt_parts)
+
+    def _user_preferences_context(self, state: dict | None) -> str:
+        """Format the user's ``must_preserve`` + ``must_avoid`` entries
+        and any disliked-version reasons as a prompt block.
+
+        Returns an empty string when ``state`` is missing, the slug is
+        absent, or neither sidecar has any content — the block only
+        appears when there's actual content to convey, so regular
+        builds don't carry empty-section noise.
+        """
+        if not state:
+            return ""
+        task_slug = state.get("task_slug")
+        if not task_slug:
+            return ""
+        sub_project = state.get("sub_project") or None
+        # Prefer an explicit out_root from state; fall back to the
+        # file_skill's out_dir when it's a real path (string or Path);
+        # finally, the module default. Guarding against MagicMocks
+        # matters for unit tests that stub file_skill — without the
+        # check the Mock leaks into the loader and path joins break.
+        out_root: str | None = None
+        raw = state.get("out_root")
+        if isinstance(raw, (str, Path)):
+            out_root = str(raw)
+        if not out_root:
+            out_dir = getattr(getattr(self, "file_skill", None), "out_dir", None)
+            if isinstance(out_dir, (str, Path)):
+                out_root = str(out_dir)
+        try:
+            from src.skills.likes import load_preferences, load_reactions
+            kwargs: dict[str, object] = {"sub_project": sub_project}
+            if out_root:
+                kwargs["out_root"] = out_root
+            prefs = load_preferences(task_slug, **kwargs)
+            reactions = load_reactions(task_slug, **kwargs)
+        except Exception as exc:   # noqa: BLE001
+            print(f"⚠️ [CoderAgent] preferences load failed: {exc}")
+            return ""
+        must_preserve = list(prefs.must_preserve)
+        must_avoid = list(prefs.must_avoid)
+        disliked_notes: list[str] = []
+        for v, r in reactions.by_version.items():
+            if r.kind != "dislike":
+                continue
+            if r.reason:
+                disliked_notes.append(f"{v}: {r.reason}")
+            else:
+                disliked_notes.append(v)
+        if not must_preserve and not must_avoid and not disliked_notes:
+            return ""
+        parts = ["\n=== USER PREFERENCES (honour these across this edit) ==="]
+        if must_preserve:
+            parts.append("MUST PRESERVE (do not remove, restyle, or regress):")
+            for entry in must_preserve:
+                parts.append(f"  - {entry}")
+        if must_avoid:
+            parts.append("MUST AVOID (the user has rejected these):")
+            for entry in must_avoid:
+                parts.append(f"  - {entry}")
+        if disliked_notes:
+            parts.append("DISLIKED PRIOR VERSIONS (do not regress toward these shapes):")
+            for note in disliked_notes:
+                parts.append(f"  - {note}")
+        parts.append("=== END USER PREFERENCES ===")
+        return "\n".join(parts)
 
     _LOKI_SITE_ROOT = Path(__file__).resolve().parent.parent.parent / "loki-site"
 
@@ -1416,7 +1495,7 @@ class CoderAgent:
 
         if is_incremental:
             print(f"🔧 [CoderAgent] INCREMENTAL BUILD: extending {target_filename} based on tester feedback")
-            prompt = self._build_incremental_prompt(user_request, target_filename, existing_code, tester_feedback, current_step, research_context=_research_context, language=language)
+            prompt = self._build_incremental_prompt(user_request, target_filename, existing_code, tester_feedback, current_step, research_context=_research_context, state=state, language=language)
         else:
             print(f"🔧 [CoderAgent] INITIAL BUILD for: {user_request[:60]}...")
             # Try the chain response first
