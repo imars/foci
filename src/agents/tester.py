@@ -319,11 +319,13 @@ class TesterAgent:
         target_filename = state.get("target_filename", "foci.py")
         user_query = state.get("user_query", "")
         task_slug = state.get("task_slug", "")
+        sub_project = state.get("sub_project") or None
         version = state.get("output_version", 0)
+        from src.skills.slug_resolver import versioned_dir, project_dir
         if task_slug and version > 0:
-            out_dir = Path("out").resolve() / task_slug / f"v{version}"
+            out_dir = Path(versioned_dir(task_slug, sub_project, version)).resolve()
         elif task_slug:
-            out_dir = Path("out").resolve() / task_slug
+            out_dir = Path(project_dir(task_slug, sub_project)).resolve()
         else:
             out_dir = Path("out").resolve()
         filepath = out_dir / target_filename
