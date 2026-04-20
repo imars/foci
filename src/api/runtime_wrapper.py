@@ -4917,8 +4917,21 @@ class EventEmittingRuntime(PARuntime):
                         pass
                     return self.run(state)
 
+                # Wrap the per-sub-project dispatch in call_context so
+                # provider_call rows emitted by LLMWrapper deep in the
+                # pipeline auto-stamp project_slug + sub_project (#389).
+                # asyncio.to_thread copies the current contextvars into
+                # the worker thread, so the context is visible inside
+                # self.run().
                 try:
-                    result = await asyncio.to_thread(_run_child)
+                    with call_context(
+                        project_slug=manifest.app_slug,
+                        sub_project=sub_slug,
+                        session_id=ctx.session_id,
+                        turn_id=task_id,
+                        pipeline_task_id=task_id,
+                    ):
+                        result = await asyncio.to_thread(_run_child)
                     per_run.append(result or {})
                 except Exception as exc:
                     per_run.append({
