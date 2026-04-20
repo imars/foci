@@ -27,7 +27,12 @@ from pathlib import Path
 from typing import Any, Dict, Optional, Union
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+# v1 → v2 (2026-04-20): added `provider_call` EventType for per-call
+# LLM token telemetry (provider, model, tokens, latency, status). No
+# required fields change; v1 readers still parse v2 events because
+# unknown event_types are retained as-is and payload is schema-free
+# by contract.
 
 # Default subdirectory under the active slate's data root. Sits
 # alongside sessions.json so retention policy
@@ -62,6 +67,26 @@ class EventType(str, enum.Enum):
     CODER_RUN = "coder_run"
     TESTER_VERDICT = "tester_verdict"
     COMPOSITION_STEP = "composition_step"
+    # Cross-layer — one row per LLM SDK call, emitted by the shared
+    # LLMWrapper regardless of which layer drove the call. Payload
+    # contract (schema_version ≥ 2):
+    #   provider:              str  (cerebras|groq|anthropic|openrouter|…)
+    #   model:                 str  (the model id sent to the SDK)
+    #   input_tokens:          int
+    #   output_tokens:         int
+    #   cache_read_tokens:     int|None    (null when the SDK doesn't surface caching)
+    #   cache_creation_tokens: int|None
+    #   latency_ms:            int
+    #   status:                "ok"|"rate_limit"|"auth"|"timeout"|"error"|…
+    #   error_type:            str|None    (from llm_provider._classify_error)
+    #   caller:                str|None    (contextvar — "coder"|"tester"|…)
+    #   pipeline_task_id:      str|None
+    # Known limitations: some provider SDKs (Cloudflare, certain OpenRouter
+    # free models, HuggingFaceEndpoint, local Ollama) do not surface a
+    # usage block — those rows will carry 0/0 tokens. Do not paper over
+    # with estimates here; fix at the extractor when a provider is proven
+    # to surface usage and the miner still reads zero.
+    PROVIDER_CALL = "provider_call"
 
 
 @dataclass

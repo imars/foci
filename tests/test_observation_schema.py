@@ -59,6 +59,122 @@ def test_observation_round_trip():
     assert decoded.schema_version == SCHEMA_VERSION
 
 
+# ── Schema v2 — PROVIDER_CALL event and v1 back-compat ────────────
+
+def test_schema_version_is_2():
+    """PR #350 bumps SCHEMA_VERSION to 2 for the provider_call addition."""
+    assert SCHEMA_VERSION == 2
+
+
+def test_provider_call_event_round_trips(tmp_writer):
+    record(
+        Layer.L2, EventType.PROVIDER_CALL,
+        session_id="sess-pc",
+        turn_id="turn-pc",
+        payload={
+            "provider": "cerebras",
+            "model": "llama-3.3-70b",
+            "input_tokens": 1234,
+            "output_tokens": 256,
+            "cache_read_tokens": None,
+            "cache_creation_tokens": None,
+            "latency_ms": 812,
+            "status": "ok",
+            "error_type": None,
+            "pipeline_task_id": "pipe-xyz",
+            "caller": "coder",
+        },
+    )
+    events = [
+        json.loads(l)
+        for l in tmp_writer.path_for().read_text().strip().splitlines()
+    ]
+    [pc] = events
+    assert pc["event_type"] == "provider_call"
+    assert pc["schema_version"] == 2
+    assert pc["payload"]["provider"] == "cerebras"
+    assert pc["payload"]["caller"] == "coder"
+    assert pc["payload"]["input_tokens"] == 1234
+    assert pc["payload"]["cache_read_tokens"] is None
+
+
+def test_v1_shaped_event_still_parses():
+    """Pre-v2 events (no provider_call, schema_version=1) must still
+    decode — this is the additive-evolution contract from PR #338."""
+    legacy = {
+        "timestamp": "2026-04-18T10:00:00.000000Z",
+        "layer": "L2",
+        "event_type": "coder_run",
+        "schema_version": 1,
+        "session_id": "legacy",
+        "turn_id": "t-legacy",
+        "project_slug": "demo",
+        "payload": {"next_role": "tester", "cycles": 1},
+        "raw_ref": None,
+    }
+    decoded = Observation.from_json(json.dumps(legacy))
+    assert decoded.schema_version == 1
+    assert decoded.event_type == "coder_run"
+    assert decoded.payload["cycles"] == 1
+
+
+def test_unknown_event_type_is_retained_verbatim(tmp_writer):
+    """Forward-compat: a future event_type string must round-trip
+    unchanged rather than crash the reader."""
+    record(
+        "L2", "some_future_event",
+        session_id="s-future",
+        payload={"shape": "unknown"},
+    )
+    [ev] = [
+        json.loads(l)
+        for l in tmp_writer.path_for().read_text().strip().splitlines()
+    ]
+    assert ev["event_type"] == "some_future_event"
+    assert ev["payload"]["shape"] == "unknown"
+
+
+# ── call_context contextvar ───────────────────────────────────────
+
+def test_call_context_sets_and_restores():
+    from src.observation import call_context, get_call_context
+    assert get_call_context() == {} or "caller" not in get_call_context()
+    with call_context(caller="coder", session_id="s1", pipeline_task_id="p1") as usage:
+        ctx = get_call_context()
+        assert ctx["caller"] == "coder"
+        assert ctx["session_id"] == "s1"
+        assert ctx["pipeline_task_id"] == "p1"
+        # accumulator starts at zero
+        assert usage["input_tokens"] == 0
+        assert usage["provider_calls"] == 0
+        usage["input_tokens"] += 100
+        usage["provider_calls"] += 1
+    # Restored on exit.
+    assert "caller" not in get_call_context()
+
+
+def test_call_context_nests():
+    from src.observation import call_context, get_call_context
+    with call_context(caller="main_chat", session_id="s1"):
+        with call_context(caller="coder", pipeline_task_id="p1"):
+            ctx = get_call_context()
+            # Inner caller overrides, session_id inherited, pipeline_task_id added.
+            assert ctx["caller"] == "coder"
+            assert ctx["session_id"] == "s1"
+            assert ctx["pipeline_task_id"] == "p1"
+        # Inner context popped; outer visible again.
+        assert get_call_context()["caller"] == "main_chat"
+        assert "pipeline_task_id" not in get_call_context()
+
+
+def test_call_context_restores_on_exception():
+    from src.observation import call_context, get_call_context
+    with pytest.raises(RuntimeError):
+        with call_context(caller="coder"):
+            raise RuntimeError("boom")
+    assert "caller" not in get_call_context()
+
+
 def test_observation_has_no_sub_project_field():
     """sub_project was removed — additive change in v2 if it ever lands."""
     obs = Observation(

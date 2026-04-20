@@ -530,3 +530,102 @@ def test_find_log_files_finds_monthly_dirs(tmp_path: Path):
     files = _find_log_files([tmp_path])
     assert len(files) == 2
     assert all(f.name == "events.jsonl" for f in files)
+
+
+# ---------------------------------------------------------------------------
+# Provider-level token spend (schema v2)
+# ---------------------------------------------------------------------------
+
+def _pc(ts: str, provider: str, model: str, caller: str, *,
+        in_tok: int = 0, out_tok: int = 0, cache_rd: int = 0, cache_wr: int = 0,
+        session_id: str = "s-pc", status: str = "ok", latency_ms: int = 100) -> dict:
+    return {
+        "timestamp": ts,
+        "layer": "L2",
+        "event_type": "provider_call",
+        "schema_version": 2,
+        "session_id": session_id,
+        "turn_id": None,
+        "project_slug": None,
+        "payload": {
+            "provider": provider, "model": model, "caller": caller,
+            "input_tokens": in_tok, "output_tokens": out_tok,
+            "cache_read_tokens": cache_rd, "cache_creation_tokens": cache_wr,
+            "latency_ms": latency_ms, "status": status, "error_type": None,
+        },
+    }
+
+
+def test_provider_spend_aggregates_by_provider_model_caller():
+    from src.learner.miner import provider_spend_stats
+    events = [
+        _pc("2026-04-20T12:00:00Z", "cerebras", "llama-3.3-70b", "coder", in_tok=1000, out_tok=200, session_id="s1"),
+        _pc("2026-04-20T12:01:00Z", "cerebras", "llama-3.3-70b", "coder", in_tok=500, out_tok=100, session_id="s1", status="rate_limit"),
+        _pc("2026-04-20T12:02:00Z", "cerebras", "llama-3.3-70b", "coder", in_tok=300, out_tok=50, session_id="s2"),
+        _pc("2026-04-20T12:03:00Z", "anthropic", "claude-sonnet-4.5", "tester",
+            in_tok=100, out_tok=20, cache_rd=50, session_id="s1"),
+    ]
+    rows = provider_spend_stats(events)
+    assert len(rows) == 2
+    cere = next(r for r in rows if r.provider == "cerebras")
+    assert cere.calls == 3
+    assert cere.ok == 2
+    assert cere.rate_limit == 1
+    assert cere.input_tokens == 1800
+    assert cere.output_tokens == 350
+    assert cere.sessions == 2
+    anth = next(r for r in rows if r.provider == "anthropic")
+    assert anth.cache_read_tokens == 50
+    # Sorted by total tokens desc.
+    assert rows[0].provider == "cerebras"
+
+
+def test_provider_spend_handles_missing_attribution():
+    """Events without caller/model/session must still aggregate."""
+    from src.learner.miner import provider_spend_stats
+    events = [
+        _pc("2026-04-20T12:00:00Z", "groq", "mixtral", "coder", in_tok=100, out_tok=20),
+        {
+            "timestamp": "2026-04-20T12:01:00Z", "layer": "L2",
+            "event_type": "provider_call", "schema_version": 2,
+            "session_id": None, "turn_id": None, "project_slug": None,
+            "payload": {
+                "provider": None, "model": None, "caller": None,
+                "input_tokens": 0, "output_tokens": 0,
+                "cache_read_tokens": None, "cache_creation_tokens": None,
+                "latency_ms": 0, "status": "error", "error_type": "unknown",
+            },
+        },
+    ]
+    rows = provider_spend_stats(events)
+    assert len(rows) == 2
+    unk = next(r for r in rows if r.provider == "(unknown)")
+    assert unk.caller is None and unk.model is None
+    assert unk.other_failures == 1
+
+
+def test_provider_spend_empty_without_events():
+    from src.learner.miner import provider_spend_stats
+    assert provider_spend_stats([]) == []
+
+
+def test_render_report_includes_provider_section_when_events_present():
+    """Provider-spend section must render when the corpus has provider_call events."""
+    events = [
+        _pc("2026-04-20T12:00:00Z", "cerebras", "llama-3.3-70b", "coder", in_tok=1000, out_tok=200),
+    ]
+    report = run_miner(events, dry_run=True, window="24h")
+    md = render_report(report, summaries=[])
+    assert "## Provider-level token spend" in md
+    assert "cerebras" in md
+    assert "llama-3.3-70b" in md
+    assert "coder" in md
+    assert "**total**" in md
+
+
+def test_render_report_skips_provider_section_on_empty(cascade_events):
+    """Old logs without provider_call events — section must be absent,
+    not an empty table. Cascade fixture predates schema v2."""
+    report = run_miner(cascade_events, dry_run=True, window="24h")
+    md = render_report(report, summaries=sessionize(cascade_events))
+    assert "## Provider-level token spend" not in md
