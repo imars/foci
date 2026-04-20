@@ -1125,7 +1125,8 @@ class CoderAgent:
                         print(f"⚠️ [CoderAgent] Escalation to {next_model} failed: {e}")
         elif not current_model and self.model_selector and user_request:
             selected = self.model_selector.select_model(
-                user_request, preference=model_preference
+                user_request, preference=model_preference,
+                iterative_refinement=is_iterative_refinement,
             )
             if selected:
                 # Health check: verify Ollama model is responsive before committing
