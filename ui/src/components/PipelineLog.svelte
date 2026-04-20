@@ -11,11 +11,118 @@
     pinLike,
     pinDislike,
     clearReaction,
+    setReactionMemo,
     activeSweeps,
     runSweep,
     promoteSweepVariant,
     dismissSweep,
   } from '../lib/likes.js';
+
+  // Long-press memo state. Keyed by `slug::sub::version::kind` so
+  // each button has its own open/close flag. Opening the memo also
+  // sets the reaction if it's currently Neutral (§2.0 zero-friction:
+  // the long-press is itself the commit gesture).
+  let memoOpen = $state({});
+  let memoDraft = $state({});
+
+  const LONG_PRESS_MS = 500;
+
+  function _memoKey(slug, sub, version, kind) {
+    return `${slug}::${sub || ''}::${version}::${kind}`;
+  }
+
+  function currentMemo(meta, kind) {
+    if (!meta?.task_slug || !meta?.output_version) return '';
+    const payload = $reactionsCache[_rxKey(meta.task_slug, meta.sub_project)];
+    const r = payload?.reactions?.[`v${meta.output_version}`];
+    if (!r || r.kind !== kind) return '';
+    return r.reason || '';
+  }
+
+  async function openMemo(meta, kind) {
+    if (!meta?.task_slug || !meta?.output_version) return;
+    // Ensure the reaction is set to ``kind`` before the memo shows —
+    // long-press is both "set this reaction" AND "attach a memo".
+    const currentKind = reactionKindFor(meta);
+    if (currentKind !== kind) {
+      try {
+        if (kind === 'like') {
+          await pinLike(meta.task_slug, meta.output_version,
+                        meta.sub_project);
+        } else {
+          await pinDislike(meta.task_slug, meta.output_version,
+                           meta.sub_project);
+        }
+      } catch (err) {
+        console.warn('[likes] long-press set failed:', err);
+        return;
+      }
+    }
+    const key = _memoKey(meta.task_slug, meta.sub_project,
+                         meta.output_version, kind);
+    memoDraft = { ...memoDraft, [key]: currentMemo(meta, kind) };
+    memoOpen = { ...memoOpen, [key]: true };
+  }
+
+  function closeMemo(meta, kind) {
+    const key = _memoKey(meta.task_slug, meta.sub_project,
+                         meta.output_version, kind);
+    memoOpen = { ...memoOpen, [key]: false };
+  }
+
+  async function saveMemo(meta, kind) {
+    const key = _memoKey(meta.task_slug, meta.sub_project,
+                         meta.output_version, kind);
+    const text = (memoDraft[key] || '').trim();
+    try {
+      if (kind === 'like') {
+        await pinLike(meta.task_slug, meta.output_version,
+                      meta.sub_project, text || null);
+      } else {
+        await pinDislike(meta.task_slug, meta.output_version,
+                         meta.sub_project, text || null);
+      }
+    } catch (err) {
+      console.warn('[likes] memo save failed:', err);
+    }
+    closeMemo(meta, kind);
+  }
+
+  // Long-press detection: pointerdown starts a timer; any early
+  // pointerup/leave/cancel cancels it. When the timer fires, we open
+  // the memo AND flag a short-click suppression so the pointerup
+  // that follows doesn't also trigger setReaction() a second time.
+  let pressTimer = null;
+  let pressSuppressClick = $state({});
+
+  function onPressStart(meta, kind) {
+    if (pressTimer) clearTimeout(pressTimer);
+    const key = _memoKey(meta.task_slug, meta.sub_project,
+                         meta.output_version, kind);
+    pressSuppressClick = { ...pressSuppressClick, [key]: false };
+    pressTimer = setTimeout(() => {
+      pressSuppressClick = { ...pressSuppressClick, [key]: true };
+      pressTimer = null;
+      openMemo(meta, kind);
+    }, LONG_PRESS_MS);
+  }
+
+  function onPressEnd() {
+    if (pressTimer) {
+      clearTimeout(pressTimer);
+      pressTimer = null;
+    }
+  }
+
+  function onClickWithSuppression(meta, kind) {
+    const key = _memoKey(meta.task_slug, meta.sub_project,
+                         meta.output_version, kind);
+    if (pressSuppressClick[key]) {
+      pressSuppressClick = { ...pressSuppressClick, [key]: false };
+      return;
+    }
+    setReaction(meta, kind);
+  }
 
   let sweepError = $state({});
   let sweepRunning = $state({});
@@ -979,14 +1086,24 @@
                 <button
                   class="rx-btn like"
                   class:active={_rx === 'like'}
-                  title={_rx === 'like' ? 'Clear like (back to Neutral)' : 'Pin as base for next fix turn'}
-                  onclick={() => setReaction(_m, 'like')}
+                  title={(_rx === 'like' ? 'Click to clear like · ' : 'Click to pin as base · ') + 'Long-press for memo'}
+                  onpointerdown={() => onPressStart(_m, 'like')}
+                  onpointerup={onPressEnd}
+                  onpointerleave={onPressEnd}
+                  onpointercancel={onPressEnd}
+                  oncontextmenu={(e) => { e.preventDefault(); openMemo(_m, 'like'); }}
+                  onclick={() => onClickWithSuppression(_m, 'like')}
                 >{_rx === 'like' ? '♥' : '♡'}</button>
                 <button
                   class="rx-btn dislike"
                   class:active={_rx === 'dislike'}
-                  title={_rx === 'dislike' ? 'Clear dislike (back to Neutral)' : 'Exclude from next fix turn; add to must-avoid'}
-                  onclick={() => setReaction(_m, 'dislike')}
+                  title={(_rx === 'dislike' ? 'Click to clear dislike · ' : 'Click to exclude · ') + 'Long-press for memo'}
+                  onpointerdown={() => onPressStart(_m, 'dislike')}
+                  onpointerup={onPressEnd}
+                  onpointerleave={onPressEnd}
+                  onpointercancel={onPressEnd}
+                  oncontextmenu={(e) => { e.preventDefault(); openMemo(_m, 'dislike'); }}
+                  onclick={() => onClickWithSuppression(_m, 'dislike')}
                 >{_rx === 'dislike' ? '⛔' : '⊘'}</button>
                 <button
                   class="rx-btn sweep"
@@ -1001,6 +1118,40 @@
           {#if isExpanded(item.key)}
             <div class="text-sm text-[var(--text-secondary)] text-center pb-2" transition:slide={{ duration: 150 }}>
               {item.event.content}
+            </div>
+          {/if}
+          {#if _canRx && memoOpen[_memoKey(_m.task_slug, _m.sub_project, _m.output_version, 'like')]}
+            <div class="memo-box" transition:slide={{ duration: 150 }}>
+              <span class="memo-label">♥ memo for v{_m.output_version}</span>
+              <textarea
+                class="memo-input"
+                placeholder="Why do you like this version? (optional — saves on blur or Enter)"
+                bind:value={memoDraft[_memoKey(_m.task_slug, _m.sub_project, _m.output_version, 'like')]}
+                onblur={() => saveMemo(_m, 'like')}
+                onkeydown={(e) => {
+                  if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); saveMemo(_m, 'like'); }
+                  else if (e.key === 'Escape') { closeMemo(_m, 'like'); }
+                }}
+                autofocus
+                rows="2"
+              ></textarea>
+            </div>
+          {/if}
+          {#if _canRx && memoOpen[_memoKey(_m.task_slug, _m.sub_project, _m.output_version, 'dislike')]}
+            <div class="memo-box" transition:slide={{ duration: 150 }}>
+              <span class="memo-label">⛔ memo for v{_m.output_version}</span>
+              <textarea
+                class="memo-input"
+                placeholder="Why don't you want this version? (optional — saves on blur or Enter)"
+                bind:value={memoDraft[_memoKey(_m.task_slug, _m.sub_project, _m.output_version, 'dislike')]}
+                onblur={() => saveMemo(_m, 'dislike')}
+                onkeydown={(e) => {
+                  if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); saveMemo(_m, 'dislike'); }
+                  else if (e.key === 'Escape') { closeMemo(_m, 'dislike'); }
+                }}
+                autofocus
+                rows="2"
+              ></textarea>
             </div>
           {/if}
           {@const _sweep = sweepForMeta(_m)}
@@ -1123,6 +1274,38 @@
   .rx-btn.sweep { color: var(--text-muted, #8b949e); }
   .rx-btn.sweep:hover { color: #d29922; }
   .rx-btn.sweep:disabled { opacity: 0.4; cursor: wait; }
+  .rx-btn { user-select: none; touch-action: manipulation; }
+
+  .memo-box {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin: 4px 32px 8px 32px;
+    padding: 6px 8px;
+    background: var(--bg-tertiary, #161b22);
+    border: 1px solid var(--border, #30363d);
+    border-radius: 4px;
+  }
+  .memo-label {
+    font-size: 10px;
+    font-family: var(--font-mono, monospace);
+    color: var(--text-muted, #8b949e);
+  }
+  .memo-input {
+    width: 100%;
+    background: var(--bg, #0d1117);
+    color: var(--text-primary, #c9d1d9);
+    border: 1px solid var(--border, #30363d);
+    border-radius: 3px;
+    padding: 4px 6px;
+    font: inherit;
+    font-size: 12px;
+    resize: vertical;
+  }
+  .memo-input:focus {
+    outline: none;
+    border-color: var(--accent, #58a6ff);
+  }
 
   .sweep-grid {
     background: var(--bg-tertiary, #161b22);

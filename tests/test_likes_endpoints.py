@@ -113,6 +113,43 @@ def test_get_likes_404_when_unpinned(out_root):
     assert exc.value.status_code == 404
 
 
+def test_pin_with_reason_body(out_root):
+    """Long-press memo: POST body ``{"reason": "…"}`` persists on the
+    reaction entry and surfaces in subsequent GETs.
+    """
+    from src.api.server import pin_like, get_likes
+    _mk_version(out_root, "foo", 1)
+    _run(pin_like("foo", 1, body={"reason": "v1 was the cleanest design"}))
+    got = _run(get_likes("foo"))
+    assert got["reason"] == "v1 was the cleanest design"
+
+
+def test_pin_dislike_with_reason_body(out_root):
+    from src.api.server import pin_dislike, get_reactions
+    _mk_version(out_root, "foo", 2)
+    _run(pin_dislike("foo", 2,
+                     body={"reason": "Solve button looks ugly"}))
+    reactions = _run(get_reactions("foo"))
+    assert reactions["reactions"]["v2"]["reason"] == "Solve button looks ugly"
+
+
+def test_reason_empty_string_normalised_to_none(out_root):
+    from src.api.server import pin_like, get_likes
+    _mk_version(out_root, "foo", 1)
+    _run(pin_like("foo", 1, body={"reason": "   "}))
+    got = _run(get_likes("foo"))
+    assert "reason" not in got or got["reason"] is None
+
+
+def test_reason_length_capped(out_root):
+    from src.api.server import pin_like, get_likes
+    _mk_version(out_root, "foo", 1)
+    long_reason = "x" * 1000
+    _run(pin_like("foo", 1, body={"reason": long_reason}))
+    got = _run(get_likes("foo"))
+    assert len(got["reason"]) == 500
+
+
 def test_sub_project_roundtrip(out_root):
     from src.api.server import pin_like, get_likes
     _mk_version(out_root, "app", 2, sub="display-tex")

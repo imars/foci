@@ -447,14 +447,35 @@ def _out_root_str() -> str:
     return str(OUT_DIR)
 
 
+def _extract_reason(body: dict | None) -> str | None:
+    """Pull an optional free-form ``reason`` string from a JSON body.
+
+    Used by the like/dislike endpoints to accept a long-press memo
+    from the UI (design §2.5 addendum). Empty or whitespace-only
+    strings normalise to None so the sidecar stays clean. Length
+    capped at 500 chars — sidecar is for short annotations, not
+    essays.
+    """
+    if not isinstance(body, dict):
+        return None
+    raw = body.get("reason")
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    return text[:500]
+
+
 @app.post("/api/projects/{slug}/versions/{version}/like")
-async def pin_like(slug: str, version: int, sub_project: str | None = None):
+async def pin_like(slug: str, version: int, body: dict | None = None,
+                   sub_project: str | None = None):
     """Pin ``v{version}`` of ``<slug>`` as the base for next iteration.
 
     Idempotent: re-calling with a different version moves the pin
-    (most-recent-liked wins). No dialog/confirm on the client — this
-    endpoint is the auto-apply path used both by the explicit heart
-    click and the implicit preference-recognition classifier.
+    (most-recent-liked wins). Optional body ``{"reason": "…"}`` attaches
+    a short memo (long-press affordance in the UI, or auto-filled by
+    the preference classifier from the user's utterance).
     """
     from src.skills.likes import save_like
     _validate_slug(slug)
@@ -465,8 +486,9 @@ async def pin_like(slug: str, version: int, sub_project: str | None = None):
     if not vdir.is_dir():
         raise HTTPException(status_code=404,
                             detail=f"Version not found: {vdir}")
+    reason = _extract_reason(body)
     like = save_like(slug, version, sub_project=sub_project,
-                     out_root=_out_root_str())
+                     reason=reason, out_root=_out_root_str())
     return {"status": "pinned", "like": like.to_json()}
 
 
@@ -507,7 +529,7 @@ async def get_likes(slug: str, sub_project: str | None = None):
 
 
 @app.post("/api/projects/{slug}/versions/{version}/dislike")
-async def pin_dislike(slug: str, version: int,
+async def pin_dislike(slug: str, version: int, body: dict | None = None,
                       sub_project: str | None = None):
     """Mark ``v{version}`` of ``<slug>`` as explicitly rejected.
 
@@ -515,6 +537,8 @@ async def pin_dislike(slug: str, version: int,
     coder fix turn and exclude the version from base resolution. Any
     number of dislikes may coexist (unlike likes which are single).
     Setting a dislike on a currently-liked version replaces the like.
+    Optional body ``{"reason": "…"}`` attaches a short memo (long-press
+    affordance in the UI or classifier-derived).
     """
     from src.skills.likes import save_dislike
     _validate_slug(slug)
@@ -525,8 +549,9 @@ async def pin_dislike(slug: str, version: int,
     if not vdir.is_dir():
         raise HTTPException(status_code=404,
                             detail=f"Version not found: {vdir}")
+    reason = _extract_reason(body)
     reactions = save_dislike(slug, version, sub_project=sub_project,
-                             out_root=_out_root_str())
+                             reason=reason, out_root=_out_root_str())
     return {"status": "disliked", "reactions": reactions.to_json()}
 
 

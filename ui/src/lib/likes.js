@@ -71,12 +71,16 @@ export const fetchLike = fetchReactions;
 
 /**
  * Pin ``v{version}`` of ``<slug>`` as the base. Idempotent.
+ * Optional ``reason`` attaches a short memo (long-press affordance).
  */
-export async function pinLike(slug, version, subProject = null) {
+export async function pinLike(slug, version, subProject = null, reason = null) {
   const qs = subProject ? `?sub_project=${encodeURIComponent(subProject)}` : '';
+  const body = reason ? JSON.stringify({ reason }) : '{}';
   const res = await fetch(
     `${API_BASE}/projects/${encodeURIComponent(slug)}/versions/${version}/like${qs}`,
-    { method: 'POST' },
+    { method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body },
   );
   if (!res.ok) throw new Error(`pinLike ${res.status}`);
   return await fetchReactions(slug, subProject);
@@ -84,15 +88,36 @@ export async function pinLike(slug, version, subProject = null) {
 
 /**
  * Mark ``v{version}`` as disliked. Multiple dislikes per project OK.
+ * Optional ``reason`` attaches a short memo (long-press affordance).
  */
-export async function pinDislike(slug, version, subProject = null) {
+export async function pinDislike(slug, version, subProject = null, reason = null) {
   const qs = subProject ? `?sub_project=${encodeURIComponent(subProject)}` : '';
+  const body = reason ? JSON.stringify({ reason }) : '{}';
   const res = await fetch(
     `${API_BASE}/projects/${encodeURIComponent(slug)}/versions/${version}/dislike${qs}`,
-    { method: 'POST' },
+    { method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body },
   );
   if (!res.ok) throw new Error(`pinDislike ${res.status}`);
   return await fetchReactions(slug, subProject);
+}
+
+/**
+ * Update just the memo on whichever reaction currently sits on
+ * ``v{version}``. Re-pinning with reason is easier than a PATCH since
+ * the backend is idempotent; pick like or dislike based on the current
+ * cached reaction kind.
+ */
+export async function setReactionMemo(slug, version, subProject, reason) {
+  const kind = reactionKind(slug, subProject, version);
+  if (kind === 'like') {
+    return pinLike(slug, version, subProject, reason);
+  }
+  if (kind === 'dislike') {
+    return pinDislike(slug, version, subProject, reason);
+  }
+  return null;  // can't memo a Neutral version
 }
 
 /**
