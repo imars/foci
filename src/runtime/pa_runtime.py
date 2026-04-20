@@ -697,7 +697,13 @@ class PARuntime:
         use_heuristic = self.planner is None or getattr(self.planner, "use_mock", False)
         if not use_heuristic:
             try:
-                response, next_role = self.planner.plan(state, state.get("focus_manifest", {}))
+                with call_context(
+                    caller="planner",
+                    session_id=state.get("session_id"),
+                    turn_id=state.get("api_task_id") or state.get("task_id"),
+                    pipeline_task_id=state.get("task_id"),
+                ):
+                    response, next_role = self.planner.plan(state, state.get("focus_manifest", {}))
             except Exception as e:
                 print(f"⚠️ [PA.planner_node] PlannerAgent failed: {e} — heuristic fallback")
                 use_heuristic = True
@@ -762,7 +768,13 @@ class PARuntime:
         try:
             from src.agents.analyst import AnalystAgent
             analyst = AnalystAgent(signal_bus=self.signal_bus, llm=self.llm_provider.llm)
-            report = analyst.analyze(query=query, scope=scope)
+            with call_context(
+                caller="analyst",
+                session_id=state.get("session_id"),
+                turn_id=state.get("api_task_id") or state.get("task_id"),
+                pipeline_task_id=state.get("task_id"),
+            ):
+                report = analyst.analyze(query=query, scope=scope)
             response = f"ANALYST REPORT:\n{report}\nReturning to planner for next decision."
             next_role = "planner"
         except Exception as e:
@@ -793,7 +805,13 @@ class PARuntime:
 
         # Pass accumulated prior findings for iterative deepening
         prior_context = state.get("prior_research_context")
-        report = self.researcher.research(latest_query, task_id=state.get("task_id", "unknown"), task_slug=state.get("task_slug", ""), prior_research=prior_context)
+        with call_context(
+            caller="researcher",
+            session_id=state.get("session_id"),
+            turn_id=state.get("api_task_id") or state.get("task_id"),
+            pipeline_task_id=state.get("task_id"),
+        ):
+            report = self.researcher.research(latest_query, task_id=state.get("task_id", "unknown"), task_slug=state.get("task_slug", ""), prior_research=prior_context)
         response = f"Research completed (iteration {iteration}): {report.get('summary', 'No summary')}"
         updated_stats = self._update_llm_stats(state)
         state["cycles"] = state.get("cycles", 0) + 1

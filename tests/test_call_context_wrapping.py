@@ -173,6 +173,77 @@ def test_slug_generator_stamps_caller(tmp_writer, monkeypatch):
     assert all(r["payload"]["caller"] == "slug_generator" for r in rows)
 
 
+# ── pa_runtime pipeline nodes: planner / researcher / analyst ────────
+#
+# The three other pipeline nodes (planner_node, researcher_node,
+# analyst_node) previously delegated to their agent's .plan/.research/
+# .analyze without a call_context wrap, so their LLM fan-out came out
+# of the observation log with caller=null. These tests pin the wrap
+# without having to spin up the full pipeline.
+
+
+def _fake_state():
+    return {
+        "session_id": "sess-1",
+        "task_id": "pipe-1",
+        "api_task_id": "api-1",
+        "messages": [],
+        "user_query": "hi",
+        "focus_manifest": {},
+    }
+
+
+def test_planner_node_stamps_caller(tmp_writer):
+    """PARuntime.planner_node wraps PlannerAgent.plan in
+    call_context(caller='planner') so planner-LLM fan-out is attributed."""
+    from src.runtime import pa_runtime as pr
+
+    class FakePlanner:
+        use_mock = False
+
+        def plan(self, state, manifest):   # noqa: ARG002
+            _emit_from_fake_llm()
+            return "NEXT_STEP: ok\nASSIGNED_ROLE: END", "END"
+
+    rt = object.__new__(pr.PARuntime)
+    rt.planner = FakePlanner()
+    rt.vector_memory = type("VM", (), {"add": lambda *a, **k: None})()
+    rt._update_llm_stats = lambda s: {}
+    rt._carry_preferences = lambda s, x: x
+
+    pr.PARuntime.planner_node(rt, _fake_state())
+    rows = _provider_call_rows(tmp_writer)
+    assert rows
+    assert all(r["payload"]["caller"] == "planner" for r in rows)
+    assert all(r["payload"]["pipeline_task_id"] == "pipe-1" for r in rows)
+
+
+def test_researcher_node_stamps_caller(tmp_writer):
+    """researcher_node was unwrapped before this PR — a live pipeline
+    run over the observation log showed researcher was the biggest
+    source of caller=null provider_call rows."""
+    from src.runtime import pa_runtime as pr
+
+    class FakeResearcher:
+        def research(self, *a, **k):   # noqa: ARG002
+            _emit_from_fake_llm()
+            return {"summary": "s", "confidence": 90, "key_findings": []}
+
+    rt = object.__new__(pr.PARuntime)
+    rt.researcher = FakeResearcher()
+    rt._route_agent_llm = lambda *a, **k: None
+    rt._update_llm_stats = lambda s: {}
+    rt._carry_preferences = lambda s, x: x
+    rt.vector_memory = type("VM", (), {"add": lambda *a, **k: None})()
+    rt.memory = type("M", (), {"set": lambda *a, **k: None})()
+
+    pr.PARuntime.researcher_node(rt, _fake_state())
+    rows = _provider_call_rows(tmp_writer)
+    assert rows
+    assert all(r["payload"]["caller"] == "researcher" for r in rows)
+    assert all(r["payload"]["pipeline_task_id"] == "pipe-1" for r in rows)
+
+
 # ── runtime_wrapper._loki_think → loki_plan ──────────────────────────
 
 def test_loki_think_propagates_caller_through_to_thread(tmp_writer):
