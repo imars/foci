@@ -75,11 +75,11 @@ Focus state is a single file on the Git spine with optimistic locking (Git itsel
 
 Every node commits to its own `out/<node-id>/…` subtree and opens PRs against the shared repo for anything that crosses nodes. Existing PR-based workflow, unchanged. The Coordinator's job is to batch related PRs into review bundles for Ian when proactivity caps at 3.
 
-### 5.4 Transport is pluggable; Nostr is the first cross-operator backend
+### 5.4 Transport is adapter-based; Nostr is the first cross-operator backend
 
-Transport is a **plugin layer**, not a fixed wire. The claim-based dispatch in §5.1 needs only publish/subscribe primitives + an identity handle; everything else is a backend choice.
+Transport is an **adapter layer**, not a fixed wire. The claim-based dispatch in §5.1 needs only publish/subscribe primitives + an identity handle; everything else is a backend choice. Adapters live in `src/adapters/transports/` alongside the existing LLM adapter conventions.
 
-**Plugin interface (sketch):**
+**Adapter interface (sketch):**
 
 ```python
 class Transport(Protocol):
@@ -99,9 +99,9 @@ class Transport(Protocol):
 
 **Why Nostr first.** The intra-operator backends break once nodes cross the public internet under separate operators (M3+): HMAC-with-pre-shared-secret doesn't scale permissionlessly, inbound HTTP fails behind NAT, fire-and-forget HTTP is unreliable across the open net. Nostr fixes all three — permissionless pub/sub, outbound-initiated relay subscription, events signed by the same keypair the Lightning wallet (§8) is anchored to. One identity, two uses.
 
-**Plugin-ness buys choice, not dilution.** We build Nostr. Other backends are possible but not planned; adding one is additive, not a refactor.
+**Adapters buy choice, not dilution.** We build Nostr. Other backends are possible but not planned; adding one is additive, not a refactor.
 
-**Exit criteria for M3** include: plugin interface merged, Nostr backend shipped, HMAC-HTTP backend conforming to the same interface (so intra- and cross-operator code paths unify).
+**Exit criteria for M3** include: adapter interface merged, Nostr adapter shipped, HMAC-HTTP adapter conforming to the same interface (so intra- and cross-operator code paths unify).
 
 ### 5.5 Observability
 
@@ -115,7 +115,7 @@ Aggregate each node's observation log into the miner (already designed in `self_
 
 **M2 — Role-specific training corpora.** Route each node's observation log into a role-shaped training job via the outsourcing pipeline. Counsel trains on legal correspondence, Ledger on financial reasoning, Design on loki-site hand-fix pairs. Corpora stay role-local; the codebase does not fork.
 
-**M3 — Open specialist onboarding.** A third-party can stand up a new Loki, declare a role lean, and join the guild. Exit criteria: (a) transport plugin interface merged with HMAC-HTTP and Nostr backends both conforming (§5.4), (b) per-operator keypair handshake + trust model designed, (c) Git-spine access pattern for non-write third-party participation specified.
+**M3 — Open specialist onboarding.** A third-party can stand up a new Loki, declare a role lean, and join the guild. Exit criteria: (a) transport adapter interface merged with HMAC-HTTP and Nostr adapters both conforming (§5.4), (b) per-operator keypair handshake + trust model designed, (c) Git-spine access pattern for non-write third-party participation specified.
 
 **M4 — Mesh negotiation (maybe).** Only if M1–M3 show the Coordinator becoming the bottleneck. Default position: stay guild.
 
