@@ -501,7 +501,10 @@ class PARuntime:
                   workspace_root: Optional[str] = None,
                   slug_hint: Optional[str] = None,
                   session_id: Optional[str] = None,
-                  api_task_id: Optional[str] = None) -> Tuple[str, AgentState]:
+                  api_task_id: Optional[str] = None,
+                  sub_project_override: Optional[str] = None,
+                  target_filename_override: Optional[str] = None,
+                  ) -> Tuple[str, AgentState]:
         """Build the initial AgentState for a new pipeline task.
 
         target_mode / target_files are the self-modify pipeline mode
@@ -510,6 +513,13 @@ class PARuntime:
         graph.invoke time — that's the fix for the Increment 1
         finding that post-hoc init_state[key] = val assignments
         were being dropped by LangGraph channel propagation.
+
+        sub_project_override / target_filename_override pin the
+        sub-project layout for a first-time build where the nested
+        path doesn't exist on disk yet (M1 multi-page fan-out). Unlike
+        extract_pinned_file, these overrides don't require the file to
+        exist — the orchestrator drives this call once per page +
+        composition and expects the coder to create the files.
         """
         task_id = uuid.uuid4().hex[:12]
         focus_branch = f"agent/focus-{task_id}"
@@ -540,7 +550,16 @@ class PARuntime:
         sub_project: Optional[str] = None
         pinned_version: Optional[int] = None
         pinned_is_fix = False
-        if target_mode != "in_place" and not workspace_root:
+        # Explicit override wins (M1 multi-page fan-out): the caller
+        # already knows the sub-project and filename and the nested
+        # path doesn't exist on disk yet, so extract_pinned_file would
+        # return None. When the override is set, skip the extractor and
+        # skip the fix-turn flag — a first-time build starts at v0.
+        if sub_project_override:
+            sub_project = sub_project_override
+            if target_filename_override:
+                target_filename = target_filename_override
+        elif target_mode != "in_place" and not workspace_root:
             from src.skills.slug_resolver import extract_pinned_file
             pinned = extract_pinned_file(user_query, self.out_dir)
             if pinned is not None:
@@ -993,6 +1012,7 @@ class PARuntime:
             # so fall back to the inner pipeline task_id.
             turn_id=state.get("api_task_id") or state.get("task_id"),
             project_slug=state.get("task_slug"),
+            sub_project=state.get("sub_project"),
             payload={
                 "manifest_name": manifest.get("name") if isinstance(manifest, dict) else None,
                 "build_steps_count": len(step_state.get("build_steps") or []),
@@ -1057,6 +1077,7 @@ class PARuntime:
             session_id=state.get("session_id"),
             turn_id=state.get("api_task_id") or state.get("task_id"),
             project_slug=state.get("task_slug"),
+            sub_project=state.get("sub_project"),
             payload={
                 "next_role": str(next_role),
                 "output_version": state.get("output_version", 0),
@@ -1323,6 +1344,7 @@ class PARuntime:
             session_id=state.get("session_id"),
             turn_id=state.get("api_task_id") or state.get("task_id"),
             project_slug=state.get("task_slug"),
+            sub_project=state.get("sub_project"),
             payload={
                 "next_role": str(next_role),
                 "success": bool(state.get("success", False)),
