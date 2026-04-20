@@ -382,6 +382,116 @@ def test_registry_returns_none_when_channel_disabled():
 # --- TelegramSkill (planner-facing) ----------------------------------
 
 @pytest.mark.asyncio
+async def test_roundtrip_inbound_then_outbound_uses_same_thread(mock_runtime):
+    """Integration: the thread_id carried by the inbound ChannelEvent
+    is the chat_id the outbound TelegramSkill posts back to — i.e.
+    "Loki replies in the same Telegram thread" (M0 success criterion
+    #1 in the spec).
+
+    Flow: webhook POST → spawn_from_trigger → session metadata stashed →
+    planner reads metadata → TelegramSkill.send_async → adapter POSTs to
+    the same chat_id. No real HTTP in play; adapter is handed a
+    fake async client.
+    """
+    CHAT_ID = 4242
+    MSG_ID = 99
+
+    app = _build_app(mock_runtime, {
+        "enabled": True,
+        "bot_token": "test-token",
+        "webhook_secret": "",
+        "allowed_senders": [12345],
+    })
+    client = TestClient(app)
+
+    inbound = {
+        "update_id": 7,
+        "message": {
+            "message_id": MSG_ID,
+            "chat": {"id": CHAT_ID, "type": "private"},
+            "from": {"id": 12345, "username": "ian"},
+            "text": "ping",
+        },
+    }
+    r = client.post("/api/channels/telegram/webhook", json=inbound)
+    assert r.status_code == 200
+    body = r.json()
+    assert body["status"] == "spawned"
+    session_id = body["session_id"]
+    assert session_id
+
+    # The webhook stashes channel metadata on the session so the planner
+    # has a handle for where to reply. Our fallback writer uses
+    # set_setting(f"session:{sid}:channel", meta) — see webhook.py.
+    from src.memory.session_store import get_session_store
+    meta = get_session_store().get_setting(f"session:{session_id}:channel")
+    assert meta is not None, "webhook did not stash channel metadata"
+    assert meta["channel"] == "telegram"
+    assert str(meta["thread_id"]) == str(CHAT_ID)
+    assert str(meta["reply_to_message_id"]) == str(MSG_ID)
+
+    # Now simulate the outbound path: the planner reads session metadata
+    # and sends via TelegramSkill → adapter.send() → Bot API POST.
+    from src.channels.telegram import adapter as adapter_mod
+    from src.channels.types import SendResult
+
+    captured = {}
+
+    async def fake_adapter_send(target, content, capabilities=None, **kw):
+        captured["target"] = target
+        captured["content"] = content
+        captured["reply_to_message_id"] = kw.get("reply_to_message_id")
+        return SendResult(ok=True, channel="telegram", message_id="1001")
+
+    # Patch the shared adapter singleton so the skill uses our stub.
+    stub = adapter_mod.get_telegram_adapter()
+    real_send = stub.send
+    stub.send = fake_adapter_send  # type: ignore[assignment]
+    try:
+        from src.skills.telegram_skill import get_telegram_skill
+        skill = get_telegram_skill()
+        result = await skill.send_async(
+            chat_id=str(meta["thread_id"]),
+            text="pong",
+            reply_to_message_id=str(meta["reply_to_message_id"]),
+        )
+    finally:
+        stub.send = real_send  # type: ignore[assignment]
+
+    assert result["ok"] is True
+    assert result["message_id"] == "1001"
+    # The outbound POST goes to the same chat_id that sent the inbound —
+    # this is the "reply in the same thread" guarantee.
+    assert captured["target"] == str(CHAT_ID)
+    assert captured["reply_to_message_id"] == str(MSG_ID)
+    assert captured["content"] == "pong"
+
+
+@pytest.mark.live
+@pytest.mark.asyncio
+async def test_live_telegram_getme_smoke():
+    """Opt-in smoke: if TELEGRAM_BOT_TOKEN is set, hit api.telegram.org's
+    /getMe to confirm the token + outbound HTTP path work end-to-end
+    against the real service. Runs only when FOCI_LIVE_TESTS=1 (see
+    tests/conftest.py). Kept minimal — no message send, no bot pollution.
+    """
+    import os
+
+    import httpx
+
+    token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+    if not token:
+        pytest.skip("TELEGRAM_BOT_TOKEN not set")
+
+    async with httpx.AsyncClient(timeout=10.0) as http:
+        resp = await http.get(f"https://api.telegram.org/bot{token}/getMe")
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    assert data.get("ok") is True
+    assert "username" in (data.get("result") or {}), data
+
+
+@pytest.mark.asyncio
 async def test_telegram_skill_send_delegates_to_adapter():
     from src.channels.telegram import adapter as adapter_mod
     from src.skills import telegram_skill as tskill_mod
