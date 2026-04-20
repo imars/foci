@@ -222,6 +222,150 @@ def _classify_error(err_str: str) -> str:
     return "unknown"
 
 
+# ── Provider-call telemetry (schema v2, EventType.PROVIDER_CALL) ────────────
+# LLMWrapper throws away every usage block the SDKs hand back. Extract the
+# canonical {input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens}
+# shape and emit one observation event per successful call so the miner
+# can aggregate per-provider spend without scraping each dashboard.
+
+def _extract_usage(result: Any) -> dict:
+    """Best-effort usage extraction across LangChain-wrapped SDKs.
+
+    LangChain normalises most providers onto ``AIMessage.usage_metadata``
+    ({'input_tokens', 'output_tokens', 'total_tokens', ...}). Anthropic
+    via langchain-anthropic also exposes cache tokens under
+    ``input_token_details``. Raw OpenAI-compat providers (ChatOpenAI
+    base_url=…) put it in ``response_metadata['token_usage']``. Providers
+    that don't surface usage (Cloudflare, HF endpoint, local Ollama in
+    some configs) fall through with zeros and ``cache_*`` as ``None`` —
+    the miner renders those as 0 and the PR #350 docstring flags it.
+    """
+    msg = None
+    if result is not None:
+        if hasattr(result, "generations") and result.generations:
+            try:
+                msg = result.generations[0].message
+            except (IndexError, AttributeError):
+                msg = None
+        elif hasattr(result, "content") or hasattr(result, "usage_metadata"):
+            msg = result
+
+    input_tokens = 0
+    output_tokens = 0
+    cache_read: Optional[int] = None
+    cache_creation: Optional[int] = None
+
+    if msg is not None:
+        usage_meta = getattr(msg, "usage_metadata", None) or {}
+        if isinstance(usage_meta, dict) and usage_meta:
+            input_tokens = int(usage_meta.get("input_tokens") or 0)
+            output_tokens = int(usage_meta.get("output_tokens") or 0)
+            details = usage_meta.get("input_token_details") or {}
+            if isinstance(details, dict):
+                if "cache_read" in details:
+                    cache_read = int(details.get("cache_read") or 0)
+                if "cache_creation" in details:
+                    cache_creation = int(details.get("cache_creation") or 0)
+
+        if input_tokens == 0 and output_tokens == 0:
+            rm = getattr(msg, "response_metadata", None) or {}
+            if isinstance(rm, dict):
+                tu = rm.get("token_usage") or rm.get("usage") or {}
+                if isinstance(tu, dict):
+                    input_tokens = int(
+                        tu.get("prompt_tokens") or tu.get("input_tokens") or 0
+                    )
+                    output_tokens = int(
+                        tu.get("completion_tokens") or tu.get("output_tokens") or 0
+                    )
+                    if cache_read is None and "cache_read_input_tokens" in tu:
+                        cache_read = int(tu.get("cache_read_input_tokens") or 0)
+                    if cache_creation is None and "cache_creation_input_tokens" in tu:
+                        cache_creation = int(tu.get("cache_creation_input_tokens") or 0)
+
+    return {
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "cache_read_tokens": cache_read,
+        "cache_creation_tokens": cache_creation,
+    }
+
+
+def _model_id_of(llm: Any) -> Optional[str]:
+    """Best-effort model id for any ChatModel-ish instance."""
+    for attr in ("model", "model_name", "repo_id"):
+        val = getattr(llm, attr, None)
+        if isinstance(val, str) and val:
+            return val
+    return None
+
+
+def _emit_provider_call(
+    *,
+    provider: str,
+    model: Optional[str],
+    result: Any,
+    latency_ms: float,
+    status: str = "ok",
+    error_type: Optional[str] = None,
+) -> None:
+    """Record one PROVIDER_CALL event. Never raises — telemetry must not
+    break the hot path. Merges into the active usage accumulator if one
+    is installed via ``call_context`` so node-level events (coder_run,
+    tester_verdict) can stamp their own totals."""
+    try:
+        from src.observation import (
+            EventType,
+            Layer,
+            get_call_context,
+            record,
+        )
+        ctx = get_call_context()
+        usage = _extract_usage(result)
+        payload = {
+            "provider": provider,
+            "model": model,
+            "input_tokens": usage["input_tokens"],
+            "output_tokens": usage["output_tokens"],
+            "cache_read_tokens": usage["cache_read_tokens"],
+            "cache_creation_tokens": usage["cache_creation_tokens"],
+            "latency_ms": int(max(0.0, latency_ms)),
+            "status": status,
+            "error_type": error_type,
+            "pipeline_task_id": ctx.get("pipeline_task_id"),
+            "caller": ctx.get("caller"),
+        }
+        record(
+            layer=Layer.L2,                   # LLMWrapper sits under any layer; default to L2.
+            event_type=EventType.PROVIDER_CALL,
+            session_id=ctx.get("session_id"),
+            turn_id=ctx.get("turn_id"),
+            payload=payload,
+        )
+        # Accumulate into the active context so coder_run/tester_verdict
+        # can include event-level totals.
+        acc = ctx.get("_usage_accumulator")
+        if isinstance(acc, dict):
+            acc["input_tokens"] = int(acc.get("input_tokens") or 0) + usage["input_tokens"]
+            acc["output_tokens"] = int(acc.get("output_tokens") or 0) + usage["output_tokens"]
+            if usage["cache_read_tokens"] is not None:
+                acc["cache_read_tokens"] = int(acc.get("cache_read_tokens") or 0) + usage["cache_read_tokens"]
+            if usage["cache_creation_tokens"] is not None:
+                acc["cache_creation_tokens"] = int(acc.get("cache_creation_tokens") or 0) + usage["cache_creation_tokens"]
+            acc["provider_calls"] = int(acc.get("provider_calls") or 0) + 1
+            acc["provider"] = provider
+    except Exception as e:                                      # noqa: BLE001
+        # Never propagate — match the observation.record() contract.
+        try:
+            import sys as _sys
+            print(
+                f"⚠️ [provider_call] emit failed: {type(e).__name__}: {e}",
+                file=_sys.stderr,
+            )
+        except Exception:
+            pass
+
+
 class MockLLM(BaseChatModel):
     """Fully LangChain-compatible mock LLM (inherits BaseChatModel).
     CRITICAL: task-aware responses — detects keywords in the prompt and returns realistic code/content.
@@ -409,12 +553,17 @@ class HistoryTruncatingWrapper(BaseChatModel):
                 health.record_robin_usage(_sname, _est_tokens)
                 with self._rate_lock:
                     object.__setattr__(self, "_rate_limit_retries", 0)
-                return ChatResult(generations=[ChatGeneration(message=result)])
+                chat_result = ChatResult(generations=[ChatGeneration(message=result)])
+                _emit_provider_call(provider=_sname, model=_model_id_of(_sllm),
+                                    result=chat_result, latency_ms=_latency)
+                return chat_result
             elif hasattr(self.llm, "_generate"):
                 result = self.llm._generate(messages, stop=stop, **kwargs)
                 _latency = (time.time() - _start) * 1000
                 health.record_success(_provider, _latency)
                 health.record_robin_usage(_provider, _estimate_tokens(messages))
+                _emit_provider_call(provider=_provider, model=_model_id_of(self.llm),
+                                    result=result, latency_ms=_latency)
                 return result
             else:
                 result = self.llm.invoke(messages, **kwargs)
@@ -423,11 +572,24 @@ class HistoryTruncatingWrapper(BaseChatModel):
                 health.record_robin_usage(_provider, _estimate_tokens(messages))
                 with self._rate_lock:
                     object.__setattr__(self, "_rate_limit_retries", 0)
-                return ChatResult(generations=[ChatGeneration(message=result)])
+                chat_result = ChatResult(generations=[ChatGeneration(message=result)])
+                _emit_provider_call(provider=_provider, model=_model_id_of(self.llm),
+                                    result=chat_result, latency_ms=_latency)
+                return chat_result
         except Exception as e:
             err = str(e).lower()
             _err_type = _classify_error(err)
-            health.record_failure(_spread_target[0] if _spread_target else _provider, _err_type)
+            _failed_pname = _spread_target[0] if _spread_target else _provider
+            _failed_llm = _spread_target[1] if _spread_target else self.llm
+            health.record_failure(_failed_pname, _err_type)
+            _emit_provider_call(
+                provider=_failed_pname,
+                model=_model_id_of(_failed_llm),
+                result=None,
+                latency_ms=(time.time() - _start) * 1000 if '_start' in locals() else 0,
+                status=_err_type if _err_type in ("rate_limit", "auth", "timeout") else "error",
+                error_type=_err_type,
+            )
 
             _is_permanent = _err_type in ("auth", "model_not_found", "insufficient_balance", "no_access")
             _is_retriable = _err_type in ("rate_limit",) or _is_permanent
@@ -471,6 +633,7 @@ class HistoryTruncatingWrapper(BaseChatModel):
                 # Phase 1: Race first N providers in parallel
                 if available:
                     to_race = available[:race_count]
+                    _race_start = time.time()
                     race_result = _race_providers(to_race, messages, kwargs, timeout=race_timeout)
                     if race_result:
                         chat_result, winning_llm, winner_name = race_result
@@ -478,6 +641,9 @@ class HistoryTruncatingWrapper(BaseChatModel):
                         with self._rate_lock:
                             object.__setattr__(self, "_rate_limit_retries", 0)
                         print(f"✅ [LLMWrapper] Switched to {winner_name} (via race)")
+                        _emit_provider_call(provider=winner_name, model=_model_id_of(winning_llm),
+                                            result=chat_result,
+                                            latency_ms=(time.time() - _race_start) * 1000)
                         return chat_result
 
                     # Phase 2: Sequential fallback on remaining providers
@@ -487,12 +653,16 @@ class HistoryTruncatingWrapper(BaseChatModel):
                             print(f"🔄 [LLMWrapper] Sequential fallback: {pname}")
                             _start = time.time()
                             result = llm_instance.invoke(messages, **kwargs)
-                            health.record_success(pname, (time.time() - _start) * 1000)
+                            _latency = (time.time() - _start) * 1000
+                            health.record_success(pname, _latency)
                             object.__setattr__(self, "llm", llm_instance)
                             with self._rate_lock:
                                 object.__setattr__(self, "_rate_limit_retries", 0)
                             print(f"✅ [LLMWrapper] Switched to {pname} (sequential)")
-                            return ChatResult(generations=[ChatGeneration(message=result)])
+                            chat_result = ChatResult(generations=[ChatGeneration(message=result)])
+                            _emit_provider_call(provider=pname, model=_model_id_of(llm_instance),
+                                                result=chat_result, latency_ms=_latency)
+                            return chat_result
                         except Exception as seq_e:
                             health.record_failure(pname, _classify_error(str(seq_e)))
                             print(f"   ↳ {pname} failed: {type(seq_e).__name__}")
@@ -503,14 +673,19 @@ class HistoryTruncatingWrapper(BaseChatModel):
                 if hf_token:
                     try:
                         print("🔄 [LLMWrapper] Trying HuggingFace fallback...")
+                        _start = time.time()
                         endpoint = HuggingFaceEndpoint(repo_id="Qwen/Qwen2.5-7B-Instruct", task="text-generation", huggingfacehub_api_token=hf_token, temperature=0.7, max_new_tokens=1024)
                         hf_llm = ChatHuggingFace(llm=endpoint)
                         result = hf_llm.invoke(messages, **kwargs)
+                        _latency = (time.time() - _start) * 1000
                         object.__setattr__(self, "llm", hf_llm)
                         with self._rate_lock:
                             object.__setattr__(self, "_rate_limit_retries", 0)
                         print("✅ [LLMWrapper] Switched to HuggingFace")
-                        return ChatResult(generations=[ChatGeneration(message=result)])
+                        chat_result = ChatResult(generations=[ChatGeneration(message=result)])
+                        _emit_provider_call(provider="hf", model=_model_id_of(hf_llm),
+                                            result=chat_result, latency_ms=_latency)
+                        return chat_result
                     except Exception as hf_e:
                         print(f"⚠️ [LLMWrapper] HuggingFace also failed: {hf_e}")
 
@@ -521,13 +696,18 @@ class HistoryTruncatingWrapper(BaseChatModel):
                 for cloud_model in cloud_models:
                     try:
                         print(f"🔄 [LLMWrapper] Trying cloud Ollama: {cloud_model}")
+                        _start = time.time()
                         cloud_llm = ChatOllama(model=cloud_model, base_url=ollama_host, temperature=0.3, timeout=600)
                         result = cloud_llm.invoke(messages, **kwargs)
+                        _latency = (time.time() - _start) * 1000
                         object.__setattr__(self, "llm", cloud_llm)
                         with self._rate_lock:
                             object.__setattr__(self, "_rate_limit_retries", 0)
                         print(f"✅ [LLMWrapper] Switched to cloud Ollama ({cloud_model})")
-                        return ChatResult(generations=[ChatGeneration(message=result)])
+                        chat_result = ChatResult(generations=[ChatGeneration(message=result)])
+                        _emit_provider_call(provider="ollama-cloud", model=cloud_model,
+                                            result=chat_result, latency_ms=_latency)
+                        return chat_result
                     except Exception:
                         continue
 
@@ -536,13 +716,18 @@ class HistoryTruncatingWrapper(BaseChatModel):
                 for local_model in local_models:
                     try:
                         print(f"🔄 [LLMWrapper] Trying local Ollama: {local_model}")
+                        _start = time.time()
                         local_llm = ChatOllama(model=local_model, base_url=ollama_host, temperature=0.3, timeout=120)
                         result = local_llm.invoke(messages, **kwargs)
+                        _latency = (time.time() - _start) * 1000
                         object.__setattr__(self, "llm", local_llm)
                         with self._rate_lock:
                             object.__setattr__(self, "_rate_limit_retries", 0)
                         print(f"✅ [LLMWrapper] Switched to local Ollama ({local_model})")
-                        return ChatResult(generations=[ChatGeneration(message=result)])
+                        chat_result = ChatResult(generations=[ChatGeneration(message=result)])
+                        _emit_provider_call(provider="ollama-local", model=local_model,
+                                            result=chat_result, latency_ms=_latency)
+                        return chat_result
                     except Exception:
                         continue
 
