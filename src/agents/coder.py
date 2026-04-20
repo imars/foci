@@ -32,18 +32,18 @@ with open(BOOTSTRAP_PATH, encoding="utf-8") as f:
 
 
 def _resolve_system_prompt(raw: str, cfg: dict) -> str:
-    """Apply the deferred-skill-schema transform (focus_012 increment 1).
+    """Apply the deferred-skill-schema transform (focus_012 increment 1)
+    and append promoted invariants (M2 of self_improvement_loop.md).
 
-    Default behaviour (`skills.eager_load=true`) returns the prompt
-    unchanged, so the existing pipeline path is byte-identical. With
-    `skills.eager_load=false` the verbose "MCP LAYER" boilerplate is
-    stripped and replaced with the compact skill registry index —
-    agents fetch full skill schemas on demand via
-    `SkillRegistry.schema_text(names=[...])`.
+    Default behaviour (`skills.eager_load=true`) returns the prompt with
+    promoted invariants appended. With `skills.eager_load=false` the
+    verbose "MCP LAYER" boilerplate is stripped and replaced with the
+    compact skill registry index — agents fetch full skill schemas on
+    demand via `SkillRegistry.schema_text(names=[...])`.
     """
     skills_cfg = (cfg.get("skills") or {})
     if skills_cfg.get("eager_load", True):
-        return raw
+        return _append_promoted_invariants(raw)
     stripped = re.sub(
         r"\n\s*MCP LAYER:.*?(?=\n\s*CRITICAL)",
         "\n",
@@ -57,7 +57,32 @@ def _resolve_system_prompt(raw: str, cfg: dict) -> str:
         index = ""
     if index:
         stripped = stripped.rstrip() + "\n\n" + index + "\n"
-    return stripped
+    return _append_promoted_invariants(stripped)
+
+
+_PROMOTIONS_PATH = Path(__file__).parent / "coder_promotions.yaml"
+
+
+def _append_promoted_invariants(prompt: str) -> str:
+    """Append the M2 promoted-invariants block when coder_promotions.yaml
+    has entries. Returns the prompt unchanged when the file is missing,
+    empty, or unreadable — promotion must never break boot.
+    """
+    try:
+        if not _PROMOTIONS_PATH.exists():
+            return prompt
+        with open(_PROMOTIONS_PATH, encoding="utf-8") as f:
+            data = yaml.safe_load(f) or {}
+        invariants = data.get("invariants") or []
+        if not invariants:
+            return prompt
+        from src.learner.promotions import render_invariants_block
+        block = render_invariants_block(invariants)
+    except Exception:  # noqa: BLE001
+        return prompt
+    if not block:
+        return prompt
+    return prompt.rstrip() + "\n\n" + block + "\n"
 
 
 CODER_SYSTEM_PROMPT = _resolve_system_prompt(_BOOTSTRAP["system_prompt"], _BOOTSTRAP)
