@@ -114,6 +114,18 @@ def test_planner_prompt_rejects_welcome_boilerplate_explicitly():
     )
 
 
+def test_planner_prompt_bans_help_desk_question_tail():
+    """Follow-up smoke (post-voice-injection iteration): the first
+    live reply landed the mythic register but still ended with
+    "What task should I tackle first?" — a support-ticket tail that
+    begs for work instead of inviting it. The preamble names this
+    specific phrase and the don't-end-with-a-help-desk-question rule
+    so the LLM can't fall back into it."""
+    p = _run_plan().last_prompt
+    assert "What task should I tackle first?" in p
+    assert "help-desk question" in p
+
+
 # ── orchestration must still work ──────────────────────────────────
 
 def test_voice_injection_does_not_break_orchestration_rules():
