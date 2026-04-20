@@ -985,15 +985,16 @@ class CoderAgent:
         messages = list(state.get("messages", []))
 
         ctx = self._parse_task_context(messages)
-        target_filename = ctx["target_filename"]
-        # In in_place mode, the authoritative target_filename comes
-        # from state (populated by add_task from target_files[0]).
-        # Parsing from messages can pick up stale filenames across
-        # tester-feedback cycles.
-        if state.get("target_mode") == "in_place":
-            state_filename = state.get("target_filename")
-            if state_filename:
-                target_filename = state_filename
+        # state["target_filename"] is the authoritative value — add_task
+        # pins it from sub-project routing (M3), in_place mode pins from
+        # target_files[0], and tester feedback can swap its extension.
+        # Message parsing is a legacy fallback for orchestrators that
+        # don't populate state; using it as the primary source lets a
+        # stale prior task_msg or a fresh slug-derived filename override
+        # the pinned basename and miss the sub-project fixture (M3.1 —
+        # the basename leg of PR #346's three-way fix).
+        state_filename = state.get("target_filename")
+        target_filename = state_filename or ctx["target_filename"]
         user_request = ctx["user_request"]
         tester_feedback = ctx["tester_feedback"]
 

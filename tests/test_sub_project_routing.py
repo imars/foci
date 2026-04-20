@@ -151,6 +151,52 @@ def test_coder_resolve_existing_path_honours_sub_project(m0_fixture):
         "out", "equation-solver", "display-tex", "v1", "display-tex.html")
 
 
+def test_coder_prefers_state_target_filename_over_message_parsing():
+    """M3.1 regression: coder must honour the pinned basename from state.
+
+    Before this fix, ``CoderAgent.code`` derived ``target_filename`` from
+    parsing the executor's task_msg (``"Target filename: …"``). In the M0
+    scenario the pinned basename was ``display-tex.html`` but the coder
+    ended up reading ``equation-solver.html`` (the slug-default) inside
+    the sub-project dir — INITIAL BUILD fired, fixture-less, and the
+    fix-turn contract couldn't find the right file.
+
+    State is the authoritative source (set by ``add_task``'s sub-project
+    routing, by in_place's ``target_files[0]``, or by tester extension
+    override). Message parsing stays as a fallback for orchestrators
+    that don't populate state.
+
+    We verify the preference logic at the source level — spinning up the
+    full async ``code()`` pathway requires an LLM, tools, config, etc.,
+    and the leak is a single expression in the function's prologue that
+    is trivially regex-grepable.
+    """
+    import re
+    from pathlib import Path as _P
+    source = (_P(__file__).resolve().parent.parent
+              / "src/agents/coder.py").read_text(encoding="utf-8")
+    # Find the target_filename resolution block inside `async def code`.
+    in_code_fn = source.split("async def code(self, state:", 1)[-1]
+    prologue = in_code_fn[:2000]
+    # The pinned-basename win must not be gated on in_place mode.
+    assert re.search(
+        r"state_filename\s*=\s*state\.get\(['\"]target_filename['\"]\)",
+        prologue), (
+            "code() must fetch state['target_filename'] unconditionally")
+    # And it must be preferred over the ctx value — either via `or`
+    # coalesce or an explicit if-set override that isn't gated on mode.
+    # (We check "not gated on in_place" by confirming the assignment
+    # is not nested in an `if state.get("target_mode") == "in_place"` block.)
+    gated = re.search(
+        r'if\s+state\.get\(["\']target_mode["\']\)\s*==\s*["\']in_place["\']:'
+        r'[\s\S]{0,120}target_filename\s*=\s*state_filename',
+        prologue)
+    assert not gated, (
+        "pinned-basename win must apply in sandbox mode too — "
+        "M3.1 scenario has target_mode=None and needs the pinned "
+        "display-tex.html from add_task, not the slug default")
+
+
 def test_coder_read_missing_sub_project_fallback(m0_fixture):
     """Without sub_project set, the coder reads from the top-level layout.
 

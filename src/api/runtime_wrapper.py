@@ -4186,10 +4186,16 @@ class EventEmittingRuntime(PARuntime):
 
             if is_iterative:
                 print(f"🔄 [Pipeline] Iterative mode: reusing slug={prior_slug}, injecting {len(prior_source)} chars of prior source")
+                # Sub-project routing (M3) pins task_slug / sub_project /
+                # target_filename to an explicit out/<app>/<sub>/…/<file>
+                # reference in the prompt. That user intent is more
+                # specific than session-carried prior state, so don't
+                # clobber it with last-turn's slug/filename.
+                pinned_sub_project = bool(init_state.get("sub_project"))
                 # Reuse the prior task slug and filename so output stays in the same dir
-                if prior_slug:
+                if prior_slug and not pinned_sub_project:
                     init_state["task_slug"] = prior_slug
-                if prior_filename:
+                if prior_filename and not pinned_sub_project:
                     from pathlib import Path
                     # Check if prior extension still matches what this query should produce.
                     # e.g., prior run produced .rs but query now matches web_keywords → .html
