@@ -16,7 +16,7 @@ The name is "voice-chat" rather than "voice-mode" because Heimdall's frame is th
 ## 2. Core design rules
 
 1. **Audio is a capability, not a channel.** STT and TTS belong to a shared `src/audio/` module that Heimdall adapters call into. Telegram voice notes, WhatsApp audio, Signal voice messages, email-with-audio-attachment — all reuse the same STT/TTS path. No per-channel speech stacks.
-2. **Local-first, cloud-fallback.** STT runs on the host via `faster-whisper` by default. TTS runs against ElevenLabs for the primary trickster voice with `piper` as the local fallback tier. The local path must always work, even if it's rougher. Falling back to cloud is a quota/latency choice, not a correctness requirement.
+2. **Reuse what's already wired; keep a local tier for resilience.** STT rides the existing `/api/transcribe` cascade (Groq → OpenAI → OpenRouter, `src/api/server.py:1559`); a `faster-whisper` local tier lands as the last fallback for offline/privacy. TTS is greenfield — ElevenLabs primary for the trickster voice, `piper` as local fallback. The local path must always work, even if it's rougher; cloud-first is a latency/quality choice on the default path, not an always-cloud policy.
 3. **Inbound voice → text reply is the default.** Users send voice because *typing* is hard, not because *reading* is hard. Replies stay text by default. Audio-out is opt-in per sender (`channels.telegram.audio_reply: true`) and rate-shaped separately.
 4. **Spoken voice is a separate voice profile, not a flag.** `voices/loki/voice_spoken.yaml` — different identity files, different never-list, different sentence-length calibration — lives next to `voice.yaml` and is selected by the adapter when the reply medium is audio. One source of truth for written Loki, one source for spoken Loki, no overlays fighting each other at prompt-assembly time.
 5. **Markdown is not audio.** The planner sometimes emits code blocks, bullet lists, em-dashes, and compressed clauses that read gorgeously on screen and sound terrible when spoken. A **speech-normalization** step between planner output and TTS strips code fences, expands lists, swaps em-dashes for commas or pauses, and refuses to read URLs aloud beyond their domain.
@@ -24,13 +24,15 @@ The name is "voice-chat" rather than "voice-mode" because Heimdall's frame is th
 
 ## 3. Provider picks
 
-### 3.1 STT — `faster-whisper` (local), Groq Whisper API (fallback)
+### 3.1 STT — reuse the existing cascade (Groq → OpenAI → OpenRouter), faster-whisper as an added local tier
 
-**Primary: `faster-whisper` with the `small.en` model, on-host, CPU or Metal.** Runs in ~1.5× realtime on an M-series Mac for `small.en`, ~0.5× realtime for `base.en`. Accuracy is good enough for conversational English; the `.en` variant skips the language-detection step and saves ~200ms on short clips. Model weights are ~500MB; one-time download, cached to `~/.cache/foci/whisper/`.
+Foci already has Whisper wired up. `src/api/server.py:1559-1650` implements `/api/transcribe` with a provider cascade — Groq's `whisper-large-v3-turbo` first, OpenAI's `whisper-1` second, OpenRouter's `openai/whisper-1` third — driven by whichever `*_API_KEY` is present. The web UI's MediaRecorder path (`ui/src/components/InputBar.svelte` → `transcribeAudio` in `ui/src/lib/api.js`) posts audio blobs to this endpoint. It works today, it is live, and any new voice surface should ride it rather than stand up a parallel STT stack.
 
-**Fallback: Groq Whisper-Large-v3, via Groq API.** When the local transcription takes >3s or fails, the adapter posts the audio blob to Groq. Groq's Whisper latency is ~300ms for ≤10s clips — meaningfully faster than OpenAI's hosted Whisper, comparable cost, no telemetry concerns beyond the usual. Deepgram and AssemblyAI both price-competitive but neither matters for the single-user personal-AI profile.
+**Primary: the existing cascade.** The Telegram adapter's voice-note handler downloads the OGG/OPUS blob from Telegram's CDN, then calls the same code path `/api/transcribe` exposes. Factor the inside of `transcribe_audio` into a reusable `src/audio/stt.py` helper so the HTTP endpoint and the adapter share one implementation; the endpoint becomes a thin wrapper. Cascade ordering is unchanged — Groq's `whisper-large-v3-turbo` is ~300ms for ≤10s clips and is the *already-winning* pick for exactly the reason the heimdall-style latency budget requires.
 
-**Not picked:** Whisper-via-OpenAI-API — slower than Groq, no accuracy edge. Deepgram/AssemblyAI — optimized for streaming call-center use; wrong shape for short voice notes. Apple SFSpeechRecognizer — macOS-only, locks us to the Mac node.
+**Added tier: `faster-whisper` local, opt-in.** Kept on the table for two reasons the existing cascade cannot satisfy: (a) **offline / network-down resilience** — if every cloud key fails, local Whisper keeps voice-chat working at degraded latency; (b) **privacy-sensitive clips** — a future per-sender config flag ("this sender's audio never leaves the host") needs a local-only path. Ship it as the cascade's *last* fallback, after OpenRouter, behind `channels.telegram.stt.local_fallback: true`. Model weights cached to `~/.cache/foci/whisper/`; `small.en` default. This is explicitly a resilience/privacy tier, not the default — the cloud cascade is faster on commodity hardware and already works.
+
+**Not picked:** Deepgram/AssemblyAI — optimized for streaming call-center use, wrong shape for short voice notes, no value-add over Groq for this profile. Apple SFSpeechRecognizer — macOS-only, locks us to the Mac node.
 
 ### 3.2 TTS — ElevenLabs (primary), Piper (local fallback)
 
@@ -98,11 +100,11 @@ Target P50 for voice-note → text reply: **3.5s**, measured from Telegram's web
 
 - Telegram webhook → adapter handler: ~100ms
 - OGG/OPUS download from Telegram's CDN: ~150ms (typical 5–15s voice note, ~50KB)
-- STT (`faster-whisper small.en` on M-series): ~800ms for a 10s clip
+- STT (Groq `whisper-large-v3-turbo` cascade primary): ~300ms for a 10s clip
 - `spawn_from_trigger` + session setup: ~150ms
 - Planner LLM call (Sonnet default): ~1500ms
 - Telegram `sendMessage`: ~200ms
-- **Budget headroom: ~600ms** for log writes, capability checks, normalization.
+- **Budget headroom: ~1100ms** for log writes, capability checks, normalization, and slack against the `whisper-large-v3-turbo` tail latency. Local-fallback path (faster-whisper on host) is ~800ms and still fits the P50; the headroom shrinks to ~600ms but the budget holds.
 
 Target P50 for voice-note → voice reply (opt-in M1): **6s.** TTS adds ~1.5s (ElevenLabs Turbo v2.5 for a ~15–25-word reply) plus ~600ms to upload the OGG back to Telegram. P95 on the audio path is allowed to drift past 10s before it's a bug; P50 past 7s is.
 
@@ -112,7 +114,7 @@ Regressions past budget trip the Groq STT fallback (if STT was the culprit) and 
 
 **Daily caps, enforced in `src/audio/quota.py`:**
 
-- STT: ~free at the default local path. When Groq fallback is active, cap at **30 minutes of audio / day**. At ~$0.04/hr that's ~$0.60 worst case — a trivial number, but the cap exists to cage a misconfigured loop, not for billing control.
+- STT: **30 minutes of cloud-transcribed audio / day** across the whole cascade. At Groq's ~$0.04/hr that's ~$0.60 worst case — a trivial number, but the cap exists to cage a misconfigured loop, not for billing control. On breach, the cascade rolls forward to the local `faster-whisper` tier for the rest of the day (degrades from ~300ms to ~800ms per clip).
 - TTS: **5 minutes of synthesized audio / day** via ElevenLabs. Typical reply is 5–10s of audio; 5 minutes is 30–60 replies. Beyond that, fallback to Piper without notifying the sender (quieter degradation than a failure message).
 
 Cost is read, not estimated — both providers return character/audio counts on the response; the quota ledger reads the real number. Breach behaviour is *silent fallback*, not *error-out* — the voice path should never fail closed just because it got expensive. An operator notification via PushNotification fires on the first fallback of the day; subsequent fallbacks that day are silent until the next UTC reset.
@@ -132,13 +134,15 @@ Cost is read, not estimated — both providers return character/audio counts on 
 
 ## 10. Milestones
 
-**M0 — inbound voice → text reply.** `src/audio/stt.py` with `faster-whisper` local + Groq fallback. Telegram adapter's `handle_inbound` parses voice-note payloads, downloads the OGG, transcribes, and builds a `ChannelEvent` with the transcript and `source=voice`. Planner replies in text using the *existing* `voices/loki/voice.yaml` persona from [PR #364](https://github.com/imars/foci/pull/364). Destructive-action confirmation gate (§9) lands here. No TTS. No spoken-voice profile. **Smallest visible win** — the STT half shipped end-to-end, the expensive half deferred.
+**M0 — inbound voice → text reply.** Factor the existing `/api/transcribe` cascade (Groq → OpenAI → OpenRouter) into `src/audio/stt.py`; the HTTP endpoint becomes a wrapper. Telegram adapter's `handle_inbound` parses voice-note payloads, downloads the OGG from Telegram's CDN, calls the shared helper, and builds a `ChannelEvent` with the transcript and `source=voice`. Planner replies in text using the *existing* `voices/loki/voice.yaml` persona from [PR #364](https://github.com/imars/foci/pull/364). Destructive-action confirmation gate (§9) lands here. No TTS. No spoken-voice profile. No `faster-whisper` local tier yet (the cascade covers it). **Smallest visible win** — the STT half shipped end-to-end on infrastructure that's already running, the expensive half deferred.
+
+**M0.5 — `faster-whisper` local tier (small, optional).** Add the local fallback behind `channels.telegram.stt.local_fallback: true`. One-time weight download, cached to `~/.cache/foci/whisper/`. Trips when every cloud key is missing or the daily cap is breached. Explicitly a resilience milestone, not a feature milestone — it earns its place only if the cloud cascade falls over in practice.
 
 **M1 — outbound TTS, opt-in per sender.** `src/audio/tts.py` with ElevenLabs primary + Piper fallback. `src/audio/normalize.py` — the markdown → speakable text step. Telegram adapter's `send()` gains `medium="audio"` and produces a voice-note. `channels.telegram.senders.<id>.audio_reply` wiring. Still using the written-voice profile — the mismatch between written-voice prompts and spoken-voice output is observable here, which is the motivation for M2.
 
 **M2 — spoken-Loki voice profile.** `voices/loki/voice_spoken.yaml` + `voices/loki/spoken_register.md`. The planner selects the voice based on outbound medium, as in §4. Tuning-fork calibration for spoken audio — a small corpus of "this sounds right read aloud" snippets the post-draft voice-resonance check compares against, parallel to `VOICE_TUNING_FORKS.md`'s role for written Loki.
 
-**M3 — cost & latency hardening (evidence-gated).** Real data from M1+M2 reveals where the actual P50 sits. Likely work: Cartesia bake-off vs ElevenLabs (cheaper + faster if quality holds); Groq-vs-local-Whisper threshold tuning; whether `base.en` or `small.en` is the right default on the real distribution of clip lengths. Gated on having ≥1000 real voice-chat turns to measure over.
+**M3 — cost & latency hardening (evidence-gated).** Real data from M1+M2 reveals where the actual P50 sits. Likely work: Cartesia bake-off vs ElevenLabs (cheaper + faster if quality holds); whether the Groq-first cascade order still wins (OpenAI may have closed the gap); whether `base.en` or `small.en` is the right default on the `faster-whisper` local tier for the real distribution of clip lengths. Gated on having ≥1000 real voice-chat turns to measure over.
 
 **Deferred, explicitly:** streaming STT (transcribe while the user is still speaking); wake-word / always-on listening (a native-app concern, Heimdall §8's M3 territory); multi-speaker diarization (group chats); non-English STT (`.en` model is fine for v0.1).
 
