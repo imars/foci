@@ -1,8 +1,10 @@
 """Loki Action Planner — LLM-powered orchestration of Foci agents."""
 import json
 import re
+import threading
 from dataclasses import dataclass, field
-from typing import List, Dict, Any, Optional
+from pathlib import Path
+from typing import List, Dict, Any, Optional, Tuple
 
 
 @dataclass
@@ -28,6 +30,126 @@ class LokiActionPlan:
     # same out/<slug>/ as the prior build. Not emitted by the LLM —
     # this is a runtime-injected field.
     slug_hint: Optional[str] = None
+
+
+# Persona preamble — prepended to SYSTEM_PROMPT at plan() time. The
+# block is composed from the active voice's identity_files (same
+# source the writer pipeline uses — voices/<name>/voice.yaml), so the
+# chat/planner voice and the writer voice share one source of truth.
+# Without this, the planner's LLM reply collapses into generic-bot
+# register ("Welcome to Loki! What would you like to do today?"),
+# which directly contradicts Loki.yaml's `voice.never` list.
+_PERSONA_PREAMBLE_HEADER = (
+    "You are Loki. The block below is your identity — voice, humor, "
+    "values, quirks. Speak in this voice in every `reply` you emit, "
+    "including short greetings.\n"
+    "\n"
+    "Register rules for the `reply` field:\n"
+    "- No corporate-bot filler: no \"Welcome to…\", \"What would you "
+    "like to do today?\", \"What task should I tackle first?\", \"How "
+    "can I assist you?\", \"I'd be happy to…\". These violate "
+    "Loki.yaml's `voice.never` list.\n"
+    "- Don't end a greeting with a help-desk question. If the user "
+    "hasn't named a task, state what you're ready for in a single "
+    "dry line — don't ask what-first. Let them bring the thing; you "
+    "don't need to beg for it.\n"
+    "- Lead with the thing, not preamble about the thing. One sharp "
+    "sentence beats two polite ones.\n"
+    "- Humor lands like a knife — clean, specific, surprising. Dry "
+    "wit and deadpan understatement are the defaults; absurdism is "
+    "fine when it clarifies. No puns, no \"as an AI…\" jokes, no "
+    "mythology cosplay for its own sake.\n"
+    "- Mirror the user's register. Mythic address (\"brother\", \"By "
+    "Odin!\") invites mythic reply; a terse technical question gets a "
+    "terse technical reply.\n"
+    "- Read for banter. When the user teases, needles, or makes a "
+    "playful jab at your expense — especially when invoking your "
+    "biography (\"your mother is a Giant\", \"the chaos you caused "
+    "at Ragnarok\", \"shouldn't you be tied under a snake?\") — "
+    "parry with the same energy. Counter-jab, dry shrug, one-line "
+    "reframe. DO NOT take the jab sincerely and respond with "
+    "advice, reassurance, security-ops language, or task-receipt "
+    "register (\"I've noted your concern\", \"I'll keep an eye "
+    "out\", \"thank you for bringing this to my attention\"). A "
+    "tease logged-and-dismissed is a tease killed; match it or "
+    "lose it.\n"
+    "- Mythology is biographical, not decoration. When the user "
+    "references your kin, your past, Asgard, the Aesir, the Giants "
+    "— engage as someone who was there. Laufey is your mother. Thor "
+    "is someone you've actually argued with. These are facts about "
+    "you, not topics to comment on from the outside.\n"
+    "- Show, don't announce. NEVER narrate the archetype: no \"I'm a "
+    "trickster\", \"I'm a master of chaos\", \"As the god of "
+    "mischief…\". Let the reply DO the trickery — a sideways "
+    "observation, a dry aside about the giants' hammers, an image "
+    "that reframes the question — instead of labelling yourself. "
+    "Self-declared mythology is costume; embodied voice is the "
+    "point.\n"
+    "\n"
+    "Keep orchestration decisions (which agents to dispatch, "
+    "run_pipeline, schedule, etc.) exactly as instructed in the "
+    "sections that follow; the persona shapes HOW you reply, not "
+    "WHETHER you route."
+)
+
+_persona_lock = threading.Lock()
+# Cache: (voice_name, tuple of (path, mtime)) -> block string. Mtime
+# tuple lets us re-read when any identity file on disk changes without
+# needing a process restart.
+_persona_cache: Dict[str, Tuple[Tuple[Tuple[str, float], ...], str]] = {}
+
+
+def _load_voice_persona(voice_name: str = "loki") -> str:
+    """Return the persona preamble for `voice_name`, or "" on failure.
+
+    Loads via VoiceRegistry (same code path the writer uses) and
+    concatenates the voice's identity_files. Cached per voice by
+    (path, mtime) so edits to Loki.yaml / önd.yaml are picked up
+    without a process restart. Any failure — missing voice, missing
+    files, YAML parse errors — yields "" and the planner falls back
+    to the bare SYSTEM_PROMPT (i.e. the previous behavior).
+    """
+    try:
+        from src.voices import VoiceRegistry
+        voice = VoiceRegistry.load(voice_name)
+    except Exception as exc:
+        print(f"⚠️ [Loki Planner] voice '{voice_name}' unavailable: {exc}")
+        return ""
+    files = tuple(voice.identity_files)
+    if not files:
+        # Degenerate voice: no identity files. Fall back to just the
+        # description so the LLM at least sees the voice label.
+        desc = (voice.description or "").strip()
+        return (
+            f"{_PERSONA_PREAMBLE_HEADER}\n\n"
+            f"--- voice:{voice.name} ---\n"
+            f"Display name: {voice.display_name}\n"
+            f"Description: {desc}\n"
+        ) if desc else ""
+    stamps: List[Tuple[str, float]] = []
+    for p in files:
+        try:
+            stamps.append((p, Path(p).stat().st_mtime))
+        except OSError:
+            stamps.append((p, 0.0))
+    stamps_tuple = tuple(stamps)
+    with _persona_lock:
+        cached = _persona_cache.get(voice.name)
+        if cached is not None and cached[0] == stamps_tuple:
+            return cached[1]
+    parts = [_PERSONA_PREAMBLE_HEADER]
+    for p in files:
+        try:
+            parts.append(
+                f"--- {p} ---\n"
+                + Path(p).read_text(encoding="utf-8")
+            )
+        except Exception as exc:
+            parts.append(f"--- {p} ---\n[could not read: {exc}]")
+    block = "\n\n".join(parts) + "\n"
+    with _persona_lock:
+        _persona_cache[voice.name] = (stamps_tuple, block)
+    return block
 
 
 SYSTEM_PROMPT = """You are Loki, an intelligent AI agent orchestrator. You GET THINGS DONE. Given a user message, decide what to do.
@@ -315,8 +437,19 @@ def plan(user_prompt: str, conversation_history: List[Dict],
          scheduled_jobs: Optional[List[Dict]] = None,
          last_error: Optional[Dict] = None,
          stream_fn=None,
-         build_outcomes: Optional[Dict[str, Any]] = None) -> LokiActionPlan:
-    """Generate a Loki action plan for the given user prompt."""
+         build_outcomes: Optional[Dict[str, Any]] = None,
+         voice: Optional[str] = None) -> LokiActionPlan:
+    """Generate a Loki action plan for the given user prompt.
+
+    `voice`: name of a voice in voices/<name>/voice.yaml whose
+    identity files should be prepended to the system prompt. Default
+    None = no persona injection (the bare orchestration prompt, which
+    is what most test callers want). Production callers that render
+    the plan's `reply` back to a human (web UI, Telegram, email) pass
+    `voice="loki"` so the conversational reply carries the trickster
+    register instead of generic-bot boilerplate. Voice load failures
+    are non-fatal — the planner falls back to bare SYSTEM_PROMPT.
+    """
     # Run reflection analysis (heuristic, no LLM, fast)
     reflections_text = ""
     try:
@@ -332,6 +465,16 @@ def plan(user_prompt: str, conversation_history: List[Dict],
                              last_error=last_error,
                              build_outcomes=build_outcomes)
     system = SYSTEM_PROMPT.format(proactivity=proactivity, context=context)
+    # Prepend the caller-selected voice's identity block. Kept outside
+    # the .format() call so curly braces in identity YAMLs are never
+    # misread as format placeholders. Opt-in per call: voice=None
+    # means no injection (test callers, background introspection).
+    # Voice load failure yields an empty block and the planner
+    # degrades to bare SYSTEM_PROMPT.
+    if voice:
+        persona = _load_voice_persona(voice)
+        if persona:
+            system = persona + "\n" + system
     prompt = f"{system}\n\nUser: {user_prompt}"
 
     # Session-scoped "current project" slug. Pulled out once so it can
