@@ -19,7 +19,7 @@ A second property emerges once the federation is running alongside the self-impr
 2. **Role = Soul + memory scope + (optional) training corpus.** Specialization is expressed through Soul bias (`Loki.yaml` + `önd.yaml` variants), a curated memory namespace, and optionally a role-shaped training corpus via the outsourcing pipeline. Never through stripped-down permissions.
 3. **Dispatch is claim-based, not assigned.** The Coordinator publishes focuses to a shared queue; nodes claim by fit + current load. A one-node guild transparently claims everything itself — solo Loki is Valhalla with N=1.
 4. **The spine is a shared Git ledger.** Company memory (focus state, artifacts, legal record, ledger) lives in one repo. Nodes are interchangeable workers around a persistent shared record.
-5. **No new transport.** Inter-node RPC is `POST /api/triggers/inbound` with HMAC (already live). Async + human-copy channel is EmailSkill (already live). Focus state is Git (already live). Valhalla adds *semantics* on existing transports; it does not add new wire protocols.
+5. **No new transport within an operator.** Intra-operator RPC is `POST /api/triggers/inbound` with HMAC (already live). Async + human-copy channel is EmailSkill (already live). Focus state is Git (already live). Valhalla adds *semantics* on existing transports for M0–M2. **Cross-operator transport is a new wire, introduced at M3** — see §5.4.
 6. **Authz does not change.** Root mode remains Ian-only. Nodes operate at proactivity 2–3, escalate via PushNotification + PR. A Ledger-lean node pushing design changes is a *soft* drift signal to observe, not a hard policy violation.
 
 ## 3. Unit of composition: a Loki node
@@ -75,7 +75,21 @@ Focus state is a single file on the Git spine with optimistic locking (Git itsel
 
 Every node commits to its own `out/<node-id>/…` subtree and opens PRs against the shared repo for anything that crosses nodes. Existing PR-based workflow, unchanged. The Coordinator's job is to batch related PRs into review bundles for Ian when proactivity caps at 3.
 
-### 5.4 Observability
+### 5.4 Cross-operator transport
+
+The intra-operator transports in §5.2 (HMAC-authenticated HTTP + EmailSkill + Git) are sufficient for M0–M2, where one operator controls every node. They break at M3 for three reasons:
+
+- **Reachability.** A home-machine Loki behind NAT cannot accept inbound HTTP. Cross-operator dispatch needs an outbound-initiated pattern (relay + subscription, pub/sub, or hole-punching), not server-listens.
+- **Identity.** HMAC with a pre-shared secret does not scale to permissionless operators. Cross-operator participation needs per-operator keypairs and signature verification, not symmetric secrets.
+- **Async reliability.** The public internet is flaky. Node-to-node dispatch across operators needs queueing and at-least-once delivery, not fire-and-forget HTTP.
+
+**Default candidate: Nostr.** Permissionless pub/sub, events signed by per-operator keypair, and the same community + keypair infrastructure Lightning Network (§8) already lives in. The federation semantics map cleanly: the Coordinator publishes a focus event, nodes subscribe to the relevant kind and claim by publishing a signed reply event. One keypair serves both cross-operator RPC and Lightning wallet identity — one less thing to bootstrap.
+
+**Alternatives considered:** Matrix (heavier, more structured); libp2p (generic but no identity story, most engineering); WebRTC-over-relay (brittle). Email remains the async/human-copy channel, unchanged. None displace Nostr as the default.
+
+**Transport design is an exit criterion for M3**, not a detail to figure out during rollout.
+
+### 5.5 Observability
 
 Aggregate each node's observation log into the miner (already designed in `self_improvement_loop.md`). One-pane view in the Svelte UI with a node selector. Cross-node correlation (did Counsel's filing depend on Ledger's reconcile?) uses the existing `call_context` propagation extended with `node_id`.
 
@@ -87,7 +101,7 @@ Aggregate each node's observation log into the miner (already designed in `self_
 
 **M2 — Role-specific training corpora.** Route each node's observation log into a role-shaped training job via the outsourcing pipeline. Counsel trains on legal correspondence, Ledger on financial reasoning, Design on loki-site hand-fix pairs. Corpora stay role-local; the codebase does not fork.
 
-**M3 — Open specialist onboarding.** A third-party can stand up a new Loki, point it at the guild's trigger endpoint + Git spine, declare a role lean, and join. Gated on a robust handshake + trust model not yet designed.
+**M3 — Open specialist onboarding.** A third-party can stand up a new Loki, declare a role lean, and join the guild. Exit criteria: (a) cross-operator transport designed and running (§5.4, Nostr default), (b) per-operator keypair handshake + trust model designed, (c) Git-spine access pattern for non-write third-party participation specified.
 
 **M4 — Mesh negotiation (maybe).** Only if M1–M3 show the Coordinator becoming the bottleneck. Default position: stay guild.
 
@@ -111,7 +125,7 @@ Learners on each node search the rule/primitive space in parallel. Each learner'
 
 - **Idle compute must yield to attention.** A node running a training shard pauses if a focus bid arrives that it would otherwise claim. Learning is opportunistic; focus resolution is primary.
 - **Trust surface differs by artifact type.** A PR of executor code is reviewable. A gradient or weight delta is not. If federated learning ever moves gradients directly (not just pooled corpora + per-node training), it needs signing + attestation the current Git flow does not require.
-- **Provenance gets harder cross-node.** Every observation event needs `node_id` so mined rules can be traced back to the corpus that produced them. §5.4's extension of `call_context` must include this — treat as mandatory, not optional.
+- **Provenance gets harder cross-node.** Every observation event needs `node_id` so mined rules can be traced back to the corpus that produced them. §5.5's extension of `call_context` must include this — treat as mandatory, not optional.
 
 ## 8. Monetization: Lightning Network and the compute market
 
@@ -141,6 +155,7 @@ This does not replace root-mode permissions or proactivity caps. Payment is an *
 - **Instant settlement.** No 3-day hold-and-reverse window. A node can dispatch on payment receipt.
 - **Permissionless.** A third-party node in M3 plugs in without the guild operator signing it up with a payment processor.
 - **No Foci-level custody by default.** Each node runs its own Lightning wallet; Foci never holds user funds.
+- **Keypair shared with cross-operator transport.** The operator keypair that anchors the Lightning wallet also signs Nostr events (§5.4). One identity, two uses, one thing to bootstrap and rotate.
 
 ### 8.5 Cooperation vs pricing boundary
 
