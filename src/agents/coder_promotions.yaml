@@ -8,4 +8,16 @@
 # single "Invariants (promoted)" block. Entries accumulate; they are
 # removed only if a superseding miner observation invalidates them.
 
-invariants: []
+invariants:
+- id: output-file-exists
+  kind: coder_negative_example
+  source_report: out/miner/reports/2026-04-20-01-34.md
+  source_sessions:
+  - m0-m3-v2-2026-04-19
+  - m0-m3-v3-2026-04-19
+  - '[unkn:2888b3c223b7]'
+  - m3-1-verify-1776641857
+  promoted_at: '2026-04-20'
+  observed_count: 4
+  rule: If the task requires a named output file (e.g. display-tex.html), you MUST emit that exact filename.
+    The tester cannot infer or rename files.
