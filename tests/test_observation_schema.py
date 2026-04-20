@@ -175,16 +175,31 @@ def test_call_context_restores_on_exception():
     assert "caller" not in get_call_context()
 
 
-def test_observation_has_no_sub_project_field():
-    """sub_project was removed — additive change in v2 if it ever lands."""
+def test_observation_sub_project_is_optional():
+    """Per design doc §7 M1 the `sub_project` field landed additively.
+
+    Default is None and it serializes to the on-disk JSON as null so
+    v1 readers (which ignore unknown keys / null values) still parse
+    records written after the multi-page fan-out shipped.
+    """
     obs = Observation(
         timestamp=utcnow(),
         layer="L1",
         event_type="user_utterance",
     )
-    assert not hasattr(obs, "sub_project")
+    assert hasattr(obs, "sub_project")
+    assert obs.sub_project is None
     line = obs.to_jsonl()
-    assert "sub_project" not in line
+    assert '"sub_project": null' in line
+
+    tagged = Observation(
+        timestamp=utcnow(),
+        layer="L2",
+        event_type="coder_run",
+        sub_project="home",
+    )
+    assert tagged.sub_project == "home"
+    assert '"sub_project": "home"' in tagged.to_jsonl()
 
 
 def test_observation_json_is_single_line():

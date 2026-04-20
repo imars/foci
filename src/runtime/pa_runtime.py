@@ -527,7 +527,10 @@ class PARuntime:
                   workspace_root: Optional[str] = None,
                   slug_hint: Optional[str] = None,
                   session_id: Optional[str] = None,
-                  api_task_id: Optional[str] = None) -> Tuple[str, AgentState]:
+                  api_task_id: Optional[str] = None,
+                  sub_project_override: Optional[str] = None,
+                  target_filename_override: Optional[str] = None,
+                  ) -> Tuple[str, AgentState]:
         """Build the initial AgentState for a new pipeline task.
 
         target_mode / target_files are the self-modify pipeline mode
@@ -536,6 +539,13 @@ class PARuntime:
         graph.invoke time — that's the fix for the Increment 1
         finding that post-hoc init_state[key] = val assignments
         were being dropped by LangGraph channel propagation.
+
+        sub_project_override / target_filename_override pin the
+        sub-project layout for a first-time build where the nested
+        path doesn't exist on disk yet (M1 multi-page fan-out). Unlike
+        extract_pinned_file, these overrides don't require the file to
+        exist — the orchestrator drives this call once per page +
+        composition and expects the coder to create the files.
         """
         task_id = uuid.uuid4().hex[:12]
         focus_branch = f"agent/focus-{task_id}"
@@ -566,8 +576,20 @@ class PARuntime:
         sub_project: Optional[str] = None
         pinned_version: Optional[int] = None
         pinned_is_fix = False
-        if target_mode != "in_place" and not workspace_root:
-            from src.skills.slug_resolver import extract_pinned_file
+        # Explicit override wins (M1 multi-page fan-out): the caller
+        # already knows the sub-project and filename and the nested
+        # path doesn't exist on disk yet, so extract_pinned_file would
+        # return None. When the override is set, skip the extractor and
+        # skip the fix-turn flag — a first-time build starts at v0.
+        if sub_project_override:
+            sub_project = sub_project_override
+            if target_filename_override:
+                target_filename = target_filename_override
+        elif target_mode != "in_place" and not workspace_root:
+            from src.skills.slug_resolver import (
+                extract_pinned_file,
+                extract_pinned_filename,
+            )
             pinned = extract_pinned_file(user_query, self.out_dir)
             if pinned is not None:
                 task_slug = pinned.app
@@ -576,17 +598,28 @@ class PARuntime:
                 pinned_version = pinned.version
                 # A nested path that resolves to an existing file is a
                 # fix-turn by construction — "change X in this file".
-                # Mark iterative_refinement so the coder's is_incremental
-                # check fires even on the first session turn (no
-                # tester_feedback, no prior step_idx). This is what
-                # lets the fix-turn contract (PR #337) see existing_code
-                # non-empty and route through surgical edits.
                 pinned_is_fix = True
                 print(
                     f"[PA] sub-project routing: task_slug={task_slug} "
                     f"sub_project={sub_project} "
                     f"target_filename={target_filename} "
                     f"version={pinned_version}")
+            else:
+                # Explicit-filename pin (no nested path on disk): user
+                # said "build an HTML file named display-tex.html" but
+                # the slug picker gave us <topic-slug>.html. Honour the
+                # explicit name. Directory still comes from the slug —
+                # the user's basename only overrides the final file.
+                # Gated behind the same `target_mode != in_place and
+                # not workspace_root` guard as extract_pinned_file so
+                # we don't clobber in-place or workspace targets.
+                pinned_name = extract_pinned_filename(user_query)
+                if pinned_name:
+                    target_filename = pinned_name
+                    print(
+                        f"[PA] explicit-filename pin: task_slug={task_slug} "
+                        f"target_filename={target_filename} (from user prompt)"
+                    )
         # Anti-slug-spawn (design §1.1 + §2.8, Rubik's mitigation).
         # If the slug picker would have spawned a fresh slug (no
         # versioned dirs under it) but a sibling in the same prefix
@@ -652,6 +685,19 @@ class PARuntime:
                             f"[PA] ⊘ dislikes: stepping past v_latest="
                             f"v{latest_n} to v{resolved_n} for slug="
                             f"{task_slug} (disliked: {disliked})")
+        # Iterative refinement signal: pinned-fix turns (M3) OR a prior
+        # versioned file exists for this slug. Read by CoderAgent.run()
+        # to gate surgical tool-mode edits (preserves adjacent code).
+        # Without this, conv3 E2E showed the coder dropping/commenting
+        # out unrelated lines on every "fix this one bug" turn; the
+        # M3 path catches the same property for nested-path fix turns
+        # before any v_N exists.
+        is_iterative_refinement = pinned_is_fix or (prior_ext is not None)
+        if is_iterative_refinement and not pinned_is_fix:
+            print(
+                f"[PA] Iterative refinement detected for slug={task_slug} "
+                f"(prior_ext={prior_ext}) — coder will use surgical edits"
+            )
         # In-place mode: the coder edits allowlisted files, so the
         # target_filename must be one of them (not a fresh task_slug
         # derived from the prompt). Use the first allowlist entry as
@@ -697,7 +743,7 @@ class PARuntime:
             # output_version counter at the named version so _write_and_return
             # writes v{N+1} and _read_existing_file reads v{N} first.
             "output_version": pinned_version if pinned_version else 0,
-            "iterative_refinement": pinned_is_fix,
+            "iterative_refinement": is_iterative_refinement,
             "model_preference": None,
             "coding_mode": None,
             "target_mode": target_mode,
@@ -1076,6 +1122,7 @@ class PARuntime:
             # so fall back to the inner pipeline task_id.
             turn_id=state.get("api_task_id") or state.get("task_id"),
             project_slug=state.get("task_slug"),
+            sub_project=state.get("sub_project"),
             payload={
                 "manifest_name": manifest.get("name") if isinstance(manifest, dict) else None,
                 "build_steps_count": len(step_state.get("build_steps") or []),
@@ -1140,6 +1187,7 @@ class PARuntime:
             session_id=state.get("session_id"),
             turn_id=state.get("api_task_id") or state.get("task_id"),
             project_slug=state.get("task_slug"),
+            sub_project=state.get("sub_project"),
             payload={
                 "next_role": str(next_role),
                 "output_version": state.get("output_version", 0),
@@ -1406,6 +1454,7 @@ class PARuntime:
             session_id=state.get("session_id"),
             turn_id=state.get("api_task_id") or state.get("task_id"),
             project_slug=state.get("task_slug"),
+            sub_project=state.get("sub_project"),
             payload={
                 "next_role": str(next_role),
                 "success": bool(state.get("success", False)),

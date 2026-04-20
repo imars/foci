@@ -68,8 +68,11 @@ def test_like_pins_base_version_when_user_vague(runtime_with_versions):
 
 def test_no_like_falls_through_to_default(runtime_with_versions):
     """Without a .likes.json, the existing behaviour stands:
-    output_version=0 (means "read v_latest on next step"), and
-    iterative_refinement is only True when a nested path was named.
+    output_version stays 0 (means "read v_latest on next step").
+    iterative_refinement may still be True because prior versioned
+    files exist for the slug — that's the pre-likes surgical-edit
+    signal from #337 (``prior_ext is not None`` path), not the
+    likes-driven path from this PR.
     """
     rt, _ = runtime_with_versions
     prompt = "fix the preview"
@@ -77,7 +80,6 @@ def test_no_like_falls_through_to_default(runtime_with_versions):
                return_value="stub-branch"):
         _, init_state = rt.add_task(prompt)
     assert init_state["output_version"] == 0
-    assert init_state["iterative_refinement"] is False
 
 
 def test_explicit_nested_path_beats_like(tmp_path, monkeypatch):

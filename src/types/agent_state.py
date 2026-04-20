@@ -54,6 +54,15 @@ class AgentState(TypedDict):
     output_version: Optional[int]                    # Current output version (1, 2, 3...) — increments on each coder write
     model_preference: Optional[str]                  # User-requested model constraint: "local", "cloud", or specific model name
     coding_mode: Optional[str]                       # User-requested coding mode: "diff" (snippet-based) or "full" (full-file)
+    # Target output language for the coder. Default None → coder picks by
+    # target_filename extension (existing behaviour). When set to "lisp",
+    # the coder prepends the Lisp bottom-up prompt variant from
+    # coder.yaml:lisp_prompt. Orthogonal to coding_mode (which selects
+    # generation STRATEGY — diff/full/tool — not target language). Set
+    # by the planner when the user explicitly asks for a Lisp build
+    # ("build it in Lisp", "write a Scheme version", etc.); absent
+    # otherwise, preserving current default behaviour.
+    language: Optional[str]
     agent_signals: Optional[List[Dict[str, Any]]]    # Accumulated signals from self-policing agents
     researcher_iterations: int                          # How many times researcher has run this task
     last_research_findings_sig: Optional[str]           # Stagnation detection (like last_tester_error)
@@ -80,6 +89,9 @@ class AgentState(TypedDict):
     # is set, so the planner and coder know what's in the target repo.
     workspace_tree: Optional[str]                       # Condensed file tree from git ls-files
     workspace_summary: Optional[str]                    # Key file summaries (README, configs)
+    # (iterative_refinement field is declared above near sub_project; the
+    # M3 docstring there subsumes the conv3 E2E discovery this branch
+    # documented separately.)
     # Observation-log correlation (M0). When the pipeline is dispatched
     # from the API layer, this carries the session_id so L2 node
     # observations can cross-join with L1 events under the same session.
