@@ -177,6 +177,32 @@ class PARuntime:
             print(f"⚠️ [PARuntime] markdown agent loader skipped: {exc}")
         print(f"✅ [PARuntime] Initialized in {mode.upper()} mode with REAL ChromaDB + hybrid semantic routing")
 
+    def _latest_version_number(self, task_slug: str,
+                               sub_project: Optional[str] = None) -> int | None:
+        """Return the highest ``N`` for which ``out/<slug>/<sub?>/v<N>/``
+        exists on disk, or None when no versioned output is present.
+
+        Used by the dislike-resolution path in ``_create_init_state``
+        to find ``v_latest`` before stepping past any disliked versions.
+        """
+        if not task_slug:
+            return None
+        slug_dir = self.out_dir / task_slug
+        if sub_project:
+            slug_dir = slug_dir / sub_project
+        if not slug_dir.is_dir():
+            return None
+        best: int | None = None
+        for p in slug_dir.iterdir():
+            if not p.is_dir():
+                continue
+            if not (p.name.startswith("v") and p.name[1:].isdigit()):
+                continue
+            n = int(p.name[1:])
+            if best is None or n > best:
+                best = n
+        return best
+
     def _detect_prior_extension(self, task_slug: str) -> str | None:
         """Return the extension of the most recent prior file for ``task_slug``.
 
@@ -561,6 +587,71 @@ class PARuntime:
                     f"sub_project={sub_project} "
                     f"target_filename={target_filename} "
                     f"version={pinned_version}")
+        # Anti-slug-spawn (design §1.1 + §2.8, Rubik's mitigation).
+        # If the slug picker would have spawned a fresh slug (no
+        # versioned dirs under it) but a sibling in the same prefix
+        # cluster has a fresh active like, redirect to the liked
+        # sibling so the fix turn builds v{N+1} there rather than
+        # inventing a new project.
+        if (target_mode != "in_place" and not workspace_root
+                and pinned_version is None and task_slug):
+            if self._latest_version_number(task_slug, sub_project) is None:
+                from src.skills.likes import find_cluster_like
+                cluster_like = find_cluster_like(task_slug,
+                                                 out_root=str(self.out_dir))
+                if cluster_like is not None:
+                    print(
+                        f"[PA] ⎘ anti-slug-spawn: redirecting "
+                        f"{task_slug} → {cluster_like.slug} "
+                        f"(cluster has fresh like on "
+                        f"{cluster_like.base_version})")
+                    task_slug = cluster_like.slug
+                    sub_project = cluster_like.sub_project
+        # Per-version reactions (design: docs/design/per_version_likes.md).
+        # When the user has NOT explicitly referenced a version via a
+        # nested out/<slug>/v<N>/ path, consult .likes.json for a like
+        # (pin the base) or dislikes (step past rejected versions).
+        # Explicit user references always win — we only activate the
+        # reaction path when the user would otherwise have fallen
+        # through to v_latest.
+        if (target_mode != "in_place" and not workspace_root
+                and pinned_version is None and task_slug):
+            from src.skills.likes import (load_reactions, resolve_base_version)
+            reactions = load_reactions(task_slug, sub_project=sub_project,
+                                       out_root=str(self.out_dir))
+            liked_v = reactions.liked_version()
+            if liked_v is not None:
+                # Liked base wins outright.
+                try:
+                    liked_n = int(liked_v[1:])
+                except (ValueError, IndexError):
+                    liked_n = None
+                if liked_n is not None and liked_n > 0:
+                    r = reactions.by_version[liked_v]
+                    pinned_version = liked_n
+                    pinned_is_fix = True
+                    print(
+                        f"[PA] ♥ likes: pinning base to {liked_v} "
+                        f"for slug={task_slug}"
+                        f"{f'/sub={sub_project}' if sub_project else ''}"
+                        f"{f' (reason: {r.reason})' if r.reason else ''}")
+            elif reactions.disliked_versions():
+                # No like but some versions are disliked: step past
+                # disliked v_latest to the most-recent non-disliked one.
+                latest_n = self._latest_version_number(
+                    task_slug, sub_project)
+                if latest_n is not None:
+                    resolved_n, _ = resolve_base_version(
+                        task_slug, sub_project, latest_n,
+                        out_root=str(self.out_dir))
+                    if resolved_n and resolved_n != latest_n:
+                        pinned_version = resolved_n
+                        pinned_is_fix = True
+                        disliked = ", ".join(reactions.disliked_versions())
+                        print(
+                            f"[PA] ⊘ dislikes: stepping past v_latest="
+                            f"v{latest_n} to v{resolved_n} for slug="
+                            f"{task_slug} (disliked: {disliked})")
         # In-place mode: the coder edits allowlisted files, so the
         # target_filename must be one of them (not a fresh task_slug
         # derived from the prompt). Use the first allowlist entry as

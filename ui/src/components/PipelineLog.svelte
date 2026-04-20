@@ -5,6 +5,101 @@
   import AgentBadge from './AgentBadge.svelte';
   import { tick, untrack } from 'svelte';
   import { slide } from 'svelte/transition';
+  import {
+    reactionsCache,
+    fetchReactions,
+    pinLike,
+    pinDislike,
+    clearReaction,
+    activeSweeps,
+    runSweep,
+    promoteSweepVariant,
+    dismissSweep,
+  } from '../lib/likes.js';
+
+  let sweepError = $state({});
+  let sweepRunning = $state({});
+
+  function _sweepKey(slug, sub) { return `${slug}::${sub || ''}`; }
+
+  async function triggerSweep(meta) {
+    if (!meta?.task_slug) return;
+    const k = _sweepKey(meta.task_slug, meta.sub_project);
+    sweepRunning = { ...sweepRunning, [k]: true };
+    sweepError = { ...sweepError, [k]: null };
+    try {
+      await runSweep(meta.task_slug, {
+        baseVersion: meta.output_version,
+        subProject: meta.sub_project,
+        count: 12,
+      });
+    } catch (err) {
+      sweepError = { ...sweepError, [k]: String(err.message || err) };
+    } finally {
+      sweepRunning = { ...sweepRunning, [k]: false };
+    }
+  }
+
+  async function promote(slug, sub, batchId, variantVersion) {
+    try {
+      await promoteSweepVariant(slug, batchId, variantVersion, sub);
+    } catch (err) {
+      console.warn('[sweep] promote failed:', err);
+    }
+  }
+
+  function sweepForMeta(meta) {
+    if (!meta?.task_slug) return null;
+    return $activeSweeps[_sweepKey(meta.task_slug, meta.sub_project)] || null;
+  }
+
+  // Three-way reaction toggle per design §2.5: Neutral / Like / Dislike.
+  // Zero-friction (§2.0): click a kind to set, click the active kind to
+  // clear back to Neutral. No dialogs, no confirms.
+  function _rxKey(slug, sub) { return `${slug}::${sub || ''}`; }
+
+  function reactionKindFor(meta) {
+    if (!meta?.task_slug || !meta?.output_version) return null;
+    const payload = $reactionsCache[_rxKey(meta.task_slug, meta.sub_project)];
+    return payload?.reactions?.[`v${meta.output_version}`]?.kind || null;
+  }
+
+  function projectHasAnyReaction(meta) {
+    if (!meta?.task_slug) return false;
+    const payload = $reactionsCache[_rxKey(meta.task_slug, meta.sub_project)];
+    return payload?.reactions && Object.keys(payload.reactions).length > 0;
+  }
+
+  async function setReaction(meta, kind) {
+    if (!meta?.task_slug || !meta?.output_version) return;
+    const current = reactionKindFor(meta);
+    try {
+      if (current === kind) {
+        await clearReaction(meta.task_slug, meta.output_version, meta.sub_project);
+      } else if (kind === 'like') {
+        await pinLike(meta.task_slug, meta.output_version, meta.sub_project);
+      } else if (kind === 'dislike') {
+        await pinDislike(meta.task_slug, meta.output_version, meta.sub_project);
+      }
+    } catch (err) {
+      console.warn('[likes] set reaction failed:', err);
+    }
+  }
+
+  // On first sighting of a (slug, sub), fetch reactions so the buttons
+  // render with the right state. Cached for the rest of the session.
+  const _seenProjects = new Set();
+  $effect(() => {
+    for (const evt of $events) {
+      if (evt.event_type !== 'task_complete') continue;
+      const m = evt.metadata;
+      if (!m?.task_slug) continue;
+      const k = _rxKey(m.task_slug, m.sub_project);
+      if (_seenProjects.has(k)) continue;
+      _seenProjects.add(k);
+      fetchReactions(m.task_slug, m.sub_project).catch(() => {});
+    }
+  });
 
   let scrollContainer = $state(null);
   let expanded = $state(new Set());
@@ -855,35 +950,120 @@
         {/if}
 
       {:else if item.event.event_type === 'task_complete'}
-        <!-- Task completion — chevron only if has detail content -->
+        <!-- Task completion — chevron only if has detail content.
+             Heart indicator renders only when metadata carries both
+             task_slug and output_version (pipeline-emitted builds). -->
+        {@const _m = item.event.metadata}
+        {@const _canRx = !!(_m?.task_slug && _m?.output_version)}
+        {@const _rx = _canRx ? reactionKindFor(_m) : null}
+        {@const _anyRx = _canRx && projectHasAnyReaction(_m)}
         {#if item.event.content}
-          <button
-            class="w-full text-left cursor-pointer hover:bg-[var(--bg-tertiary)] rounded transition-colors"
-            onclick={() => toggle(item.key)}
-          >
-            <div class="flex items-center gap-3 pt-4 pb-2">
-              <div class="flex-1 h-px bg-[var(--border)]"></div>
-              {#if item.event.metadata?.success}
+          <div class="flex items-center gap-3 pt-4 pb-2">
+            <div class="flex-1 h-px bg-[var(--border)]"></div>
+            <button
+              class="text-left cursor-pointer hover:bg-[var(--bg-tertiary)] rounded px-2 py-0.5 transition-colors flex items-center gap-2"
+              onclick={() => toggle(item.key)}
+            >
+              {#if _m?.success}
                 <span class="text-xs font-bold text-[var(--success)] uppercase tracking-wider">&#10003; Task Complete</span>
               {:else}
                 <span class="text-xs font-bold text-[var(--error)] uppercase tracking-wider">&#10007; Task Failed</span>
               {/if}
+              {#if _canRx}
+                <span class="text-xs text-[var(--text-muted)]">v{_m.output_version}</span>
+              {/if}
               <span class="text-xs text-[var(--text-muted)] chevron" class:rotate-90={isExpanded(item.key)}>&#9654;</span>
-              <div class="flex-1 h-px bg-[var(--border)]"></div>
-            </div>
-          </button>
+            </button>
+            {#if _canRx}
+              <div class="rx-toggle flex items-center gap-0.5" class:dim={!_anyRx}>
+                <button
+                  class="rx-btn like"
+                  class:active={_rx === 'like'}
+                  title={_rx === 'like' ? 'Clear like (back to Neutral)' : 'Pin as base for next fix turn'}
+                  onclick={() => setReaction(_m, 'like')}
+                >{_rx === 'like' ? '♥' : '♡'}</button>
+                <button
+                  class="rx-btn dislike"
+                  class:active={_rx === 'dislike'}
+                  title={_rx === 'dislike' ? 'Clear dislike (back to Neutral)' : 'Exclude from next fix turn; add to must-avoid'}
+                  onclick={() => setReaction(_m, 'dislike')}
+                >{_rx === 'dislike' ? '⛔' : '⊘'}</button>
+                <button
+                  class="rx-btn sweep"
+                  title="Sweep colour palettes — coder-free"
+                  disabled={sweepRunning[_sweepKey(_m.task_slug, _m.sub_project)]}
+                  onclick={() => triggerSweep(_m)}
+                >✨</button>
+              </div>
+            {/if}
+            <div class="flex-1 h-px bg-[var(--border)]"></div>
+          </div>
           {#if isExpanded(item.key)}
             <div class="text-sm text-[var(--text-secondary)] text-center pb-2" transition:slide={{ duration: 150 }}>
               {item.event.content}
             </div>
           {/if}
+          {@const _sweep = sweepForMeta(_m)}
+          {@const _err = sweepError[_sweepKey(_m.task_slug, _m.sub_project)]}
+          {#if _err}
+            <div class="sweep-error text-xs text-[var(--error)] px-3 py-1">
+              Sweep failed: {_err}
+            </div>
+          {/if}
+          {#if _sweep}
+            <div class="sweep-grid px-3 pb-3">
+              <div class="sweep-header flex items-center justify-between pb-1">
+                <span class="text-xs text-[var(--text-muted)]">
+                  sweep: {_sweep.axis} · {_sweep.variants.length} variants
+                </span>
+                <button
+                  class="text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                  onclick={() => dismissSweep(_m.task_slug, _m.sub_project)}
+                >× dismiss</button>
+              </div>
+              <div class="sweep-thumbs">
+                {#each _sweep.variants as variant (variant.version)}
+                  <button
+                    class="sweep-thumb"
+                    title="Promote {variant.palette_name} — pin as base"
+                    onclick={() => promote(_m.task_slug, _m.sub_project, _sweep.batch_id, variant.version)}
+                  >
+                    <iframe
+                      src={variant.preview_url}
+                      title={variant.palette_name}
+                      loading="lazy"
+                      sandbox="allow-same-origin"
+                    ></iframe>
+                    <span class="thumb-label">{variant.palette_name}</span>
+                  </button>
+                {/each}
+              </div>
+            </div>
+          {/if}
         {:else}
           <div class="flex items-center gap-3 pt-4 pb-2">
             <div class="flex-1 h-px bg-[var(--border)]"></div>
-            {#if item.event.metadata?.success}
+            {#if _m?.success}
               <span class="text-xs font-bold text-[var(--success)] uppercase tracking-wider">&#10003; Task Complete</span>
             {:else}
               <span class="text-xs font-bold text-[var(--error)] uppercase tracking-wider">&#10007; Task Failed</span>
+            {/if}
+            {#if _canRx}
+              <span class="text-xs text-[var(--text-muted)]">v{_m.output_version}</span>
+              <div class="rx-toggle flex items-center gap-0.5" class:dim={!_anyRx}>
+                <button
+                  class="rx-btn like"
+                  class:active={_rx === 'like'}
+                  title={_rx === 'like' ? 'Clear like (back to Neutral)' : 'Pin as base for next fix turn'}
+                  onclick={() => setReaction(_m, 'like')}
+                >{_rx === 'like' ? '♥' : '♡'}</button>
+                <button
+                  class="rx-btn dislike"
+                  class:active={_rx === 'dislike'}
+                  title={_rx === 'dislike' ? 'Clear dislike (back to Neutral)' : 'Exclude from next fix turn; add to must-avoid'}
+                  onclick={() => setReaction(_m, 'dislike')}
+                >{_rx === 'dislike' ? '⛔' : '⊘'}</button>
+              </div>
             {/if}
             <div class="flex-1 h-px bg-[var(--border)]"></div>
           </div>
@@ -917,6 +1097,72 @@
   }
   .rotate-90 {
     transform: rotate(90deg);
+  }
+  /* Three-way reaction toggle per design §2.5.
+     Neutral (hollow icons) in low-contrast when no reaction exists on
+     the project; normal muted color once any version has a reaction;
+     filled + coloured when THIS version holds the reaction. */
+  .rx-toggle { opacity: 0.6; transition: opacity 0.15s ease; }
+  .rx-toggle:hover { opacity: 1; }
+  .rx-toggle.dim { opacity: 0.35; }
+  .rx-toggle.dim:hover { opacity: 0.8; }
+  .rx-btn {
+    background: transparent;
+    border: none;
+    cursor: pointer;
+    padding: 2px 4px;
+    border-radius: 3px;
+    font-size: 14px;
+    line-height: 1;
+    color: var(--text-muted, #8b949e);
+    transition: background-color 0.1s ease, color 0.1s ease;
+  }
+  .rx-btn:hover { background: var(--bg-tertiary); }
+  .rx-btn.like.active { color: #e06c75; }
+  .rx-btn.dislike.active { color: #e5534b; }
+  .rx-btn.sweep { color: var(--text-muted, #8b949e); }
+  .rx-btn.sweep:hover { color: #d29922; }
+  .rx-btn.sweep:disabled { opacity: 0.4; cursor: wait; }
+
+  .sweep-grid {
+    background: var(--bg-tertiary, #161b22);
+    border: 1px solid var(--border, #30363d);
+    border-radius: 4px;
+    margin: 4px 12px 12px 12px;
+  }
+  .sweep-thumbs {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+    gap: 8px;
+    padding: 8px;
+  }
+  .sweep-thumb {
+    background: transparent;
+    border: 1px solid var(--border, #30363d);
+    border-radius: 3px;
+    cursor: pointer;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    transition: border-color 0.15s ease, transform 0.15s ease;
+  }
+  .sweep-thumb:hover {
+    border-color: var(--accent, #58a6ff);
+    transform: scale(1.02);
+  }
+  .sweep-thumb iframe {
+    width: 100%;
+    height: 120px;
+    border: 0;
+    pointer-events: none;        /* clicks fall through to the button */
+    background: #000;
+  }
+  .thumb-label {
+    font-size: 10px;
+    text-align: center;
+    padding: 4px 0;
+    color: var(--text-secondary, #c9d1d9);
+    font-family: var(--font-mono, monospace);
   }
   .detail-item {
     transition: opacity 0.15s ease, max-height 0.3s ease 0.15s, margin 0.3s ease 0.15s, padding 0.3s ease 0.15s;

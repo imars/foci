@@ -42,6 +42,33 @@ What replaces them: **visible state + one-click undo.** The system acts, shows w
 
 Corollary: if the classifier's confidence is low, the system still acts — it picks the most plausible target, surfaces it prominently, and trusts the user to undo if wrong. Prompting the user to disambiguate is itself friction. The only exception is true referential ambiguity where no plausible default exists (e.g. "go back to how it was" with five candidate versions and no recency signal); in that case the system picks the most-recently-mentioned or most-recently-succeeded version silently and shows a one-click "actually, I meant v3" affordance in the status line.
 
+### 2.0a Likes AND dislikes — three-way reaction per version (2026-04-20 amendment)
+
+The design originally specified a single "like" pin per project. Real use showed the missing half: users also want to say *"never go back to that version"* — not a preference, a veto. Without a dislike mechanism, a rejected design keeps resurfacing as `v_latest` walks the version tree, and the user has to keep re-stating the rejection each turn.
+
+Dislikes are folded into the same schema as a per-version reaction: every version holds at most one reaction of kind `like` or `dislike`, or stays Neutral. The UI is a three-way toggle on each `task_complete` message — one click to like (pin as base), one click to dislike (exclude + must-avoid), one click on the active kind to clear back to Neutral. Matches the zero-friction principle: no dialogs, one click per state change, reversible.
+
+Invariants:
+
+- **Single like.** At most one version per project holds `kind="like"`; setting a new like clears any prior like. A like selects the fix-turn base (§2.3 item 1).
+- **Multiple dislikes.** Any number of versions may be disliked concurrently. Dislikes do not select anything; they *exclude* — a disliked version will not be used as the fix-turn base, and its structural fingerprint feeds `must_avoid` into the coder prompt.
+- **One reaction per version.** Setting a dislike on a currently-liked version replaces the reaction; the version is now disliked and no version holds the like.
+- **Base resolution precedence.** Liked version > `v_latest` (if not disliked) > most-recent non-disliked version (stepping past consecutive dislikes) > default.
+
+API shape (additive to §2.4):
+
+```
+POST   /api/projects/<slug>/versions/<n>/like         # set like
+POST   /api/projects/<slug>/versions/<n>/dislike      # set dislike
+DELETE /api/projects/<slug>/versions/<n>/reaction     # clear to Neutral (either kind)
+GET    /api/projects/<slug>/reactions                 # full map {v: {kind, at, reason}}
+GET    /api/projects/<slug>/likes                     # narrow view — only the pin, or 404
+```
+
+Storage: the existing `.likes.json` sidecar absorbs dislikes under a `reactions: {"v1": {kind, at, reason}, ...}` top-level field. Schema bumps to v2; v1 files (pre-amendment) are read via backcompat path (top-level `base_version` → synthetic `reactions.<v>.kind="like"`).
+
+Why this sits at the top of §2: dislikes change the shape of the reaction data and the UI affordance that the rest of §2 is built on. Rather than interleave the edit everywhere, subsequent sub-sections use "reaction" when the distinction matters and "like"/"pin" when like-specific behaviour is the point.
+
 ### 2.1 Granularity — staged
 
 Three grains are plausible; we ship them in order of ROI:

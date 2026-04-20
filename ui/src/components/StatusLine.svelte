@@ -8,6 +8,19 @@
 -->
 <script>
   import { statusLine } from '../lib/stores.js';
+  import { activePin, unpinLike } from '../lib/likes.js';
+
+  async function undoPin() {
+    const p = $activePin;
+    if (!p) return;
+    const n = parseInt((p.base_version || '').replace(/^v/, ''), 10);
+    if (!n) return;
+    try {
+      await unpinLike(p.slug, n, p.sub_project || null);
+    } catch (err) {
+      console.warn('[likes] undo failed:', err);
+    }
+  }
 
   const phaseColors = {
     orchestrate: 'var(--agent-loki, #d29922)',
@@ -64,6 +77,22 @@
   });
 </script>
 
+{#if $activePin}
+  <!-- Per design §2.5: always-visible pin indicator. No dialog, no
+       confirm — one-click undo via the × affordance (§2.0). -->
+  <div class="pin-line flex items-center gap-2 text-[10px] font-mono whitespace-nowrap select-none">
+    <span class="pin-heart" aria-label="pinned">♥</span>
+    <span class="text-[var(--text-secondary)]">base: {$activePin.slug}{#if $activePin.sub_project}/{$activePin.sub_project}{/if} @ {$activePin.base_version}</span>
+    {#if $activePin.reason}
+      <span class="text-[var(--text-muted)]" title={$activePin.reason}>— because "{$activePin.reason.length > 60 ? $activePin.reason.slice(0, 60) + '…' : $activePin.reason}"</span>
+    {/if}
+    <button
+      class="undo-btn text-[var(--text-muted)] hover:text-[var(--text-primary)] px-1"
+      title="Undo — unpin and let the next fix turn use v_latest"
+      onclick={undoPin}
+    >× undo</button>
+  </div>
+{/if}
 {#if $statusLine.agent || $statusLine.isRunning}
   <div
     class="status-line flex items-center gap-2 text-[10px] font-mono whitespace-nowrap select-none"
@@ -145,5 +174,13 @@
   @keyframes pulse {
     0%, 100% { opacity: 0.45; transform: scale(0.9); }
     50%      { opacity: 1;    transform: scale(1.15); }
+  }
+  .pin-heart { color: #e06c75; }
+  .pin-line { padding: 2px 0; }
+  .undo-btn {
+    border: none;
+    background: transparent;
+    cursor: pointer;
+    font: inherit;
   }
 </style>

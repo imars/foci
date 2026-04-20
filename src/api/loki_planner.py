@@ -527,7 +527,34 @@ def plan(user_prompt: str, conversation_history: List[Dict],
         except Exception:
             pass
         text = response.content.strip()
-        return _stamp(_parse_plan(text))
+        plan_obj = _stamp(_parse_plan(text))
+        # Implicit preference recognition (design §2.7). One extra
+        # classifier pass per user message; auto-applies to sidecars on
+        # the active project. Silent on failure — the user's explicit
+        # heart/dislike clicks remain the authoritative path.
+        try:
+            if last_successful_slug:
+                from src.skills.preference_classifier import (
+                    apply_signal, classify_preference)
+                signal = classify_preference(llm, user_prompt)
+                if signal is not None:
+                    applied = apply_signal(signal, last_successful_slug)
+                    if applied is not None:
+                        ver = applied.get("version")
+                        feat = applied.get("feature")
+                        detail = ""
+                        if ver:
+                            detail += f" v{ver}"
+                        if feat:
+                            detail += f" ({feat})"
+                        print(f"[Loki] ♥ preference recognised: "
+                              f"{applied.get('action')} on "
+                              f"{applied.get('slug')}{detail}")
+                        if hasattr(plan_obj, "preference_applied"):
+                            plan_obj.preference_applied = applied
+        except Exception as exc:    # noqa: BLE001
+            print(f"⚠️ [Loki] preference classifier failed: {exc}")
+        return plan_obj
     except Exception as e:
         print(f"⚠️ [Loki Planner] LLM call failed: {type(e).__name__}: {e}")
         # focus_020 inc.2 — surface the failure as a structured AgentError
