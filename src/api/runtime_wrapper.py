@@ -22,7 +22,7 @@ from src.api.loki_planner import plan as loki_plan, LokiActionPlan
 from src.scheduler.engine import SchedulerEngine
 from src.scheduler.store import JobStore
 from src.skills.scheduler_skill import SchedulerSkill
-from src.observation import EventType, Layer, record as _obs_record
+from src.observation import EventType, Layer, call_context, record as _obs_record
 
 
 def _extract_uid(task: str) -> str | None:
@@ -3113,11 +3113,15 @@ class EventEmittingRuntime(PARuntime):
 
             on_lookup_round = _on_lookup_round
 
-        return await asyncio.to_thread(
-            loki_plan, user_prompt, history, notes, deferred,
-            self._proactivity, llm, last_result, scheduled_jobs,
-            last_error, _stream_fn, on_lookup_round, build_outcomes,
-        )
+        # asyncio.to_thread propagates the current contextvars.Context into
+        # the worker thread, so call_context(caller=…) set here survives
+        # into loki_plan()'s llm.invoke inside the thread.
+        with call_context(caller="loki_planner", session_id=session_id):
+            return await asyncio.to_thread(
+                loki_plan, user_prompt, history, notes, deferred,
+                self._proactivity, llm, last_result, scheduled_jobs,
+                last_error, _stream_fn, on_lookup_round, build_outcomes,
+            )
 
     # === Message interjection (user sends while pipeline runs) ===
 
@@ -4093,6 +4097,13 @@ class EventEmittingRuntime(PARuntime):
             prior_slug = mem.get(self._ctx_key("loki_last_slug", ctx.session_id), "")
             prior_filename = mem.get(self._ctx_key("loki_last_filename", ctx.session_id), "")
             prior_output = mem.get(self._ctx_key("loki_last_output_path", ctx.session_id), "")
+            # Sub-project carry (routing audit §5.2): without this,
+            # a second turn in the same session that doesn't re-name
+            # the nested out/<app>/<sub>/… path forgets the sub_project
+            # pinned on turn 1 and the coder reads from the top-level
+            # layout — same class as the M3.1 basename clobber.
+            prior_sub_project = mem.get(
+                self._ctx_key("loki_last_sub_project", ctx.session_id), "")
 
             is_iterative = prior_source and len(prior_source) > 20
             # Self-modify mode always runs fresh — never treat a
@@ -4212,10 +4223,23 @@ class EventEmittingRuntime(PARuntime):
 
             if is_iterative:
                 print(f"🔄 [Pipeline] Iterative mode: reusing slug={prior_slug}, injecting {len(prior_source)} chars of prior source")
+                # Routing guard (audit §5.2/§5.3): target_filename and
+                # task_slug may already be pinned by add_task for reasons
+                # that override session carry. Three cases:
+                #   - sub-project routing pinned them from a nested path
+                #   - in_place mode pinned target_filename to target_files[0]
+                #   - workspace mode pinned target_filename to target_files[0]
+                # In any of these, the pinned value is more specific than
+                # last-turn's slug/filename — don't clobber.
+                pinned_target = bool(
+                    init_state.get("sub_project")
+                    or init_state.get("target_mode") == "in_place"
+                    or init_state.get("workspace_root")
+                )
                 # Reuse the prior task slug and filename so output stays in the same dir
-                if prior_slug:
+                if prior_slug and not pinned_target:
                     init_state["task_slug"] = prior_slug
-                if prior_filename:
+                if prior_filename and not pinned_target:
                     from pathlib import Path
                     # Check if prior extension still matches what this query should produce.
                     # e.g., prior run produced .rs but query now matches web_keywords → .html
@@ -4229,6 +4253,15 @@ class EventEmittingRuntime(PARuntime):
                         init_state["target_filename"] = prior_filename
                     task_out_dir = Path(self.out_dir) / prior_slug
                     task_out_dir.mkdir(parents=True, exist_ok=True)
+                # Restore sub_project from session memory when this turn
+                # didn't re-name a nested path. Mirrors the slug/filename
+                # carry above so a bare "fix the typesetting" follow-up
+                # lands on the same nested file as turn 1.
+                if prior_sub_project and not init_state.get("sub_project"):
+                    init_state["sub_project"] = prior_sub_project
+                    print(
+                        f"🔄 [Pipeline] Restored sub_project={prior_sub_project!r} "
+                        f"from session memory")
                 # Signal to coder that this is iterative refinement
                 init_state["iterative_refinement"] = True
                 # Continue version numbering from prior build (don't overwrite v1)
@@ -4601,3 +4634,8 @@ class EventEmittingRuntime(PARuntime):
         mem.set(self._ctx_key("loki_last_filename", session_id), target_filename)
         mem.set(self._ctx_key("loki_last_output_path", session_id), output_file)
         mem.set(self._ctx_key("loki_last_version", session_id), result.get("output_version", 0))
+        # Sub-project carry (routing audit §5.2): persist so the next
+        # turn's iterative-mode block can restore it when the prompt
+        # doesn't re-name the nested path.
+        mem.set(self._ctx_key("loki_last_sub_project", session_id),
+                result.get("sub_project") or "")

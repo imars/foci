@@ -26,6 +26,7 @@ from src.runtime.llm_provider import LLMProvider
 from src.observation import (
     EventType as _ObsEvent,
     Layer as _ObsLayer,
+    call_context as _obs_call_context,
     prompt_shape_hash as _obs_prompt_shape_hash,
     record as _obs_record,
 )
@@ -126,7 +127,11 @@ class Assistant:
         reply_text: Optional[str] = None
         error_type: Optional[str] = None
         try:
-            reply = remote_llm.invoke(prompt)
+            with _obs_call_context(
+                caller="main_chat",
+                session_id=getattr(self, "_obs_session_id", None),
+            ):
+                reply = remote_llm.invoke(prompt)
             reply_text = reply.content.strip()
             return reply_text
         except Exception as e:

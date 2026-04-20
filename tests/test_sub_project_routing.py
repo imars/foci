@@ -151,6 +151,52 @@ def test_coder_resolve_existing_path_honours_sub_project(m0_fixture):
         "out", "equation-solver", "display-tex", "v1", "display-tex.html")
 
 
+def test_coder_prefers_state_target_filename_over_message_parsing():
+    """M3.1 regression: coder must honour the pinned basename from state.
+
+    Before this fix, ``CoderAgent.code`` derived ``target_filename`` from
+    parsing the executor's task_msg (``"Target filename: …"``). In the M0
+    scenario the pinned basename was ``display-tex.html`` but the coder
+    ended up reading ``equation-solver.html`` (the slug-default) inside
+    the sub-project dir — INITIAL BUILD fired, fixture-less, and the
+    fix-turn contract couldn't find the right file.
+
+    State is the authoritative source (set by ``add_task``'s sub-project
+    routing, by in_place's ``target_files[0]``, or by tester extension
+    override). Message parsing stays as a fallback for orchestrators
+    that don't populate state.
+
+    We verify the preference logic at the source level — spinning up the
+    full async ``code()`` pathway requires an LLM, tools, config, etc.,
+    and the leak is a single expression in the function's prologue that
+    is trivially regex-grepable.
+    """
+    import re
+    from pathlib import Path as _P
+    source = (_P(__file__).resolve().parent.parent
+              / "src/agents/coder.py").read_text(encoding="utf-8")
+    # Find the target_filename resolution block inside `async def code`.
+    in_code_fn = source.split("async def code(self, state:", 1)[-1]
+    prologue = in_code_fn[:2000]
+    # The pinned-basename win must not be gated on in_place mode.
+    assert re.search(
+        r"state_filename\s*=\s*state\.get\(['\"]target_filename['\"]\)",
+        prologue), (
+            "code() must fetch state['target_filename'] unconditionally")
+    # And it must be preferred over the ctx value — either via `or`
+    # coalesce or an explicit if-set override that isn't gated on mode.
+    # (We check "not gated on in_place" by confirming the assignment
+    # is not nested in an `if state.get("target_mode") == "in_place"` block.)
+    gated = re.search(
+        r'if\s+state\.get\(["\']target_mode["\']\)\s*==\s*["\']in_place["\']:'
+        r'[\s\S]{0,120}target_filename\s*=\s*state_filename',
+        prologue)
+    assert not gated, (
+        "pinned-basename win must apply in sandbox mode too — "
+        "M3.1 scenario has target_mode=None and needs the pinned "
+        "display-tex.html from add_task, not the slug default")
+
+
 def test_coder_read_missing_sub_project_fallback(m0_fixture):
     """Without sub_project set, the coder reads from the top-level layout.
 
@@ -178,3 +224,112 @@ def test_coder_read_missing_sub_project_fallback(m0_fixture):
     content = coder._read_existing_file("flat-app.html", state)
     assert content is not None
     assert "xxx" in content
+
+
+def test_tester_honours_sub_project(m0_fixture):
+    """Routing audit row 1: tester path construction must honour sub_project.
+
+    Before the fix, TesterAgent built ``out/<task_slug>/v<N>/`` with
+    no sub-project segment, so every sub-project run's tester said
+    "file does not exist" and looped the coder back with a
+    false-negative verdict. The M0 post-M3.1 re-read "worked" only
+    because the coder's surgical edit had already landed — the
+    tester's verdict was incidental.
+    """
+    from src.agents.tester import TesterAgent
+
+    tester = TesterAgent.__new__(TesterAgent)
+    tester.config = {
+        "validation": {"supported_filetypes": [".html", ".htm", ".py"]}
+    }
+    tester.max_iterations = 5
+    tester.signal_bus = None
+
+    state = {
+        "task_slug": "equation-solver",
+        "sub_project": "display-tex",
+        "output_version": 1,
+        "target_filename": "display-tex.html",
+        "user_query": "change E=mc^2 to a^2+b^2=c^2",
+        "messages": [],
+        "tester_attempts": 0,
+    }
+    response, next_role = tester.test(state, {})
+    # We don't care whether the file passes validation — only that the
+    # tester reached the nested fixture rather than reporting "file
+    # does not exist" at the wrong path.
+    assert "does not exist" not in response, (
+        f"tester should have found out/equation-solver/display-tex/"
+        f"v1/display-tex.html, got: {response[:200]}")
+
+
+def test_iterative_session_restores_sub_project_from_memory(tmp_path, monkeypatch):
+    """Routing audit rows 2+3: sub_project must survive session carry.
+
+    Two-turn scenario: turn 1 names a nested path (sub_project pinned);
+    turn 2 is a bare follow-up with no path mention. The iterative
+    restore in ``_run_pipeline_background`` must rehydrate sub_project
+    from session memory so the coder reads from the nested layout
+    rather than the top-level one.
+
+    We verify the two halves of the fix at the source level: the save
+    site persists ``loki_last_sub_project`` and the restore site reads
+    + applies it under the "not pinned_target" guard.
+    """
+    import re
+    from pathlib import Path as _P
+    src = (_P(__file__).resolve().parent.parent
+           / "src/api/runtime_wrapper.py").read_text(encoding="utf-8")
+
+    # 1. _save_pipeline_result persists sub_project.
+    assert re.search(
+        r'mem\.set\([\s\S]{0,120}loki_last_sub_project[\s\S]{0,120}'
+        r'result\.get\(["\']sub_project["\']\)',
+        src), (
+        "_save_pipeline_result must persist sub_project so the next "
+        "turn's iterative-mode block can restore it")
+
+    # 2. _run_pipeline_background reads the prior value.
+    assert re.search(
+        r'prior_sub_project\s*=\s*mem\.get\([\s\S]{0,120}'
+        r'loki_last_sub_project',
+        src), (
+        "iterative-mode block must read loki_last_sub_project from "
+        "session memory")
+
+    # 3. And applies it when the current turn hasn't already pinned one.
+    assert re.search(
+        r'if\s+prior_sub_project\s+and\s+not\s+init_state\.get\('
+        r'["\']sub_project["\']\s*\)\s*:[\s\S]{0,120}'
+        r'init_state\[["\']sub_project["\']\]\s*=\s*prior_sub_project',
+        src), (
+        "iterative-mode block must restore sub_project onto init_state "
+        "when the current turn didn't re-name a nested path")
+
+
+def test_iterative_pinned_guard_covers_in_place_and_workspace():
+    """Routing audit row 10: the pinned_target guard must cover
+    in_place and workspace-bound modes too.
+
+    Before the fix, the guard at 4194 only checked sub_project. A
+    ``!self_modify FILES: src/foo.py`` turn that followed a sandbox
+    build in the same session got its pinned ``target_filename``
+    (target_files[0]) clobbered by the prior sandbox filename,
+    causing the in-place write to fail the allowlist check.
+    """
+    import re
+    from pathlib import Path as _P
+    src = (_P(__file__).resolve().parent.parent
+           / "src/api/runtime_wrapper.py").read_text(encoding="utf-8")
+    # Find the iterative-mode block and confirm the guard references
+    # all three pinning reasons (sub_project / in_place / workspace_root).
+    block_match = re.search(
+        r"pinned_target\s*=[\s\S]{0,400}",
+        src)
+    assert block_match, (
+        "iterative-mode guard should be named pinned_target (was "
+        "pinned_sub_project before the routing audit fix)")
+    block = block_match.group(0)
+    assert 'sub_project' in block
+    assert 'in_place' in block
+    assert 'workspace_root' in block

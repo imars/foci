@@ -7,6 +7,7 @@ behaviour change. The writer is intentionally defensive — any failure
 inside `record()` is swallowed so the hot path is never broken by
 logging.
 """
+from .call_context import call_context, get_call_context, get_usage_accumulator
 from .schema import (
     EventType,
     Layer,
@@ -27,6 +28,9 @@ __all__ = [
     "Observation",
     "ObservationWriter",
     "SCHEMA_VERSION",
+    "call_context",
+    "get_call_context",
+    "get_usage_accumulator",
     "get_writer",
     "prompt_shape_hash",
     "record",
