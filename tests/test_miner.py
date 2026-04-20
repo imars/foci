@@ -25,11 +25,14 @@ from src.learner.miner import (
     CATEGORY_ORDER,
     CATEGORY_TITLE,
     DEFAULT_MODEL,
+    LLM_ERROR_PREFIX,
+    MIN_OUTPUT_TOKENS,
     MinerReport,
     SessionSummary,
     _candidate_roots,
     _find_log_files,
     _parse_window,
+    _repo_root,
     corpus_stats,
     load_events,
     render_report,
@@ -298,6 +301,129 @@ def test_run_miner_dry_run_skips_llm(cascade_events):
         assert "dry-run" in c.markdown
 
 
+def test_run_miner_propagates_llm_error_sentinel(cascade_events):
+    """If the caller returns the LLM_ERROR_PREFIX sentinel, the category's
+    ``error`` field must be set — otherwise the per-category token table
+    reads as falsely clean (0/0) next to an error body."""
+
+    def llm(system: str, user: str, max_tokens: int):
+        return (f"{LLM_ERROR_PREFIX}fake provider error 402", 0, 0)
+
+    report = run_miner(cascade_events, llm=llm, token_ceiling=50_000)
+    assert len(report.categories) == len(CATEGORY_ORDER)
+    for c in report.categories:
+        assert c.error is not None
+        assert "fake provider error 402" in c.error
+        # Token spend is zero (caller reported it) and that matches the body.
+        assert c.input_tokens == 0
+        assert c.output_tokens == 0
+
+
+def test_run_miner_clamps_max_tokens_to_remaining(cascade_events):
+    """On the last call, the caller must receive a max_tokens clamped to
+    the remaining budget — never larger than what's left."""
+    seen_max: List[int] = []
+
+    def llm(system: str, user: str, max_tokens: int):
+        seen_max.append(max_tokens)
+        # Each call burns 3000 tokens total.
+        return ("### Candidate 1: fake\n- Confidence: speculative", 1500, 1500)
+
+    # Ceiling=10_000, per-call=3000, max_output cap=5000.
+    # Call 1: remaining=10_000, mx=min(5000, 10000)=5000
+    # Call 2: remaining=7_000,  mx=min(5000, 7000)=5000
+    # Call 3: remaining=4_000,  mx=min(5000, 4000)=4000   ← clamped
+    # Call 4: remaining=1_000,  remaining<MIN_OUTPUT_TOKENS(256)? no — 1000>=256, mx=1000
+    report = run_miner(
+        cascade_events, llm=llm, token_ceiling=10_000, max_output_tokens=5_000,
+    )
+    assert len(seen_max) >= 3
+    assert seen_max[0] == 5000
+    assert seen_max[1] == 5000
+    assert seen_max[2] == 4000
+    # Never exceeds the user-supplied cap.
+    assert all(m <= 5000 for m in seen_max)
+
+
+def test_run_miner_aborts_when_remaining_below_min(cascade_events):
+    """When remaining budget < MIN_OUTPUT_TOKENS, the category aborts
+    without making a doomed API call."""
+    call_count = [0]
+
+    def llm(system: str, user: str, max_tokens: int):
+        call_count[0] += 1
+        return ("ok", 500, 500)
+
+    # Per-call burns 1000; ceiling=1100 means call 1 works (remaining=1100>=256),
+    # call 2 sees remaining=100<256 and aborts.
+    report = run_miner(cascade_events, llm=llm, token_ceiling=1100)
+    assert report.aborted
+    assert call_count[0] == 1
+    # Remaining categories marked with error.
+    errored = [c for c in report.categories if c.error]
+    assert len(errored) == len(CATEGORY_ORDER) - 1
+
+
+# ---------------------------------------------------------------------------
+# Robustness
+# ---------------------------------------------------------------------------
+
+def test_load_events_skips_malformed_lines(tmp_path: Path, cascade_events):
+    """A corrupt JSONL line (e.g. truncated mid-write) must be skipped
+    silently — the miner can't crash on a partial append."""
+    f = tmp_path / "events.jsonl"
+    lines = [json.dumps(cascade_events[0])]
+    lines.append("{not valid json at all")                 # malformed
+    lines.append("")                                       # blank (already handled)
+    lines.append(json.dumps(cascade_events[1]))
+    lines.append('{"timestamp":"2026-04-19T10:00:00Z"')    # truncated
+    lines.append(json.dumps(cascade_events[2]))
+    f.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    loaded = load_events([f])
+    assert len(loaded) == 3
+    assert loaded[0]["timestamp"] == cascade_events[0]["timestamp"]
+
+
+def test_load_events_no_source_file_annotation(tmp_path: Path, cascade_events):
+    """Loaded records must not carry internal annotations — the M0 schema
+    is public and should round-trip cleanly."""
+    f = tmp_path / "events.jsonl"
+    f.write_text("\n".join(json.dumps(e) for e in cascade_events) + "\n", encoding="utf-8")
+    loaded = load_events([f])
+    for e in loaded:
+        assert "_source_file" not in e
+
+
+# ---------------------------------------------------------------------------
+# Repo-root discovery (replaces the old hardcoded /Users/ian/... literal)
+# ---------------------------------------------------------------------------
+
+def test_repo_root_found_via_script_location():
+    """``_repo_root()`` should locate the foci repo from the module file
+    itself, with no hardcoded user path. Must work inside both the main
+    checkout and any git worktree."""
+    repo = _repo_root()
+    assert repo is not None
+    # The miner module lives at <repo>/src/learner/miner.py; the resolved
+    # repo must contain it.
+    from src.learner import miner as _miner_mod
+    assert Path(_miner_mod.__file__).resolve().is_relative_to(repo.resolve())
+
+
+def test_repo_root_honours_env_override(monkeypatch, tmp_path: Path):
+    (tmp_path / "data").mkdir()
+    monkeypatch.setenv("FOCI_REPO_ROOT", str(tmp_path))
+    assert _repo_root() == tmp_path
+
+
+def test_candidate_roots_includes_cwd_relative():
+    """``_candidate_roots`` always includes the cwd-relative path so a
+    miner invoked mid-worktree with local data is discovered."""
+    roots = _candidate_roots()
+    assert any(str(r) == "data/observations" for r in roots)
+
+
 # ---------------------------------------------------------------------------
 # Report rendering
 # ---------------------------------------------------------------------------
@@ -385,9 +511,9 @@ def test_decomposition_prompt_surfaces_manifests(cascade_events):
 
 def test_parse_window():
     from datetime import timedelta
-    assert _parse_window("7d") == timedelta(days=7)
-    assert _parse_window("24h") == timedelta(hours=24)
-    assert _parse_window("90m") == timedelta(minutes=90)
+    assert _parse_window("7d") == ("7d", timedelta(days=7))
+    assert _parse_window("24h") == ("24h", timedelta(hours=24))
+    assert _parse_window("90m") == ("90m", timedelta(minutes=90))
     with pytest.raises(Exception):
         _parse_window("seven days")
 

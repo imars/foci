@@ -91,7 +91,6 @@ class SessionSummary:
     error_sigs: List[str]                     # distinct tester error signatures, in order seen
     output_file: Optional[str] = None
     escape_hatches: List[str] = field(default_factory=list)
-    source_files: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -106,7 +105,7 @@ class CategoryResult:
 @dataclass
 class MinerReport:
     generated_at: str
-    window_days: int
+    window: str                                     # As given on CLI ('7d', '24h', '30m') — renders verbatim.
     project_filter: Optional[str]
     corpus: Dict[str, Any]
     model: str
@@ -122,23 +121,103 @@ class MinerReport:
 # Log discovery and loading
 # ---------------------------------------------------------------------------
 
+def _canonical_from_git_file(git_file: Path) -> Optional[Path]:
+    """If ``git_file`` is a git-worktree ``.git`` *file* pointing at the
+    canonical repo's ``.git/worktrees/<name>`` gitdir, return the canonical
+    checkout path. Returns ``None`` for anything else.
+    """
+    try:
+        text = git_file.read_text(encoding="utf-8", errors="ignore").strip()
+    except OSError:
+        return None
+    if not text.startswith("gitdir:"):
+        return None
+    gitdir = Path(text.split(":", 1)[1].strip())
+    # Canonical layout: <canonical>/.git/worktrees/<name>
+    # So the canonical checkout is gitdir.parents[2] (worktrees → .git → canonical).
+    try:
+        if gitdir.name and gitdir.parent.name == "worktrees" and gitdir.parent.parent.name == ".git":
+            return gitdir.parent.parent.parent
+    except Exception:
+        pass
+    return None
+
+
+def _repo_root() -> Optional[Path]:
+    """Locate the foci repo's *canonical* checkout without hardcoding a
+    user path.
+
+    Preference order:
+      1. ``FOCI_REPO_ROOT`` env var (explicit override).
+      2. Script location — if the miner is running from the canonical
+         checkout, ``Path(__file__).resolve().parents[2]`` *is* the repo
+         root. If it's running from a git worktree, that ``parents[2]``
+         is the worktree — we then follow the worktree's ``.git`` file
+         to discover the canonical checkout, because observation logs
+         from *sibling* worktrees live under the canonical checkout's
+         ``.claude/worktrees/`` tree, not the current worktree's.
+      3. Walk up from cwd for a directory that has ``.git`` as a
+         directory (that's canonical — worktrees have ``.git`` as a file).
+    """
+    env = os.environ.get("FOCI_REPO_ROOT")
+    if env:
+        p = Path(env).expanduser()
+        if p.exists():
+            return p
+    try:
+        here = Path(__file__).resolve().parents[2]
+        git_entry = here / ".git"
+        if git_entry.is_dir():
+            return here
+        if git_entry.is_file():
+            canonical = _canonical_from_git_file(git_entry)
+            if canonical is not None and canonical.exists():
+                return canonical
+        # No .git at all: treat `here` as the repo root if it has the
+        # structural markers we expect. Keeps test fixtures and packaged
+        # installs working.
+        if (here / "src").is_dir() and (here / "data").exists():
+            return here
+    except Exception:
+        pass
+    cwd = Path.cwd().resolve()
+    for ancestor in [cwd, *cwd.parents]:
+        if (ancestor / ".git").is_dir() and (ancestor / "src").is_dir():
+            return ancestor
+    return None
+
+
 def _candidate_roots() -> List[Path]:
     """Return well-known observation-log roots to scan by default.
 
     The M0 corpus is scattered across worktrees (one events.jsonl per
-    worktree, because slate_data_dir() resolves relative to cwd). For
-    M1 we want to see the union — any worktree's output counts as real
-    signal. Explicit ``--log-path`` overrides this list.
+    worktree, because ``slate_data_dir()`` resolves relative to cwd). For
+    M1 we want the union — any worktree's output counts as real signal.
+    Explicit ``--log-path`` overrides this list.
+
+    The scan is script-relative and env-driven only; no user path is
+    hardcoded, so the module is portable across checkouts and CI.
     """
     roots: List[Path] = []
-    # Main repo data dir.
+    # Always include cwd-relative — usually empty unless tests ran here,
+    # but cheap to check and useful when the miner is invoked mid-worktree.
     roots.append(Path("data/observations"))
-    # Current worktree's data dir (usually empty unless tests ran here).
-    # Walk parent chains looking for the canonical foci checkout.
-    home_root = os.environ.get("FOCI_REPO_ROOT")
-    if home_root:
-        roots.append(Path(home_root) / "data" / "observations")
-    # Search upward for the top-level .git repo + sibling worktree dirs.
+
+    repo = _repo_root()
+    if repo is not None:
+        roots.append(repo / "data" / "observations")
+        # Both worktree conventions Foci has used in practice:
+        # Claude/.claude/worktrees/... (older) and .claude/worktrees/... (newer).
+        for wt_parent in ("Claude/.claude/worktrees", ".claude/worktrees"):
+            wtp = repo / wt_parent
+            if wtp.is_dir():
+                for sub in wtp.iterdir():
+                    p = sub / "data" / "observations"
+                    if p.is_dir():
+                        roots.append(p)
+
+    # Also walk parents of cwd for a .claude/worktrees dir, in case the
+    # miner is invoked from a detached checkout not under the repo root.
     here = Path.cwd().resolve()
     for ancestor in [here, *here.parents]:
         wt = ancestor / ".claude" / "worktrees"
@@ -148,20 +227,8 @@ def _candidate_roots() -> List[Path]:
                 if p.is_dir():
                     roots.append(p)
             break
-    # Also the repo-root ".claude/worktrees" if we're inside a nested worktree.
-    # Scan the canonical foci checkout explicitly (worktrees live under
-    # Claude/.claude/worktrees and .claude/worktrees depending on era).
-    canonical = Path("/Users/ian/dev/projects/agents/foci")
-    if canonical.exists():
-        roots.append(canonical / "data" / "observations")
-        for wt_parent in ["Claude/.claude/worktrees", ".claude/worktrees"]:
-            wtp = canonical / wt_parent
-            if wtp.is_dir():
-                for sub in wtp.iterdir():
-                    p = sub / "data" / "observations"
-                    if p.is_dir():
-                        roots.append(p)
-    # De-dup while preserving order.
+
+    # De-dup by resolved path (so symlinks to the same dir collapse).
     seen: set = set()
     out: List[Path] = []
     for r in roots:
@@ -229,8 +296,6 @@ def load_events(
                     if k in seen:
                         continue
                     seen.add(k)
-                    # Annotate with source for traceability in reports.
-                    e["_source_file"] = str(path)
                     events.append(e)
         except OSError:
             continue
@@ -319,7 +384,6 @@ def sessionize(events: List[Dict[str, Any]]) -> List[SessionSummary]:
             for e in evs
             if e.get("payload", {}).get("escape_hatch")
         ]
-        source_files = sorted({e.get("_source_file") for e in evs if e.get("_source_file")})
         summaries.append(SessionSummary(
             session_id=sid,
             project_slug=slug,
@@ -339,7 +403,6 @@ def sessionize(events: List[Dict[str, Any]]) -> List[SessionSummary]:
             error_sigs=error_sigs,
             output_file=output_file,
             escape_hatches=sorted(set(x for x in escape if x)),
-            source_files=source_files,
         ))
     summaries.sort(key=lambda s: s.first_ts or "")
     return summaries
@@ -362,7 +425,16 @@ def corpus_stats(events: List[Dict[str, Any]], summaries: List[SessionSummary]) 
 # ---------------------------------------------------------------------------
 
 LlmCallable = Callable[[str, str, int], Tuple[str, int, int]]
-"""(system, user, max_tokens) -> (text, input_tokens, output_tokens)."""
+"""(system, user, max_tokens) -> (text, input_tokens, output_tokens).
+
+Error sentinel: if the returned text starts with ``LLM_ERROR_PREFIX``,
+``run_miner`` treats the category as failed — it records the text as
+the category's ``error`` field (not just its markdown body) so the
+per-category token-spend table doesn't read as falsely clean.
+"""
+
+LLM_ERROR_PREFIX = "[miner-error] "
+MIN_OUTPUT_TOKENS = 256  # Don't make an API call with a smaller output budget than this.
 
 
 def _anthropic_caller(model: str) -> LlmCallable:
@@ -395,7 +467,7 @@ def _anthropic_caller(model: str) -> LlmCallable:
             out_tok = getattr(resp.usage, "output_tokens", 0)
             return (text, int(in_tok), int(out_tok))
         except Exception as e:                                              # noqa: BLE001
-            return (f"[miner] anthropic call failed: {type(e).__name__}: {e}", 0, 0)
+            return (f"{LLM_ERROR_PREFIX}anthropic call failed: {type(e).__name__}: {e}", 0, 0)
 
     return call
 
@@ -432,7 +504,7 @@ def _openrouter_caller(model: str) -> LlmCallable:
             out_tok = int(getattr(usage, "completion_tokens", 0) or 0)
             return (text, in_tok, out_tok)
         except Exception as e:                                              # noqa: BLE001
-            return (f"[miner] openrouter call failed: {type(e).__name__}: {e}", 0, 0)
+            return (f"{LLM_ERROR_PREFIX}openrouter call failed: {type(e).__name__}: {e}", 0, 0)
 
     return call
 
@@ -452,7 +524,7 @@ def _default_claude_caller(model: str, provider: str = DEFAULT_PROVIDER) -> LlmC
             resolved = "openrouter"
         else:
             def _no_key(_s, _u, _m):
-                return ("[miner] no LLM credentials: set ANTHROPIC_API_KEY or OPENROUTER_API_KEY", 0, 0)
+                return (f"{LLM_ERROR_PREFIX}no LLM credentials: set ANTHROPIC_API_KEY or OPENROUTER_API_KEY", 0, 0)
             return _no_key
 
     if resolved == "anthropic":
@@ -460,13 +532,13 @@ def _default_claude_caller(model: str, provider: str = DEFAULT_PROVIDER) -> LlmC
             return _anthropic_caller(model)
         except ImportError as e:
             def _no_sdk(_s, _u, _m, _err=str(e)):
-                return (f"[miner] anthropic SDK import failed: {_err}", 0, 0)
+                return (f"{LLM_ERROR_PREFIX}anthropic SDK import failed: {_err}", 0, 0)
             return _no_sdk
     if resolved == "openrouter":
         return _openrouter_caller(model)
 
     def _unknown(_s, _u, _m, _p=resolved):
-        return (f"[miner] unknown provider: {_p}", 0, 0)
+        return (f"{LLM_ERROR_PREFIX}unknown provider: {_p}", 0, 0)
     return _unknown
 
 
@@ -607,7 +679,7 @@ CATEGORY_PROMPT_FN = {
 def run_miner(
     events: List[Dict[str, Any]],
     *,
-    window_days: int = DEFAULT_WINDOW_DAYS,
+    window: str = f"{DEFAULT_WINDOW_DAYS}d",
     project_filter: Optional[str] = None,
     model: str = DEFAULT_MODEL,
     provider: str = DEFAULT_PROVIDER,
@@ -645,27 +717,41 @@ def run_miner(
     else:
         caller = llm if llm is not None else _default_claude_caller(model, provider)
         for name in CATEGORY_ORDER:
-            if total_in + total_out >= token_ceiling:
+            used = total_in + total_out
+            remaining = token_ceiling - used
+            # Clamp the per-call output budget to what's genuinely left. If
+            # the remaining budget can't support a reasonable response,
+            # abort rather than making a doomed call.
+            if remaining < MIN_OUTPUT_TOKENS:
                 aborted = True
-                abort_reason = f"token ceiling {token_ceiling} reached before category '{name}'"
+                abort_reason = (
+                    f"token ceiling {token_ceiling} reached before category "
+                    f"'{name}' (used {used}, remaining {remaining} < min {MIN_OUTPUT_TOKENS})"
+                )
                 categories.append(CategoryResult(
                     name=name, markdown=f"*skipped: {abort_reason}*",
                     input_tokens=0, output_tokens=0, error=abort_reason,
                 ))
                 continue
             user = CATEGORY_PROMPT_FN[name](summaries)
-            remaining = token_ceiling - (total_in + total_out)
-            mx = min(max_output_tokens, max(256, remaining // 2))
+            mx = min(max_output_tokens, remaining)
             text, in_tok, out_tok = caller(SYSTEM_PROMPT, user, mx)
             total_in += in_tok
             total_out += out_tok
+            # If the caller signalled failure, record it as `error` so the
+            # token table reads honestly and the report-reader sees the
+            # category as not-really-populated.
+            err: Optional[str] = None
+            if text.startswith(LLM_ERROR_PREFIX):
+                err = text[len(LLM_ERROR_PREFIX):].strip()
             categories.append(CategoryResult(
-                name=name, markdown=text, input_tokens=in_tok, output_tokens=out_tok,
+                name=name, markdown=text, input_tokens=in_tok,
+                output_tokens=out_tok, error=err,
             ))
 
     return MinerReport(
         generated_at=datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
-        window_days=window_days,
+        window=window,
         project_filter=project_filter,
         corpus=stats,
         model=model,
@@ -690,7 +776,7 @@ def render_report(report: MinerReport, summaries: List[SessionSummary]) -> str:
 
     # Metadata + budget.
     lines.append("## Run metadata\n")
-    lines.append(f"- Window: last {report.window_days} day(s)")
+    lines.append(f"- Window: last `{report.window}`")
     lines.append(f"- Project filter: `{report.project_filter or 'none'}`")
     lines.append(f"- Model: `{report.model}`")
     lines.append(f"- Token ceiling: `{report.token_ceiling:,}`")
@@ -771,35 +857,45 @@ def write_report(
 # CLI
 # ---------------------------------------------------------------------------
 
-def _parse_window(s: str) -> timedelta:
-    m = re.fullmatch(r"(\d+)([dhm])", s.strip().lower())
+def _parse_window(s: str) -> Tuple[str, timedelta]:
+    """Parse a window CLI arg into its normalised string form AND the
+    corresponding timedelta — returning both so the report can render
+    the exact form the user typed ("7d", "24h", "90m") rather than a
+    lossy rounded-days integer.
+    """
+    raw = s.strip().lower()
+    m = re.fullmatch(r"(\d+)([dhm])", raw)
     if not m:
         raise argparse.ArgumentTypeError(f"window must look like '7d', '24h', or '90m'; got {s!r}")
     n = int(m.group(1))
     unit = m.group(2)
     if unit == "d":
-        return timedelta(days=n)
+        return (raw, timedelta(days=n))
     if unit == "h":
-        return timedelta(hours=n)
-    return timedelta(minutes=n)
+        return (raw, timedelta(hours=n))
+    return (raw, timedelta(minutes=n))
 
 
 def _load_env_if_available() -> None:
-    """Load project .env if python-dotenv is installed. The miner is a
-    batch dev tool that's usually invoked outside the API process, where
-    no one has already loaded ``.env`` — without this, OPENROUTER_API_KEY
-    is unset even though the key sits a few directories up.
+    """Load the foci repo's ``.env`` if python-dotenv is installed.
+
+    The miner is a batch dev tool usually invoked outside the API
+    process, where no one has already loaded ``.env`` — without this,
+    ``OPENROUTER_API_KEY`` is unset even though the key sits at the
+    repo root. We bound the search to the foci repo root (via
+    ``_repo_root()``) so a stray miner invocation from an unrelated
+    directory can't accidentally load somebody else's ``.env``.
     """
     try:
         from dotenv import load_dotenv
     except ImportError:
         return
-    here = Path.cwd().resolve()
-    for ancestor in [here, *here.parents]:
-        env = ancestor / ".env"
-        if env.is_file():
-            load_dotenv(env)
-            return
+    repo = _repo_root()
+    if repo is None:
+        return
+    env = repo / ".env"
+    if env.is_file():
+        load_dotenv(env)
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -808,7 +904,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         prog="python -m src.learner.miner",
         description="Mine the observation log for candidate improvements (M1, read-only).",
     )
-    p.add_argument("--window", type=_parse_window, default=timedelta(days=DEFAULT_WINDOW_DAYS),
+    p.add_argument("--window", type=_parse_window, default=(f"{DEFAULT_WINDOW_DAYS}d", timedelta(days=DEFAULT_WINDOW_DAYS)),
                    help="Time window — e.g. 7d, 24h, 90m (default: 7d).")
     p.add_argument("--project", default=None, help="Restrict to a single project slug.")
     p.add_argument("--model", default=DEFAULT_MODEL, help=f"Claude model (default: {DEFAULT_MODEL}).")
@@ -828,12 +924,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                    help="Also print the report body to stdout.")
     args = p.parse_args(argv)
 
+    window_str, window_delta = args.window
     if args.log_path:
         roots = [Path(p) for p in args.log_path]
     else:
         roots = _candidate_roots()
     files = _find_log_files(roots)
-    since = datetime.now(timezone.utc) - args.window
+    since = datetime.now(timezone.utc) - window_delta
     events = load_events(files, since=since, project_slug=args.project)
     summaries = sessionize(events)
 
@@ -843,7 +940,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     report = run_miner(
         events,
-        window_days=int(args.window.total_seconds() // 86400) or 1,
+        window=window_str,
         project_filter=args.project,
         model=args.model,
         provider=args.provider,
