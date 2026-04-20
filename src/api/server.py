@@ -196,6 +196,19 @@ async def list_triggers(limit: int = 10):
     return {"triggers": TriggerLedger.get().recent(limit=int(limit))}
 
 
+# --- Heimdall channel adapters (see docs/design/heimdall.md) ---
+
+from src.channels.telegram.webhook import build_router as _build_telegram_router
+app.include_router(_build_telegram_router(get_runtime))
+
+
+@app.get("/api/channels")
+async def list_channels():
+    """List registered channel adapters + their enabled state."""
+    from src.channels.registry import get_channel_registry
+    return {"channels": get_channel_registry().describe()}
+
+
 # --- Slash commands (focus_014 increment 1) ---
 
 @app.get("/api/commands")

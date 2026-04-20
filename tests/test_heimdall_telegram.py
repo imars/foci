@@ -1,0 +1,412 @@
+"""Heimdall M0 — Telegram adapter + webhook tests.
+
+Covers (heimdall.md §6 M0 success criteria):
+  - Adapter parses Telegram payloads into ChannelEvent correctly.
+  - Adapter's send() builds the right outbound request + returns a
+    typed SendResult, including capability mismatches.
+  - Webhook verifies the secret-token header and rejects bad secrets.
+  - Webhook enforces the allowlist — blocked senders record a
+    `blocked` TriggerLedger entry and do NOT spawn tasks.
+  - End-to-end: a valid allowlisted webhook POST spawns a task.
+"""
+from __future__ import annotations
+
+import asyncio
+from unittest.mock import MagicMock, patch
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from src.channels.telegram.adapter import TelegramAdapter
+from src.channels.telegram.webhook import SECRET_HEADER, build_router
+from src.channels.types import Capability, CapabilityUnavailable, ChannelEvent
+
+
+# --- adapter: inbound parsing ----------------------------------------
+
+@pytest.mark.asyncio
+async def test_adapter_parses_plain_text_message():
+    adapter = TelegramAdapter(bot_token="test-token")
+    payload = {
+        "update_id": 100,
+        "message": {
+            "message_id": 42,
+            "date": 1_700_000_000,
+            "chat": {"id": 777, "type": "private"},
+            "from": {"id": 12345, "username": "ian", "first_name": "Ian"},
+            "text": "summarise today",
+        },
+    }
+    event = await adapter.handle_inbound(payload)
+    assert isinstance(event, ChannelEvent)
+    assert event.channel == "telegram"
+    assert event.sender_id == "12345"
+    assert event.sender_name == "ian"
+    assert event.text == "summarise today"
+    assert event.thread_id == "777"
+    assert event.channel_msg_id == "42"
+
+
+@pytest.mark.asyncio
+async def test_adapter_ignores_non_message_updates():
+    adapter = TelegramAdapter(bot_token="t")
+    # Edited-message updates, callback queries, reactions — all skip.
+    assert await adapter.handle_inbound({"edited_message": {}}) is None
+    assert await adapter.handle_inbound({"callback_query": {}}) is None
+    # Missing text (sticker, photo) — M0 ignores.
+    assert await adapter.handle_inbound({
+        "message": {"chat": {"id": 1}, "from": {"id": 1}}
+    }) is None
+    # Non-string text.
+    assert await adapter.handle_inbound({
+        "message": {"chat": {"id": 1}, "from": {"id": 1}, "text": ""}
+    }) is None
+    # Not a dict at all.
+    assert await adapter.handle_inbound("bogus") is None  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+async def test_adapter_falls_back_to_first_last_name_when_no_username():
+    adapter = TelegramAdapter(bot_token="t")
+    event = await adapter.handle_inbound({
+        "message": {
+            "message_id": 1,
+            "chat": {"id": 1},
+            "from": {"id": 9, "first_name": "Ian", "last_name": "Marshall"},
+            "text": "hi",
+        }
+    })
+    assert event is not None
+    assert event.sender_name == "Ian Marshall"
+
+
+# --- adapter: outbound send ------------------------------------------
+
+class _FakeResponse:
+    def __init__(self, status_code: int = 200, payload=None):
+        self.status_code = status_code
+        self._payload = payload or {"ok": True, "result": {"message_id": 1001}}
+
+    def json(self):
+        return self._payload
+
+
+class _FakeClient:
+    def __init__(self, response: _FakeResponse):
+        self._response = response
+        self.calls = []
+
+    async def post(self, url, json=None):
+        self.calls.append({"url": url, "json": json})
+        return self._response
+
+    async def aclose(self):
+        pass
+
+
+@pytest.mark.asyncio
+async def test_send_success_returns_message_id():
+    adapter = TelegramAdapter(bot_token="tok")
+    fake = _FakeClient(_FakeResponse(200,
+        {"ok": True, "result": {"message_id": 501}}))
+    result = await adapter.send(
+        target="777", content="hello",
+        reply_to_message_id="42", client=fake,
+    )
+    assert result.ok is True
+    assert result.channel == "telegram"
+    assert result.message_id == "501"
+    assert fake.calls[0]["url"].endswith("/bottok/sendMessage")
+    assert fake.calls[0]["json"] == {
+        "chat_id": "777", "text": "hello", "reply_to_message_id": "42",
+    }
+
+
+@pytest.mark.asyncio
+async def test_send_returns_error_on_api_failure():
+    adapter = TelegramAdapter(bot_token="tok")
+    fake = _FakeClient(_FakeResponse(400,
+        {"ok": False, "description": "chat not found"}))
+    result = await adapter.send(target="x", content="hi", client=fake)
+    assert result.ok is False
+    assert "chat not found" in result.error
+
+
+@pytest.mark.asyncio
+async def test_send_without_token_returns_error_not_raise():
+    adapter = TelegramAdapter(bot_token="")
+    result = await adapter.send(target="x", content="hi")
+    assert result.ok is False
+    assert "TELEGRAM_BOT_TOKEN" in result.error
+
+
+@pytest.mark.asyncio
+async def test_send_raises_on_unsupported_capability():
+    adapter = TelegramAdapter(bot_token="tok")
+    with pytest.raises(CapabilityUnavailable):
+        await adapter.send(
+            target="x", content="hi",
+            capabilities={Capability.ATTACHMENT},
+        )
+
+
+# --- webhook: secret token + allowlist -------------------------------
+
+@pytest.fixture
+def mock_runtime(monkeypatch, tmp_path):
+    """A runtime + session store wired up enough that spawn_from_trigger
+    can create a session and call run_task. Uses tmp_path for slate
+    isolation to keep tests hermetic."""
+    from src.memory import session_store as ss_mod
+    monkeypatch.setattr("src.config.slate.slate_data_dir",
+                        lambda: tmp_path)
+    ss_mod._store_instance = None
+    ss_mod.SessionStore._instance = None
+
+    runtime = MagicMock()
+    runtime._proactivity = 1
+
+    async def fake_run_task(prompt, session_id=None):
+        return "task-xyz"
+    runtime.run_task = fake_run_task
+    return runtime
+
+
+def _build_app(runtime, channels_config):
+    """Build an isolated FastAPI app with only the Telegram router."""
+    app = FastAPI()
+    app.include_router(build_router(lambda: runtime))
+
+    # Patch the registry + config so the adapter loads and the channel
+    # is "enabled" without touching the on-disk config.yaml.
+    from src.channels.telegram import adapter as tg_adapter_mod
+    tg_adapter_mod._reset_for_tests()
+
+    from src.channels import registry as reg_mod
+    reg_mod.load_channels_config = lambda: {"telegram": channels_config}
+    reg_mod.get_channel_registry()._reset_for_tests()
+    return app
+
+
+@pytest.fixture(autouse=True)
+def _reset_ledger():
+    from src.api import triggers as tmod
+    tmod.reset_for_tests()
+    yield
+    tmod.reset_for_tests()
+
+
+def test_webhook_404_when_channel_disabled(mock_runtime):
+    app = _build_app(mock_runtime, {"enabled": False})
+    client = TestClient(app)
+    r = client.post("/api/channels/telegram/webhook", json={})
+    assert r.status_code == 404
+
+
+def test_webhook_rejects_bad_secret(mock_runtime):
+    app = _build_app(mock_runtime, {
+        "enabled": True,
+        "bot_token": "tok",
+        "webhook_secret": "correct-horse-battery-staple",
+        "allowed_senders": ["1"],
+    })
+    client = TestClient(app)
+    r = client.post(
+        "/api/channels/telegram/webhook",
+        json={},
+        headers={SECRET_HEADER: "wrong-secret"},
+    )
+    assert r.status_code == 401
+
+
+def test_webhook_400_on_non_json_body(mock_runtime):
+    app = _build_app(mock_runtime, {
+        "enabled": True, "bot_token": "tok",
+        "webhook_secret": "", "allowed_senders": ["1"],
+    })
+    client = TestClient(app)
+    # Deliberately not-JSON body
+    r = client.post("/api/channels/telegram/webhook",
+                    content=b"not json", headers={"content-type": "text/plain"})
+    assert r.status_code == 400
+
+
+def test_webhook_ignores_non_message_update_with_200(mock_runtime):
+    app = _build_app(mock_runtime, {
+        "enabled": True, "bot_token": "tok",
+        "webhook_secret": "", "allowed_senders": ["1"],
+    })
+    client = TestClient(app)
+    r = client.post("/api/channels/telegram/webhook",
+                    json={"edited_message": {}})
+    assert r.status_code == 200
+    assert r.json() == {"status": "ignored"}
+
+
+def test_webhook_blocks_unallowlisted_sender_and_does_not_spawn(mock_runtime):
+    app = _build_app(mock_runtime, {
+        "enabled": True,
+        "bot_token": "tok",
+        "webhook_secret": "",
+        "allowed_senders": ["12345"],
+    })
+    client = TestClient(app)
+    payload = {
+        "update_id": 1,
+        "message": {
+            "message_id": 10,
+            "chat": {"id": 999, "type": "private"},
+            "from": {"id": 88888, "username": "mallory"},
+            "text": "/start",
+        },
+    }
+    r = client.post("/api/channels/telegram/webhook", json=payload)
+    assert r.status_code == 200
+    assert r.json() == {"status": "blocked"}
+
+    # No task spawn, but a ledger entry with status=blocked.
+    from src.api.triggers import TriggerLedger
+    entries = TriggerLedger.get().recent(limit=10)
+    assert len(entries) == 1
+    assert entries[0]["status"] == "blocked"
+    assert entries[0]["source"] == "channel:telegram"
+    assert "telegram:88888" in entries[0]["from_addr"]
+
+
+def test_webhook_allowlisted_sender_spawns_task(mock_runtime):
+    """End-to-end: a valid allowlisted POST spawns via spawn_from_trigger."""
+    app = _build_app(mock_runtime, {
+        "enabled": True,
+        "bot_token": "tok",
+        "webhook_secret": "s3cret",
+        "allowed_senders": [12345],  # int in config is fine
+    })
+    client = TestClient(app)
+    payload = {
+        "update_id": 2,
+        "message": {
+            "message_id": 77,
+            "chat": {"id": 777, "type": "private"},
+            "from": {"id": 12345, "username": "ian"},
+            "text": "summarise today",
+        },
+    }
+    r = client.post(
+        "/api/channels/telegram/webhook",
+        json=payload,
+        headers={SECRET_HEADER: "s3cret"},
+    )
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["status"] == "spawned"
+    assert body["task_id"] == "task-xyz"
+    assert body["session_id"]
+
+    from src.api.triggers import TriggerLedger
+    entries = TriggerLedger.get().recent(limit=10)
+    assert len(entries) == 1
+    assert entries[0]["source"] == "channel:telegram"
+    assert entries[0]["status"] == "spawned"
+
+
+def test_webhook_respects_proactivity_zero(mock_runtime):
+    """At proactivity 0 (silent) the webhook should record a blocked
+    entry via spawn_from_trigger, not spawn a task. Verifies the
+    existing silent-mode semantics still apply to channel triggers."""
+    mock_runtime._proactivity = 0
+    app = _build_app(mock_runtime, {
+        "enabled": True, "bot_token": "tok",
+        "webhook_secret": "", "allowed_senders": ["12345"],
+    })
+    client = TestClient(app)
+    payload = {
+        "update_id": 3,
+        "message": {
+            "message_id": 1,
+            "chat": {"id": 1},
+            "from": {"id": 12345, "username": "ian"},
+            "text": "hi",
+        },
+    }
+    r = client.post("/api/channels/telegram/webhook", json=payload)
+    assert r.status_code == 200
+    from src.api.triggers import TriggerLedger
+    entries = TriggerLedger.get().recent(limit=10)
+    assert len(entries) == 1
+    assert entries[0]["status"] == "blocked"
+    assert "silent" in entries[0]["error"].lower()
+
+
+# --- ChannelEvent / SendResult basic shape ---------------------------
+
+def test_channel_event_to_dict_roundtrips_basics():
+    e = ChannelEvent(
+        channel="telegram", sender_id="1", sender_name="i",
+        text="hi", thread_id="t",
+    )
+    d = e.to_dict()
+    assert d["channel"] == "telegram"
+    assert d["text"] == "hi"
+    assert d["thread_id"] == "t"
+
+
+def test_send_result_error_shape():
+    from src.channels.types import SendResult
+    r = SendResult(ok=False, channel="telegram", error="boom")
+    assert r.to_dict() == {
+        "ok": False, "channel": "telegram", "message_id": "", "error": "boom",
+    }
+
+
+# --- registry smoke --------------------------------------------------
+
+def test_registry_describes_telegram_when_enabled():
+    from src.channels import registry as reg_mod
+    reg_mod.load_channels_config = lambda: {"telegram": {"enabled": True}}
+    reg_mod.get_channel_registry()._reset_for_tests()
+    desc = reg_mod.get_channel_registry().describe()
+    names = [d["name"] for d in desc]
+    assert "telegram" in names
+    entry = next(d for d in desc if d["name"] == "telegram")
+    assert entry["enabled"] is True
+
+
+def test_registry_returns_none_when_channel_disabled():
+    from src.channels import registry as reg_mod
+    reg_mod.load_channels_config = lambda: {"telegram": {"enabled": False}}
+    reg_mod.get_channel_registry()._reset_for_tests()
+    assert reg_mod.get_channel_registry().get_adapter("telegram") is None
+
+
+# --- TelegramSkill (planner-facing) ----------------------------------
+
+@pytest.mark.asyncio
+async def test_telegram_skill_send_delegates_to_adapter():
+    from src.channels.telegram import adapter as adapter_mod
+    from src.skills import telegram_skill as tskill_mod
+
+    adapter_mod._reset_for_tests()
+    tskill_mod._reset_for_tests()
+
+    captured = {}
+
+    class _StubAdapter:
+        capabilities = {Capability.TEXT, Capability.REPLY}
+
+        async def send(self, target, content, capabilities=None, **kw):
+            from src.channels.types import SendResult
+            captured["target"] = target
+            captured["content"] = content
+            captured["reply_to_message_id"] = kw.get("reply_to_message_id")
+            return SendResult(ok=True, channel="telegram", message_id="99")
+
+    # Patch the factory to return our stub before the skill initialises.
+    adapter_mod.get_telegram_adapter = lambda: _StubAdapter()
+    skill = tskill_mod.get_telegram_skill()
+    out = await skill.send_async(chat_id="42", text="hello",
+                                  reply_to_message_id="7")
+    assert out == {"ok": True, "channel": "telegram",
+                   "message_id": "99", "error": ""}
+    assert captured == {"target": "42", "content": "hello",
+                        "reply_to_message_id": "7"}

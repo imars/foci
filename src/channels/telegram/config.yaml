@@ -1,0 +1,23 @@
+# Heimdall Telegram channel config (M0).
+# Merge this block into config/config.yaml under the top-level `channels:`
+# key. Keys:
+#   enabled          — master switch. Default false.
+#   bot_token        — BotFather token. May also be set via env
+#                      TELEGRAM_BOT_TOKEN (config wins).
+#   webhook_secret   — random string used by Telegram's setWebhook
+#                      `secret_token` param. Echoed on every update in
+#                      X-Telegram-Bot-Api-Secret-Token — enforced by
+#                      our webhook route.
+#   allowed_senders  — M0 allowlist. List of Telegram user ids as
+#                      strings or ints. Senders not on this list are
+#                      logged as `blocked` in the TriggerLedger and
+#                      do NOT spawn a task. Per heimdall.md §9 Q4
+#                      this is a hard requirement for M0 because the
+#                      public-channel rate-limit/abuse surface is
+#                      unsettled.
+channels:
+  telegram:
+    enabled: false
+    bot_token: ""
+    webhook_secret: ""
+    allowed_senders: []
