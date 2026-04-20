@@ -137,6 +137,23 @@ def test_planner_prompt_bans_self_declared_mythology():
     assert "Show, don't announce" in p or "show, don't announce" in p.lower()
 
 
+def test_planner_prompt_teaches_banter_detection():
+    """Third-smoke regression: Ian teased ("your mother is a
+    Giant") and Loki responded with security-ops procedural
+    ("I've noted your concern, I'll keep an eye out for any
+    signs of Giant interest") — the LLM took the jab sincerely
+    instead of parrying it. The preamble now names task-receipt
+    register as the specific anti-pattern and names playful-jab
+    examples the LLM should recognise."""
+    p = _run_plan().last_prompt
+    # The specific banned phrase from the live regression.
+    assert "I've noted your concern" in p
+    # The positive direction — "parry" is the instruction word.
+    assert "parry" in p.lower()
+    # Biographical-not-decoration rule, so Loki owns Laufey as kin.
+    assert "Laufey" in p
+
+
 # ── orchestration must still work ──────────────────────────────────
 
 def test_voice_injection_does_not_break_orchestration_rules():
