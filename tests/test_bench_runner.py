@@ -1,0 +1,47 @@
+"""Unit tests for scripts/bench_lisp_vs_default.py pure helpers.
+
+No network, no LLM, no filesystem writes into the repo. These guard
+three bits of the runner that are easy to break silently: version
+extraction from output paths, the missing-path branch of _load_output,
+and the scoring tally that now backs `<stamp>_raw.md`.
+"""
+from __future__ import annotations
+
+import importlib.util
+import sys
+from pathlib import Path
+
+
+_BENCH = Path(__file__).resolve().parents[1] / "scripts" / "bench_lisp_vs_default.py"
+_spec = importlib.util.spec_from_file_location("bench_lisp_vs_default", _BENCH)
+bench = importlib.util.module_from_spec(_spec)
+# dataclass decorator looks the module up in sys.modules during class
+# construction — register before exec_module or @dataclass will blow up.
+sys.modules["bench_lisp_vs_default"] = bench
+_spec.loader.exec_module(bench)  # type: ignore[union-attr]
+
+
+def test_version_re_extracts_vn_from_output_path() -> None:
+    m = bench._VERSION_RE.search("out/foo/v3/foo.lisp")
+    assert m is not None
+    assert int(m.group(1)) == 3
+
+
+def test_load_output_returns_none_for_missing_path() -> None:
+    assert bench._load_output("") is None
+    # Absolute path that doesn't exist and isn't under out/ — _load_output
+    # falls through to the API call, which also 404s; still None, no raise.
+    assert bench._load_output("/nonexistent/path/does/not/exist.xyz") is None
+
+
+def test_score_results_deterministic_tally() -> None:
+    R = bench.RunResult
+    results = [
+        R(task_id="a", variant="lisp", prompt="", success=True, iterations=2),
+        R(task_id="a", variant="default", prompt="", success=False, iterations=5),
+        R(task_id="b", variant="lisp", prompt="", success=True, iterations=4),
+        R(task_id="b", variant="default", prompt="", success=True, iterations=2),
+        R(task_id="c", variant="lisp", prompt="", success=False, iterations=3),
+        R(task_id="c", variant="default", prompt="", success=False, iterations=3),
+    ]
+    assert bench.score_results(results) == (1, 1, 1)

@@ -96,11 +96,11 @@ Reasons:
 
 - Tighten tester for Lisp: at minimum invoke `sbcl --script` or
   `clisp -x` on the output and fail on syntax error. See
-  [src/agents/tester.py:21](../../src/agents/tester.py:21) for the
+  [src/agents/tester.py:21](../../src/agents/tester.py#L21) for the
   per-language validation config.
 - Narrow the planner's Lisp detection heuristic so literal arithmetic
   examples in prompts don't trip it. The belt-and-braces regex at
-  [src/api/runtime_wrapper.py:4028](../../src/api/runtime_wrapper.py:4028)
+  [src/api/runtime_wrapper.py:4028](../../src/api/runtime_wrapper.py#L4028)
   is fine; the planner's primary extraction (per
   `src/agents/planner.yaml` / `loki_planner.py` system prompt) is what
   over-fires on `(3 + 4) * 2`.
