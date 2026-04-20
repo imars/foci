@@ -75,19 +75,33 @@ Focus state is a single file on the Git spine with optimistic locking (Git itsel
 
 Every node commits to its own `out/<node-id>/…` subtree and opens PRs against the shared repo for anything that crosses nodes. Existing PR-based workflow, unchanged. The Coordinator's job is to batch related PRs into review bundles for Ian when proactivity caps at 3.
 
-### 5.4 Cross-operator transport
+### 5.4 Transport is pluggable; Nostr is the first cross-operator backend
 
-The intra-operator transports in §5.2 (HMAC-authenticated HTTP + EmailSkill + Git) are sufficient for M0–M2, where one operator controls every node. They break at M3 for three reasons:
+Transport is a **plugin layer**, not a fixed wire. The claim-based dispatch in §5.1 needs only publish/subscribe primitives + an identity handle; everything else is a backend choice.
 
-- **Reachability.** A home-machine Loki behind NAT cannot accept inbound HTTP. Cross-operator dispatch needs an outbound-initiated pattern (relay + subscription, pub/sub, or hole-punching), not server-listens.
-- **Identity.** HMAC with a pre-shared secret does not scale to permissionless operators. Cross-operator participation needs per-operator keypairs and signature verification, not symmetric secrets.
-- **Async reliability.** The public internet is flaky. Node-to-node dispatch across operators needs queueing and at-least-once delivery, not fire-and-forget HTTP.
+**Plugin interface (sketch):**
 
-**Default candidate: Nostr.** Permissionless pub/sub, events signed by per-operator keypair, and the same community + keypair infrastructure Lightning Network (§8) already lives in. The federation semantics map cleanly: the Coordinator publishes a focus event, nodes subscribe to the relevant kind and claim by publishing a signed reply event. One keypair serves both cross-operator RPC and Lightning wallet identity — one less thing to bootstrap.
+```python
+class Transport(Protocol):
+    identity: Identity          # HMAC secret | keypair | etc.
+    def publish(event: Event) -> None: ...
+    def subscribe(filter: Filter) -> AsyncIterator[Event]: ...
+```
 
-**Alternatives considered:** Matrix (heavier, more structured); libp2p (generic but no identity story, most engineering); WebRTC-over-relay (brittle). Email remains the async/human-copy channel, unchanged. None displace Nostr as the default.
+**Backends:**
 
-**Transport design is an exit criterion for M3**, not a detail to figure out during rollout.
+| Backend | Scope | Identity | Status |
+|---|---|---|---|
+| HMAC-HTTP (`/api/triggers/inbound`) | intra-operator | pre-shared secret | live, M0 |
+| Email (EmailSkill) | async / human-copy, any scope | SMTP auth | live |
+| **Nostr** | cross-operator | per-operator keypair (shared with Lightning wallet, §8) | **first cross-operator backend to build** |
+| Matrix, libp2p, WebRTC | future, if demand | varies | deferred |
+
+**Why Nostr first.** The intra-operator backends break once nodes cross the public internet under separate operators (M3+): HMAC-with-pre-shared-secret doesn't scale permissionlessly, inbound HTTP fails behind NAT, fire-and-forget HTTP is unreliable across the open net. Nostr fixes all three — permissionless pub/sub, outbound-initiated relay subscription, events signed by the same keypair the Lightning wallet (§8) is anchored to. One identity, two uses.
+
+**Plugin-ness buys choice, not dilution.** We build Nostr. Other backends are possible but not planned; adding one is additive, not a refactor.
+
+**Exit criteria for M3** include: plugin interface merged, Nostr backend shipped, HMAC-HTTP backend conforming to the same interface (so intra- and cross-operator code paths unify).
 
 ### 5.5 Observability
 
@@ -101,7 +115,7 @@ Aggregate each node's observation log into the miner (already designed in `self_
 
 **M2 — Role-specific training corpora.** Route each node's observation log into a role-shaped training job via the outsourcing pipeline. Counsel trains on legal correspondence, Ledger on financial reasoning, Design on loki-site hand-fix pairs. Corpora stay role-local; the codebase does not fork.
 
-**M3 — Open specialist onboarding.** A third-party can stand up a new Loki, declare a role lean, and join the guild. Exit criteria: (a) cross-operator transport designed and running (§5.4, Nostr default), (b) per-operator keypair handshake + trust model designed, (c) Git-spine access pattern for non-write third-party participation specified.
+**M3 — Open specialist onboarding.** A third-party can stand up a new Loki, declare a role lean, and join the guild. Exit criteria: (a) transport plugin interface merged with HMAC-HTTP and Nostr backends both conforming (§5.4), (b) per-operator keypair handshake + trust model designed, (c) Git-spine access pattern for non-write third-party participation specified.
 
 **M4 — Mesh negotiation (maybe).** Only if M1–M3 show the Coordinator becoming the bottleneck. Default position: stay guild.
 
