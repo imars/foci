@@ -2,6 +2,7 @@
 import json
 import re
 import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Dict, Any, Optional, Tuple
@@ -477,6 +478,16 @@ def plan(user_prompt: str, conversation_history: List[Dict],
             system = persona + "\n" + system
     prompt = f"{system}\n\nUser: {user_prompt}"
 
+    # Wall-clock baseline for latency telemetry. See
+    # docs/design/loki_voice_critique_vs_fewshot.md Q1 — three voice
+    # mechanisms differ primarily in round-trip cost, and we need
+    # production numbers before picking one.
+    _t_plan_start = time.perf_counter()
+    _llm_ms = 0.0
+    _streamed = False
+    _voice_label = voice or "none"
+    _prompt_tokens_approx = len(prompt) // 4
+
     # Session-scoped "current project" slug. Pulled out once so it can
     # be stamped onto the parsed plan below whenever the planner says
     # run_pipeline=true — see the stamp block after _parse_plan.
@@ -496,6 +507,48 @@ def plan(user_prompt: str, conversation_history: List[Dict],
             plan_obj.slug_hint = last_successful_slug
         return plan_obj
 
+    def _emit_timing() -> None:
+        total_ms = (time.perf_counter() - _t_plan_start) * 1000.0
+        print(
+            f"⏱️ [Loki Planner] total={total_ms:.0f}ms "
+            f"llm={_llm_ms:.0f}ms voice={_voice_label} "
+            f"streamed={_streamed} prompt~{_prompt_tokens_approx} tok"
+        )
+        try:
+            from src.utils.llm_utils import accumulate_planner_timing
+            accumulate_planner_timing(
+                total_ms=total_ms, llm_ms=_llm_ms,
+                voice=_voice_label, streamed=_streamed,
+                prompt_tokens_approx=_prompt_tokens_approx,
+            )
+        except Exception:
+            pass
+        try:
+            from src.runtime.signal_bus import get_signal_bus
+            from src.types.signals import AgentSignal
+            get_signal_bus().emit(AgentSignal(
+                signal_type="planner_timing",
+                severity="low",
+                source_agent="loki",
+                title=f"planner turn {total_ms:.0f}ms "
+                      f"(llm {_llm_ms:.0f}ms, voice={_voice_label})",
+                description=(
+                    f"Loki planner call: total_plan_ms={total_ms:.1f} "
+                    f"llm_call_ms={_llm_ms:.1f} voice={_voice_label} "
+                    f"streamed={_streamed} "
+                    f"prompt_tokens_approx={_prompt_tokens_approx}"
+                ),
+                context={
+                    "total_plan_ms": total_ms,
+                    "llm_call_ms": _llm_ms,
+                    "voice": _voice_label,
+                    "streamed": _streamed,
+                    "prompt_tokens_approx": _prompt_tokens_approx,
+                },
+            ))
+        except Exception:
+            pass
+
     try:
         # focus_024 inc.3 — opt-in streaming path. When the caller
         # supplied a stream_fn AND streaming.enabled AND the provider
@@ -506,19 +559,28 @@ def plan(user_prompt: str, conversation_history: List[Dict],
         if stream_fn is not None and _streaming_enabled() \
                 and hasattr(llm, "stream"):
             try:
+                _t_llm = time.perf_counter()
                 streamed_text = stream_fn(llm.stream(prompt))
+                _llm_ms = (time.perf_counter() - _t_llm) * 1000.0
+                _streamed = True
             except Exception as exc:
                 print(f"⚠️ [Loki Planner] streaming failed, falling back: {exc}")
                 streamed_text = None
+                _streamed = False
 
         if streamed_text is not None:
             # Token accounting from streaming path is not straightforward
             # (chunks don't always carry usage_metadata); the atomic
             # agent_message emitted downstream is what consumers rely on.
             text = streamed_text.strip()
-            return _stamp(_parse_plan(text))
+            try:
+                return _stamp(_parse_plan(text))
+            finally:
+                _emit_timing()
 
+        _t_llm = time.perf_counter()
         response = llm.invoke(prompt)
+        _llm_ms = (time.perf_counter() - _t_llm) * 1000.0
         # focus_019 inc.1 — accumulate token usage into llm_stats
         try:
             from src.utils.llm_utils import accumulate_token_usage
@@ -527,7 +589,10 @@ def plan(user_prompt: str, conversation_history: List[Dict],
         except Exception:
             pass
         text = response.content.strip()
-        return _stamp(_parse_plan(text))
+        try:
+            return _stamp(_parse_plan(text))
+        finally:
+            _emit_timing()
     except Exception as e:
         print(f"⚠️ [Loki Planner] LLM call failed: {type(e).__name__}: {e}")
         # focus_020 inc.2 — surface the failure as a structured AgentError
@@ -549,6 +614,9 @@ def plan(user_prompt: str, conversation_history: List[Dict],
             ))
         except Exception:
             pass
-        return LokiActionPlan(
-            reply="I'm here — what can I help you with?",
-        )
+        try:
+            return LokiActionPlan(
+                reply="I'm here — what can I help you with?",
+            )
+        finally:
+            _emit_timing()
