@@ -160,6 +160,84 @@ def extract_pinned_file(prompt: str,
     return None
 
 
+# Matches an explicit filename mention in a user prompt, e.g.
+# "named display-tex.html", "called foo.py", "save as bar.html",
+# "filename: app.js", "output file index.html". The marker word is
+# required — a bare filename token ("a foo.html file") doesn't pin,
+# because the slug picker is already decent at handling topic-level
+# prompts; we only override when the user *explicitly* names a file.
+#
+# Group ``name`` captures ``<stem>.<ext>``. The extension alphabet is
+# deliberately narrow (ASCII letters + digits, 1–5 chars) to keep
+# prose like "version 1.0" or "E=mc^2" from matching; the caller
+# additionally validates against the source-extension allowlist.
+_FILENAME_MENTION_RE = re.compile(
+    r"""(?ix)
+    \b(?:
+        named
+      | called
+      | save\s+as
+      | output\s+file(?:name)?
+      | file(?:name)?\s*[:=]
+    )
+    \s+
+    ["'`]?
+    (?P<name>[A-Za-z0-9][A-Za-z0-9._-]*\.[A-Za-z][A-Za-z0-9]{0,4})
+    ["'`]?
+    """
+)
+
+
+def extract_pinned_filename(prompt: str) -> str:
+    """Return a filename the user explicitly named in ``prompt``.
+
+    Complements ``extract_pinned_file`` (which requires an existing
+    nested ``out/<app>/<sub>/…`` path on disk) with a lighter-weight
+    extractor for first-time builds: when the user says "build an
+    HTML file named display-tex.html", pin ``display-tex.html`` as
+    the target basename even though the slug picker would otherwise
+    derive ``<task-slug>.html``.
+
+    Returns the basename only (no path components). The caller is
+    responsible for combining it with the slug-derived directory.
+
+    Gates:
+      - Marker word is required (``named`` / ``called`` / ``save as``
+        / ``filename:`` / ``output file``). A bare token in prose does
+        not trigger this path.
+      - Extension must be in the source-extension allowlist from
+        ``llm_utils.is_source_extension``. Rejects prose matches like
+        "v1.0" (no marker anyway) and unknown extensions.
+      - Captured name must not contain path separators — nested-path
+        references are the domain of ``extract_pinned_file``.
+      - Multiple matches → last mention wins, mirroring
+        ``extract_pinned_slug``'s corrective-prompt handling.
+
+    Returns ``""`` when no valid match is found.
+    """
+    if not prompt:
+        return ""
+    from src.utils.llm_utils import is_source_extension
+    matches = list(_FILENAME_MENTION_RE.finditer(prompt))
+    if not matches:
+        return ""
+    for m in reversed(matches):
+        name = m.group("name")
+        # Reject any form of path traversal / separator. The regex
+        # alphabet already excludes ``/`` and ``\``, but this is belt
+        # and braces against regex drift.
+        if "/" in name or "\\" in name or ".." in name:
+            continue
+        dot = name.rfind(".")
+        if dot <= 0 or dot >= len(name) - 1:
+            continue
+        ext = name[dot:].lower()
+        if not is_source_extension(ext):
+            continue
+        return name
+    return ""
+
+
 def versioned_dir(task_slug: str,
                   sub_project: Optional[str],
                   version: int,
