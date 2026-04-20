@@ -50,11 +50,15 @@ venv/
 # Ignore Claude AI's internal worktrees
 Claude/.claude/worktrees/
 out/*
-# Miner reports are the reviewable artefact of the self-improvement loop
-# (M1). Track them in git so Ian can read/diff them on GitHub; everything
-# else under out/ stays ignored.
+# Miner reports (M1) and promotion provenance records (M2) are the
+# reviewable artefacts of the self-improvement loop. Track them in git
+# so Ian can read/diff them on GitHub, and so the "was this rule
+# effective?" postmortem has data to work against. Everything else
+# under out/ stays ignored.
 !out/miner/
 out/miner/*
 !out/miner/reports/
 !out/miner/reports/*.md
+!out/miner/promotions/
+!out/miner/promotions/*.md
 *.pth
