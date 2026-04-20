@@ -62,3 +62,4 @@ out/miner/*
 !out/miner/promotions/
 !out/miner/promotions/*.md
 *.pth
+docs/benchmarks/.partial_results.json
