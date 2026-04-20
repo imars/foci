@@ -18,6 +18,14 @@ class LokiActionPlan:
     set_proactivity: Optional[int] = None
     model_preference: Optional[str] = None  # "local", "cloud", or specific model name
     coding_mode: Optional[str] = None  # "diff" (snippet-based) or "full" (full-file regeneration)
+    # Target output language for the pipeline. Default None → coder
+    # picks by target_filename extension (existing behaviour). "lisp"
+    # selects the Lisp bottom-up coder prompt (coder.yaml:lisp_prompt).
+    # Orthogonal to coding_mode (generation strategy, not target
+    # language). Set only when the user explicitly names the target
+    # ("build it in Lisp", "a Scheme version"); absent for ambiguous or
+    # conversational turns.
+    language: Optional[str] = None
     # Scheduler intent. When present, the runtime creates a scheduled job
     # via SchedulerSkill and confirms in the reply. None means no temporal
     # intent was detected for this turn. See SCHEDULE_GUIDANCE in the
@@ -183,7 +191,7 @@ Context:
 {context}
 
 Respond with ONLY valid JSON (no markdown, no backticks):
-{{"reply": "your conversational response", "actions": [{{"agent": "name", "task": "description"}}], "notes": ["things to remember"], "defer": [{{"agent": "name", "task": "description"}}], "run_pipeline": false, "set_proactivity": null, "model_preference": null, "coding_mode": null, "schedule": null}}
+{{"reply": "your conversational response", "actions": [{{"agent": "name", "task": "description"}}], "notes": ["things to remember"], "defer": [{{"agent": "name", "task": "description"}}], "run_pipeline": false, "set_proactivity": null, "model_preference": null, "coding_mode": null, "language": null, "schedule": null}}
 
 Rules:
 - reply: ALWAYS present. Your natural conversational response to the user. Keep it concise.
@@ -194,6 +202,7 @@ Rules:
 - set_proactivity: Set to 0, 1, or 2 ONLY if the user asks to change it. Otherwise null.
 - model_preference: Extract if the user specifies a model preference. Set to "local" if they say "use local llms", "local models", "offline", "run locally". Set to "cloud" if they say "use cloud", "remote model". Set to a specific model name if they name one (e.g. "use qwen3:4b", "use deepseek"). Otherwise null.
 - coding_mode: Extract if the user specifies a coding approach. Set to "diff" if they say "diff coding", "diff-based", "diff mode", "snippet mode", "incremental coding". Set to "full" if they say "full file", "full-file mode", "regenerate full". Otherwise null. NOTE: "diff coding" is our own snippet-based code generation mode — do NOT dispatch a researcher to investigate it.
+- language: Extract if the user explicitly names a target output language for a BUILD task. Set to "lisp" when they say "in Lisp", "write Lisp", "output Lisp", "Common Lisp", "Scheme", "Racket", "Clojure", "a Lisp version", "port this to Lisp", or equivalent. Only set this when run_pipeline is being dispatched (or when it's the natural reading of a build request) — purely conversational discussion of Lisp as a topic does NOT set this field. Otherwise null. When "lisp" is set, the coder uses a bottom-up Lisp prompt variant instead of the default language-by-extension flow.
 - schedule: Present ONLY when the user wants something to happen at a SPECIFIC time or on a RECURRING schedule. Shape:
   {{"name": "short label", "trigger": "<spec>", "action_type": "loki_prompt", "action_payload": {{"prompt": "exact prompt to run when the job fires"}}, "description": "optional longer text"}}
   Trigger spec accepts raw 5-field cron ("0 9 * * *", "*/15 * * * 1-5"), named schedules (@daily, @hourly, @weekly, @monthly), interval mini-DSL ("every 15m", "every 2h"), clock ("at 9am", "at 14:30"), relative ("in 5 minutes", "in 2 hours"), "tomorrow 9am", or ISO 8601.
@@ -376,6 +385,7 @@ def _parse_plan(text: str) -> LokiActionPlan:
             set_proactivity=data.get("set_proactivity"),
             model_preference=data.get("model_preference"),
             coding_mode=data.get("coding_mode"),
+            language=data.get("language"),
             schedule=sched,
         )
 

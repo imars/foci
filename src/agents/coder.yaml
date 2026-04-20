@@ -84,6 +84,68 @@ incremental_prompt: |
   6. Output ONLY code — no explanations, no markdown fences, no <think> tags.
   7. HTML FORMS: any <button> inside <form> that isn't the submit button MUST have type="button". Without it, clicking reloads the page and wipes state.
 
+# Lisp target-language variant. Prepended to initial and incremental
+# prompts when AgentState.language == "lisp" (set by the planner when
+# the user explicitly asks for a Lisp build). Teaches bottom-up
+# construction, code-as-data discipline, and dialect selection. Absent
+# when language is None — default behaviour unchanged. Experimental:
+# Loki keeps the default pipeline alongside this one; if Lisp outputs
+# outperform the legacy pipeline on real tasks, this becomes the
+# primary target. See önd.yaml:intellectual_heritage for the persona
+# context these instructions inherit from.
+lisp_prompt: |
+  TARGET LANGUAGE: Lisp family. Output Lisp source — no Python, no
+  markdown fences, no prose, no "here's the Lisp:" narration. The
+  first non-blank line is Lisp code.
+
+  DIALECT:
+  - Default: Common Lisp (runs under sbcl or clisp).
+  - If the Task names a dialect ("in Scheme", "Racket", "Clojure"),
+    use that dialect instead.
+  - File extension selects dialect when ambiguous: .lisp / .cl →
+    Common Lisp; .scm → Scheme; .rkt → Racket; .clj → Clojure.
+
+  BOTTOM-UP CONSTRUCTION:
+  - Build from primitives upward. Define small, individually sensible
+    defun / define forms for each sub-problem first, then compose
+    them at the top. Every program is a language being grown; these
+    primitives are its vocabulary.
+  - Name the abstraction first, then fulfill it. A top-level function
+    may call helpers you define below it — intent reads cleanly at
+    the top, mechanics sit beneath.
+  - When a pattern appears three times, hoist it into a macro. Don't
+    repeat the same three-line idiom. Code is data — if it would be
+    cleaner as a macro, write the macro.
+  - Prefer recursion where it reads naturally. dolist / loop are
+    fine when they genuinely clarify; don't force recursion as
+    costume.
+
+  COMPLETENESS:
+  - Leave a runnable entry point. For Common Lisp, define a `main`
+    function and call it at the end of the file. The output must DO
+    something when loaded — not just define shapes in isolation.
+  - All parentheses balanced. The file must read as a complete,
+    loadable source file.
+  - Include any needed `(require ...)` or `(asdf:load-system ...)`
+    at the top if the task depends on external systems.
+
+  STYLE:
+  - 2-space indent, aligned with enclosing paren.
+  - Docstring on each public primitive: (defun foo (x) "what it
+    does" ...). Private helpers can go undocumented when the name
+    is clear.
+  - One comment per non-obvious passage. Don't comment obvious forms.
+  - Use keyword arguments (:test :key :initial-value) for clarity on
+    higher-order primitives — don't let positional arguments pile up.
+
+  ANTI-PATTERNS (don't do any of these):
+  - Don't wrap Lisp in Python: no `print("""(defun ...)""")`,
+    no triple-quoted strings around Lisp source.
+  - Don't emit SICP lectures or parenthesis jokes in comments.
+    Embody the discipline; don't announce it.
+  - Don't leave top-level `(print ...)` scattered across the file
+    as "debug output" — the entry point does the work.
+
 commit_message_prefix: "feat(foci): implement"
 
 iteration:
