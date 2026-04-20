@@ -507,7 +507,12 @@ def plan(user_prompt: str, conversation_history: List[Dict],
             plan_obj.slug_hint = last_successful_slug
         return plan_obj
 
+    _emitted = [False]
+
     def _emit_timing() -> None:
+        if _emitted[0]:
+            return
+        _emitted[0] = True
         total_ms = (time.perf_counter() - _t_plan_start) * 1000.0
         print(
             f"⏱️ [Loki Planner] total={total_ms:.0f}ms "

@@ -137,6 +137,38 @@ def test_timing_also_emits_on_llm_failure():
     )
 
 
+def test_timing_emitted_exactly_once_on_parse_failure():
+    """Regression: if _parse_plan / _stamp raises inside the success
+    path, the inner try/finally fires _emit_timing and the exception
+    propagates to the outer except — which also has a try/finally.
+    Without an idempotency guard that path double-emits. Lock it to
+    exactly one signal per call."""
+    from src.api import loki_planner as lp
+    from src.runtime.signal_bus import get_signal_bus
+
+    def _boom(_text):
+        raise RuntimeError("simulated parse failure")
+
+    bus = get_signal_bus()
+    before = len(bus.get_signals())
+    llm = _CapturingLLM()
+    original = lp._parse_plan
+    lp._parse_plan = _boom
+    try:
+        lp.plan(
+            user_prompt="hi", conversation_history=[], notes=[],
+            deferred=[], proactivity=1, llm=llm, voice=None,
+        )
+    finally:
+        lp._parse_plan = original
+    after = bus.get_signals()[before:]
+    timing = [s for s in after if s.signal_type == "planner_timing"]
+    assert len(timing) == 1, (
+        f"expected exactly 1 planner_timing on parse failure, "
+        f"got {len(timing)}"
+    )
+
+
 def test_timing_log_line_printed(capsys):
     """A one-line greppable log is the dev-loop affordance. Assert the
     prefix appears on stdout so `grep '[Loki Planner] total='` works."""
