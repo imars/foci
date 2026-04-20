@@ -22,9 +22,10 @@ in ``src/api/runtime_wrapper.py``.
 """
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field
-from typing import List, Optional
+from typing import Any, List, Optional
 
 
 COMPOSITION_SLUG = "composition"
@@ -47,6 +48,28 @@ _MULTI_PAGE_CUES = re.compile(
     r"|multi[-\s]?page"                      # "multi-page", "multipage"
     r"|several\s+pages"
     r"|multiple\s+pages"
+    r")\b",
+    re.IGNORECASE,
+)
+
+# Softer "intent" cues — anything that could plausibly be a multi-page
+# request, including phrasings that don't carry an explicit count or
+# path. Used to gate the LLM-backed proposer (architect-proposed
+# decomposition): keyword miss → no LLM call, keeping the cost floor
+# at zero for single-page prompts.
+#
+# Plural `pages` is required for the softer "pages for/about/..."
+# branches — "write a page about Ragnarok" is almost always a single
+# page and a false-positive here would burn an LLM call on every
+# Ragnarok-shaped request.
+_MULTI_PAGE_INTENT = re.compile(
+    r"\b("
+    r"\d+\s*[-\u2013]?\s*pages?"
+    r"|multi[-\s]?page"
+    r"|several\s+pages"
+    r"|multiple\s+pages"
+    r"|pages\s+(?:for|about|on|covering|named|called)"
+    r"|(?:site|website)\s+(?:with|containing|that\s+has)\s+pages"
     r")\b",
     re.IGNORECASE,
 )
@@ -312,11 +335,139 @@ def build_composition_query(manifest: MultiPageManifest) -> str:
     )
 
 
+# ── Architect-proposed decomposition ────────────────────────────────
+#
+# When a prompt has multi-page intent but no explicit `out/<app>/` +
+# page list, an LLM call proposes a manifest. Design doc §7 M1 lists
+# this as optional ("if architect-driven decomposition proves fiddly,
+# ship the explicit path alone"). Follow-up to the explicit path
+# shipped in PR #370.
+
+
+# Full-slug regex used for proposer validation. Differs from _SLUG_RE
+# (which is `.match`-style, stopping at the first non-alphanum) by
+# anchoring on both ends so a proposed slug can't sneak trailing
+# whitespace or commentary past validation.
+_FULL_SLUG_RE = re.compile(r"^[a-z][a-z0-9-]*$")
+
+
+_PROPOSE_MANIFEST_PROMPT = """\
+The user wants to build a multi-page static website. Propose a manifest.
+
+Rules:
+- Output ONLY valid JSON, no markdown, no commentary.
+- Shape: {{"app_slug": "<kebab-case>", "pages": [{{"slug": "<kebab-case>", "scope": "<one-line description>"}}, ...]}}
+- app_slug: 1-3 words, lowercase, kebab-case. No version suffix.
+- pages: between 2 and 6 entries. slug = 1-2 words, lowercase, kebab-case. Do NOT use "composition" (reserved). Do NOT duplicate slugs.
+- scope: one-line concrete description of that page's content.
+- If the request is NOT a multi-page site, respond: {{"app_slug": null, "pages": []}}
+
+User request:
+{prompt}
+
+JSON:
+"""
+
+
+def has_multi_page_intent(prompt: Optional[str]) -> bool:
+    """True when ``prompt`` contains a multi-page intent phrase.
+
+    Cheap keyword gate — no LLM, no disk. The caller uses this to
+    decide whether to pay for a proposer LLM call after
+    ``detect_multi_page`` returns None.
+    """
+    return bool(prompt and _MULTI_PAGE_INTENT.search(prompt))
+
+
+def _parse_proposer_response(raw: str) -> Optional[Any]:
+    """Parse an LLM proposer response into a dict, tolerantly.
+
+    Handles markdown fences ("```json\\n{...}\\n```") and mixed text
+    that embeds a JSON object. Returns None when no JSON can be
+    extracted — the caller falls through to the single-page path.
+    """
+    if not raw:
+        return None
+    text = raw.strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```[A-Za-z0-9_-]*\s*", "", text)
+        text = re.sub(r"\s*```\s*$", "", text)
+    try:
+        return json.loads(text)
+    except (json.JSONDecodeError, TypeError, ValueError):
+        pass
+    match = re.search(r"\{.*\}", text, re.DOTALL)
+    if match:
+        try:
+            return json.loads(match.group(0))
+        except (json.JSONDecodeError, TypeError, ValueError):
+            return None
+    return None
+
+
+def propose_multi_page_manifest(prompt: str,
+                                  llm: Any) -> Optional[MultiPageManifest]:
+    """Ask an LLM to propose a manifest from a fuzzy multi-page prompt.
+
+    Returns ``None`` when the LLM is unavailable, fails to produce
+    parseable JSON, declines (``app_slug=null``), or the proposal
+    fails validation (fewer than 2 pages, illegal slug shape,
+    collides with the reserved composition slug). Silent on error —
+    the caller's contract is "fall through to single-page pipeline".
+    """
+    if llm is None or not prompt:
+        return None
+    full_prompt = _PROPOSE_MANIFEST_PROMPT.format(prompt=prompt)
+    try:
+        response = llm.invoke(full_prompt)
+    except Exception as exc:
+        print(f"⚠️ [multipage] proposer LLM failed: {exc}")
+        return None
+    raw = getattr(response, "content", None)
+    if raw is None:
+        raw = str(response)
+    data = _parse_proposer_response(str(raw))
+    if not isinstance(data, dict):
+        return None
+    app_slug = data.get("app_slug")
+    pages_raw = data.get("pages") or []
+    if not isinstance(app_slug, str) or not _FULL_SLUG_RE.match(app_slug):
+        return None
+    if not isinstance(pages_raw, list):
+        return None
+    pages: List[PageSpec] = []
+    seen: set = set()
+    for item in pages_raw:
+        if not isinstance(item, dict):
+            continue
+        slug_raw = item.get("slug")
+        if not isinstance(slug_raw, str):
+            continue
+        slug = slug_raw.strip().lower()
+        if not _FULL_SLUG_RE.match(slug):
+            continue
+        if slug in _RESERVED_PAGE_SLUGS:
+            continue
+        if slug in _PAGE_STOPWORDS:
+            continue
+        if slug in seen:
+            continue
+        seen.add(slug)
+        scope_raw = item.get("scope") or ""
+        scope = str(scope_raw).strip()[:200]
+        pages.append(PageSpec(slug=slug, scope=scope))
+    if len(pages) < 2:
+        return None
+    return MultiPageManifest(app_slug=app_slug, pages=pages)
+
+
 __all__ = [
     "COMPOSITION_SLUG",
     "PageSpec",
     "MultiPageManifest",
     "detect_multi_page",
+    "has_multi_page_intent",
+    "propose_multi_page_manifest",
     "build_page_query",
     "build_composition_query",
 ]

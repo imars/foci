@@ -4168,17 +4168,83 @@ class EventEmittingRuntime(PARuntime):
         # Multi-page sub-project fan-out (per_concept_sub_projects §7 M1).
         # Only applies to sandbox runs — in_place / workspace modes have
         # their own file-scoping and don't produce out/<app>/... layouts.
+        # Two detection paths:
+        #   1. User-explicit — detect_multi_page: the prompt names
+        #      out/<app>/ + a clean page list. No LLM call.
+        #   2. Architect-proposed — propose_multi_page_manifest: the
+        #      prompt carries multi-page intent (keyword match) but no
+        #      explicit path. A bounded LLM call fills in the manifest.
         if target_mode is None and not workspace_id:
+            manifest = None
+            proposer_used = False
             try:
-                from src.runtime.multipage import detect_multi_page
+                from src.runtime.multipage import (
+                    detect_multi_page,
+                    has_multi_page_intent,
+                    propose_multi_page_manifest,
+                )
                 manifest = detect_multi_page(query)
+                if manifest is None and has_multi_page_intent(query):
+                    try:
+                        llm = self.llm_provider.get_llm(remote=True)
+                    except Exception as llm_exc:
+                        llm = None
+                        print(
+                            f"⚠️ [Pipeline] proposer LLM unavailable: "
+                            f"{llm_exc}")
+                    if llm is not None:
+                        with call_context(
+                            caller="multi_page_proposer",
+                            session_id=ctx.session_id,
+                            turn_id=task_id,
+                            pipeline_task_id=task_id,
+                        ):
+                            manifest = propose_multi_page_manifest(
+                                query, llm)
+                        if manifest is not None:
+                            proposer_used = True
             except Exception as exc:
                 print(f"⚠️ [Pipeline] multi-page detect failed: {exc}")
                 manifest = None
             if manifest is not None:
+                source = (
+                    "architect-proposed" if proposer_used
+                    else "user-explicit")
                 print(
-                    f"📦 [Pipeline] multi-page manifest: app={manifest.app_slug} "
+                    f"📦 [Pipeline] multi-page manifest ({source}): "
+                    f"app={manifest.app_slug} "
                     f"pages={manifest.page_slugs()}")
+                if proposer_used:
+                    # Mirror Claude Code's plan-mode signal — let the
+                    # user see the proposed decomposition before the
+                    # pipelines fire, so they can cancel if it's
+                    # wrong. M1 doesn't wait for ack; M3's approval
+                    # gate is the place to add a pause if needed.
+                    self._emit_to_ctx(
+                        ctx, "agent_message", agent="architect",
+                        content=(
+                            f"Proposing a multi-page build for "
+                            f"out/{manifest.app_slug}/: "
+                            f"{', '.join(manifest.page_slugs())} "
+                            f"+ composition."),
+                    )
+                    _obs_record(
+                        Layer.L1, EventType.ARCHITECT_DECOMPOSITION,
+                        session_id=ctx.session_id,
+                        turn_id=task_id,
+                        project_slug=manifest.app_slug,
+                        payload={
+                            "kind": "multi_page_proposed",
+                            "app_slug": manifest.app_slug,
+                            "pages": manifest.page_slugs(),
+                            "page_count": len(manifest.pages),
+                            "scopes_populated": sum(
+                                1 for p in manifest.pages if p.scope),
+                        },
+                        raw_ref=(
+                            f"session:{ctx.session_id}"
+                            if ctx.session_id else None),
+                    )
                 await self._run_multipage_pipeline(
                     manifest, query, task_id, ctx, task_start,
                 )
