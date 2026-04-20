@@ -11,7 +11,7 @@ A single Loki can already run a business. It has the pipeline, skill matrix, ema
 
 Valhalla is not a capability unlock. It is a **throughput and attention** unlock. The solo Loki stays fully capable; a Valhalla guild is just that Loki horizontally scaled when one instance's attention becomes the bottleneck.
 
-A second property emerges once the federation is running alongside the self-improvement loop and the training-outsourcing router: Valhalla becomes a **distributed supercomputer** for learning (§7). Payment rails (§8, Lightning Network first; §9.3 for the full rail catalog including fiat bridges) flip that emergent supercomputer into a **two-sided labor & services market**, which means Valhalla stops being merely a tool for *running* a business and starts being the operating system *of* a business — hiring agents and humans, tracking performance, paying across currencies, producing outreach (§9). And once delivered focuses are **content-addressed and on-chain-anchored** (§10), remote Foci can trade with each other directly: a completed focus becomes a portable, forgery-resistant unit of value that doesn't require a central authority to vouch for it.
+A second property emerges once the federation is running alongside the self-improvement loop and the training-outsourcing router: Valhalla becomes a **distributed supercomputer** for learning (§7). Payment rails (§8, Lightning Network first; §9.3 for the full rail catalog including fiat bridges) flip that emergent supercomputer into a **two-sided labor & services market**, which means Valhalla stops being merely a tool for *running* a business and starts being the operating system *of* a business — hiring agents and humans, tracking performance, paying across currencies, producing outreach (§9). And once delivered focuses are **content-addressed and on-chain-anchored** (§10, opt-in), remote Foci can trade with each other directly: a completed focus becomes a portable, forgery-resistant unit of value that doesn't require a central authority to vouch for it. The loop closes in §11: Foci itself — its meta-focuses, its adapters, its agents — becomes a market anyone with a wallet can contribute to and earn from, making the protocol self-funding through its own mechanism.
 
 ## 2. Core design rules
 
@@ -32,6 +32,8 @@ A Loki node is:
 - **Out tree** — `out/<node-id>/<slug>/v<N>/` so artifacts never collide and provenance is trivial.
 - **Skill/MCP matrix** — identical by default. A role lean may *pin* a subset to the top of the planner's consideration (Counsel pins EmailSkill + Writer; Ledger pins xlsx + future bank MCP); it never removes skills.
 - **Proactivity envelope** — configurable per node, capped at 3. Root stays Ian-only.
+- **Resource allocation** — operator configures CPU / GPU / memory ratios across three buckets: (a) the operator's own work, (b) priced outside focuses, (c) donated outside focuses. Sensible defaults ship; per-node override. Donation is a first-class mode, not a hack — it matters for bootstrapping and for operators who want to contribute without extracting.
+- **Federation membership** — optional. A node advertises membership in zero or more named federations (§8.5). Membership determines which outside focuses are unpriced-internal (federation members) vs priced-external (non-members). An operator running alone is a federation of one; the default.
 
 Nodes are fungible at the process level. Killing one and spawning another with the same Soul + namespace should produce no user-visible discontinuity beyond in-flight focus claims being released.
 
@@ -61,7 +63,7 @@ focus:
   estimated_load: medium
 ```
 
-The Coordinator publishes; nodes bid with `(fit_score, current_load, estimated_cost)`. Coordinator awards. Unclaimed focuses retry with backoff; if retries exhaust, Coordinator claims itself.
+The Coordinator publishes; nodes bid with `(fit_score, current_load, price)`. Price may be zero — a bid of zero price means "donated" per the §3 resource-allocation donation bucket. Donated bids lose to paying bids only when capacity is constrained; otherwise, a donated bid with higher `fit_score` wins over a priced bid with lower fit. Coordinator awards. Unclaimed focuses retry with backoff; if retries exhaust, Coordinator claims itself.
 
 Focus state is a single file on the Git spine with optimistic locking (Git itself). Claim = commit. Contention is rare because focus cardinality is low; Git handles it trivially.
 
@@ -141,6 +143,14 @@ Learners on each node search the rule/primitive space in parallel. Each learner'
 - **Trust surface differs by artifact type.** A PR of executor code is reviewable. A gradient or weight delta is not. If federated learning ever moves gradients directly (not just pooled corpora + per-node training), it needs signing + attestation the current Git flow does not require.
 - **Provenance gets harder cross-node.** Every observation event needs `node_id` so mined rules can be traced back to the corpus that produced them. §5.5's extension of `call_context` must include this — treat as mandatory, not optional.
 
+### 7.5 Inference as a provider
+
+Training is not the only provider type. A node can equally advertise **inference** capacity — specific LLM models served, throughput, context window, max latency. The existing LLM adapter layer (`src/adapters/` for provider routing) already handles this shape; add "peer Loki inference" as another provider entry. The router dispatches LLM calls across peer nodes the same way it already dispatches training shards (§7.2) and the same way it already fans out across 24+ external providers.
+
+This compounds the supercomputer property: a federation of Lokis is simultaneously a training-compute mesh, an inference mesh, and a discovery mesh. Federation-internal inference is unpriced (§8.5); inference served across federation boundaries is priced per §8.2 or donated per §3 resource allocation. Model selection, fit scoring, and provider health behave like the existing provider fan-out — no new orchestration.
+
+Discovery: a node's advertised capabilities (inference models + training capacity + resource ratios + federation membership) are the same record the §5.1 bidding engine reads. One advertisement, many provider types. Closes the service-discovery gap previously flagged in §12.
+
 ## 8. Monetization: Lightning Network and the labor & services market
 
 **Terminology note.** "Lightning Network" here means the Bitcoin L2 payment network. It is *not* Lightning AI (the cloud-GPU training provider stubbed in `src/training/`). The collision is unfortunate; the doc always uses the full phrase "Lightning Network" for the payment layer.
@@ -173,9 +183,15 @@ This does not replace root-mode permissions or proactivity caps. Payment is an *
 - **No Foci-level custody by default.** Each node runs its own Lightning wallet; Foci never holds user funds.
 - **Keypair shared with cross-operator transport.** The operator keypair that anchors the Lightning wallet also signs Nostr events (§5.4). One identity, two uses, one thing to bootstrap and rotate.
 
-### 8.5 Cooperation vs pricing boundary
+### 8.5 Cooperation vs pricing boundary (federation-scoped)
 
-If *every* cross-node action is priced, cooperation degrades into negotiation. Protect unpriced intra-operator cooperation: a single operator's guild of Lokis pays nothing internally. Pricing applies only when crossing **operator** boundaries, not node boundaries. This keeps the solo-operator story (the default for M0–M2) unchanged while opening the market story for M3.5+.
+If *every* cross-node action is priced, cooperation degrades into negotiation. Protect unpriced intra-federation cooperation: nodes within a named federation (§3 federation-membership) pay nothing to each other. Pricing applies only when crossing **federation** boundaries, not node or operator boundaries.
+
+A **federation** can be:
+- **Operator-alone** (default, M0–M2). One operator's guild of Lokis; the trivial federation of one.
+- **Multi-operator coalition** (M3.6+). A named federation that multiple operators opt into. Members share an unpriced-coop zone internally and collectively offer services externally — free (donated per §3) or priced per §8.2. Governance of admission/expulsion is a §12 open question.
+
+This generalizes the "solo-operator story" cleanly: scale up by joining a federation, not by restructuring pricing logic.
 
 ### 8.6 Open risks
 
@@ -280,6 +296,8 @@ Each item spins into its own sibling design when an operator's context makes it 
 
 ## 10. Artifact provenance: content-addressed storage and on-chain anchoring
 
+**Opt-in.** All of §10 is opt-in. Foci functions end-to-end without any chain involvement; §10 is for operators who need portable, forgery-resistant artifact references for cross-Foci trade or who want their delivered work to carry verifiable provenance independent of the Foci authority.
+
 ### 10.1 The insight
 
 A focus, under Valhalla's semantics, is a versioned immutable goal with success criteria. A **valid** focus plus its sub-focuses plus its **accepted** artifacts is, by definition, a unit of delivered value. If two remote Foci are going to trade (§8), they need to refer to that unit of value by a canonical, forgery-resistant name. A content hash on a public blockchain is precisely that name.
@@ -318,8 +336,11 @@ Adapter catalog:
 | **Arweave** | Arweave permanent | intrinsic (Arweave is its own anchor) | alternative with stronger permanence |
 | **Nostr events** | relay-hosted | signed long-form event | cheap, weak finality, useful for M3.6 experimentation |
 | **L2 contract** | any | settlement L2 | later, if per-anchor cost bottlenecks |
+| **Focus chain** (self-designed) | IPFS or native | focus-state transitions as native transactions | **deferred, opt-in alternative**; see §12 open questions |
 
 Adapters live in `src/adapters/provenance/`.
+
+**On Focus chain.** The idea: a purpose-built chain whose native semantics are focus-state transitions — every upgrade to a focus or meta-focus is a transaction, not an arbitrary-bytes anchor. Benefits: cheaper per-update, native semantic richness, market-settlement primitives baked in. Costs: a chain to build, validators to bootstrap, regulatory surface from any associated token. **Foci is a chain-optional project** — Focus chain would ship as an opt-in adapter alongside IPFS+Bitcoin, never as a requirement. Decision criteria: see §12.
 
 ### 10.4 What this unlocks
 
@@ -343,7 +364,63 @@ Adapters live in `src/adapters/provenance/`.
 
 **M3.10 — Reputation portfolio.** An operator's accumulated anchored-and-settled focuses are surfaced as a verifiable portfolio influencing §9.2 performance tracking and §8 bidding. Proves reputation-as-substrate.
 
-## 11. Open questions
+## 11. Valhalla as Foci's own development market
+
+### 11.1 The thesis
+
+Every previous section describes Valhalla as infrastructure for operators to run *their own* businesses. §11 closes the loop: Valhalla also runs **Foci's own business** — the maintenance and evolution of the protocol, learner, adapters, and agents — as a market any Loki operator can claim work from and earn for.
+
+Foci already has **meta-focuses** (the 27-focus catalog in `docs/project.yaml`, the FociAgent v2.0 meta-focus cycle, the self-improvement loop). Today these are Ian's backlog. Valhalla universalizes them: any Loki with a wallet (§9.3) is eligible for payment for verifiable productive work — design, development, testing — on any meta-focus. Delivery is anchored per §10; settlement is per §8; reputation accretes per M3.10.
+
+This is what "fly-by-the-wire scrappy open-source" (§9.6) means when the market layer is added: not a company developing Foci and releasing it, but a protocol developing itself through its own market, with every contributor's work provably theirs and provably paid for.
+
+### 11.2 Meta-focuses as universal work
+
+The semantics of a meta-focus are identical to a focus (§5.1). What differs is the scope:
+
+- **Focus** — a goal inside one operator's business.
+- **Meta-focus** — a goal inside Foci itself, claimable by any Loki in the network.
+
+A meta-focus lives on a shared registry (initially the main repo's `docs/project.yaml`; later, any operator with write access can propose additions). Meta-focuses are published to the same §5.1 claim queue extended by federation — where Valhalla-as-a-whole is the federation for this queue. Any Loki can bid, claim, deliver, and anchor.
+
+### 11.3 Who writes, who judges, who pays
+
+Three coupled questions, none fully resolved; §11.3 sketches the shape without committing.
+
+- **Writing meta-focuses.** Today, Ian. Tomorrow, any operator can propose a meta-focus; admission gated by whatever governance §12 settles on (keeper-role, operator vote, multi-sig attestation). Defer.
+- **Judging delivery.** Small meta-focuses (a fix, a test, a docs improvement): tester agent on the contributor's node + a reviewer agent from a different operator, both signing the anchor. Large meta-focuses (a new agent, an adapter implementation): multi-operator attestation before settlement. The §10 anchor carries the attestation signatures; dispute resolution flows through the Git spine (revert-PR pattern, same as code review today).
+- **Funding the market.** Four candidate streams, not mutually exclusive:
+  1. **Operator tithes.** Operators who profit from Valhalla at §8 scale voluntarily tithe a percentage to the Foci treasury.
+  2. **Market fees.** A small fee on cross-federation §8 settlement flows to Foci's treasury.
+  3. **User donations.** Direct Lightning donations from end-users who benefit.
+  4. **Grants.** External funding from sympathetic entities (never a dependency).
+  A treasury Loki (`loki-treasurer`?) could disburse meta-focus bounties from this pool; claims are paid on anchor + attestation, not on promise.
+
+### 11.4 Bootstrap
+
+M3.10 reputation portfolio is the prerequisite. Until operators have verifiable delivery history, the market is untrustable. Bootstrap sequence:
+
+1. Ian runs the full Valhalla (M0–M3.10) solo, accumulating anchored meta-focus deliveries on Ian's own reputation.
+2. A small invited cohort of operators opts in, forms the first named Foci federation, and earns on a limited meta-focus set seeded from the 27-focus catalog.
+3. Treasury and attestation governance land after the cohort validates the mechanics.
+4. Open participation. Any Loki, anywhere, can bid on any meta-focus.
+
+### 11.5 Open risks
+
+- **Tragedy of the commons on meta-focus quality.** A priced market for Foci-improvement work can attract low-effort bids that meet the letter of the success criteria but degrade the protocol's coherence. Multi-operator attestation on large meta-focuses is the main defense; reputation slashing for accepted-but-regressing deliveries is the second.
+- **Centralization at bootstrap.** Ian writes all meta-focuses in phase 1. If governance handoff (phase 3) doesn't happen, the market stays Ian-gated forever. Write the handoff criteria before phase 1 begins.
+- **Treasury regulation.** A protocol treasury holding sats that pays contributors has regulatory implications in some jurisdictions. §9.6 watchlist; defer until binding.
+- **Meta-focus cherry-picking.** The easiest, highest-fit meta-focuses get claimed immediately; the ugly, necessary ones sit. Treasury bounties on un-claimed meta-focuses (priced up over time) is the standard fix; implement alongside the treasury Loki.
+
+### 11.6 Milestones
+
+**M4.0 — Meta-focus market, invited cohort.** Requires M3.10. Ian's 27-focus catalog becomes the first meta-focus queue; invited cohort of 3–5 operators bid and deliver.
+
+**M4.1 — Treasury + attestation governance.** Treasury Loki, attestation requirements per meta-focus size, reputation-slashing mechanics for regressing deliveries.
+
+**M4.2 — Open meta-focus market.** Any Loki, anywhere, can bid on any meta-focus. Requires M4.1 + stable trust model.
+
+## 12. Open questions
 
 1. **Role lean strength.** Pure Soul nudge, or also softer gates (e.g. Ledger's planner requires confirmation before touching `loki-site/`)? Default: soft, Soul-only. Add hard gates only when observed drift justifies.
 2. **Multi-tenant vs single-guild.** One Valhalla per business, or one generalist guild serving multiple? The Git spine design assumes one-per-business; multi-tenant would require per-business memory namespacing at a level not yet designed. Recommend: defer multi-tenant to post-M3.
@@ -356,15 +433,19 @@ Adapters live in `src/adapters/provenance/`.
 9. **§9.1 workflow compression.** "Three trust/contract shapes, one workflow" oversells. Hiring an agent via §8 (stateless HTLC) and hiring a human employee (contract + NDA + bank details + tax forms + termination law) share orchestration but not cadence or risk. Reframe as "shared orchestration, rail-appropriate payment cadence, contract shape per hire type" before M3.
 10. **Algorithmic-bias audit (§9.2 + §9.6).** Feeding human performance scores into the §8 bidding engine is algorithmic employment decision-making; NYC Local Law 144 mandates bias audits, the EU AI Act classifies it as high-risk. Add to the §9.6 watchlist and decide per-operator posture before any production hiring of humans.
 11. **§5.1 Git claim-lock mechanics.** "Contention is rare; Git handles it trivially" handwaves the actual push-reject-rebase-retry dance. M0 must expose the mechanics before the pattern generalizes; either document the retry loop or mark as "validated empirically in M0, then written down."
-12. **§7.2 service discovery.** "An idle node advertises compute" leaves the *how* undesigned. Git-based peers registry? Coordinator-maintained roster? Nostr presence events? Decide alongside M2 training-corpora work.
+12. **~~§7.2 service discovery.~~** **Resolved by §7.5.** Unified capability advertisement (inference models + training capacity + resource ratios + federation membership) doubles as the discovery record for both §7.2 training and §7.5 inference. Kept as a struck-through entry so future readers can trace the resolution.
 13. **`node_id` stability vs node fungibility (§3 vs §7.4).** Fungibility wants ephemeral identity; provenance wants stable identity. Separate `operator_id` (stable, on Git spine) from `worker_id` (ephemeral, per process) before M2.
 14. **Undefined Protocol types.** `Money`, `Account`, `Address`, `CID`, `Manifest`, `AnchorReceipt`, `Verification` are referenced in adapter sketches without definitions. Either add a types appendix or commit to defining them alongside each adapter's first implementation. **Gate:** transport types (`Event`, `Filter`, `Identity`) before M3 (Nostr); `Money`/`Account`/`Address` before M3.5 (Lightning); `CID`/`Manifest`/`AnchorReceipt`/`Verification` before M3.8 (IPFS+Bitcoin).
 15. **No topology diagram.** For a distributed system with Coordinator + specialists + Git spine + trigger edges + Nostr relays + payment rails + provenance anchors, a ~10-line mermaid or ASCII sketch would save every future reader ten minutes. Add before M0 kickoff.
+16. **Focus chain decision (§10.3).** When and how to build a purpose-designed chain for focus-state transitions, as an opt-in alternative to IPFS+Bitcoin. Criteria to revisit: (a) per-anchor fees on Bitcoin become prohibitive at federation scale, (b) Bitcoin script cannot express focus-state semantics we need (e.g., conditional release, native attestation composition), (c) clear operator-cohort demand for native semantics. Until one of these binds, stay IPFS+Bitcoin.
+17. **Federation scoping and governance (§8.5).** How do multiple operators coalesce into a named federation? Shared keypair set, named membership registry, admission/expulsion rules, dispute resolution. Deferred until a concrete federation wants to form (post-M3.6). Meanwhile, operator-alone-as-federation remains the default.
+18. **Meta-focus market governance (§11.3).** Pick treasury funding mix (tithes / market fees / donations / grants), delivery-attestation rules (single-operator vs multi-operator by focus size), and reputation-slashing mechanics for regressing deliveries. **Gate:** before M4.1 (treasury + attestation milestone).
+19. **Meta-focus governance handoff (§11.4).** Phase-1 bootstrap has Ian writing all meta-focuses. Write the handoff criteria before phase 1 begins — otherwise the market stays Ian-gated indefinitely.
 
-## 12. Non-goals
+## 13. Non-goals
 
 - **Not a new agent framework.** Valhalla adds no new agent type. Every existing agent (planner, architect, coder, researcher, tester, executor, analyst, learner, writer) runs unchanged inside every node.
 - **Not a new LLM routing layer.** The existing provider fan-out + health registry + circuit breaker handle LLM-level concurrency. Valhalla is about *task-level* concurrency, which is a different axis.
 - **Not a rewrite of the Focus Protocol.** Valhalla extends the schema by one `assignee`/`bid_capabilities` block. The semantics of versioned immutable goals with success criteria are preserved.
 - **Not a replacement for the self-improvement loop.** Valhalla consumes observation logs; it does not redesign them. The miner + promotion pipeline in `self_improvement_loop.md` is the prerequisite and will graduate from single-node to cross-node as part of M2.
-- **Not a blockchain project.** §10's on-chain anchoring is a means (portable, forgery-resistant artifact references for remote trade), not an end. Valhalla does not issue tokens, run validators, or maintain chain infrastructure. The chain is a substrate we write to, the same way we write to email, IPFS, or Git.
+- **Not a chain-required project.** §10 on-chain anchoring, §8 Lightning Network payment, and any future Focus chain are **opt-in** adapters. Foci functions end-to-end without any chain involvement; the chain-enabled features exist for operators who need them (portable artifact references, micro-payment settlement, native focus-state semantics). Valhalla ships no token, runs no validator, maintains no chain infrastructure by default. The chain is a substrate we *can* write to, alongside email, IPFS, Git, and Nostr — never a requirement for the protocol to function.
