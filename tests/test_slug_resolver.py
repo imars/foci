@@ -16,6 +16,7 @@ from src.skills.slug_resolver import (
     _candidate_score,
     extract_pinned_slug,
     extract_pinned_file,
+    extract_pinned_filename,
     versioned_dir,
     project_dir,
 )
@@ -327,3 +328,102 @@ def test_project_dir_with_sub_project():
 
 def test_project_dir_without_sub_project():
     assert project_dir("equation-solver", None) == "out/equation-solver"
+
+
+# --- extract_pinned_filename: explicit user-named files (2026-04-20) ---
+# Regression coverage for the M2 smoke-test finding: prompt
+# "Build a tiny HTML file named display-tex.html that renders…" built
+# successfully but wrote out/mathjax-formula-display/v1/mathjax-formula-display.html
+# instead of display-tex.html. The slug picker operated on the topic
+# words and the user's explicit filename was ignored. Sibling to the
+# M2 coder-prompt promotion, which fires downstream of filename choice.
+
+
+def test_pin_filename_named_marker():
+    prompt = "Build a tiny HTML file named display-tex.html that uses MathJax."
+    assert extract_pinned_filename(prompt) == "display-tex.html"
+
+
+def test_pin_filename_called_marker():
+    prompt = "write a Python script called data_loader.py"
+    assert extract_pinned_filename(prompt) == "data_loader.py"
+
+
+def test_pin_filename_save_as_marker():
+    prompt = "save as report.md and include a TOC"
+    assert extract_pinned_filename(prompt) == "report.md"
+
+
+def test_pin_filename_filename_colon_marker():
+    prompt = "filename: index.html — keep it self-contained"
+    assert extract_pinned_filename(prompt) == "index.html"
+
+
+def test_pin_filename_output_file_marker():
+    prompt = "output file foo.py that prints hello"
+    assert extract_pinned_filename(prompt) == "foo.py"
+
+
+def test_pin_filename_quoted_name():
+    prompt = 'Build an HTML file named "display-tex.html" please'
+    assert extract_pinned_filename(prompt) == "display-tex.html"
+
+
+def test_pin_filename_last_mention_wins():
+    # Corrective prompts name the wrong file first and the right one
+    # last. Mirror extract_pinned_slug's behaviour.
+    prompt = (
+        "I said named wrong-one.html but actually the file should be "
+        "named right-one.html"
+    )
+    assert extract_pinned_filename(prompt) == "right-one.html"
+
+
+def test_pin_filename_no_marker_returns_empty():
+    # "a foo.html file" should NOT match — no explicit marker word.
+    # The slug picker handles this case well enough.
+    prompt = "build a foo.html file with a counter"
+    assert extract_pinned_filename(prompt) == ""
+
+
+def test_pin_filename_empty_prompt():
+    assert extract_pinned_filename("") == ""
+    assert extract_pinned_filename(None) == ""  # type: ignore[arg-type]
+
+
+def test_pin_filename_rejects_unknown_extension():
+    # "version 1.0" shouldn't match — but the marker is required, so
+    # it already wouldn't. Test the allowlist gate directly:
+    # `named foo.xyz` has a marker but an unknown extension.
+    prompt = "save as mystery.xyz to see what happens"
+    assert extract_pinned_filename(prompt) == ""
+
+
+def test_pin_filename_rejects_path_separator():
+    # A user naming a full path ("named foo/bar.html") belongs in
+    # extract_pinned_file's domain. This extractor only pins
+    # basenames — reject anything with a separator.
+    # Note: the regex alphabet already excludes '/', so the capture
+    # won't even fire. Confirm this.
+    prompt = "save as some/nested/path.html"
+    assert extract_pinned_filename(prompt) == ""
+
+
+def test_pin_filename_rejects_prose_false_positive():
+    # Version strings and equations must not trigger. No marker = no
+    # match, regardless of what else the prompt contains.
+    prompt = "we're on version 1.0 and the formula is E=mc^2"
+    assert extract_pinned_filename(prompt) == ""
+
+
+def test_pin_filename_accepts_latex_extension():
+    # .tex is in the source-extension allowlist.
+    prompt = "save as paper.tex with the bibliography"
+    assert extract_pinned_filename(prompt) == "paper.tex"
+
+
+def test_pin_filename_case_insensitive_marker():
+    prompt = "Build an HTML file NAMED Display-Tex.HTML today"
+    # The captured name preserves the original case; the MARKER match
+    # is case-insensitive.
+    assert extract_pinned_filename(prompt) == "Display-Tex.HTML"

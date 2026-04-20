@@ -560,7 +560,10 @@ class PARuntime:
             if target_filename_override:
                 target_filename = target_filename_override
         elif target_mode != "in_place" and not workspace_root:
-            from src.skills.slug_resolver import extract_pinned_file
+            from src.skills.slug_resolver import (
+                extract_pinned_file,
+                extract_pinned_filename,
+            )
             pinned = extract_pinned_file(user_query, self.out_dir)
             if pinned is not None:
                 task_slug = pinned.app
@@ -575,6 +578,22 @@ class PARuntime:
                     f"sub_project={sub_project} "
                     f"target_filename={target_filename} "
                     f"version={pinned_version}")
+            else:
+                # Explicit-filename pin (no nested path on disk): user
+                # said "build an HTML file named display-tex.html" but
+                # the slug picker gave us <topic-slug>.html. Honour the
+                # explicit name. Directory still comes from the slug —
+                # the user's basename only overrides the final file.
+                # Gated behind the same `target_mode != in_place and
+                # not workspace_root` guard as extract_pinned_file so
+                # we don't clobber in-place or workspace targets.
+                pinned_name = extract_pinned_filename(user_query)
+                if pinned_name:
+                    target_filename = pinned_name
+                    print(
+                        f"[PA] explicit-filename pin: task_slug={task_slug} "
+                        f"target_filename={target_filename} (from user prompt)"
+                    )
         # Iterative refinement signal: pinned-fix turns (M3) OR a prior
         # versioned file exists for this slug. Read by CoderAgent.run()
         # to gate surgical tool-mode edits (preserves adjacent code).
