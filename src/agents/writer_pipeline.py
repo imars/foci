@@ -66,6 +66,17 @@ DEFAULT_AGENT_DIR = "config/agents"
 FACT_COVERAGE_THRESHOLD = 0.40
 FACT_MIN_CANDIDATES = 4  # need this many extracted specifics to judge
 
+# Tighter threshold used when grounding comes from an inward corpus
+# (git + design docs). Matches PublisherAgent's inward policy: the
+# corpus is curated internal sources and an untraceable claim is more
+# likely invention than editorial observation.
+INWARD_FACT_COVERAGE_THRESHOLD = 0.70
+
+# Floor for auto-gathered inward corpora. Falls back to web research
+# when fewer entries are found — one stray commit in the window is
+# not enough to anchor a dispatch.
+AUTO_INWARD_MIN_SOURCES = 1
+
 
 # ─── data models ──────────────────────────────────────────────────────
 @dataclass
@@ -576,6 +587,64 @@ class WriterService:
             return out if len(out) >= len(out2) else out2
         return out
 
+    # ── inward auto-gather ──────────────────────────────────────────
+    @staticmethod
+    def _find_repo_root(start: Optional[Path] = None) -> Optional[Path]:
+        """Walk up from `start` until a directory containing `.git`
+        is found. Returns None if not inside a repo."""
+        p = (start or Path(__file__)).resolve()
+        for cand in (p, *p.parents):
+            if (cand / ".git").exists():
+                return cand
+        return None
+
+    def _auto_inward_corpus(
+        self, req: WriterRequest, voice,
+    ) -> List[Dict[str, Any]]:
+        """Gather an inward grounding corpus when the writer is invoked
+        directly (planner / ad-hoc route) and the task names internal
+        topics or paths. Returns [] when no grounding should apply.
+
+        Mirrors PublisherAgent._build_inward_corpus but takes
+        `req.task` as the scan text instead of a Subject.
+        """
+        try:
+            from src.agents.inward_corpus import (
+                build_inward_corpus,
+                has_inward_vocabulary,
+                has_referenced_paths,
+            )
+        except Exception as exc:
+            print(f"⚠️ [writer] inward_corpus import failed: {exc}")
+            return []
+
+        task = req.task or ""
+        # Gate: only auto-gather when the prompt actually names
+        # something internal. A generic factual task ("op-ed on GPU
+        # supply") should not get grounded against unrelated commits.
+        if not (has_inward_vocabulary(task)
+                or has_referenced_paths(task)):
+            return []
+
+        repo = self._find_repo_root()
+        if repo is None:
+            return []
+
+        try:
+            corpus = build_inward_corpus(
+                repo, scan_texts=(task,),
+            )
+        except Exception as exc:
+            print(
+                f"⚠️ [writer:{voice.name}] inward corpus build "
+                f"failed: {exc}"
+            )
+            return []
+
+        if len(corpus) < AUTO_INWARD_MIN_SOURCES:
+            return []
+        return corpus
+
     # ── research step ───────────────────────────────────────────────
     def _research_brief(self, req: WriterRequest, voice, llm,
                         identity: str, style_block: str
@@ -805,6 +874,7 @@ class WriterService:
         research_block = ""
         sources: List[Dict[str, Any]] = []
         subject = angle = ""
+        auto_inward_used = False
         if req.context_sources:
             sources = list(req.context_sources)
             subject = req.context_subject
@@ -817,17 +887,57 @@ class WriterService:
                 f"🧭 [writer:{voice.name}] using {len(sources)} "
                 f"pre-seeded inward source(s); skipping web research"
             )
-        elif research_enabled:
-            try:
-                research_block, sources, subject, angle = (
-                    self._research_brief(
-                        req, voice, llm, identity, style_block)
+        else:
+            # Auto-gather an inward corpus when the writer is called
+            # directly (planner / ad-hoc tasks, i.e. the
+            # `loki_prompt → writer` route) on a factual content type.
+            # Publisher-routed callers already pre-seed context_sources
+            # and are handled above.
+            auto_inward: List[Dict[str, Any]] = []
+            if voice.is_factual(req.content_type):
+                auto_inward = self._auto_inward_corpus(req, voice)
+
+            if research_enabled:
+                try:
+                    research_block, sources, subject, angle = (
+                        self._research_brief(
+                            req, voice, llm, identity, style_block)
+                    )
+                except Exception as exc:
+                    print(
+                        f"⚠️ [writer:{voice.name}] research step "
+                        f"failed ({exc})"
+                    )
+
+            if auto_inward:
+                auto_inward_used = True
+                web_n = len(sources)
+                seen_urls = {s.get("url", "") for s in sources}
+                merged = list(sources)
+                for s in auto_inward:
+                    url = s.get("url") or ""
+                    if url and url in seen_urls:
+                        continue
+                    merged.append(s)
+                    if url:
+                        seen_urls.add(url)
+                sources = merged
+                # "inward" preamble when inward is the only grounding;
+                # keep "web" framing when web results are also present
+                # so the LLM isn't told "if it's not here it didn't
+                # happen" about topics the web results DO cover.
+                provenance = "web" if web_n else "inward"
+                research_block = _render_sources_block(
+                    sources, subject=subject, angle=angle,
+                    provenance=provenance,
                 )
-            except Exception as exc:
-                print(
-                    f"⚠️ [writer:{voice.name}] research step "
-                    f"failed ({exc})"
+                msg = (
+                    f"🧭 [writer:{voice.name}] auto-gathered "
+                    f"{len(auto_inward)} inward source(s)"
                 )
+                if web_n:
+                    msg += f" (merged with {web_n} web source(s))"
+                print(msg)
 
         # ── draft turn ───────────────────────────────────────────────
         draft_prompt = self._build_draft_prompt(
@@ -901,11 +1011,15 @@ class WriterService:
                     f"{unsupported[:8]}"
                     + ("..." if len(unsupported) > 8 else "")
                 )
-            threshold = (
-                req.fact_coverage_threshold
-                if req.fact_coverage_threshold is not None
-                else FACT_COVERAGE_THRESHOLD
-            )
+            if req.fact_coverage_threshold is not None:
+                threshold = req.fact_coverage_threshold
+            elif auto_inward_used:
+                # Writer auto-gathered an inward corpus (planner /
+                # ad-hoc route). Apply the same tightened bar the
+                # publisher does when it pre-seeds inward sources.
+                threshold = INWARD_FACT_COVERAGE_THRESHOLD
+            else:
+                threshold = FACT_COVERAGE_THRESHOLD
             if (cov < threshold
                     and specifics_n >= FACT_MIN_CANDIDATES):
                 print("🚨 [fact-check] coverage below threshold "
