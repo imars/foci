@@ -4401,7 +4401,10 @@ class EventEmittingRuntime(PARuntime):
                 print(f"🎯 [Pipeline] Coding mode: {coding_mode}")
             if language:
                 init_state["language"] = language
-                self.memory.set("task_language", language)
+                # Deliberately not persisted to self.memory: language is
+                # strictly per-task (see coder.py coding-preferences read
+                # site). A prior Lisp build must not silently make the
+                # next task a Lisp build.
                 print(f"🎯 [Pipeline] Target language: {language}")
 
             # Self-modify mode: emit observability event. The flag

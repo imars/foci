@@ -1118,7 +1118,15 @@ class CoderAgent:
         _mem = SimpleMemory()
         model_preference = state.get("model_preference") or _mem.get("task_model_preference")
         coding_mode = state.get("coding_mode") or _mem.get("task_coding_mode")
-        language = state.get("language") or _mem.get("task_language")
+        # Language is strictly per-task — no SimpleMemory fallback. Unlike
+        # model_preference and coding_mode (which persist as "sticky user
+        # preferences"), language is a per-build instruction: a user who
+        # once said "in Lisp" must not have every subsequent task silently
+        # inherit that target. Observed 2026-04-20 in PR live test — an
+        # HTML build following a Lisp build picked up language=lisp via
+        # singleton memory; file-extension detection rescued the output
+        # but the leak would bite smaller models.
+        language = state.get("language")
         # Domain knowledge can override model (e.g. PDF tasks use faster provider)
         domain_model_hint = get_model_hint(user_request)
         if domain_model_hint:

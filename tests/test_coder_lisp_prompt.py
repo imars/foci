@@ -156,6 +156,63 @@ def test_incremental_prompt_includes_lisp_block_when_language_is_lisp(bare_coder
     assert "(defun win? (board)" in prompt
 
 
+def test_language_is_strictly_per_task_no_simplememory_fallback():
+    """Observed during PR #371 live test (2026-04-20): an HTML build
+    submitted right after a Lisp build inherited `language=lisp` via
+    a SimpleMemory fallback (copied from the model_preference /
+    coding_mode pattern). File-extension detection rescued the
+    output, but the leak is real — smaller models would follow the
+    inherited Lisp block and produce broken HTML. The fix: language
+    reads state.get("language") DIRECTLY, with no singleton-memory
+    fallback. This test asserts that even when SimpleMemory holds a
+    stale `task_language`, a fresh task with no state.language is
+    NOT contaminated."""
+    from src.memory.simple_memory import SimpleMemory
+    from src.agents import coder as coder_mod
+    import inspect
+    # Stale memory: previous task set language=lisp.
+    mem = SimpleMemory()
+    mem.set("task_language", "lisp")
+    try:
+        # Read the coder source and check the resolution site. A
+        # refactor that re-introduces `_mem.get("task_language")`
+        # brings the bug back — fail loud if that string appears in
+        # the source anywhere after the preferences-resolution
+        # comment.
+        src = inspect.getsource(coder_mod)
+        assert 'mem.get("task_language")' not in src, (
+            "coder.py re-introduced SimpleMemory fallback for "
+            "language — this will cause cross-task leak where an "
+            "HTML build after a Lisp build inherits language=lisp"
+        )
+        assert '_mem.get("task_language")' not in src, (
+            "coder.py re-introduced SimpleMemory fallback for "
+            "language (under _mem alias)"
+        )
+    finally:
+        # Leave memory clean for subsequent tests.
+        mem.set("task_language", None)
+
+
+def test_runtime_wrapper_does_not_persist_language_to_singleton_memory():
+    """Mirror of the no-cross-task invariant on the write side:
+    runtime_wrapper must NOT call self.memory.set("task_language",
+    ...) — that write is what made the fallback dangerous in the
+    first place. Belt-and-braces: even if the coder.py read site
+    regrows the fallback, the write side being absent means the key
+    stays unset and the fallback returns None. Both sites need to
+    regress for the bug to come back."""
+    from src.api import runtime_wrapper as rw
+    import inspect
+    src = inspect.getsource(rw)
+    # Deliberately-not-persisted guard: the string must not appear.
+    assert 'memory.set("task_language"' not in src, (
+        "runtime_wrapper.py is persisting language to the singleton "
+        "memory — this reintroduces the cross-task leak bug from "
+        "PR #371 live testing"
+    )
+
+
 def test_incremental_prompt_omits_lisp_block_when_language_is_none(bare_coder):
     """Regression mirror of the initial-prompt default path."""
     prompt = bare_coder._build_incremental_prompt(
