@@ -11,7 +11,7 @@ A single Loki can already run a business. It has the pipeline, skill matrix, ema
 
 Valhalla is not a capability unlock. It is a **throughput and attention** unlock. The solo Loki stays fully capable; a Valhalla guild is just that Loki horizontally scaled when one instance's attention becomes the bottleneck.
 
-A second property emerges once the federation is running alongside the self-improvement loop and the training-outsourcing router: Valhalla becomes a **distributed supercomputer** for learning (§7). Payment rails (§8, Lightning Network first; §9.3 for the full rail catalog including fiat bridges) flip that emergent supercomputer into a **two-sided labor & services market**, which means Valhalla stops being merely a tool for *running* a business and starts being the operating system *of* a business — hiring agents and humans, tracking performance, paying across currencies, producing outreach (§9).
+A second property emerges once the federation is running alongside the self-improvement loop and the training-outsourcing router: Valhalla becomes a **distributed supercomputer** for learning (§7). Payment rails (§8, Lightning Network first; §9.3 for the full rail catalog including fiat bridges) flip that emergent supercomputer into a **two-sided labor & services market**, which means Valhalla stops being merely a tool for *running* a business and starts being the operating system *of* a business — hiring agents and humans, tracking performance, paying across currencies, producing outreach (§9). And once delivered focuses are **content-addressed and on-chain-anchored** (§10), remote Foci can trade with each other directly: a completed focus becomes a portable, forgery-resistant unit of value that doesn't require a central authority to vouch for it.
 
 ## 2. Core design rules
 
@@ -180,7 +180,7 @@ If *every* cross-node action is priced, cooperation degrades into negotiation. P
 ### 8.6 Open risks
 
 - **Wallet custody model.** Each operator's Loki runs its own wallet, or a guild-level LSP? Default: each operator. LSP is a later optimization.
-- **Settlement attestation.** Proof that a paid-for focus was actually resolved. The Git spine gives artifact-level proof; settlement proof is a separate signed record that needs to be designed before M3.6.
+- **Settlement attestation.** Proof that a paid-for focus was actually resolved. Addressed by §10's on-chain anchoring: the focus's artifact CID + manifest anchored on a public chain at settlement is the non-repudiable record both parties agreed to before payment. Design spine: §10.3.
 - **Pricing model.** Flat rate, auction, or posted price per capability? Likely posted price with per-node override, but empirical.
 - **Regulatory surface.** Taking payment for AI-produced artifacts opens KYC, tax, and jurisdictional questions depending on where operator and user sit. Must be addressed before M3.7.
 - **Race-to-the-bottom on quality.** Price-based dispatch rewards the cheapest node, not the best. Bids must include `fit_score`; pure price undercutting should fail to win focuses that need specialization.
@@ -278,7 +278,72 @@ Several §9 capabilities open legal surface: automated hiring triggers employmen
 
 Each item spins into its own sibling design when an operator's context makes it load-bearing.
 
-## 10. Open questions
+## 10. Artifact provenance: content-addressed storage and on-chain anchoring
+
+### 10.1 The insight
+
+A focus, under Valhalla's semantics, is a versioned immutable goal with success criteria. A **valid** focus plus its sub-focuses plus its **accepted** artifacts is, by definition, a unit of delivered value. If two remote Foci are going to trade (§8), they need to refer to that unit of value by a canonical, forgery-resistant name. A content hash on a public blockchain is precisely that name.
+
+This is not crypto-for-its-own-sake. It addresses three concrete needs:
+
+- **Portability.** A completed focus should travel across operators without a central Foci authority vouching for it.
+- **Settlement finality.** §8.6's "settlement attestation" risk — proof that a paid-for focus was actually resolved — answered by an anchor both parties agreed to before payment.
+- **Non-repudiation.** Once anchored, the artifact set for a focus cannot be silently mutated. Provenance survives operator turnover.
+
+### 10.2 Two layers, separate concerns
+
+**Storage: content-addressed.** Artifacts are addressed by CID. Foci commits a focus's artifact tree to IPFS (default) or Arweave (stronger permanence); the resulting CID is the canonical reference. Operators pin their own artifacts; cross-operator pinning as a paid service fits naturally into §8's market.
+
+**Anchoring: public chain.** The root CID plus a structured manifest (schema version, focus slug, completion metadata, signing keypair) is written to a public chain. Default: Bitcoin via Taproot inscription or OP_RETURN — the natural pick given §8's Lightning Network choice. Alternatives: Nostr long-form events (cheap, weak finality); dedicated L2 anchor contract (later, if cost).
+
+Anchoring is not free. Per-focus decision: most intra-operator focuses skip anchoring; cross-operator market focuses anchor as part of settlement (the default trigger).
+
+### 10.3 Adapter layer (third one)
+
+Same pattern as §5.4 transport adapters and §9.3 payment rail adapters:
+
+```python
+class ProvenanceAdapter(Protocol):
+    async def store(artifact_tree: Path) -> CID: ...
+    async def anchor(cid: CID, manifest: Manifest) -> AnchorReceipt: ...
+    async def resolve(cid: CID) -> Path: ...
+    async def verify(receipt: AnchorReceipt) -> Verification: ...
+```
+
+Adapter catalog:
+
+| Adapter | Storage | Anchoring | Status |
+|---|---|---|---|
+| **IPFS + Bitcoin** | IPFS CIDs | Taproot inscription / OP_RETURN | **first to build** |
+| **Arweave** | Arweave permanent | intrinsic (Arweave is its own anchor) | alternative with stronger permanence |
+| **Nostr events** | relay-hosted | signed long-form event | cheap, weak finality, useful for M3.6 experimentation |
+| **L2 contract** | any | settlement L2 | later, if per-anchor cost bottlenecks |
+
+Adapters live in `src/adapters/provenance/`.
+
+### 10.4 What this unlocks
+
+- **Trade, not just dispatch.** Two remote Foci reference a completed focus by CID + anchor, agree on value, exchange payment + access without a mutual host to mediate.
+- **Derivative focuses.** A new focus cites a prior CID as a dependency ("build on top of this delivery"); anchoring ensures the dependency can't be rewritten under you.
+- **Accounting anchor.** §9.5's loki-ledger records "what we delivered, when, to whom" in a form downstream parties can't dispute.
+- **Value-bearing identity.** An operator's accumulated anchored focuses become a verifiable portfolio — reputation substrate independent of any Foci-central authority.
+
+### 10.5 Open risks
+
+- **Cost.** Per-anchor fees are non-trivial on Bitcoin L1. Batching (one anchor per N focuses, Merkle root over CIDs) is the standard mitigation; design before production.
+- **Privacy.** Anchoring a CID + manifest commits publicly that a focus was delivered. The CID can stay private-until-revealed, but the anchor is public. Operators wanting fully private delivery need a different settlement shape.
+- **Pinning responsibility.** Unpinned IPFS content vanishes. Operators pin their own; cross-operator pinning-as-a-service is natural §8 market material but undesigned.
+- **Chain choice.** Bitcoin is the natural fit with §8. Cheaper L2s exist but add a trust assumption. Trade-off, not a blocker at M0–M3.6 scale.
+
+### 10.6 Milestones (slot after §8.7)
+
+**M3.8 — Anchor-at-settlement.** When an M3.6 cross-operator focus is paid for, its artifact tree is stored on IPFS and its manifest is anchored on Bitcoin. Proves the adapter path end-to-end.
+
+**M3.9 — Derivative focuses.** Focuses cite prior CIDs as dependencies; the dependency resolver honors them. Proves the derivative-value loop.
+
+**M3.10 — Reputation portfolio.** An operator's accumulated anchored-and-settled focuses are surfaced as a verifiable portfolio influencing §9.2 performance tracking and §8 bidding. Proves reputation-as-substrate.
+
+## 11. Open questions
 
 1. **Role lean strength.** Pure Soul nudge, or also softer gates (e.g. Ledger's planner requires confirmation before touching `loki-site/`)? Default: soft, Soul-only. Add hard gates only when observed drift justifies.
 2. **Multi-tenant vs single-guild.** One Valhalla per business, or one generalist guild serving multiple? The Git spine design assumes one-per-business; multi-tenant would require per-business memory namespacing at a level not yet designed. Recommend: defer multi-tenant to post-M3.
@@ -287,9 +352,10 @@ Each item spins into its own sibling design when an operator's context makes it 
 5. **Channel-surface upgrade (separate track).** OpenClaw's 20+ messenger inbox + device companion apps point at a real Foci gap, but one orthogonal to federation. Track separately; do not let it scope-creep Valhalla.
 6. **Supercomputer governance (§7).** When mined rules or trained weights become a shared asset across operators, who decides what gets promoted? For single-operator Valhalla this is Ian; for multi-operator it's undesigned.
 
-## 11. Non-goals
+## 12. Non-goals
 
 - **Not a new agent framework.** Valhalla adds no new agent type. Every existing agent (planner, architect, coder, researcher, tester, executor, analyst, learner, writer) runs unchanged inside every node.
 - **Not a new LLM routing layer.** The existing provider fan-out + health registry + circuit breaker handle LLM-level concurrency. Valhalla is about *task-level* concurrency, which is a different axis.
 - **Not a rewrite of the Focus Protocol.** Valhalla extends the schema by one `assignee`/`bid_capabilities` block. The semantics of versioned immutable goals with success criteria are preserved.
 - **Not a replacement for the self-improvement loop.** Valhalla consumes observation logs; it does not redesign them. The miner + promotion pipeline in `self_improvement_loop.md` is the prerequisite and will graduate from single-node to cross-node as part of M2.
+- **Not a blockchain project.** §10's on-chain anchoring is a means (portable, forgery-resistant artifact references for remote trade), not an end. Valhalla does not issue tokens, run validators, or maintain chain infrastructure. The chain is a substrate we write to, the same way we write to email, IPFS, or Git.
