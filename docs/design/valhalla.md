@@ -11,7 +11,7 @@ A single Loki can already run a business. It has the pipeline, skill matrix, ema
 
 Valhalla is not a capability unlock. It is a **throughput and attention** unlock. The solo Loki stays fully capable; a Valhalla guild is just that Loki horizontally scaled when one instance's attention becomes the bottleneck.
 
-A second property emerges once the federation is running alongside the self-improvement loop and the training-outsourcing router: Valhalla becomes a **distributed supercomputer** for learning (§7). And one more primitive — Lightning Network micro-payments — flips that emergent supercomputer into a **two-sided market**, which means Valhalla stops being merely a tool for *running* a business and starts being a business in its own right (§8).
+A second property emerges once the federation is running alongside the self-improvement loop and the training-outsourcing router: Valhalla becomes a **distributed supercomputer** for learning (§7). Payment rails (§8, Lightning Network first; §9.3 for the full rail catalog including fiat bridges) flip that emergent supercomputer into a **two-sided labor & services market**, which means Valhalla stops being merely a tool for *running* a business and starts being the operating system *of* a business — hiring agents and humans, tracking performance, paying across currencies, producing outreach (§9).
 
 ## 2. Core design rules
 
@@ -141,9 +141,11 @@ Learners on each node search the rule/primitive space in parallel. Each learner'
 - **Trust surface differs by artifact type.** A PR of executor code is reviewable. A gradient or weight delta is not. If federated learning ever moves gradients directly (not just pooled corpora + per-node training), it needs signing + attestation the current Git flow does not require.
 - **Provenance gets harder cross-node.** Every observation event needs `node_id` so mined rules can be traced back to the corpus that produced them. §5.5's extension of `call_context` must include this — treat as mandatory, not optional.
 
-## 8. Monetization: Lightning Network and the compute market
+## 8. Monetization: Lightning Network and the labor & services market
 
 **Terminology note.** "Lightning Network" here means the Bitcoin L2 payment network. It is *not* Lightning AI (the cloud-GPU training provider stubbed in `src/training/`). The collision is unfortunate; the doc always uses the full phrase "Lightning Network" for the payment layer.
+
+**Scope note.** The market is not only compute. It is labor and services — agent labor, human contracted work, recurring employment — everything a business pays for. §8 scopes the payment rail and market primitive; §9 scopes what the market is *used for*. Lightning Network is the *first* payment rail adapter; see §9.3 for the full rail catalog (fiat bridges, stablecoins, other currencies).
 
 ### 8.1 The flip
 
@@ -191,7 +193,92 @@ If *every* cross-node action is priced, cooperation degrades into negotiation. P
 
 **M3.7 — Public market.** Permissionless participation. Gated on §8.6's regulatory question and on M3's handshake/trust model being stable.
 
-## 9. Open questions
+## 9. Operating a business: capability catalog
+
+Valhalla's thesis in §1 says Valhalla *becomes* the business. This section enumerates what operating a business means and maps each capability to existing or planned Foci primitives. Catalog-level only — each bucket is a paragraph, not a design. Deeper designs spin off as sibling docs (candidates flagged inline).
+
+### 9.1 Hiring
+
+Three trust/contract shapes, one workflow:
+
+- **Agents (other operators' Lokis).** The §8 market. Dispatch a focus, pay on settlement. Onboarding is the M3 handshake.
+- **Contractors (humans, project-based).** Writer drafts a scope-of-work; Counsel drafts a contract; dispatch is via email or the channel-surface upgrade (separate track); payment is per-milestone via §9.3.
+- **Employees (humans, ongoing).** Same primitives as contractor hire, plus recurring payroll (§9.3) and performance tracking (§9.2). The legal distinction from contractor matters for tax/withholding — noted in §9.6 watchlist.
+
+One workflow: Writer drafts the hire brief, Counsel drafts the contract, Coordinator dispatches the offer, the hire signs. Whether the hire is agent, contractor, or employee changes the templates and payment cadence, not the plumbing.
+
+Sibling doc candidate: `hiring_humans.md` — the signature/onboarding/verification flow in detail.
+
+### 9.2 Performance tracking
+
+- **Agents.** Observation log + miner (already designed). Regression rate, focus-completion rate, claim-success ratio are already available. No new plumbing.
+- **Humans.** Task-completion tracking, feedback accumulation, review cycles. Reuse FociAgent v2.0's feedback-accumulation shape — same pattern, different input source (human prose instead of agent observations).
+
+Performance data feeds the §8 bidding engine: a node or contractor with a poor track record bids weaker on `fit_score`, losing focuses to better-performing peers. Price and performance compose; neither substitutes for the other.
+
+### 9.3 Remuneration
+
+Payment shape varies (per-unit, retainer, payroll). The underlying rail varies more (sats, stablecoins, fiat, local currencies). Both dimensions are accommodated through a **`PaymentRail` adapter layer**, symmetric with the transport adapters in §5.4.
+
+```python
+class PaymentRail(Protocol):
+    identity: Account
+    def pay(amount: Money, recipient: Address, memo: str) -> Receipt: ...
+    def balance() -> Money: ...
+    def verify(receipt: Receipt) -> bool: ...
+```
+
+Adapter catalog:
+
+| Adapter | Rail | Use | Status |
+|---|---|---|---|
+| **LightningNetwork** | Bitcoin L2 (sats) | native agent-to-agent; sats-native humans | **first rail to build** |
+| **Strike** | fiat ↔ sats bridge | USD/EUR humans who don't custody sats | **second rail; unlocks most humans** |
+| **Stablecoin (USDC / USDT)** | on-chain stables | low-volatility settlement across borders | later |
+| **Wise / traditional rails** | fiat ↔ fiat | payroll in local currencies; where Lightning has no reach | later |
+| **Monero / privacy crypto** | private crypto | operator discretion | optional, never default |
+
+Fiat bridges are not an afterthought. The overwhelming majority of humans Loki might hire, pay, or transact with cannot receive sats natively today. Shipping LightningNetwork without at least one fiat bridge (Strike is the pragmatic choice) means §9.1 hiring is effectively agent-only. Build the second adapter immediately after the first.
+
+Recurring payments (retainers, payroll) are a scheduled-transfer pattern on top of any adapter — one mechanism, many rails.
+
+Sibling doc candidate: `payment_rails.md` — adapter interface + Strike integration + scheduled-payment scheduler.
+
+### 9.4 Outreach & marketing
+
+Three pieces, two of which exist or are planned:
+
+- **Content.** Writer agent produces copy. Voice pipeline (multi-voice ensemble + tuning forks) keeps outputs on-brand and detectable if drift creeps in.
+- **Distribution.** EmailSkill today; the channel-surface upgrade (separate track, spawned as a sibling design doc) broadens to messengers and social channels.
+- **Feedback loop.** Outreach events enter the observation log tagged as outreach; the miner surfaces what's landing (open rate, reply rate, conversion) and adjusts priors. Same self-improvement loop Foci already uses for code quality, pointed at marketing signal.
+
+### 9.5 Accounting, legal, tax
+
+Dedicated role leans do most of the work:
+
+- **loki-ledger.** Bookkeeping. Reconciles each `PaymentRail` adapter's ledger (Lightning wallet, bank accounts via a future bank MCP, Strike balance, stablecoin addresses) into one set of books. Produces statements on a schedule.
+- **loki-counsel.** Contracts, filings, regulatory correspondence. Already the M0 first-specialist candidate.
+- **Tax.** Sits at the ledger/counsel intersection. Follows the operator's jurisdiction(s); capability is corpus-driven (train Counsel on the relevant tax code).
+
+Sibling doc candidate: `accounting_integration.md` — bank MCP interface + reconciliation workflow across rails.
+
+### 9.6 Compliance & liability (watchlist, not gating)
+
+Several §9 capabilities open legal surface: automated hiring triggers employment law; automated outreach at scale triggers CAN-SPAM, GDPR, and local advertising rules; cross-border payment triggers KYC, AML, and tax-withholding obligations; the operator is the legal employer for any hires made by their Valhalla.
+
+**Stance.** Foci is a scrappy open-source project — a fly-by-the-wire competitor to the angry giants. Liability and compliance are addressed when they become binding, not in advance. Jurisdiction, scale, and operator posture vary enough that a one-size policy would be either useless or wrong.
+
+**Watchlist (tracked, not gated):**
+
+- Operator-as-employer exposure when the operator isn't in the loop
+- CAN-SPAM / GDPR / local advertising law at outreach scale
+- KYC / AML on cross-border or fiat-bridged payments
+- Tax withholding / 1099 reporting by contractor vs employee classification
+- Securities / money-transmission rules depending on how §8.2's market is framed to participants
+
+Each item spins into its own sibling design when an operator's context makes it load-bearing.
+
+## 10. Open questions
 
 1. **Role lean strength.** Pure Soul nudge, or also softer gates (e.g. Ledger's planner requires confirmation before touching `loki-site/`)? Default: soft, Soul-only. Add hard gates only when observed drift justifies.
 2. **Multi-tenant vs single-guild.** One Valhalla per business, or one generalist guild serving multiple? The Git spine design assumes one-per-business; multi-tenant would require per-business memory namespacing at a level not yet designed. Recommend: defer multi-tenant to post-M3.
@@ -200,7 +287,7 @@ If *every* cross-node action is priced, cooperation degrades into negotiation. P
 5. **Channel-surface upgrade (separate track).** OpenClaw's 20+ messenger inbox + device companion apps point at a real Foci gap, but one orthogonal to federation. Track separately; do not let it scope-creep Valhalla.
 6. **Supercomputer governance (§7).** When mined rules or trained weights become a shared asset across operators, who decides what gets promoted? For single-operator Valhalla this is Ian; for multi-operator it's undesigned.
 
-## 10. Non-goals
+## 11. Non-goals
 
 - **Not a new agent framework.** Valhalla adds no new agent type. Every existing agent (planner, architect, coder, researcher, tester, executor, analyst, learner, writer) runs unchanged inside every node.
 - **Not a new LLM routing layer.** The existing provider fan-out + health registry + circuit breaker handle LLM-level concurrency. Valhalla is about *task-level* concurrency, which is a different axis.
