@@ -18,6 +18,14 @@ class LokiActionPlan:
     set_proactivity: Optional[int] = None
     model_preference: Optional[str] = None  # "local", "cloud", or specific model name
     coding_mode: Optional[str] = None  # "diff" (snippet-based) or "full" (full-file regeneration)
+    # Target output language for the pipeline. Default None → coder
+    # picks by target_filename extension (existing behaviour). "lisp"
+    # selects the Lisp bottom-up coder prompt (coder.yaml:lisp_prompt).
+    # Orthogonal to coding_mode (generation strategy, not target
+    # language). Set only when the user explicitly names the target
+    # ("build it in Lisp", "a Scheme version"); absent for ambiguous or
+    # conversational turns.
+    language: Optional[str] = None
     # Scheduler intent. When present, the runtime creates a scheduled job
     # via SchedulerSkill and confirms in the reply. None means no temporal
     # intent was detected for this turn. See SCHEDULE_GUIDANCE in the
@@ -208,7 +216,7 @@ Context:
 {context}
 
 Respond with ONLY valid JSON (no markdown, no backticks):
-{{"reply": "your conversational response", "actions": [{{"agent": "name", "task": "description"}}], "notes": ["things to remember"], "defer": [{{"agent": "name", "task": "description"}}], "run_pipeline": false, "set_proactivity": null, "model_preference": null, "coding_mode": null, "schedule": null, "lookups": []}}
+{{"reply": "your conversational response", "actions": [{{"agent": "name", "task": "description"}}], "notes": ["things to remember"], "defer": [{{"agent": "name", "task": "description"}}], "run_pipeline": false, "set_proactivity": null, "model_preference": null, "coding_mode": null, "language": null, "schedule": null, "lookups": []}}
 
 Core field rules:
 - reply: ALWAYS present unless emitting lookups. Concise, conversational.
@@ -219,6 +227,7 @@ Core field rules:
 - set_proactivity: 0/1/2 only if the user asks to change it; else null.
 - model_preference: "local"/"cloud"/specific name only if user specifies; else null.
 - coding_mode: "diff"/"full" only if user specifies; else null. ("diff coding" = our snippet-based mode — don't research it.)
+- language: "lisp" only when the user explicitly names a target language for a BUILD task ("in Lisp", "Common Lisp", "Scheme", "Racket", "Clojure", "port to Lisp", "a Lisp version"); else null. Conversational discussion of Lisp does NOT set this field. When "lisp" is set, the coder uses a bottom-up Lisp prompt variant instead of the default language-by-extension flow.
 - schedule: null unless the user gave a specific time/recurrence (see SCHEDULE section if shown).
 - lookups: array of read-only inspections (see Lookups above).
 
@@ -655,6 +664,7 @@ def _parse_plan(text: str) -> LokiActionPlan:
             set_proactivity=data.get("set_proactivity"),
             model_preference=data.get("model_preference"),
             coding_mode=data.get("coding_mode"),
+            language=data.get("language"),
             schedule=sched,
             lookups=lookups,
         )

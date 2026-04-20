@@ -101,6 +101,14 @@ Two reference points ground this proposal. **Lisp bottom-up programming** is the
 
 ### 6.1 Lisp / bottom-up programming — the philosophical lineage
 
+Lisp is a language that writes languages that write languages. You begin with atoms, pair them with `cons`, and the pair is itself an atom in the next layer's vocabulary — a building block that builds the building blocks. Code is data; data is code; a macro is a program that writes programs, which can themselves be macros that write macros. The REPL is Lisp talking to Lisp about Lisp. Its metacircular evaluator describes Lisp in Lisp on a single page, and from that page every other feature grows. Sixty years on, the fixed point still hasn't moved — which is itself the point.
+
+> "Lisp isn't a language, it's a building material." — Alan Kay
+>
+> "Lisp is so great not because of some magic quality visible only to devotees, but because it is simply the most powerful language available." — Paul Graham
+>
+> "Lisp is worth learning for the profound enlightenment experience you will have when you finally get it; that experience will make you a better programmer for the rest of your days, even if you never actually use Lisp itself a lot." — Paul Graham
+
 The Lisp tradition, from McCarthy's 1958 paper through SICP (Abelson/Sussman, 1984) and Paul Graham's "Programming Bottom-Up" (*ANSI Common Lisp*, 1995), treats a program as a language being grown from primitives. You don't architect top-down and hope the leaves implement cleanly; you build small procedures that solve well-defined sub-problems, test each interactively at the REPL, then use them as vocabulary for higher-level ones. By the time you reach the "application" layer, most of the work is already done in the primitives, and the top-level program reads almost declaratively.
 
 Four specific lessons from that tradition directly inform the sub-project pattern:

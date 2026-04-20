@@ -4020,6 +4020,18 @@ class EventEmittingRuntime(PARuntime):
                     elif any(kw in _lower for kw in ("full file", "full-file", "regenerate full")):
                         coding_mode = "full"
 
+                # Detect target output language. Planner is primary —
+                # it reads intent in context; regex below is a belt-and-
+                # braces fallback for phrasings the planner missed.
+                language = action_plan.language
+                if not language:
+                    if any(kw in _lower for kw in (
+                        "in lisp", "in common lisp", "in scheme",
+                        "in racket", "in clojure", "a lisp version",
+                        "write lisp", "port to lisp", "output lisp",
+                    )):
+                        language = "lisp"
+
                 _obs_record(
                     Layer.L1, EventType.DISPATCHED_TASK,
                     session_id=session_id,
@@ -4028,6 +4040,7 @@ class EventEmittingRuntime(PARuntime):
                         "pipeline_query_length": len(pipeline_query or ""),
                         "model_preference": model_pref,
                         "coding_mode": coding_mode,
+                        "language": language,
                         "workspace_id": ws_id_for_task,
                         "target_files_count": len(workspace_target_files or []),
                         "slug_hint": action_plan.slug_hint,
@@ -4039,6 +4052,7 @@ class EventEmittingRuntime(PARuntime):
                     pipeline_query, task_id, ctx, task_start,
                     model_preference=model_pref,
                     coding_mode=coding_mode,
+                    language=language,
                     workspace_id=ws_id_for_task,
                     target_files=(
                         workspace_target_files
@@ -4160,6 +4174,7 @@ class EventEmittingRuntime(PARuntime):
                                        ctx: TaskContext, task_start: float,
                                        model_preference: str = None,
                                        coding_mode: str = None,
+                                       language: str = None,
                                        target_mode: Optional[str] = None,
                                        target_files: Optional[List[str]] = None,
                                        workspace_id: Optional[str] = None,
@@ -4384,6 +4399,13 @@ class EventEmittingRuntime(PARuntime):
                 init_state["coding_mode"] = coding_mode
                 self.memory.set("task_coding_mode", coding_mode)
                 print(f"🎯 [Pipeline] Coding mode: {coding_mode}")
+            if language:
+                init_state["language"] = language
+                # Deliberately not persisted to self.memory: language is
+                # strictly per-task (see coder.py coding-preferences read
+                # site). A prior Lisp build must not silently make the
+                # next task a Lisp build.
+                print(f"🎯 [Pipeline] Target language: {language}")
 
             # Self-modify mode: emit observability event. The flag
             # itself was already set in init_state by add_task() — no
