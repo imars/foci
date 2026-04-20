@@ -9,7 +9,7 @@
 
 Loki today speaks through two channels: email (`loki@foqi.org`, live) and a single-origin web UI (`localhost:7860`). Everything else — webhook ingress, CLI mode, IMAP poller — routes through one hardcoded path in `src/api/triggers.py`. There is no channel abstraction, because so far there has been exactly one channel worth abstracting.
 
-Heimdall is the upgrade that lets Loki **meet the user wherever the user already is** — Telegram, WhatsApp, Signal, Discord, Slack, iMessage, SMS — via a single normalized channel adapter protocol, without each new channel becoming a bespoke branch through triggers.py. One Loki voice, many inbound/outbound surfaces, one unified inbox.
+Heimdall is the upgrade that lets Loki **meet the user wherever the user already is** — Telegram, WhatsApp, Signal, Discord, Slack, iMessage — via a single normalized channel adapter protocol, without each new channel becoming a bespoke branch through triggers.py. One Loki voice, many inbound/outbound surfaces. The v0.1 scope is "many doors to one voice"; "one ongoing conversation regardless of door" (cross-channel thread stitching) is a later horizon, not the thesis.
 
 Heimdall is **not** a federation upgrade. It is a **presence** upgrade. A single Loki with Heimdall is still a single Loki — it just has more doors. Valhalla and Heimdall are deliberately orthogonal: a Valhalla guild may or may not run Heimdall, and a solo Loki may or may not run Heimdall. The two tracks compose without either depending on the other (§7).
 
@@ -81,11 +81,11 @@ Triaged by Ian's likely usage plus wiring cost. The list is deliberately short �
 
 - **Slack** — cheap Events API webhook. Useful only if Ian is in Slack communities that matter. Lower priority than the above on personal-use grounds.
 - **Signal** — via `signal-cli` daemon. Requires a long-running process, no webhook. Privacy-positive, wire cost medium. Include once the daemon-style adapter pattern is settled (it isn't in M0's webhook-only shape).
-- **SMS via Twilio / MessageBird** — last-mile reachability. Paid, not free. Include if the use-case justifies cost.
 
 ### 5.3 Deferred / expensive
 
 - **iMessage** — only via BlueBubbles (REST + webhook to a BlueBubbles Server running on a Mac). High leverage for an Apple-heavy user, but requires an always-on Mac. Defer until a macOS companion node is in scope (§8).
+- **SMS via Twilio / MessageBird** — last-mile reachability, but paid-per-message plus KYC/10DLC registration overhead in some jurisdictions. Telegram already covers reachability cheaply; add SMS only when a specific use-case (e.g. 2FA receipt parsing, hard-offline fallback) justifies the ongoing cost.
 - **Matrix, IRC, Nostr, Teams, Feishu, LINE, WeChat, Twitch** — out of scope for the personal-AI single-user profile. OpenClaw ships these; Foci does not need to match.
 
 ### 5.4 What not to chase
@@ -102,7 +102,7 @@ OpenClaw's README lists ~24 channels. On inspection the count is slightly inflat
 
 **M3 — Device companion apps (optional, see §8).** macOS menu bar first, as a thin wrapper around the existing web UI + a notification hook. iOS/Android behind a much higher bar — OpenClaw shipped all three but the ROI for a single-user system is questionable.
 
-**M4 — Cross-channel thread stitching.** If Ian messages Loki on Telegram, then follows up on email about the same task, the threads should stitch into one session. This is where Heimdall stops being "many doors to one voice" and starts being "one ongoing conversation regardless of door". Optional, evidence-gated.
+**M4 — Cross-channel thread stitching (evidence-gated).** If Ian messages Loki on Telegram, then follows up on email about the same task, the threads should stitch into one session. This is where Heimdall stops being "many doors to one voice" and starts being "one ongoing conversation regardless of door". Gated on §9 Q3 (identity mapping across channels) being resolved — stitching phone-number ≠ email-address ≠ Telegram-user-id is the hard part, not the session-merge plumbing.
 
 ## 7. Relationship to Valhalla
 
@@ -142,6 +142,6 @@ Recommended position: **M3 macOS menu bar only, iOS/Android deferred pending spe
 - **Not a federation.** Heimdall scales *user surfaces*, not *Loki capacity*. If Ian needs more Loki attention, that's Valhalla. If Ian needs to be reachable on Telegram, that's Heimdall.
 - **Not a new LLM routing layer.** Channel arrival does not influence provider choice. The existing provider fan-out + health registry + circuit breaker are unchanged.
 - **Not a conversational-state redesign.** Sessions and the observation log stay exactly as they are. Heimdall adds a `channel` tag to incoming events and otherwise hands off to existing infrastructure.
-- **Not a voice/wake-word project.** Even though device companion apps in M3 *could* host voice, Heimdall's v0.1 scope is text/messaging channels only. Voice is listed as a future concern; shipping it is not this doc's deliverable.
+- **Not a voice/wake-word project.** Even though device companion apps in M3 *could* host voice, Heimdall's v0.1 scope is text/messaging channels only. §8 mentions voice as the canonical native-app-over-messenger justification because acknowledging it is honest; shipping it is not. If M3's macOS menu bar lands cleanly, a voice follow-up doc becomes possible — not promised, and explicitly out of this design's scope.
 - **Not a replacement for the trigger ingress.** `/api/triggers/inbound` stays as the generic HMAC-signed webhook entry point for *unnamed* inbound events (cron, manual pokes, ad-hoc scripts). Heimdall adapters live *alongside* it, not instead of it.
 - **Not an attempt to match OpenClaw's 24-channel count.** The abstraction is the deliverable; 20+ channels is not a goal.
