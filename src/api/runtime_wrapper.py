@@ -4792,8 +4792,9 @@ class EventEmittingRuntime(PARuntime):
         partial output.
         """
         from src.runtime.multipage import (
-            build_composition_query,
+            build_index_query,
             build_page_query,
+            build_style_query,
             COMPOSITION_SLUG,
         )
         self._seed_multipage_todos(ctx, manifest)
@@ -4822,22 +4823,49 @@ class EventEmittingRuntime(PARuntime):
         )
         status = "unknown"
         per_run: List[Dict[str, Any]] = []
+        # Composition is split into two single-file runs because the L2
+        # coder writes one file per invocation (M1 smokes showed the
+        # original "write TWO files" prompt silently dropped style.css).
+        # Both runs share sub_project="composition" so they land in the
+        # same v1/ directory.
+        items: List[tuple] = [("page", p) for p in manifest.pages]
+        items.append(("composition", "index.html"))
+        items.append(("composition", "style.css"))
+        num_pages = len(manifest.pages)
+        comp_start_idx = num_pages
+        comp_end_idx = len(items) - 1
         try:
-            items = list(manifest.pages) + [None]  # None = composition step
-            for spec in items:
-                is_composition = spec is None
-                sub_slug = COMPOSITION_SLUG if is_composition else spec.slug
-                self._transition_multipage_todo(ctx, sub_slug, "in_progress")
+            for idx, (kind, payload) in enumerate(items):
+                is_composition = (kind == "composition")
+                is_first_composition = (idx == comp_start_idx)
+                is_last_composition = (idx == comp_end_idx)
                 if is_composition:
-                    run_query = build_composition_query(manifest)
-                    target_filename = "index.html"
+                    spec = None
+                    sub_slug = COMPOSITION_SLUG
+                    target_filename = payload  # "index.html" | "style.css"
+                    run_query = (
+                        build_index_query(manifest)
+                        if target_filename == "index.html"
+                        else build_style_query(manifest)
+                    )
+                    step_label = f"Composition/{target_filename}"
                 else:
-                    run_query = build_page_query(manifest, spec)
+                    spec = payload
+                    sub_slug = spec.slug
                     target_filename = f"{spec.slug}.html"
+                    run_query = build_page_query(manifest, spec)
+                    step_label = f"Page {spec.slug}"
+                # Keep the todo "in_progress" across both composition
+                # runs — only transition on the first, and only mark
+                # "completed" after the second. Page runs behave as
+                # before (one todo per page).
+                if not is_composition or is_first_composition:
+                    self._transition_multipage_todo(
+                        ctx, sub_slug, "in_progress")
                 self._emit_to_ctx(
                     ctx, "agent_message", agent="loki",
                     content=(
-                        f"→ {'Composition' if is_composition else 'Page ' + spec.slug}: "
+                        f"→ {step_label}: "
                         f"out/{manifest.app_slug}/{sub_slug}/v1/{target_filename}"
                     ),
                 )
@@ -4882,7 +4910,15 @@ class EventEmittingRuntime(PARuntime):
                         content=f"Sub-project {sub_slug} failed: {exc}",
                     )
 
-                if is_composition:
+                if is_composition and is_last_composition:
+                    # Aggregate both composition runs into a single
+                    # COMPOSITION_STEP observation — keeps the existing
+                    # "one step event per task" invariant while surfacing
+                    # per-file success in the payload.
+                    index_run = per_run[comp_start_idx] if (
+                        len(per_run) > comp_start_idx) else {}
+                    style_run = per_run[comp_end_idx] if (
+                        len(per_run) > comp_end_idx) else {}
                     _obs_record(
                         Layer.L2, EventType.COMPOSITION_STEP,
                         session_id=ctx.session_id,
@@ -4892,17 +4928,24 @@ class EventEmittingRuntime(PARuntime):
                         payload={
                             "pages": manifest.page_slugs(),
                             "success": bool(
-                                per_run[-1].get("success")),
-                            "output_file": (
-                                per_run[-1].get("output_file")
-                                if isinstance(per_run[-1], dict)
-                                else None),
+                                index_run.get("success")
+                                and style_run.get("success")),
+                            "output_file": index_run.get("output_file"),
+                            "style_file": style_run.get("output_file"),
+                            "per_file_success": {
+                                "index.html": bool(
+                                    index_run.get("success")),
+                                "style.css": bool(
+                                    style_run.get("success")),
+                            },
                         },
                         raw_ref=(
                             f"session:{ctx.session_id}"
                             if ctx.session_id else None),
                     )
-                self._transition_multipage_todo(ctx, sub_slug, "completed")
+                if not is_composition or is_last_composition:
+                    self._transition_multipage_todo(
+                        ctx, sub_slug, "completed")
 
             all_success = bool(per_run) and all(
                 r.get("success") for r in per_run)

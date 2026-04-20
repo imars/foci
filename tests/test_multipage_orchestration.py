@@ -241,15 +241,62 @@ class TestMultiPageFanOut:
             task_start=0.0,
         )
 
-        # One add_task per page + one for composition, in order.
+        # One add_task per page, then TWO composition runs (index,
+        # style) — the composition split exists because the L2 coder
+        # writes one file per run.
         assert [c["sub_project"] for c in call_log] == [
-            "home", "about", "contact", COMPOSITION_SLUG]
-        # Filenames follow the M1 contract.
+            "home", "about", "contact",
+            COMPOSITION_SLUG, COMPOSITION_SLUG]
+        # Filenames follow the split M1 contract: page.html per page,
+        # then index.html and style.css in the composition sub-project.
         assert [c["target_filename"] for c in call_log] == [
-            "home.html", "about.html", "contact.html", "index.html"]
+            "home.html", "about.html", "contact.html",
+            "index.html", "style.css"]
         # Every run is tagged with the outer task_id for observation
         # correlation.
         assert all(c["api_task_id"] == "task-mp-1" for c in call_log)
+
+    @pytest.mark.asyncio
+    async def test_composition_split_dispatches_both_files(
+            self, tmp_path, monkeypatch):
+        """The composition split must emit an index and style run.
+
+        Regression guard: the early M1 prompt asked for both files in
+        one run and the coder silently dropped style.css. If the split
+        regresses, this assertion catches it before the smoke does.
+        """
+        from src.runtime.multipage import (
+            COMPOSITION_SLUG,
+            MultiPageManifest,
+            PageSpec,
+        )
+
+        rt, ctx, call_log, store, session_id = self._make_harness(
+            tmp_path, monkeypatch, pages=["home", "about"])
+
+        manifest = MultiPageManifest(
+            app_slug="portfolio",
+            pages=[PageSpec("home"), PageSpec("about")],
+        )
+        await rt._run_multipage_pipeline(
+            manifest, "2-page portfolio", "task-mp-1", ctx,
+            task_start=0.0,
+        )
+        composition_calls = [
+            c for c in call_log if c["sub_project"] == COMPOSITION_SLUG]
+        assert len(composition_calls) == 2
+        files = [c["target_filename"] for c in composition_calls]
+        assert files == ["index.html", "style.css"]
+        # Both runs carry the same outer task_id + slug_hint.
+        assert {c["slug_hint"] for c in composition_calls} == {"portfolio"}
+        # The index run must NOT ask the coder to write style.css.
+        index_call = composition_calls[0]
+        assert "do NOT write style.css" in index_call["query"]
+        # The style run must flag index.html as a read-only input so
+        # the coder doesn't overwrite it.
+        style_call = composition_calls[1]
+        assert "index.html" in style_call["query"]
+        assert "READ-ONLY" in style_call["query"]
 
     @pytest.mark.asyncio
     async def test_fan_out_writes_four_todos_and_completes_all(
@@ -309,7 +356,9 @@ class TestMultiPageFanOut:
             "task-mp-1", ctx, task_start=0.0,
         )
 
-        # Exactly one composition-step record.
+        # Exactly one composition-step record, even though the
+        # composition step is split into two runs under the hood —
+        # the aggregated observation surfaces both files in payload.
         from src.observation import EventType
         comp_events = [
             e for e in captured
@@ -318,6 +367,11 @@ class TestMultiPageFanOut:
         assert len(comp_events) == 1
         assert comp_events[0]["sub_project"] == "composition"
         assert comp_events[0]["project_slug"] == "portfolio"
+        comp_payload = comp_events[0]["payload"]
+        assert comp_payload["per_file_success"] == {
+            "index.html": True, "style.css": True}
+        assert comp_payload["output_file"].endswith("/index.html")
+        assert comp_payload["style_file"].endswith("/style.css")
         # And one build_outcome that tags the run as multi_page.
         outcome_events = [
             e for e in captured

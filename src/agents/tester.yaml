@@ -23,7 +23,12 @@ validation:
     require_end_document: true
     min_bytes: 100
   max_iterations: 5
-  supported_filetypes: [".html", ".htm", ".py", ".tex"]
+  # .css covers the multi-page composition style run — a style.css
+  # written by an explicit composition prompt is unambiguous, and the
+  # technology-mismatch guard already exempts .css from HTML-extension
+  # coercion. Without this, the "no validation rules" safeguard loops
+  # the style.css run for all 5 attempts with no real issue to fix.
+  supported_filetypes: [".html", ".htm", ".py", ".tex", ".css"]
 
 system_prompt: |
   You are the Tester agent in Foci. Your job is to validate generated code files.

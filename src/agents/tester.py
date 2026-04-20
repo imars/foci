@@ -235,6 +235,7 @@ class TesterAgent:
             )
             return issues
 
+        is_css = filename.endswith(".css")
         js_keywords = ["three.js", "threejs", "webgl", "javascript", "p5.js", "d3.js", "phaser", ".js"]
         web_keywords = ["web", "html", "browser", "canvas", "simulation", "interactive"]
         # Python-explicit keywords override HTML detection
@@ -244,7 +245,12 @@ class TesterAgent:
         expects_html = (any(kw in query_lower for kw in js_keywords + web_keywords)
                         and not expects_python)
 
-        if expects_html and not is_html:
+        # A .css output for a web task is legitimate — the multi-page
+        # composition fan-out asks for a stylesheet explicitly and the
+        # prompt naturally references "web"/"html"/"pages" as context.
+        # Without this guard the tester flips style.css → style.html
+        # and the <link rel="stylesheet"> in each page 404s.
+        if expects_html and not is_html and not is_css:
             issues.append(f"Task requires HTML/JavaScript but file is {Path(filename).suffix}. Output .html instead.")
 
         if is_html:
@@ -387,7 +393,12 @@ class TesterAgent:
 
         # Validation coverage safeguard: if no checks actually apply to this file type
         # and no domain knowledge covers it, don't rubber-stamp it as PASS.
-        supported_filetypes = set(self.config.get("validation", {}).get("supported_filetypes", [".html", ".htm", ".py"]))
+        # .css is included by default so the multi-page composition
+        # style run doesn't loop on the "no validation rules" safeguard.
+        # The safeguard exists to prevent rubber-stamping unknown file
+        # types, but a style.css written by an explicit composition
+        # prompt is unambiguous — there's nothing to rubber-stamp.
+        supported_filetypes = set(self.config.get("validation", {}).get("supported_filetypes", [".html", ".htm", ".py", ".css"]))
         file_ext = Path(target_filename).suffix.lower()
         has_build_step_checks = bool(current_step and current_step.get("test"))
 

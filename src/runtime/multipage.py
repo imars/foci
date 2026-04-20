@@ -272,9 +272,12 @@ def build_page_query(manifest: MultiPageManifest, page: PageSpec) -> str:
         f"to ../../{manifest.pages[0].slug}/v1/"
         f"{manifest.pages[0].slug}.html.\n"
         f"- Link the shared stylesheet with "
-        f"<link rel=\"stylesheet\" href=\"../../composition/v1/style.css\">. "
-        f"The file may not exist yet on the first build — the browser "
-        f"will render without it; composition writes it after all pages.\n"
+        f"<link rel=\"stylesheet\" href=\"../../composition/style.css\">. "
+        f"That path is an unversioned symlink maintained by the "
+        f"composition sub-project — tester-driven retries can bump the "
+        f"stylesheet to v2/v3, so pages must not hard-code v1. The "
+        f"symlink may not exist on the first build; the browser will "
+        f"render without it until composition writes the stylesheet.\n"
         f"- Add page-specific content appropriate to the '{sub_slug}' "
         f"scope. Keep it concise and readable.\n"
         f"- Do not try to build the other pages — those are handled by "
@@ -282,19 +285,20 @@ def build_page_query(manifest: MultiPageManifest, page: PageSpec) -> str:
     )
 
 
-def build_composition_query(manifest: MultiPageManifest) -> str:
-    """Construct the composition coder prompt.
+def build_index_query(manifest: MultiPageManifest) -> str:
+    """Construct the coder prompt for the composition ``index.html`` run.
 
-    Composition owns three artifacts:
-      - ``index.html`` — landing page linking to every sibling page.
-      - ``style.css``  — shared stylesheet the pages load by relative path.
-      - (optionally) a nav fragment the pages could copy in — M1 keeps
-        the nav inlined per page, so this is not load-bearing.
+    Composition fan-out is split into two single-file runs (the L2
+    coder writes one file per invocation; asking for two files in one
+    run silently dropped ``style.css`` in early M1 smokes). This prompt
+    covers just the landing page; ``build_style_query`` covers the
+    stylesheet. Both run under the same ``composition`` sub-project so
+    they land in the same ``v1/`` directory and share the
+    per-sub-project observation stream.
 
-    Composition reads the page files as INPUTS; it must NEVER modify
-    them. Enforced at the prompt level for M1 (the coder is told
-    explicitly). A Read-only tool affordance is a follow-up; see the
-    design doc "If the composition step regresses page content" note.
+    Pages are READ-ONLY inputs — the coder must not rewrite them. See
+    the design doc's "If the composition step regresses page content"
+    section.
     """
     page_refs = "\n".join(
         f"  - out/{manifest.app_slug}/{p.slug}/v1/{p.slug}.html"
@@ -305,26 +309,21 @@ def build_composition_query(manifest: MultiPageManifest) -> str:
         for p in manifest.pages
     )
     return (
-        f"Build the shared composition layer for the multi-page "
+        f"Build the landing page for the multi-page "
         f"'{manifest.app_slug}' site at "
-        f"out/{manifest.app_slug}/composition/v1/.\n"
+        f"out/{manifest.app_slug}/composition/v1/index.html.\n"
         f"\n"
-        f"Write TWO files:\n"
-        f"\n"
-        f"1. out/{manifest.app_slug}/composition/v1/index.html — the "
-        f"landing page. Must be a standalone HTML5 document that links "
-        f"to every page in the site:\n"
+        f"Write ONE file: out/{manifest.app_slug}/composition/v1/"
+        f"index.html — a standalone HTML5 document that links to every "
+        f"page in the site:\n"
         f"{landing_links}\n"
-        f"   Include the site title and a short intro. Reference the "
+        f"Include the site title and a short intro. Reference the "
         f"shared stylesheet with "
-        f"<link rel=\"stylesheet\" href=\"style.css\">.\n"
-        f"\n"
-        f"2. out/{manifest.app_slug}/composition/v1/style.css — the "
-        f"shared stylesheet the page files reference with "
-        f"<link rel=\"stylesheet\" "
-        f"href=\"../../composition/v1/style.css\">. Provide readable "
-        f"typography, a simple nav style, and consistent page "
-        f"layout. No frameworks; plain CSS only.\n"
+        f"<link rel=\"stylesheet\" href=\"../style.css\">. That path is "
+        f"an unversioned symlink one level up that composition maintains "
+        f"— tester retries can bump the stylesheet to v2/v3, so the "
+        f"landing page must not hard-code v1. The stylesheet is written "
+        f"by a separate run; do NOT write style.css here.\n"
         f"\n"
         f"Page files already exist at:\n"
         f"{page_refs}\n"
@@ -332,6 +331,45 @@ def build_composition_query(manifest: MultiPageManifest) -> str:
         f"class names, nav structure, and overall feel — do NOT edit "
         f"them. Any modification to the page files is a contract "
         f"violation for this sub-project.\n"
+    )
+
+
+def build_style_query(manifest: MultiPageManifest) -> str:
+    """Construct the coder prompt for the composition ``style.css`` run.
+
+    Runs after ``build_index_query`` — the landing page already exists
+    at ``composition/v1/index.html`` and the per-page files at
+    ``<page>/v1/<page>.html``. Both are READ-ONLY: the coder reads
+    their markup to pick up class names and nav structure but must
+    only write ``style.css``.
+    """
+    page_refs = "\n".join(
+        f"  - out/{manifest.app_slug}/{p.slug}/v1/{p.slug}.html"
+        for p in manifest.pages
+    )
+    return (
+        f"Build the shared stylesheet for the multi-page "
+        f"'{manifest.app_slug}' site at "
+        f"out/{manifest.app_slug}/composition/v1/style.css.\n"
+        f"\n"
+        f"Write ONE file: out/{manifest.app_slug}/composition/v1/"
+        f"style.css — a plain CSS stylesheet (no frameworks, no "
+        f"preprocessors) with readable typography, a simple nav style, "
+        f"and a consistent page layout. The page files reference this "
+        f"stylesheet with "
+        f"<link rel=\"stylesheet\" "
+        f"href=\"../../composition/style.css\">; the landing page "
+        f"references it with <link rel=\"stylesheet\" "
+        f"href=\"../style.css\">. Both paths resolve through the "
+        f"unversioned symlink at out/<app>/composition/style.css.\n"
+        f"\n"
+        f"Existing files (READ-ONLY inputs — do NOT edit them; any "
+        f"modification is a contract violation for this sub-project):\n"
+        f"  - out/{manifest.app_slug}/composition/v1/index.html "
+        f"(landing page, already written)\n"
+        f"{page_refs}\n"
+        f"Read them to pick up the class names and nav structure the "
+        f"stylesheet needs to cover.\n"
     )
 
 
@@ -469,5 +507,6 @@ __all__ = [
     "has_multi_page_intent",
     "propose_multi_page_manifest",
     "build_page_query",
-    "build_composition_query",
+    "build_index_query",
+    "build_style_query",
 ]

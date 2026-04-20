@@ -181,6 +181,27 @@ class TestTechnologyMatch:
         issues = tester._check_technology_match(VALID_COUNTER_HTML, "counter.html", "web counter page")
         assert issues == []
 
+    def test_css_file_not_coerced_to_html(self, tester):
+        """A .css output for a web task must not be flipped to .html.
+
+        The multi-page composition fan-out asks the coder for style.css
+        explicitly (references "pages", "web", "html" as context). Before
+        this guard, the tester's HTML-expectation heuristic matched the
+        prompt keywords and forced the extension to .html, which broke
+        the <link rel=\"stylesheet\" href=\"style.css\"> contract.
+        """
+        css_query = (
+            "Build the shared stylesheet for the multi-page 'portfolio' "
+            "site at out/portfolio/composition/v1/style.css. The page "
+            "files reference this stylesheet via "
+            '<link rel="stylesheet" href="../../composition/v1/style.css">.'
+        )
+        css_content = "body { font-family: sans-serif; }"
+        issues = tester._check_technology_match(
+            css_content, "style.css", css_query)
+        assert not any(
+            "HTML" in i and "file is" in i for i in issues), issues
+
 
 # ---------------------------------------------------------------------------
 # Confirmation phrase guard
