@@ -532,6 +532,86 @@ def test_auto_reply_to_channel_fires_on_task_complete(tmp_path, monkeypatch):
     assert captured.get("reply_to_message_id") == "99"
 
 
+def test_auto_reply_fires_through_emit_to_ctx_end_to_end(tmp_path, monkeypatch):
+    """Regression guard for the content-from-metadata bug caught during
+    the M0 live smoke.
+
+    The earlier `test_auto_reply_to_channel_fires_on_task_complete`
+    direct-calls `_maybe_reply_to_channel` — which hides bugs in *how*
+    `_emit_to_ctx` invokes it. The live smoke found exactly that class
+    of bug: the hook read content from `metadata.get("content")` while
+    `_emit_to_ctx`'s signature keeps `content` as a separate positional
+    arg, so the hook always saw empty content and returned early.
+
+    This test drives the real `_emit_to_ctx("task_complete", ...,
+    content="...")` path and asserts the outbound adapter saw the
+    reply body. If someone later refactors `_emit_to_ctx`'s signature
+    or the hook invocation, this catches the regression.
+    """
+    from src.memory import session_store as ss_mod
+    monkeypatch.setattr("src.config.slate.slate_data_dir", lambda: tmp_path)
+    ss_mod._store_instance = None
+    ss_mod.SessionStore._instance = None
+
+    from src.channels import registry as reg_mod
+    from src.channels.types import SendResult
+
+    captured = {}
+
+    class _StubAdapter:
+        name = "telegram"
+
+        async def send(self, target, content, capabilities=None, **kw):
+            captured["target"] = target
+            captured["content"] = content
+            return SendResult(ok=True, channel="telegram", message_id="e2e")
+
+    stub = _StubAdapter()
+    monkeypatch.setattr(
+        reg_mod, "get_channel_registry",
+        lambda: type("R", (), {"get_adapter": staticmethod(lambda n: stub)})(),
+    )
+
+    # Session with channel metadata the way a Telegram webhook would set it.
+    store = ss_mod.get_session_store()
+    sid = store.create(title="e2e")["id"]
+    store.set_setting(f"session:{sid}:channel", {
+        "channel": "telegram",
+        "thread_id": "4242",
+        "reply_to_message_id": "99",
+        "sender_name": "ian",
+    })
+
+    # Build the minimal TaskContext + runtime shape _emit_to_ctx wants.
+    from src.api.runtime_wrapper import EventEmittingRuntime, TaskContext
+
+    runtime = EventEmittingRuntime.__new__(EventEmittingRuntime)
+    ctx = TaskContext.__new__(TaskContext)
+    ctx.task_id = "t-e2e"
+    ctx.session_id = sid
+    ctx.bus = None
+    ctx.event_log = []
+
+    # This is the exact call shape the pipeline uses at line ~4082.
+    runtime._emit_to_ctx(
+        ctx, "task_complete", agent="system",
+        content="hello from the pipeline", success=True, task_id=ctx.task_id,
+    )
+
+    # The hook schedules on a background thread; wait briefly.
+    import time
+    for _ in range(40):
+        if "content" in captured:
+            break
+        time.sleep(0.05)
+
+    assert captured.get("target") == "4242"
+    assert captured.get("content") == "hello from the pipeline", (
+        "if this regresses, the bug is likely in how _emit_to_ctx "
+        "forwards (content, metadata) to _maybe_reply_to_channel"
+    )
+
+
 def test_auto_reply_noop_for_non_channel_session(tmp_path, monkeypatch):
     """Sessions without channel metadata (normal web-UI tasks) must
     not trigger adapter lookups or sends. Guards the hook's cost on

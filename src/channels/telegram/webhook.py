@@ -21,12 +21,18 @@ This keeps inbound/outbound cleanly split per heimdall.md §2.3.
 """
 from __future__ import annotations
 
+import hmac
 from typing import Any, Callable, Dict, List
 
 from fastapi import APIRouter, HTTPException, Request
 
 # Header name per the Telegram Bot API setWebhook docs.
 SECRET_HEADER = "X-Telegram-Bot-Api-Secret-Token"
+
+# Warn once per process when the channel is enabled without a secret —
+# spamming the log on every request would drown out real signal, but
+# silence is worse (operator may not notice the unguarded webhook).
+_warned_no_secret = False
 
 
 def build_router(get_runtime: Callable[[], Any]) -> APIRouter:
@@ -56,9 +62,21 @@ def build_router(get_runtime: Callable[[], Any]) -> APIRouter:
         cfg = channel_config("telegram")
         expected_secret = str(cfg.get("webhook_secret") or "")
         received_secret = request.headers.get(SECRET_HEADER, "")
-        if expected_secret and received_secret != expected_secret:
-            raise HTTPException(status_code=401,
-                                detail="Invalid webhook secret token")
+        if expected_secret:
+            # Constant-time compare — matches src/api/triggers.py's
+            # verify_signature and avoids a timing oracle on the
+            # single per-bot secret.
+            if not hmac.compare_digest(received_secret, expected_secret):
+                raise HTTPException(status_code=401,
+                                    detail="Invalid webhook secret token")
+        else:
+            global _warned_no_secret
+            if not _warned_no_secret:
+                _warned_no_secret = True
+                print("⚠️ [channels.telegram] webhook_secret is empty — "
+                      "webhook is accepting ALL inbound POSTs. Set "
+                      "channels.telegram.webhook_secret in config.yaml "
+                      "and re-run Telegram setWebhook with the same value.")
 
         try:
             payload = await request.json()

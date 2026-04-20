@@ -1,6 +1,6 @@
-# Heimdall Telegram channel config (M0).
-# Merge this block into config/config.yaml under the top-level `channels:`
-# key. Keys:
+# Heimdall Telegram channel config (M0) — *example*, not loaded at runtime.
+# This file documents the schema. The authoritative location is
+# config/config.yaml's top-level `channels:` block. Keys:
 #   enabled          — master switch. Default false.
 #   bot_token        — BotFather token. May also be set via env
 #                      TELEGRAM_BOT_TOKEN (config wins).

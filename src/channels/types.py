@@ -121,8 +121,11 @@ class ChannelAdapter(Protocol):
         """Parse a raw platform payload into a normalized event.
 
         Returns None when the payload is a known non-event (Telegram
-        status update, Slack event-kind we ignore, ...). Raises on
-        malformed payloads so the caller logs at the ingress boundary.
+        status update, Slack event-kind we ignore, ...) OR is
+        malformed — adapters should never raise here, so the webhook
+        can always 200 back to the upstream and avoid retry storms.
+        An adapter that wants to surface a parse failure logs it and
+        returns None; callers treat None as "nothing to route".
         """
         ...
 

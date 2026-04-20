@@ -938,27 +938,44 @@ class EventEmittingRuntime(PARuntime):
 
         async def _do_send():
             try:
-                await adapter.send(
+                result = await adapter.send(
                     target=target, content=body,
                     reply_to_message_id=(str(reply_to) if reply_to else None),
                 )
-            except Exception:
-                pass  # swallowed per method contract
+                if not getattr(result, "ok", False):
+                    # Visible failure signal — the error itself is still
+                    # not raised (pipeline teardown must not block), but
+                    # an operator-inspectable line is cheap and catches
+                    # revoked tokens / rate limits / chat-not-found.
+                    print(f"⚠️ [channel-reply] {channel}.send not ok: "
+                          f"{getattr(result, 'error', '?')}")
+            except Exception as exc:  # noqa: BLE001
+                print(f"⚠️ [channel-reply] {channel}.send failed: "
+                      f"{type(exc).__name__}: {exc}")
 
         try:
-            loop = asyncio.get_event_loop()
+            loop = asyncio.get_running_loop()
         except RuntimeError:
             loop = None
-        if loop is not None and loop.is_running():
-            loop.create_task(_do_send())
+        if loop is not None:
+            # Hold a reference so the task isn't GC'd mid-flight —
+            # asyncio.create_task's handle is weakly referenced per
+            # the 3.11+ docs, and a fire-and-forget task that the
+            # caller drops can be collected before it runs.
+            if not hasattr(self, "_channel_reply_tasks"):
+                self._channel_reply_tasks = set()
+            task = loop.create_task(_do_send())
+            self._channel_reply_tasks.add(task)
+            task.add_done_callback(self._channel_reply_tasks.discard)
             return
         import threading
 
         def _runner():
             try:
                 asyncio.run(_do_send())
-            except Exception:
-                pass
+            except Exception as exc:  # noqa: BLE001
+                print(f"⚠️ [channel-reply] thread-runner failed: "
+                      f"{type(exc).__name__}: {exc}")
 
         threading.Thread(target=_runner, daemon=True).start()
 

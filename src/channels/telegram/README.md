@@ -101,7 +101,10 @@ public channel.
   entry is `blocked`, your Telegram user id isn't on `allowed_senders`.
 - **Replies never arrive** — `TELEGRAM_BOT_TOKEN` missing or wrong.
   The outbound adapter returns `{"ok": false, "error": ...}` rather
-  than raising, so inspect the Loki log for the error string.
+  than raising, so inspect the Loki log for the error string. Note:
+  the adapter resolves the token **once at startup**; rotating
+  `TELEGRAM_BOT_TOKEN` in `.env` (via `/revoke` in BotFather) requires
+  a Loki restart before the new value is picked up.
 - **Non-text messages (photos, voice notes) do nothing** — expected
   in M0. Attachment capability lands in a later milestone (see
   heimdall.md §9 Q7, capability matrix scope creep).

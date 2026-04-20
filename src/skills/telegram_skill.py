@@ -95,10 +95,10 @@ class TelegramSkill:
             parse_mode=parse_mode,
         )
         try:
-            loop = asyncio.get_event_loop()
+            loop = asyncio.get_running_loop()
         except RuntimeError:
             loop = None
-        if loop is not None and loop.is_running():
+        if loop is not None:
             # Called from inside an already-running loop (e.g. an async
             # FastAPI request handler invoking a sync skill). The
             # caller should prefer send_async here; we fall back to a
