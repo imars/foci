@@ -21,6 +21,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 import time
 import uuid
 from dataclasses import dataclass, asdict
@@ -343,7 +344,7 @@ def run_benchmark(task_ids: list[str], timeout_s: int,
 
 
 # Scratch state, not a deliverable — keep out of the docs dir.
-_PARTIAL_JSON = Path("/tmp/foci-bench.partial.json")
+_PARTIAL_JSON = Path(tempfile.gettempdir()) / "foci-bench.partial.json"
 
 
 def _dump_partial(results: list[RunResult]) -> None:
@@ -377,16 +378,21 @@ def _summarise(r: RunResult) -> None:
 # ---------- Reporting -----------------------------------------------------
 
 
-def score_results(results: list[RunResult]) -> tuple[int, int, int]:
+def score_results(
+    results: list[RunResult],
+    by_task: Optional[dict[str, dict[str, RunResult]]] = None,
+) -> tuple[int, int, int]:
     """Tally (lisp_wins, default_wins, ties) from a flat results list.
 
     Win = tester accepted; tie-breaker on both-pass is fewer iterations.
     Factored out of write_raw_report so it can be tested without touching
-    the filesystem.
+    the filesystem. Callers that already grouped results by task_id can
+    pass `by_task` to skip the rebuild.
     """
-    by_task: dict[str, dict[str, RunResult]] = {}
-    for r in results:
-        by_task.setdefault(r.task_id, {})[r.variant] = r
+    if by_task is None:
+        by_task = {}
+        for r in results:
+            by_task.setdefault(r.task_id, {})[r.variant] = r
 
     lisp_wins = 0
     default_wins = 0
@@ -480,7 +486,7 @@ def write_raw_report(results: list[RunResult], report_path: Path,
             f"{_fmt(L, 'wall_time_s')} | {_fmt(D, 'wall_time_s')} | {notes} |"
         )
 
-    lisp_wins, default_wins, ties = score_results(results)
+    lisp_wins, default_wins, ties = score_results(results, by_task=by_task)
 
     header = [
         f"# Lisp coder prompt A/B — raw — {datetime.now():%Y-%m-%d}",

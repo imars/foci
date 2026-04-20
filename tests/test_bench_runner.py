@@ -1,9 +1,10 @@
 """Unit tests for scripts/bench_lisp_vs_default.py pure helpers.
 
-No network, no LLM, no filesystem writes into the repo. These guard
-three bits of the runner that are easy to break silently: version
-extraction from output paths, the missing-path branch of _load_output,
-and the scoring tally that now backs `<stamp>_raw.md`.
+No network (the API fallback in _load_output is monkeypatched), no
+LLM, no filesystem writes into the repo. These guard three bits of
+the runner that are easy to break silently: version extraction from
+output paths, the missing-path branch of _load_output, and the
+scoring tally that backs `<stamp>_raw.md`.
 """
 from __future__ import annotations
 
@@ -27,11 +28,16 @@ def test_version_re_extracts_vn_from_output_path() -> None:
     assert int(m.group(1)) == 3
 
 
-def test_load_output_returns_none_for_missing_path() -> None:
+def test_load_output_returns_none_for_missing_path(monkeypatch) -> None:
+    # Stub the API fallback so this test never touches the network. Real
+    # _http_get_bytes would hit localhost:7860 and either 404 (server up)
+    # or ECONNREFUSED/timeout (server down) — both eventually return None
+    # via _load_output's broad except, but we want determinism here.
+    monkeypatch.setattr(bench, "_http_get_bytes", lambda *a, **kw: None)
+
     assert bench._load_output("") is None
-    # Absolute path that doesn't exist and isn't under out/ — _load_output
-    # falls through to the API call, which also 404s; still None, no raise.
     assert bench._load_output("/nonexistent/path/does/not/exist.xyz") is None
+    assert bench._load_output("out/does-not-exist/v1/foo.lisp") is None
 
 
 def test_score_results_deterministic_tally() -> None:
