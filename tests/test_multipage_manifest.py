@@ -17,8 +17,9 @@ from src.runtime.multipage import (
     MultiPageManifest,
     PageSpec,
     _split_page_list,
-    build_composition_query,
+    build_index_query,
     build_page_query,
+    build_style_query,
     detect_multi_page,
 )
 
@@ -146,8 +147,11 @@ class TestPageQuery:
         # Siblings are named in the nav requirement.
         assert "about/v1/about.html" in q
         assert "contact/v1/contact.html" in q
-        # Shared stylesheet reference uses the composition path.
-        assert "composition/v1/style.css" in q
+        # Shared stylesheet reference uses the unversioned symlink,
+        # not a hard-coded v1 — tester retries can bump the stylesheet
+        # to v2/v3 and the symlink always tracks the latest good one.
+        assert 'href="../../composition/style.css"' in q
+        assert 'href="../../composition/v1/style.css"' not in q
 
     def test_page_query_scope_is_injected(self):
         m = MultiPageManifest(
@@ -169,39 +173,92 @@ class TestPageQuery:
         assert "separate sub-project" in q.lower()
 
 
-class TestCompositionQuery:
-    def test_composition_names_every_page(self):
+class TestIndexQuery:
+    def test_index_query_names_every_page(self):
         m = MultiPageManifest(
             app_slug="portfolio",
             pages=[PageSpec("home"), PageSpec("about"), PageSpec("contact")],
         )
-        q = build_composition_query(m)
+        q = build_index_query(m)
         for p in ("home", "about", "contact"):
             assert f"{p}/v1/{p}.html" in q
 
-    def test_composition_requires_index_html_and_style_css(self):
-        m = MultiPageManifest(
-            app_slug="portfolio",
-            pages=[PageSpec("home"), PageSpec("about")],
-        )
-        q = build_composition_query(m)
-        assert "out/portfolio/composition/v1/index.html" in q
-        assert "out/portfolio/composition/v1/style.css" in q
+    def test_index_query_names_index_html_path_only(self):
+        """Index run must NOT ask for style.css.
 
-    def test_composition_contract_says_pages_are_read_only(self):
-        """The composition prompt must flag pages as read-only.
-
-        If this assertion breaks, the contract ("composition reads
-        pages, never writes to them") is no longer in the prompt — the
-        coder will start rewriting page files under composition. See
-        design doc's "If the composition step regresses page content"
-        section.
+        The split exists because asking for both in one run silently
+        dropped style.css. If this test breaks, the single-file
+        contract has regressed.
         """
         m = MultiPageManifest(
             app_slug="portfolio",
             pages=[PageSpec("home"), PageSpec("about")],
         )
-        q = build_composition_query(m)
+        q = build_index_query(m)
+        assert "out/portfolio/composition/v1/index.html" in q
+        # Prompt may mention style.css via the <link> directive, but
+        # must not instruct the coder to WRITE it.
+        assert "Write ONE file" in q
+        assert "do NOT write style.css" in q
+
+    def test_index_query_says_pages_are_read_only(self):
+        m = MultiPageManifest(
+            app_slug="portfolio",
+            pages=[PageSpec("home"), PageSpec("about")],
+        )
+        q = build_index_query(m)
         assert "READ-ONLY" in q
-        assert "do NOT edit" in q or "do not edit" in q.lower()
+        assert "do NOT edit" in q
         assert "contract violation" in q.lower()
+
+
+class TestStyleQuery:
+    def test_style_query_names_style_css_path_only(self):
+        m = MultiPageManifest(
+            app_slug="portfolio",
+            pages=[PageSpec("home"), PageSpec("about")],
+        )
+        q = build_style_query(m)
+        assert "out/portfolio/composition/v1/style.css" in q
+        assert "Write ONE file" in q
+
+    def test_style_query_lists_index_and_pages_as_read_only(self):
+        """Style run must flag index.html + page files as read-only.
+
+        The stylesheet run fires after index.html is written. Both
+        index.html and the pages are inputs the coder reads for class
+        names; writing to any of them is a contract violation.
+        """
+        m = MultiPageManifest(
+            app_slug="portfolio",
+            pages=[PageSpec("home"), PageSpec("about")],
+        )
+        q = build_style_query(m)
+        assert "out/portfolio/composition/v1/index.html" in q
+        assert "out/portfolio/home/v1/home.html" in q
+        assert "out/portfolio/about/v1/about.html" in q
+        assert "READ-ONLY" in q
+        assert "do NOT edit" in q
+        assert "contract violation" in q.lower()
+
+    def test_style_query_references_unversioned_symlink_paths(self):
+        """Prompt must spell out the unversioned <link> paths.
+
+        Pages reference ``../../composition/style.css``; the landing
+        page references ``../style.css``. Both resolve through the
+        unversioned symlink at out/<app>/composition/style.css so
+        tester retries that bump the stylesheet to v2/v3 don't leave
+        the pages linking into a stale prose-filled v1.
+        """
+        m = MultiPageManifest(
+            app_slug="portfolio",
+            pages=[PageSpec("home"), PageSpec("about")],
+        )
+        q = build_style_query(m)
+        assert "../../composition/style.css" in q
+        assert 'href="../style.css"' in q
+        # The write target names the versioned path (composition/v1/
+        # style.css), but no <link href> directive should point at it —
+        # hard-coded v1 hrefs were the bug this split guards against.
+        assert 'href="../../composition/v1/style.css"' not in q
+        assert 'href="style.css"' not in q  # too-short (no ../) is also wrong
