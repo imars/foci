@@ -3,13 +3,15 @@
 **Status:** design v0.1, not yet green-lit
 **Author:** drafted 2026-04-20
 **References:** Macrohard (simulated software company), Claude Cowork (multi-agent collaboration). [OpenClaw](https://github.com/openclaw/openclaw) considered and dropped — its differentiators (20+ channel inbox, device-spanning companion apps) are orthogonal to federation; its "multi-agent" is channel→agent routing, not cooperating agents.
-**Related:** [self_improvement_loop.md](self_improvement_loop.md), [sub_project_routing.md](sub_project_routing.md), `project_foci_access_model.md`, `project_email_live.md`, `project_self_modify.md`
+**Related:** [self_improvement_loop.md](self_improvement_loop.md), [sub_project_routing.md](sub_project_routing.md), `project_foci_access_model.md`, `project_email_live.md`, `project_self_modify.md`, `project_training_outsourcing.md`
 
 ## 1. Thesis
 
 A single Loki can already run a business. It has the pipeline, skill matrix, email, Git workflow, focus protocol, and proactivity ladder to cover every business function — fiduciary, legal, HR, design, production, distribution — sequentially. Valhalla is the upgrade that lets Loki run a business **in parallel**, by promoting the single orchestrator into a federation of generalist Loki nodes that coordinate over primitives Foci already ships.
 
 Valhalla is not a capability unlock. It is a **throughput and attention** unlock. The solo Loki stays fully capable; a Valhalla guild is just that Loki horizontally scaled when one instance's attention becomes the bottleneck.
+
+A second property emerges once the federation is running alongside the self-improvement loop and the training-outsourcing router: Valhalla becomes a **distributed supercomputer** for learning (§7). And one more primitive — Lightning Network micro-payments — flips that emergent supercomputer into a **two-sided market**, which means Valhalla stops being merely a tool for *running* a business and starts being a business in its own right (§8).
 
 ## 2. Core design rules
 
@@ -89,16 +91,87 @@ Aggregate each node's observation log into the miner (already designed in `self_
 
 **M4 — Mesh negotiation (maybe).** Only if M1–M3 show the Coordinator becoming the bottleneck. Default position: stay guild.
 
-## 7. Open questions
+## 7. Emergent property: a distributed supercomputer
+
+When Valhalla (§1–§6) overlaps with the self-improvement loop and the training-outsourcing router (`src/training/`), a property falls out that none of the three subsystems owns individually: Foci becomes a **distributed supercomputer** for learning. This is not a fourth subsystem — it is what emerges when the three existing ones run together.
+
+### 7.1 Pooled corpora
+
+Each node's observation log already feeds the self-improvement-loop miner. In Valhalla the miner reads *every* node's log. The corpus grows linearly in node count and is tagged by role, so Counsel-regression signals refine the counsel prompt while Design-regression signals refine the design prompt — no cross-contamination, shared throughput on the generic learning substrate.
+
+### 7.2 Distributed training as a `TrainingProvider`
+
+The training outsourcing router already abstracts over providers (GitHub Actions live, Lightning AI + Kaggle stubs). **Add "peer Loki node" as another `TrainingProvider` backend.** An idle node — one with no claimed focus — advertises compute; the router dispatches a training shard and collects the result through the existing cache + consumption pipeline. No new framework, no new orchestration layer.
+
+### 7.3 Federated discovery
+
+Learners on each node search the rule/primitive space in parallel. Each learner's candidate promotions flow through the same Git-spine review pipeline that cross-node artifacts already use. Discoveries compound without any node having to trust another node's weights directly — the artifact crossing the trust boundary is a *reviewed commit*, not a gradient.
+
+### 7.4 Risks
+
+- **Idle compute must yield to attention.** A node running a training shard pauses if a focus bid arrives that it would otherwise claim. Learning is opportunistic; focus resolution is primary.
+- **Trust surface differs by artifact type.** A PR of executor code is reviewable. A gradient or weight delta is not. If federated learning ever moves gradients directly (not just pooled corpora + per-node training), it needs signing + attestation the current Git flow does not require.
+- **Provenance gets harder cross-node.** Every observation event needs `node_id` so mined rules can be traced back to the corpus that produced them. §5.4's extension of `call_context` must include this — treat as mandatory, not optional.
+
+## 8. Monetization: Lightning Network and the compute market
+
+**Terminology note.** "Lightning Network" here means the Bitcoin L2 payment network. It is *not* Lightning AI (the cloud-GPU training provider stubbed in `src/training/`). The collision is unfortunate; the doc always uses the full phrase "Lightning Network" for the payment layer.
+
+### 8.1 The flip
+
+Without monetization: Valhalla runs *a* business — one operator's company, internally.
+With Lightning Network: Valhalla *is* a business — a permissionless market for Loki-shaped compute, cooperation, and discovery.
+
+### 8.2 Two-sided market
+
+- **Demand side.** Users (or other Lokis) pay in sats for focus resolution, training shards, inference, or reserved compute windows. Payment is per-unit — per-token, per-focus, per-shard — because Lightning Network makes micro-amounts instant and fee-cheap enough that this granularity is viable where credit-card rails are not.
+- **Supply side.** Node operators earn sats for contributing idle compute, hosting specialist Lokis, or resolving focuses. A home machine running `loki-counsel` overnight becomes a revenue-producing node, not a cost center.
+
+The matching engine is the same claim-based dispatch from §5.1 — bids just include a price component alongside `(fit_score, current_load)`.
+
+### 8.3 Misuse mitigation
+
+Paywalls are blunt but effective Sybil resistance. A would-be abuser wanting the guild to spin up a thousand nodes or dispatch a thousand focuses pays per action. Rate-limiting *via price* scales naturally with load and does not require the guild to enumerate abuse patterns in advance.
+
+This does not replace root-mode permissions or proactivity caps. Payment is an *additional* filter, not a substitute for authz.
+
+### 8.4 Why Lightning Network specifically
+
+- **Micro-amounts are viable.** A single focus might clear for 100 sats. No fiat rail supports that.
+- **Instant settlement.** No 3-day hold-and-reverse window. A node can dispatch on payment receipt.
+- **Permissionless.** A third-party node in M3 plugs in without the guild operator signing it up with a payment processor.
+- **No Foci-level custody by default.** Each node runs its own Lightning wallet; Foci never holds user funds.
+
+### 8.5 Cooperation vs pricing boundary
+
+If *every* cross-node action is priced, cooperation degrades into negotiation. Protect unpriced intra-operator cooperation: a single operator's guild of Lokis pays nothing internally. Pricing applies only when crossing **operator** boundaries, not node boundaries. This keeps the solo-operator story (the default for M0–M2) unchanged while opening the market story for M3.5+.
+
+### 8.6 Open risks
+
+- **Wallet custody model.** Each operator's Loki runs its own wallet, or a guild-level LSP? Default: each operator. LSP is a later optimization.
+- **Settlement attestation.** Proof that a paid-for focus was actually resolved. The Git spine gives artifact-level proof; settlement proof is a separate signed record that needs to be designed before M3.6.
+- **Pricing model.** Flat rate, auction, or posted price per capability? Likely posted price with per-node override, but empirical.
+- **Regulatory surface.** Taking payment for AI-produced artifacts opens KYC, tax, and jurisdictional questions depending on where operator and user sit. Must be addressed before M3.7.
+- **Race-to-the-bottom on quality.** Price-based dispatch rewards the cheapest node, not the best. Bids must include `fit_score`; pure price undercutting should fail to win focuses that need specialization.
+
+### 8.7 Milestones (slot between M3 and M4)
+
+**M3.5 — Lightning Network integration, single-operator.** Each node gets a wallet. Intra-operator focus dispatch remains free (per §8.5). Proves the wallet plumbing without opening the market.
+
+**M3.6 — Cross-operator market, invite-only.** Open cross-operator dispatch among a small set of known operators. Proves settlement-attestation and pricing mechanics under low adversarial load.
+
+**M3.7 — Public market.** Permissionless participation. Gated on §8.6's regulatory question and on M3's handshake/trust model being stable.
+
+## 9. Open questions
 
 1. **Role lean strength.** Pure Soul nudge, or also softer gates (e.g. Ledger's planner requires confirmation before touching `loki-site/`)? Default: soft, Soul-only. Add hard gates only when observed drift justifies.
 2. **Multi-tenant vs single-guild.** One Valhalla per business, or one generalist guild serving multiple? The Git spine design assumes one-per-business; multi-tenant would require per-business memory namespacing at a level not yet designed. Recommend: defer multi-tenant to post-M3.
-3. **Revenue / billing surface.** Out of scope for v0.1. A business-running Loki eventually needs to invoice, accept payment, manage AR/AP; none of that is designed here. Parked.
-4. **Human-in-the-loop granularity.** At proactivity 3 the Coordinator batches PRs for Ian. At what frequency, and what's the escalation path when Ian is offline for days? Overlaps with the session-retention ethos — do not drop, queue.
-5. **Failure modes.** What happens when two nodes both commit claims to the same focus in a split-brain? Git wins one, the other rebases and releases. Proven pattern, but worth explicit testing in M0.
-6. **Channel-surface upgrade (separate track).** OpenClaw's 20+ messenger inbox + device companion apps point at a real Foci gap, but one orthogonal to federation. Track separately; do not let it scope-creep Valhalla.
+3. **Human-in-the-loop granularity.** At proactivity 3 the Coordinator batches PRs for Ian. At what frequency, and what's the escalation path when Ian is offline for days? Overlaps with the session-retention ethos — do not drop, queue.
+4. **Failure modes.** What happens when two nodes both commit claims to the same focus in a split-brain? Git wins one, the other rebases and releases. Proven pattern, but worth explicit testing in M0.
+5. **Channel-surface upgrade (separate track).** OpenClaw's 20+ messenger inbox + device companion apps point at a real Foci gap, but one orthogonal to federation. Track separately; do not let it scope-creep Valhalla.
+6. **Supercomputer governance (§7).** When mined rules or trained weights become a shared asset across operators, who decides what gets promoted? For single-operator Valhalla this is Ian; for multi-operator it's undesigned.
 
-## 8. Non-goals
+## 10. Non-goals
 
 - **Not a new agent framework.** Valhalla adds no new agent type. Every existing agent (planner, architect, coder, researcher, tester, executor, analyst, learner, writer) runs unchanged inside every node.
 - **Not a new LLM routing layer.** The existing provider fan-out + health registry + circuit breaker handle LLM-level concurrency. Valhalla is about *task-level* concurrency, which is a different axis.
