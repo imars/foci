@@ -22,6 +22,7 @@ from src.api.loki_planner import plan as loki_plan, LokiActionPlan
 from src.scheduler.engine import SchedulerEngine
 from src.scheduler.store import JobStore
 from src.skills.scheduler_skill import SchedulerSkill
+from src.skills.slug_tokens import slugs_share_tokens
 from src.observation import EventType, Layer, call_context, record as _obs_record
 
 
@@ -4419,14 +4420,11 @@ class EventEmittingRuntime(PARuntime):
             # no meaningful words, this is a new task and should get its own slug/dir.
             if is_iterative and prior_slug:
                 new_slug = init_state.get("task_slug", "")
-                # Words that describe format/type rather than task content
-                _generic = {"the", "a", "an", "latex", "html", "python", "web", "app",
-                            "simple", "basic", "hello", "world", "template", "document",
-                            "file", "code", "script", "project", "new", "test"}
-                prior_words = set(prior_slug.split("-")) - _generic
-                new_words = set(new_slug.split("-")) - _generic
-                overlap = prior_words & new_words
-                if not overlap:
+                # Shared stopword + overlap check lives in
+                # src.skills.slug_tokens so the likes cluster match and
+                # this iterative-mode gate agree on what counts as
+                # "same project" (see PR #393 + follow-up).
+                if not slugs_share_tokens(prior_slug, new_slug):
                     print(f"🆕 [Pipeline] New task detected: prior={prior_slug}, new={new_slug} — skipping iterative mode")
                     is_iterative = False
 
