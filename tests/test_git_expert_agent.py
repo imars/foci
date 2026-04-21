@@ -214,6 +214,7 @@ def test_may_push_to_main_blocks_unknown_user(agent):
 
 def test_may_push_to_main_accepts_email(agent):
     assert agent.may_push_to_main(None, "imars@protonmail.com") is True
+    assert agent.may_push_to_main(None, "ian@foqi.org") is True
 
 
 # --- executor error surfacing --------------------------------------------

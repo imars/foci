@@ -53,8 +53,6 @@ class GitExpertAgent:
         self.skill_registry = skill_registry
         self.git = GitSkill()
         self.github = get_github_skill()
-        print("🛠️  [GitExpertAgent v0.1.0] Initialized — "
-              "read-only flows live; destructive flows dry-run only")
 
     # --- public API -------------------------------------------------------
 

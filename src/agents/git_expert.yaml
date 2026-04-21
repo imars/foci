@@ -116,7 +116,7 @@ recipes:
 # others are routed through a PR. Matches the Foci access model memory.
 access_model:
   main_push_allowed_users: ["imars"]
-  main_push_allowed_emails: ["imars@protonmail.com"]
+  main_push_allowed_emails: ["imars@protonmail.com", "ian@foqi.org"]
 
 # Prompt templates. Only `classifier_system` is used in Phase 2; the
 # rest are stubs for Phase 3/4 to fill in.
