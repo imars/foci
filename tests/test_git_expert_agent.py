@@ -177,14 +177,13 @@ def test_stale_cleanup_empty_repo_returns_empty(tmp_path, agent):
 
 @pytest.mark.parametrize("task,expected_intent", [
     ("commit my changes", "commit_flow"),
-    ("rebase onto main", "sync_flow"),
-    ("find my lost commits", "recover_flow"),
 ])
 def test_destructive_intents_return_dry_run_plan(agent, task, expected_intent):
-    """Stubbed destructive intents (Phase 4) return a dry-run plan.
+    """Stubbed destructive intents still return a dry-run plan.
 
-    review_flow and pr_merge went live in Phase 3 and are tested in
-    test_git_expert_phase3.py.
+    review_flow and pr_merge went live in Phase 3; sync_flow and
+    recover_flow went live in Phase 4 (tested in the phase-3 / phase-4
+    suites). commit_flow is the remaining stub (phase 5).
     """
     out = agent.process(task, context={"pr_number": 5})
     assert out["ok"] is True

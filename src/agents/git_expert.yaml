@@ -1,14 +1,15 @@
 # src/agents/git_expert.yaml
 name: git_expert
-version: "0.2.0"
-codename: git_expert_review_and_merge
+version: "0.3.0"
+codename: git_expert_rebase_and_recover
 type: orchestrator
 last_updated: "2026-04-21"
 author: systems_architect
 
-# Phase 3 — review flow (fetch + scan + optional LLM draft, no
-# auto-submit) and merge-readiness gate (deterministic blocker
-# classification). sync_flow / recover_flow still stubbed for Phase 4.
+# Phase 4 — sync_flow (rebase driver with start/continue/abort/skip
+# actions, classified conflict report, optional LLM merge suggestions)
+# and recover_flow (find lost commits, optional restore via new branch).
+# commit_flow still stubbed for Phase 5.
 
 intents:
   # Classified from the user task. The deterministic classifier in
@@ -64,14 +65,14 @@ intents:
     keywords: ["commit my", "stage and commit", "make a commit"]
     recipe: "commit_flow"
     destructive: true
-    phase: 4
+    phase: 5
 
   - name: sync_flow
-    summary: "Rebase onto base / resolve conflicts."
-    keywords: ["rebase onto", "rebase my", "sync with main", "pull --rebase"]
+    summary: "Rebase driver — start/continue/abort/skip with classified conflict report."
+    keywords: ["rebase onto", "rebase my", "sync with main", "pull --rebase", "continue rebase", "abort rebase", "skip rebase"]
     recipe: "sync_flow"
     destructive: true
-    phase: 4
+    live: true
 
   - name: review_flow
     summary: "Act as reviewer on a PR — fetch, scan, optionally draft a review. Submit is gated on an explicit submit=... in context."
@@ -80,11 +81,10 @@ intents:
     destructive: false  # draft only; submit is gated separately
 
   - name: recover_flow
-    summary: "Find and restore commits lost to reset/rebase."
-    keywords: ["lost commits", "recover commit", "reflog", "restore commit"]
+    summary: "Find commits lost to reset/rebase; optional restore via context={\"restore\": {\"sha\": ..., \"branch\": ...}}."
+    keywords: ["lost commits", "recover commit", "reflog", "restore commit", "find lost", "find my lost"]
     recipe: "recover_flow"
-    destructive: true
-    phase: 4
+    destructive: false  # read-only by default; restore gated separately
 
 # Deterministic recipes. Each step is one skill method call. The
 # executor runs them in order, halts on first error, and returns the
@@ -195,6 +195,37 @@ recipes:
         method: branch_protection_rules
         args: {branch: "main"}
 
+  # Phase 4: rebase driver. Pre-flight snapshot; the post-processor
+  # drives the actual rebase based on ctx["action"] ∈ {start (default),
+  # continue, abort, skip}. On a conflict pause, the result carries a
+  # classified conflict list and — when an LLM is wired — suggested
+  # merged content. Conflicts are never auto-applied.
+  sync_flow:
+    description: "Rebase driver (start/continue/abort/skip) with conflict classification."
+    post_process: rebase_driver
+    steps:
+      - skill: git_skill
+        method: classify_status
+        args: {}
+      - skill: git_skill
+        method: branch_info
+        args: {}
+      - skill: git_skill
+        method: reflog
+        args: {limit: 3}
+
+  # Phase 4: recover lost commits. Read-only by default. To actually
+  # restore a lost commit to a new branch, the caller passes
+  # context={"restore": {"sha": "<full-sha>", "branch": "<name>"}}
+  # with execute=True.
+  recover_flow:
+    description: "Find commits lost to reset/rebase; optionally create a branch at a chosen sha."
+    post_process: recover
+    steps:
+      - skill: git_skill
+        method: find_lost_commits
+        args: {since_minutes: "{since_minutes}"}
+
 # Access-model guard. These git users may push to main directly; all
 # others are routed through a PR. Matches the Foci access model memory.
 access_model:
@@ -258,4 +289,35 @@ prompt_templates:
     {diff}
 
   conflict_resolver_system: |
-    # Phase-4 placeholder. Populated when sync_flow lands.
+    You are the conflict-resolver specialist for the git_expert agent.
+
+    The user is mid-rebase and a text file has merge-conflict markers.
+    You'll be given the conflicting file's raw content. Propose a merged
+    version that combines both sides intelligently, NOT an arbitrary
+    pick-one-side decision.
+
+    Output a JSON object (no prose outside the JSON):
+
+        {
+          "merged": "<full file content with NO conflict markers>",
+          "confidence": "high" | "medium" | "low",
+          "notes": "<one sentence on what you changed or why you couldn't>"
+        }
+
+    Rules:
+    - NEVER include `<<<<<<< `, `=======`, or `>>>>>>> ` markers in
+      `merged`. If you cannot reconcile, set confidence=low and put the
+      "ours" side in `merged` unchanged; explain in notes.
+    - If one side only adds imports / dependencies / unrelated lines,
+      keep both additions (union).
+    - If both sides modify the SAME line differently, prefer the side
+      whose intent matches the surrounding context; explain in notes.
+    - If the conflict is in a generated file (lockfile / snapshot /
+      minified output), set confidence=low and recommend regeneration
+      in notes; put either side in `merged`.
+    - The caller will NOT auto-apply your merged content — it's a
+      suggestion the user will review.
+
+    PATH: {path}
+    CONTENT (with conflict markers):
+    {content}
