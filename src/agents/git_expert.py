@@ -45,6 +45,35 @@ _ACCESS_EMAILS = set(CONFIG["access_model"]["main_push_allowed_emails"])
 _VALID_INTENTS = {i["name"] for i in _INTENTS}
 _PR_NUMBER_RE = re.compile(r"(?:#|pull/|pr\s+)(\d+)|\b(\d{2,5})\b")
 
+# GitHub check-run conclusions that count as "failing" for blocker
+# classification. FAILURE / CANCELLED / TIMED_OUT are the obvious ones;
+# ERROR is emitted by some Actions workflows that crash outside a step;
+# ACTION_REQUIRED signals a workflow stopped awaiting human intervention
+# — treat as failing for merge-readiness since nothing will un-stall it.
+# NEUTRAL / SKIPPED / SUCCESS are not failures.
+_FAILING_CHECK_CONCLUSIONS = frozenset({
+    "FAILURE", "CANCELLED", "TIMED_OUT", "ERROR", "ACTION_REQUIRED",
+})
+
+# Load-time schema check: every destructive intent must declare either
+# `live: true` (explicitly approved to skip the dry-run gate) or
+# `phase: <N>` (stub marker for the phase that will ship the live
+# recipe). Missing both is fail-closed — a future contributor who
+# forgets the marker gets a loud error at module import time instead
+# of silently shipping a live destructive flow.
+for _intent in _INTENTS:
+    if not _intent.get("destructive"):
+        continue
+    if _intent.get("live") is True:
+        continue
+    if _intent.get("phase") is not None:
+        continue
+    raise RuntimeError(
+        f"git_expert.yaml: destructive intent {_intent['name']!r} must "
+        f"declare either 'live: true' (explicitly live) or "
+        f"'phase: <N>' (stubbed for that phase)."
+    )
+
 
 class GitExpertAgent:
     def __init__(
@@ -78,15 +107,18 @@ class GitExpertAgent:
         intent_meta = self._intent_meta(intent)
         recipe = _RECIPES.get(intent_meta["recipe"])
 
-        # Stubbed destructive intents — carry a `phase:` marker pointing
-        # at the phase that lands the live recipe. Return a dry-run
-        # acknowledging the intent without running anything.
-        if intent_meta.get("destructive") and intent_meta.get("phase"):
+        # Destructive intents are dry-run unless explicitly marked
+        # `live: true` in the YAML. Load-time schema check guarantees
+        # every destructive intent has either `live: true` or a
+        # `phase: <N>` stub marker. Typos in `live` silently fall back
+        # to dry-run (safe direction).
+        if intent_meta.get("destructive") and not intent_meta.get("live"):
+            phase = intent_meta.get("phase", "?")
             return {
                 "ok": True, "intent": intent, "dry_run": True,
                 "reason": (
                     f"destructive intent '{intent}' is planned for Phase "
-                    f"{intent_meta['phase']} — returning dry-run plan"
+                    f"{phase} — returning dry-run plan"
                 ),
                 "plan": self._plan(recipe, pr_number=ctx.get("pr_number"),
                                    ctx=ctx) if recipe else [],
@@ -140,7 +172,18 @@ class GitExpertAgent:
                     "error": f"{len(blockers)} blocker(s) — refusing to merge",
                 }
             else:
-                report["merge_result"] = self._perform_merge(pr_number, ctx)
+                # Extract baseRefName from the collected signals so the
+                # access-model gate in _perform_merge can enforce the
+                # imars-only allowlist when targeting main.
+                base_branch = None
+                for s in steps:
+                    if (s["method"] == "pr_mergeable_detail"
+                            and isinstance(s["result"], dict)):
+                        base_branch = s["result"].get("baseRefName")
+                        break
+                report["merge_result"] = self._perform_merge(
+                    pr_number, ctx, base_branch=base_branch,
+                )
 
         # review_flow only submits when the caller opted in explicitly.
         if ok and intent == "review_flow" and ctx.get("submit"):
@@ -338,7 +381,7 @@ class GitExpertAgent:
                     failing = [
                         c for c in (s["result"] or [])
                         if (c.get("conclusion") or "").upper()
-                        in ("FAILURE", "CANCELLED", "TIMED_OUT")
+                        in _FAILING_CHECK_CONCLUSIONS
                     ]
                     if failing:
                         hints.append(
@@ -436,6 +479,14 @@ class GitExpertAgent:
             "description": "GitHub reports mergeStateStatus=BLOCKED (catch-all)",
             "fix_hint": "inspect the PR page for the specific blocker",
         },
+        "unknown_mergeability": {
+            "description": (
+                "GitHub is still computing mergeability (UNKNOWN state)"
+            ),
+            "fix_hint": (
+                "retry after a few seconds — GitHub recomputes on every push"
+            ),
+        },
     }
 
     def classify_blockers(
@@ -460,7 +511,13 @@ class GitExpertAgent:
         codes: List[str] = []
         if detail.get("isDraft"):
             codes.append("draft")
+        mergeable = (detail.get("mergeable") or "").upper()
         mss = (detail.get("mergeStateStatus") or "").upper()
+        # Defensive: GitHub returns mergeable=UNKNOWN while it's
+        # recomputing after a push. Emit a blocker so pr_merge doesn't
+        # fire into an unknown state — a caller can retry shortly.
+        if mergeable == "UNKNOWN" or (mergeable and not mss):
+            codes.append("unknown_mergeability")
         if mss in ("DIRTY", "CONFLICTING"):
             codes.append("conflict")
         elif mss == "BEHIND":
@@ -473,7 +530,7 @@ class GitExpertAgent:
         failing = [
             c for c in checks
             if (c.get("conclusion") or "").upper()
-            in ("FAILURE", "CANCELLED", "TIMED_OUT")
+            in _FAILING_CHECK_CONCLUSIONS
         ]
         if failing:
             codes.append("failing_check")
@@ -611,6 +668,21 @@ class GitExpertAgent:
         # anchored comments when available.
         return comments
 
+    def _redact_secrets(self, diff: str) -> str:
+        """Replace any _DIFF_SECRET_PATTERNS match with a placeholder.
+
+        The deterministic scan has already surfaced these to the caller;
+        forwarding them to a third-party LLM provider would be a
+        data-leak vector. Redaction keeps the diff readable (line
+        numbers, context) while neutering the actual secret material.
+        """
+        if not diff:
+            return diff
+        redacted = diff
+        for pat in self._DIFF_SECRET_PATTERNS:
+            redacted = pat.sub("[REDACTED_SECRET]", redacted)
+        return redacted
+
     def _llm_review_draft(
         self, detail: Dict[str, Any], files: List[Dict[str, Any]],
         diff: str,
@@ -625,7 +697,9 @@ class GitExpertAgent:
         try:
             prompt = CONFIG["prompt_templates"]["review_system"]
             # Bound diff size so we don't blow up the prompt budget.
-            diff_trimmed = diff[:20000]
+            # Redact first so the truncation can't leave a half-secret
+            # in the tail of the trimmed window.
+            diff_trimmed = self._redact_secrets(diff)[:20000]
             filled = (prompt
                       .replace("{title}", str(detail.get("title") or "?"))
                       .replace("{files}", ", ".join(
@@ -703,9 +777,27 @@ class GitExpertAgent:
 
     def _perform_merge(
         self, pr_number: Optional[int], ctx: Dict[str, Any],
+        base_branch: Optional[str] = None,
     ) -> Dict[str, Any]:
         if not pr_number:
             return {"ok": False, "error": "no pr_number"}
+        # Access-model gate: merging into `main` requires the calling
+        # identity to be on the allowlist. Callers pass their git
+        # identity in ctx["user"] / ctx["email"]; absence is a refusal.
+        # Non-main targets (feature branches in a stacked PR workflow)
+        # fall through without this check.
+        if base_branch == "main":
+            user = ctx.get("user")
+            email = ctx.get("email")
+            if not self.may_push_to_main(user, email):
+                return {
+                    "ok": False,
+                    "error": (
+                        f"access denied: merging to main requires an "
+                        f"identity in the access_model allowlist "
+                        f"(got user={user!r}, email={email!r})"
+                    ),
+                }
         method = ctx.get("merge_method", "squash")
         if method not in ("squash", "merge", "rebase"):
             return {"ok": False, "error": f"invalid merge_method={method}"}

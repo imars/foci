@@ -28,8 +28,12 @@ intents:
     keywords: ["merge pr", "merge the pr", "land this pr", "squash and merge"]
     recipe: "pr_merge"
     destructive: true
-    # No phase: marker — pr_merge is LIVE in Phase 3. Dry-run still
-    # achievable via execute=False.
+    # Destructive intents are dry-run by default. `live: true` is the
+    # explicit opt-in that makes this flow skip the dry-run gate. Typos
+    # in the marker silently fall back to dry-run (safe direction). A
+    # schema check at load time refuses any destructive intent that
+    # declares neither `live: true` nor a `phase: <N>` stub marker.
+    live: true
 
   - name: ci_inspect
     summary: "Summarize failing check-runs on a PR."
@@ -60,7 +64,7 @@ intents:
     keywords: ["commit my", "stage and commit", "make a commit"]
     recipe: "commit_flow"
     destructive: true
-    phase: 3
+    phase: 4
 
   - name: sync_flow
     summary: "Rebase onto base / resolve conflicts."
