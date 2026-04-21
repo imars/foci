@@ -464,3 +464,75 @@ def test_phase4_promoted_intents_are_not_dry_run_stubs(agent):
     # Phase-2 stub would have returned dry_run=True unconditionally.
     # Here it should at least reach the recipe execution.
     assert out_recover["intent"] == "recover_flow"
+
+
+# --- Phase-4.1 polish: hardening the edge cases flagged in #406 review --
+
+@pytest.mark.parametrize("bad_base", ["--exec", "--strategy=theirs", "-i", "-"])
+def test_sync_flow_rejects_flag_like_base(tmp_path, agent, bad_base):
+    """Belt-and-suspenders: gitpython passes args as argv so this isn't
+    a shell-injection surface, but a flag-like `base` would still be
+    interpreted as a git option."""
+    _init_repo(tmp_path)
+    out = agent.process(
+        "rebase onto main",
+        context={"repo_path": str(tmp_path), "base": bad_base},
+    )
+    r = out["rebase_result"]
+    assert r["ok"] is False
+    assert "must not start with '-'" in r["error"]
+
+
+def test_recover_flow_rejects_entry_with_empty_sha_prefix(tmp_path, agent,
+                                                         monkeypatch):
+    """Defensive: an entry whose short `sha` is empty must not match any
+    requested sha (startswith('') is True for every string)."""
+    _init_repo(tmp_path)
+    # Force find_lost_commits to return a crafted entry with empty sha
+    # so we can exercise the membership guard in isolation.
+    def _fake_find(**kwargs):
+        return [{"sha": "", "full_sha": "", "subject": "phantom"}]
+    monkeypatch.setattr(agent.git, "find_lost_commits", _fake_find)
+
+    out = agent.process(
+        "find lost commits",
+        context={
+            "repo_path": str(tmp_path),
+            "restore": {"sha": "deadbeef" * 5, "branch": "attacker"},
+        },
+    )
+    rr = out["recover_result"]["restore_result"]
+    assert rr["ok"] is False
+    assert "not in the lost-commits list" in rr["error"]
+    repo = git.Repo(tmp_path)
+    assert "attacker" not in [b.name for b in repo.heads]
+
+
+def test_resolve_args_drops_none_so_skill_default_applies(tmp_path, agent):
+    """Contract guard: when a placeholder resolves to None, the argument
+    must be dropped so the skill method's own default kicks in. The
+    recover_flow recipe's `{since_minutes}` placeholder is the canonical
+    consumer — omitting `since_minutes` from ctx should let
+    `find_lost_commits` default to 60.
+    """
+    _init_repo(tmp_path)
+    seen = {}
+    real = agent.git.find_lost_commits
+
+    def _wrapped(**kwargs):
+        seen.update(kwargs)
+        return real(**kwargs)
+
+    # Use the real impl but capture the kwargs actually passed by the
+    # resolver. If None-drop regressed, we'd see since_minutes=None.
+    import unittest.mock as _mock
+    with _mock.patch.object(agent.git, "find_lost_commits",
+                            side_effect=_wrapped):
+        agent.process(
+            "find lost commits",
+            context={"repo_path": str(tmp_path)},  # deliberately no since_minutes
+        )
+    assert "since_minutes" not in seen, (
+        "None-valued placeholder must be dropped so the skill default "
+        f"can apply; got kwargs={seen!r}"
+    )
