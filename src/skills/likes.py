@@ -22,7 +22,11 @@ pre-reactions default.
 """
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import json
+import os
+import re
 import time
 from dataclasses import dataclass, asdict, field
 from pathlib import Path
@@ -44,6 +48,14 @@ _slugs_same_cluster = slugs_share_tokens
 
 LIKES_FILENAME = ".likes.json"
 PREFERENCES_FILENAME = ".preferences.json"
+# Cross-slug index lives at the out/ root (design §2.8 option (a)).
+# One row per slug that has ever carried a reaction — read by the
+# anti-slug-spawn hook after its cluster-sibling lookup misses, and
+# by any future "history view" UI. Rebuildable from per-project
+# sidecars, so a stale or missing index is never a correctness issue.
+LIKES_INDEX_FILENAME = "likes_index.json"
+LIKES_INDEX_LOCK_FILENAME = ".likes_index.lock"
+LIKES_INDEX_SCHEMA_VERSION = 1
 REACTIONS_SCHEMA_VERSION = 2
 PREFERENCES_SCHEMA_VERSION = 1
 
@@ -125,6 +137,28 @@ def _reactions_path(slug: str, sub_project: Optional[str],
 def _prefs_path(slug: str, sub_project: Optional[str],
                 out_root: str = "out") -> Path:
     return Path(project_dir(slug, sub_project, out_root)) / PREFERENCES_FILENAME
+
+
+_TEXT_TOKEN_RE = re.compile(r"[a-z0-9]+")
+
+
+def _tokenize_text(text: Optional[str]) -> frozenset[str]:
+    """Tokenize free-form prose (prompts, descriptions) and strip
+    stopwords. Unlike ``_significant_tokens`` which splits a kebab
+    slug on ``-``, this splits on any non-alphanumeric run — a user
+    prompt like "build me a rubik's cube simulator with three.js"
+    tokenises to ``{rubik, cube, simulator, three, js}`` before
+    stopword filtering.
+
+    Uses the same ``_CLUSTER_STOPWORDS`` set as the slug clusterer so
+    description-based lookups agree with cluster-sibling lookups on
+    which tokens actually discriminate between projects.
+    """
+    if not text:
+        return frozenset()
+    raw = _TEXT_TOKEN_RE.findall(text.lower())
+    return frozenset(t for t in raw if t and t not in _CLUSTER_STOPWORDS)
+
 
 
 def _cluster_id(slug: str) -> str:
@@ -312,6 +346,7 @@ def clear_reaction(slug: str,
             path.unlink()
         except OSError:
             pass
+    update_likes_index(slug, sub_project, reactions, out_root=out_root)
     return True
 
 
@@ -364,12 +399,22 @@ def save_like(slug: str,
               version: int,
               sub_project: Optional[str] = None,
               reason: Optional[str] = None,
+              prompt: Optional[str] = None,
               out_root: str = "out") -> Like:
     """Pin ``v{version}`` as the base. Thin wrapper over ``set_reaction``
     that returns the flat ``Like`` view.
+
+    ``prompt`` is the user's most recent successful build/fix prompt for
+    this slug. When supplied it feeds into the cross-slug
+    ``likes_index.json`` as ``last_seen_prompt`` + derived ``keywords``,
+    which power description-based referent resolution across slug
+    history (design §2.8). Omit when unknown — existing index keywords
+    are preserved.
     """
-    set_reaction(slug, version, LIKE, sub_project=sub_project,
-                 reason=reason, out_root=out_root)
+    reactions = set_reaction(slug, version, LIKE, sub_project=sub_project,
+                             reason=reason, out_root=out_root)
+    update_likes_index(slug, sub_project, reactions,
+                       prompt=prompt, out_root=out_root)
     like = load_like(slug, sub_project, out_root)
     assert like is not None
     return like
@@ -379,15 +424,21 @@ def save_dislike(slug: str,
                  version: int,
                  sub_project: Optional[str] = None,
                  reason: Optional[str] = None,
+                 prompt: Optional[str] = None,
                  out_root: str = "out") -> Reactions:
     """Mark ``v{version}`` as explicitly rejected.
 
     Multiple dislikes allowed per project. Unlike a like, a dislike
     does not select a base — it only excludes the version from base
-    resolution.
+    resolution. ``prompt`` is optional context for the cross-slug
+    index (see ``save_like``).
     """
-    return set_reaction(slug, version, DISLIKE, sub_project=sub_project,
-                        reason=reason, out_root=out_root)
+    reactions = set_reaction(slug, version, DISLIKE,
+                             sub_project=sub_project,
+                             reason=reason, out_root=out_root)
+    update_likes_index(slug, sub_project, reactions,
+                       prompt=prompt, out_root=out_root)
+    return reactions
 
 
 def remove_like(slug: str,
@@ -599,3 +650,235 @@ def _save_preferences(prefs: Preferences, out_root: str = "out") -> None:
     path = _prefs_path(prefs.slug, prefs.sub_project, out_root)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(prefs.to_json(), indent=2), encoding="utf-8")
+
+
+# --- cross-slug likes index (design §2.8 option (a)) ----------------
+#
+# ``out/likes_index.json`` is a flat list of every slug that has ever
+# held a reaction, plus enough context (significant tokens from the
+# slug, tokens from the last successful build prompt, timestamp) to
+# resolve "the X one from earlier" across slug history — even when
+# the older slug shares no token overlap with the active one. The
+# per-project ``.likes.json`` sidecars remain the source of truth;
+# the index is a convenience rebuildable from them.
+
+
+def _index_path(out_root: str = "out") -> Path:
+    return Path(out_root) / LIKES_INDEX_FILENAME
+
+
+def _index_lock_path(out_root: str = "out") -> Path:
+    return Path(out_root) / LIKES_INDEX_LOCK_FILENAME
+
+
+@contextlib.contextmanager
+def _index_locked(out_root: str = "out"):
+    """Advisory-lock the likes index for read-modify-write.
+
+    Uses ``fcntl.flock`` on a sibling ``.likes_index.lock`` file at
+    ``out/`` root. The lock file itself is never the source of truth —
+    it only serialises concurrent mutators so two ``save_like`` calls
+    don't stomp each other's upserts. Readers that don't mutate do not
+    need the lock.
+    """
+    lock_path = _index_lock_path(out_root)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(lock_path), os.O_WRONLY | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def _read_index_raw(out_root: str = "out") -> dict:
+    """Read the index file without acquiring the lock.
+
+    Safe for read-only callers because writers use atomic rename —
+    readers either see the pre-write snapshot or the post-write one,
+    never a partial file.
+    """
+    path = _index_path(out_root)
+    if not path.is_file():
+        return {"schema_version": LIKES_INDEX_SCHEMA_VERSION, "entries": []}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {"schema_version": LIKES_INDEX_SCHEMA_VERSION, "entries": []}
+    if not isinstance(data, dict):
+        return {"schema_version": LIKES_INDEX_SCHEMA_VERSION, "entries": []}
+    entries = data.get("entries")
+    if not isinstance(entries, list):
+        entries = []
+    return {
+        "schema_version": data.get(
+            "schema_version", LIKES_INDEX_SCHEMA_VERSION),
+        "entries": [e for e in entries if isinstance(e, dict)],
+    }
+
+
+def _atomic_write_index(data: dict, out_root: str = "out") -> None:
+    path = _index_path(out_root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + f".tmp-{os.getpid()}-{time.time_ns()}")
+    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def load_likes_index(out_root: str = "out") -> dict:
+    """Public read view of the cross-slug index.
+
+    Returns a dict ``{"schema_version", "entries": [...]}`` — always a
+    well-formed shape, even if the file is missing or corrupt. Callers
+    (REST, CLI, future history UI) treat an empty list as "nothing
+    pinned yet" rather than an error.
+    """
+    return _read_index_raw(out_root)
+
+
+def _index_keywords(slug: str, prompt: Optional[str]) -> list[str]:
+    """Derive the keyword set stored on an index entry.
+
+    Union of significant tokens from the slug and from the most recent
+    successful build prompt (if known). Sorted for stable JSON output.
+    """
+    tokens = set(_significant_tokens(slug))
+    tokens |= set(_tokenize_text(prompt))
+    return sorted(tokens)
+
+
+def update_likes_index(slug: str,
+                       sub_project: Optional[str],
+                       reactions: "Reactions",
+                       prompt: Optional[str] = None,
+                       out_root: str = "out") -> None:
+    """Upsert or remove the index row for ``(slug, sub_project)``.
+
+    Called after ``save_like`` / ``save_dislike`` / ``clear_reaction``
+    succeed. Runs under an exclusive lock so concurrent writers produce
+    a consistent final state. Silently no-ops on OS errors — the index
+    is a convenience and must never block a successful reaction write.
+
+    ``prompt`` is the user's most recent build/fix utterance. When
+    supplied it updates both ``last_seen_prompt`` and the derived
+    ``keywords``. When omitted (the common case from a REST like
+    click), the prior values on the entry are preserved.
+    """
+    try:
+        with _index_locked(out_root):
+            data = _read_index_raw(out_root)
+            entries: list[dict] = list(data.get("entries") or [])
+            # Locate an existing row, if any.
+            row_idx = None
+            for i, e in enumerate(entries):
+                if (e.get("slug") == slug
+                        and (e.get("sub_project") or None)
+                        == (sub_project or None)):
+                    row_idx = i
+                    break
+            liked_versions = sorted(
+                [v for v, r in reactions.by_version.items()
+                 if r.kind == LIKE])
+            disliked_versions = sorted(
+                [v for v, r in reactions.by_version.items()
+                 if r.kind == DISLIKE])
+            if not liked_versions and not disliked_versions:
+                # No reactions left → drop the row entirely so the
+                # index stays a positive list rather than accumulating
+                # tombstones.
+                if row_idx is not None:
+                    entries.pop(row_idx)
+                    _atomic_write_index(
+                        {"schema_version": LIKES_INDEX_SCHEMA_VERSION,
+                         "entries": entries},
+                        out_root)
+                return
+            # Most-recent reaction drives ``liked_at`` — used as the
+            # recency tiebreaker in description lookups.
+            latest_at = max(
+                (r.at for r in reactions.by_version.values()),
+                default=time.time())
+            prior = entries[row_idx] if row_idx is not None else {}
+            row = {
+                "slug": slug,
+                "sub_project": sub_project,
+                "liked_versions": liked_versions,
+                "disliked_versions": disliked_versions,
+                "liked_at": latest_at,
+                "keywords": (
+                    _index_keywords(slug, prompt)
+                    if prompt is not None
+                    else (prior.get("keywords")
+                          or _index_keywords(slug, None))),
+                "last_seen_prompt": (
+                    prompt if prompt is not None
+                    else prior.get("last_seen_prompt")),
+            }
+            if row_idx is None:
+                entries.append(row)
+            else:
+                entries[row_idx] = row
+            _atomic_write_index(
+                {"schema_version": LIKES_INDEX_SCHEMA_VERSION,
+                 "entries": entries},
+                out_root)
+    except OSError:
+        # Convenience-only resource. A full disk or permission error
+        # must not propagate out of a reaction write.
+        return
+
+
+def find_like_by_description(description: str,
+                             out_root: str = "out",
+                             min_overlap: int = 1) -> Optional[Like]:
+    """Resolve a natural-language reference to a past like.
+
+    Tokenises ``description`` with ``_tokenize_text`` (same stopword
+    filter as cluster matching), scores each index entry that carries
+    an active like by keyword-overlap count, and returns the winner as
+    a flat ``Like`` loaded from the per-project sidecar (source of
+    truth). Ties on overlap break by ``liked_at`` descending.
+
+    Returns ``None`` when the description tokenises to nothing (all
+    stopwords), when the index is empty, or when no entry reaches
+    ``min_overlap`` shared tokens.
+
+    Only entries that currently hold a like are considered — a row
+    that exists solely because of dislikes is not a pin target. The
+    per-sidecar ``load_like`` call is authoritative; if the sidecar
+    has been unpinned since the index was last written, that entry is
+    skipped silently (index drift is self-healing on next mutation).
+    """
+    query = _tokenize_text(description)
+    if not query:
+        return None
+    data = _read_index_raw(out_root)
+    best: Optional[Like] = None
+    best_overlap = 0
+    best_at = -1.0
+    for entry in data.get("entries") or []:
+        keywords = set(entry.get("keywords") or [])
+        overlap = len(query & keywords)
+        if overlap < min_overlap:
+            continue
+        liked_versions = entry.get("liked_versions") or []
+        if not liked_versions:
+            continue
+        slug = entry.get("slug")
+        if not isinstance(slug, str):
+            continue
+        sub = entry.get("sub_project")
+        like = load_like(slug, sub_project=sub, out_root=out_root)
+        if like is None:
+            # Sidecar has since been unpinned; ignore this stale row.
+            continue
+        liked_at = float(entry.get("liked_at") or like.liked_at or 0.0)
+        if (overlap > best_overlap
+                or (overlap == best_overlap and liked_at > best_at)):
+            best = like
+            best_overlap = overlap
+            best_at = liked_at
+    return best

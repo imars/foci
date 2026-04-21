@@ -513,6 +513,21 @@ def _extract_reason(body: dict | None) -> str | None:
     return text[:500]
 
 
+@app.get("/api/projects/_index/likes")
+async def get_likes_index():
+    """Return the cross-slug likes index (design §2.8 option (a)).
+
+    One row per slug that has ever carried a reaction. Powers the
+    PA_Runtime anti-slug-spawn fallback and the eventual "history
+    view" UI. Registered above ``/api/projects/{slug}/...`` so the
+    ``_index`` literal wins routing — the slug regex would reject a
+    leading-underscore value anyway, but route order removes the
+    ambiguity explicitly.
+    """
+    from src.skills.likes import load_likes_index
+    return load_likes_index(_out_root_str())
+
+
 @app.post("/api/projects/{slug}/versions/{version}/like")
 async def pin_like(slug: str, version: int, body: dict | None = None,
                    sub_project: str | None = None):
