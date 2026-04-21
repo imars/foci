@@ -1,0 +1,150 @@
+# src/agents/git_expert.yaml
+name: git_expert
+version: "0.1.0"
+codename: git_expert_scaffold
+type: orchestrator
+last_updated: "2026-04-21"
+author: systems_architect
+
+# Phase 2 scaffold — read-only flows ship end-to-end; destructive flows
+# return a plan without executing (dry-run) until Phase 3/4 lands the
+# review + rebase drivers.
+
+intents:
+  # Classified from the user task. The deterministic classifier in
+  # git_expert.py matches keywords in list order — more specific intents
+  # appear first so they win when keywords overlap (e.g. "check ci on
+  # pr 77" should be ci_inspect, not pr_inspect).
+  # The LLM classifier (when enabled) is prompted with this same list
+  # and MUST return one of these names verbatim.
+  - name: ci_inspect
+    summary: "Summarize failing check-runs on a PR."
+    keywords: ["check ci", "check the ci", "checks", "failing checks", "build failed", "why failed", "check-run", "check runs"]
+    recipe: "ci_inspect"
+    destructive: false
+
+  - name: stale_cleanup
+    summary: "List stale branches (dry-run — deletion lands in Phase 5)."
+    keywords: ["stale", "old branches", "prune branches", "cleanup branches"]
+    recipe: "stale_cleanup"
+    destructive: false
+
+  - name: pr_inspect
+    summary: "Report a PR's mergeability, checks, and open review threads."
+    keywords: ["pull request", "mergeable", "why is pr", "pr #", "pr status", " pr "]
+    recipe: "pr_inspect"
+    destructive: false
+
+  - name: inspect
+    summary: "Report local repo state — branch, ahead/behind, dirty files, conflicts."
+    keywords: ["status", "inspect", "repo state", "dirty", "what's changed", "ahead", "behind"]
+    recipe: "inspect"
+    destructive: false
+
+  - name: commit_flow
+    summary: "Commit the working tree with a conventional message."
+    keywords: ["commit my", "stage and commit", "make a commit"]
+    recipe: "commit_flow"
+    destructive: true
+    phase: 3
+
+  - name: sync_flow
+    summary: "Rebase onto base / resolve conflicts."
+    keywords: ["rebase onto", "rebase my", "sync with main", "pull --rebase"]
+    recipe: "sync_flow"
+    destructive: true
+    phase: 4
+
+  - name: review_flow
+    summary: "Act as reviewer on a PR — summarize diff, post inline comments."
+    keywords: ["review pr", "review the pr", "reviewer on", "request changes", "approve pr"]
+    recipe: "review_flow"
+    destructive: true
+    phase: 3
+
+  - name: recover_flow
+    summary: "Find and restore commits lost to reset/rebase."
+    keywords: ["lost commits", "recover commit", "reflog", "restore commit"]
+    recipe: "recover_flow"
+    destructive: true
+    phase: 4
+
+# Deterministic recipes. Each step is one skill method call. The
+# executor runs them in order, halts on first error, and returns the
+# collected outputs.
+recipes:
+  inspect:
+    description: "Local status + current branch info."
+    steps:
+      - skill: git_skill
+        method: classify_status
+        args: {}
+      - skill: git_skill
+        method: branch_info
+        args: {}
+
+  pr_inspect:
+    description: "PR mergeability + checks + review threads."
+    requires: ["pr_number"]
+    steps:
+      - skill: github_skill
+        method: pr_mergeable_detail
+        args: {number: "{pr_number}"}
+      - skill: github_skill
+        method: pr_checks
+        args: {number: "{pr_number}"}
+      - skill: github_skill
+        method: pr_review_threads
+        args: {number: "{pr_number}"}
+
+  ci_inspect:
+    description: "Check-run summary for a PR."
+    requires: ["pr_number"]
+    steps:
+      - skill: github_skill
+        method: pr_checks
+        args: {number: "{pr_number}"}
+
+  stale_cleanup:
+    description: "List stale branches (no deletion)."
+    steps:
+      - skill: git_skill
+        method: list_stale_branches
+        args: {days: 30}
+
+# Access-model guard. These git users may push to main directly; all
+# others are routed through a PR. Matches the Foci access model memory.
+access_model:
+  main_push_allowed_users: ["imars"]
+  main_push_allowed_emails: ["imars@protonmail.com"]
+
+# Prompt templates. Only `classifier_system` is used in Phase 2; the
+# rest are stubs for Phase 3/4 to fill in.
+prompt_templates:
+  classifier_system: |
+    You are the intent classifier for the git_expert agent.
+
+    Given a user task, return EXACTLY ONE of the following intent names
+    (no prose, no punctuation):
+
+        inspect, pr_inspect, ci_inspect, stale_cleanup,
+        commit_flow, sync_flow, review_flow, recover_flow
+
+    Rules:
+    - If the task asks for local repo state, return "inspect".
+    - If it names a PR by number/URL and asks about it, return "pr_inspect".
+    - If it asks why checks are failing, return "ci_inspect".
+    - If it mentions stale or old branches, return "stale_cleanup".
+    - If it asks to commit, return "commit_flow".
+    - If it asks to rebase or sync, return "sync_flow".
+    - If it asks to review a PR, return "review_flow".
+    - If it asks to recover lost commits, return "recover_flow".
+    - If ambiguous, prefer "inspect".
+
+    Output exactly one token from the list above.
+
+  review_system: |
+    # Phase-3 placeholder. Populated when review_flow lands.
+
+  conflict_resolver_system: |
+    # Phase-4 placeholder. Populated when sync_flow lands.
