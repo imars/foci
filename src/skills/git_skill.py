@@ -263,6 +263,8 @@ def classify_status(repo_path: Optional[str] = None) -> Dict:
     detached = repo.head.is_detached
     branch = None if detached else repo.active_branch.name
 
+    shallow = (Path(repo.git_dir) / "shallow").exists()
+
     return {
         "branch": branch,
         "head_sha": repo.head.commit.hexsha,
@@ -274,6 +276,7 @@ def classify_status(repo_path: Optional[str] = None) -> Dict:
         "submodule_dirty": submodule_dirty,
         "lfs_pointers": lfs_pointers,
         "conflicts": conflicts,
+        "is_shallow": shallow,
     }
 
 
@@ -740,6 +743,49 @@ def delete_remote_branch(
         return f"Delete remote branch failed: {e.stderr.strip() or str(e)}"
 
 
+def delete_local_branch(
+    name: str,
+    force: bool = False,
+    repo_path: Optional[str] = None,
+) -> str:
+    """Delete a local branch. Refuses protected names and the current branch."""
+    if name in _PROTECTED_BRANCHES:
+        return f"Refusing to delete protected branch '{name}'."
+    denied = _enforce("git_skill", "delete_local_branch")
+    if denied:
+        return denied
+    try:
+        repo = _open_repo(repo_path)
+        if not repo.head.is_detached and repo.active_branch.name == name:
+            return f"Refusing to delete the currently checked-out branch '{name}'."
+        if name not in [b.name for b in repo.heads]:
+            return f"Branch '{name}' does not exist locally."
+        flag = "-D" if force else "-d"
+        out = repo.git.branch(flag, name)
+        return out or f"Deleted local branch '{name}'"
+    except git.GitCommandError as e:
+        stderr = e.stderr.strip() or str(e)
+        if "not fully merged" in stderr and not force:
+            return (
+                f"Refusing to delete '{name}' — not fully merged. "
+                f"Pass force=True to override."
+            )
+        return f"Delete local branch failed: {stderr}"
+
+
+def is_shallow_clone(repo_path: Optional[str] = None) -> bool:
+    """True when `.git/shallow` exists — git's marker for a depth-limited
+    clone. Shallow clones miss history, which surprises rebase / bisect /
+    blame; the agent surfaces this so the user can `git fetch --unshallow`.
+    """
+    try:
+        repo = _open_repo(repo_path)
+    except git.exc.InvalidGitRepositoryError:
+        return False
+    git_dir = Path(repo.git_dir)
+    return (git_dir / "shallow").exists()
+
+
 def pre_commit_secret_scan(
     paths: Optional[List[str]] = None,
     repo_path: Optional[str] = None,
@@ -822,6 +868,8 @@ class GitSkill:
     amend = staticmethod(amend)
     force_push = staticmethod(force_push)
     delete_remote_branch = staticmethod(delete_remote_branch)
+    delete_local_branch = staticmethod(delete_local_branch)
+    is_shallow_clone = staticmethod(is_shallow_clone)
     pre_commit_secret_scan = staticmethod(pre_commit_secret_scan)
 
 

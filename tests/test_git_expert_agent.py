@@ -175,21 +175,25 @@ def test_stale_cleanup_empty_repo_returns_empty(tmp_path, agent):
 
 # --- dry-run gate for destructive intents --------------------------------
 
-@pytest.mark.parametrize("task,expected_intent", [
-    ("commit my changes", "commit_flow"),
-])
-def test_destructive_intents_return_dry_run_plan(agent, task, expected_intent):
-    """Stubbed destructive intents still return a dry-run plan.
+def test_no_destructive_stubs_remain(agent):
+    """Every destructive intent in the YAML is now live — no stubs left.
 
-    review_flow and pr_merge went live in Phase 3; sync_flow and
-    recover_flow went live in Phase 4 (tested in the phase-3 / phase-4
-    suites). commit_flow is the remaining stub (phase 5).
+    The dry-run gate still works (verified via execute=False elsewhere),
+    but no intent is gated on `phase:` any more. This guards against a
+    future regression that silently demotes a live intent back to stub
+    status by forgetting `live: true`.
     """
-    out = agent.process(task, context={"pr_number": 5})
-    assert out["ok"] is True
-    assert out["intent"] == expected_intent
-    assert out["dry_run"] is True
-    assert "Phase" in out["reason"]
+    import yaml as _yaml
+    from src.agents.git_expert import BOOTSTRAP_PATH
+
+    cfg = _yaml.safe_load(open(BOOTSTRAP_PATH))
+    stubs = [
+        i["name"] for i in cfg["intents"]
+        if i.get("destructive") and not i.get("live")
+    ]
+    assert stubs == [], (
+        f"expected no destructive stubs after Phase 5; found {stubs}"
+    )
 
 
 def test_execute_false_forces_dry_run_for_any_intent(tmp_path, agent):

@@ -84,6 +84,7 @@ _BUILTIN_CATEGORY: Dict[str, str] = {
     "git_skill.push": "destructive_remote",
     "git_skill.force_push": "destructive_remote",
     "git_skill.delete_remote_branch": "destructive_remote",
+    "git_skill.delete_local_branch": "destructive_local",
     "github_skill.create_issue": "destructive_remote",
     "github_skill.create_pr": "destructive_remote",
     "github_skill.pr_submit_review": "destructive_remote",

@@ -1,15 +1,15 @@
 # src/agents/git_expert.yaml
 name: git_expert
-version: "0.3.0"
-codename: git_expert_rebase_and_recover
+version: "0.4.0"
+codename: git_expert_cleanup_and_ci
 type: orchestrator
 last_updated: "2026-04-21"
 author: systems_architect
 
-# Phase 4 — sync_flow (rebase driver with start/continue/abort/skip
-# actions, classified conflict report, optional LLM merge suggestions)
-# and recover_flow (find lost commits, optional restore via new branch).
-# commit_flow still stubbed for Phase 5.
+# Phase 5 — commit_flow live; stale_cleanup gains gated deletion (local +
+# remote); ci_inspect gains stuck-pending detection and optional LLM
+# triage; new worktree_cleanup intent; shallow-clone hint on inspect.
+# Closes the original plan: all eight intents are now live.
 
 intents:
   # Classified from the user task. The deterministic classifier in
@@ -43,10 +43,10 @@ intents:
     destructive: false
 
   - name: stale_cleanup
-    summary: "List stale branches (dry-run — deletion lands in Phase 5)."
-    keywords: ["stale", "old branches", "prune branches", "cleanup branches"]
+    summary: "List stale branches; optionally delete (local + remote) via context={\"delete_branches\": [...]}."
+    keywords: ["stale", "old branches", "prune branches", "cleanup branches", "delete stale"]
     recipe: "stale_cleanup"
-    destructive: false
+    destructive: false  # list only; deletion gated separately
 
   - name: pr_inspect
     summary: "Report a PR's mergeability, checks, and open review threads."
@@ -61,11 +61,17 @@ intents:
     destructive: false
 
   - name: commit_flow
-    summary: "Commit the working tree with a conventional message."
-    keywords: ["commit my", "stage and commit", "make a commit"]
+    summary: "Scoped commit with secret-scan pre-flight and conventional-message validation."
+    keywords: ["commit my", "stage and commit", "make a commit", "commit changes", "commit staged"]
     recipe: "commit_flow"
     destructive: true
-    phase: 5
+    live: true
+
+  - name: worktree_cleanup
+    summary: "List git worktrees; optionally prune orphaned ones."
+    keywords: ["worktree", "list worktrees", "prune worktree", "orphan worktree"]
+    recipe: "worktree_cleanup"
+    destructive: false  # list only; prune gated via context
 
   - name: sync_flow
     summary: "Rebase driver — start/continue/abort/skip with classified conflict report."
@@ -123,7 +129,8 @@ recipes:
         args: {number: "{pr_number}"}
 
   stale_cleanup:
-    description: "List stale branches (no deletion)."
+    description: "List stale branches; optional gated deletion (local + remote)."
+    post_process: stale_cleanup
     steps:
       - skill: git_skill
         method: list_stale_branches
@@ -225,6 +232,31 @@ recipes:
       - skill: git_skill
         method: find_lost_commits
         args: {since_minutes: "{since_minutes}"}
+
+  # Phase 5: commit_flow. Pre-flight secret scan over staged + specified
+  # paths, then a scoped git_commit. Never pushes — callers who need
+  # push compose commit_flow + commit_and_push themselves.
+  commit_flow:
+    description: "Scoped commit with secret-scan pre-flight."
+    requires: ["message"]
+    post_process: commit
+    steps:
+      - skill: git_skill
+        method: classify_status
+        args: {}
+      - skill: git_skill
+        method: pre_commit_secret_scan
+        args: {}
+
+  # Phase 5: worktree cleanup. List is free; prune is gated on
+  # context={"prune": true} + execute=True.
+  worktree_cleanup:
+    description: "List git worktrees; optionally prune orphaned worktrees."
+    post_process: worktree_cleanup
+    steps:
+      - skill: git_skill
+        method: worktree_list
+        args: {}
 
 # Access-model guard. These git users may push to main directly; all
 # others are routed through a PR. Matches the Foci access model memory.

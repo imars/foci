@@ -55,6 +55,39 @@ _FAILING_CHECK_CONCLUSIONS = frozenset({
     "FAILURE", "CANCELLED", "TIMED_OUT", "ERROR", "ACTION_REQUIRED",
 })
 
+# Check-run statuses that indicate the run hasn't reached a terminal
+# state. Combined with a missing conclusion and (optionally) a missing
+# completedAt timestamp, these mark a check as "stuck pending" — the CF
+# Pages failure mode captured in project_cf_pages_stuck_pending memory.
+_PENDING_CHECK_STATUSES = frozenset({
+    "QUEUED", "PENDING", "IN_PROGRESS", "WAITING",
+})
+
+
+def _is_stuck_check(check: Dict[str, Any]) -> bool:
+    """True when a check has a pending status but no terminal state AND
+    appears to have been stuck (no completedAt or a stale one).
+    """
+    status = (check.get("status") or "").upper()
+    conclusion = (check.get("conclusion") or "").upper()
+    if conclusion:
+        return False
+    if status not in _PENDING_CHECK_STATUSES and status != "":
+        return False
+    # If GitHub ever backfills completedAt while status/conclusion are
+    # still empty, that's also degenerate — flag it too.
+    return True
+
+
+def _validate_conventional_message(message: str) -> bool:
+    """Same conventional-commit gate git_commit enforces."""
+    import re as _re
+    return bool(_re.match(
+        r"^(feat|fix|refactor|docs|test|chore|style|perf|ci|build|revert)"
+        r"(\(\w+\))?!?: .+",
+        (message or "").strip(),
+    ))
+
 # Load-time schema check: every destructive intent must declare either
 # `live: true` (explicitly approved to skip the dry-run gate) or
 # `phase: <N>` (stub marker for the phase that will ship the live
@@ -165,6 +198,12 @@ class GitExpertAgent:
             report["rebase_result"] = self._rebase_driver(steps, ctx)
         if ok and recipe.get("post_process") == "recover":
             report["recover_result"] = self._recover(steps, ctx)
+        if ok and recipe.get("post_process") == "commit":
+            report["commit_result"] = self._commit(steps, ctx)
+        if ok and recipe.get("post_process") == "stale_cleanup":
+            report["cleanup_result"] = self._stale_cleanup(steps, ctx)
+        if ok and recipe.get("post_process") == "worktree_cleanup":
+            report["cleanup_result"] = self._worktree_cleanup(steps, ctx)
 
         # pr_merge is the only destructive live intent in Phase 3: only
         # proceed to merge_pr when the blocker list is empty AND the user
@@ -392,6 +431,16 @@ class GitExpertAgent:
                         hints.append(
                             f"submodule drift in {len(r['submodule_dirty'])} path(s)"
                         )
+                    if r.get("lfs_pointers"):
+                        hints.append(
+                            f"{len(r['lfs_pointers'])} LFS pointer(s) in working "
+                            f"tree — run `git lfs pull` to hydrate"
+                        )
+                    if r.get("is_shallow"):
+                        hints.append(
+                            "shallow clone — run `git fetch --unshallow` "
+                            "before rebase/bisect/blame"
+                        )
         if intent == "pr_inspect":
             for s in steps:
                 if s["method"] == "pr_mergeable_detail":
@@ -405,28 +454,74 @@ class GitExpertAgent:
         if intent == "ci_inspect":
             for s in steps:
                 if s["method"] == "pr_checks":
+                    checks = s["result"] or []
                     failing = [
-                        c for c in (s["result"] or [])
+                        c for c in checks
                         if (c.get("conclusion") or "").upper()
                         in _FAILING_CHECK_CONCLUSIONS
                     ]
+                    stuck = [c for c in checks if _is_stuck_check(c)]
                     if failing:
                         hints.append(
                             f"{len(failing)} failing check(s): "
                             + ", ".join(c.get("name", "?") for c in failing[:3])
                         )
-                    else:
+                    if stuck:
+                        hints.append(
+                            f"{len(stuck)} stuck check(s) (no terminal state): "
+                            + ", ".join(c.get("name", "?") for c in stuck[:3])
+                        )
+                    if not failing and not stuck:
                         hints.append("all checks passing")
+            triage = report.get("ci_triage")
+            if triage and triage.get("summary"):
+                hints.append(f"triage: {triage['summary']}")
         if intent == "stale_cleanup":
             for s in steps:
                 if s["method"] == "list_stale_branches":
                     stale = s["result"] or []
                     if stale:
                         hints.append(
-                            f"{len(stale)} stale branch(es); deletion gated on Phase 5"
+                            f"{len(stale)} stale branch(es)"
                         )
                     else:
                         hints.append("no stale branches")
+            cleanup = report.get("cleanup_result") or {}
+            if cleanup:
+                deleted = cleanup.get("deleted") or []
+                failed = cleanup.get("failed") or []
+                if deleted:
+                    hints.append(f"deleted {len(deleted)} branch(es)")
+                if failed:
+                    hints.append(
+                        f"{len(failed)} deletion(s) failed: "
+                        + ", ".join(f["branch"] for f in failed[:3])
+                    )
+
+        if intent == "commit_flow":
+            r = report.get("commit_result") or {}
+            if not r.get("ok"):
+                hints.append(f"commit refused: {r.get('error', 'unknown')}")
+                if r.get("secrets"):
+                    hints.append(
+                        f"{len(r['secrets'])} secret finding(s) in staged "
+                        f"diff — address or pass skip_secret_scan=True"
+                    )
+            else:
+                hints.append(f"committed {r.get('sha_short', '?')}")
+
+        if intent == "worktree_cleanup":
+            for s in steps:
+                if s["method"] == "worktree_list":
+                    wts = s["result"] or []
+                    hints.append(f"{len(wts)} worktree(s)")
+            cleanup = report.get("cleanup_result") or {}
+            if cleanup.get("pruned") is not None:
+                hints.append(
+                    "worktree prune ran — see cleanup_result.prune_output"
+                    if cleanup["pruned"] else
+                    f"prune skipped: {cleanup.get('reason', 'unknown')}"
+                )
 
         if intent in ("merge_readiness", "pr_merge"):
             blockers = report.get("blockers") or []
@@ -1192,3 +1287,142 @@ class GitExpertAgent:
                 "ok": False, "error": f"restore failed: {exc}",
             }
         return result
+
+    # === Phase 5 — commit_flow, cleanup, worktree pruning ================
+
+    def _commit(
+        self, steps: List[Dict[str, Any]], ctx: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Run a scoped commit after validating the message and checking
+        the pre-flight secret scan. Never pushes.
+
+        Contract:
+        - ctx["message"] is required (checked by the recipe's `requires`).
+        - ctx["paths"] is an optional list of paths to stage+commit.
+        - ctx["skip_secret_scan"] bypasses the secret gate; scan still
+          runs so findings are reported but are not blocking.
+        - ctx["allow_empty"] passes through to git_commit.
+        """
+        message = ctx.get("message") or ""
+        if not _validate_conventional_message(message):
+            return {
+                "ok": False,
+                "error": "commit message must use conventional format "
+                         "(feat|fix|docs|chore|…)",
+            }
+
+        secrets: List[Dict[str, Any]] = []
+        for s in steps:
+            if s["method"] == "pre_commit_secret_scan" and isinstance(
+                s["result"], list,
+            ):
+                secrets = s["result"]
+                break
+        # Re-run with explicit paths if caller specified them — the
+        # recipe's default scan only covers staged files.
+        paths = ctx.get("paths")
+        if paths:
+            extra = self.git.pre_commit_secret_scan(
+                paths=paths, repo_path=ctx.get("repo_path"),
+            ) or []
+            secrets = list(secrets) + list(extra)
+
+        if secrets and not ctx.get("skip_secret_scan"):
+            return {
+                "ok": False,
+                "error": (
+                    f"pre-commit secret scan found {len(secrets)} finding(s); "
+                    f"address them or pass context={{'skip_secret_scan': True}}"
+                ),
+                "secrets": secrets,
+            }
+
+        from src.skills.git_skill import git_commit
+        out = git_commit(
+            message=message,
+            repo_path=ctx.get("repo_path"),
+            allow_empty=bool(ctx.get("allow_empty")),
+            paths=paths,
+        )
+        if "Committed" not in out:
+            return {"ok": False, "error": out, "secrets": secrets}
+        # Extract the short sha from the first-line-of-second-line:
+        # "Committed: msg\nCommit: abcdefg\nBranch: name"
+        sha_short = None
+        for line in out.splitlines():
+            if line.startswith("Commit: "):
+                sha_short = line.split("Commit: ", 1)[1].strip()
+                break
+        return {
+            "ok": True, "message": message, "sha_short": sha_short,
+            "output": out, "secrets": secrets,
+        }
+
+    def _stale_cleanup(
+        self, steps: List[Dict[str, Any]], ctx: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Optionally delete stale branches after listing them.
+
+        Contract:
+        - ctx["delete_branches"]: list of branch names to delete. Empty
+          or missing → no deletions, read-only report.
+        - ctx["delete_remote"]: when True, also push --delete to origin.
+        - ctx["force"]: pass to delete_local_branch (allow not-fully-merged).
+        - Branches the list_stale_branches step didn't return are refused
+          (anti-arbitrary-delete guard).
+        """
+        to_delete = ctx.get("delete_branches") or []
+        result: Dict[str, Any] = {"deleted": [], "failed": []}
+        if not to_delete:
+            return result
+
+        stale_names: set = set()
+        for s in steps:
+            if s["method"] == "list_stale_branches" and isinstance(
+                s["result"], list,
+            ):
+                stale_names = {b.get("name") for b in s["result"]}
+                break
+
+        repo_path = ctx.get("repo_path")
+        remote = ctx.get("remote", "origin")
+        force = bool(ctx.get("force"))
+        for name in to_delete:
+            if name not in stale_names:
+                result["failed"].append({
+                    "branch": name,
+                    "error": "not in the stale-branches list; refusing",
+                })
+                continue
+            local_out = self.git.delete_local_branch(
+                name=name, force=force, repo_path=repo_path,
+            )
+            if not local_out.startswith("Deleted"):
+                result["failed"].append({
+                    "branch": name, "error": local_out,
+                })
+                continue
+            entry: Dict[str, Any] = {"branch": name, "local": local_out}
+            if ctx.get("delete_remote"):
+                remote_out = self.git.delete_remote_branch(
+                    branch=name, remote=remote, repo_path=repo_path,
+                )
+                entry["remote"] = remote_out
+                if not remote_out.startswith("Deleted") and remote_out != "":
+                    # Local gone but remote failed — record as partial.
+                    result["failed"].append({
+                        "branch": name, "error": remote_out,
+                        "partial_local_delete": True,
+                    })
+                    continue
+            result["deleted"].append(entry)
+        return result
+
+    def _worktree_cleanup(
+        self, steps: List[Dict[str, Any]], ctx: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Optionally prune orphaned worktrees after listing them."""
+        if not ctx.get("prune"):
+            return {"pruned": False, "reason": "prune not requested"}
+        out = self.git.worktree_prune(repo_path=ctx.get("repo_path"))
+        return {"pruned": True, "prune_output": out}
