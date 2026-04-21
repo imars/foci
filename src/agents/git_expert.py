@@ -1,20 +1,27 @@
 # src/agents/git_expert.py
 """GitExpertAgent — orchestrator for git + GitHub workflows.
 
-Phase 2 scaffold (v0.1.0):
-- Intent classifier: deterministic keyword matcher (LLM-backed classifier
-  is opt-in when llm_provider is passed; falls back to keywords on failure).
-- Recipe-driven planner: intents map to deterministic step sequences
-  defined in git_expert.yaml.
-- Executor: runs steps against the GitSkill / GitHubSkill primitives
-  from Phase 1a/1b; halts on first error and reports.
-- Dry-run gate: any step from a destructive recipe returns the plan
-  without executing until the caller passes execute=True.
-- Access-model guard: refuses push-to-main unless the current git user
-  matches the allowlist in git_expert.yaml.
+v0.2.0 (Phase 3) — adds review flow, merge-readiness classifier, and
+gated pr_merge.
 
-Phase 3 (review + merge-readiness) and Phase 4 (rebase + conflict
-resolver) will extend the recipe bank without rewriting this scaffold.
+Intents:
+- Live read-only: inspect, pr_inspect, ci_inspect, stale_cleanup,
+  merge_readiness, review_flow (draft only, submit is separately gated).
+- Live destructive: pr_merge (refuses on any blocker).
+- Stubs (Phase 4): commit_flow, sync_flow, recover_flow.
+
+Key additions in Phase 3:
+- classify_blockers() — deterministic classifier that turns raw
+  mergeable / checks / threads / branch-protection signals into
+  structured blocker entries with fix actions.
+- review_flow — fetches diff + files + threads, runs secret-scan over
+  the diff text and unrelated-path detection, optionally invokes an
+  LLM to produce a structured review draft. Never auto-submits.
+- submit_review() — explicit side-car for the review flow: caller sets
+  context={"submit": "approve"|"request_changes"|"comment",
+  "review_body": "..."} with execute=True to actually post.
+- pr_merge — runs the blocker classifier, refuses with the blocker list
+  if any present, otherwise calls merge_pr.
 """
 from __future__ import annotations
 
@@ -71,15 +78,15 @@ class GitExpertAgent:
         intent_meta = self._intent_meta(intent)
         recipe = _RECIPES.get(intent_meta["recipe"])
 
-        # Destructive intents without a live recipe (commit_flow, sync_flow,
-        # review_flow, recover_flow) are stubs until Phase 3/4 — return a
-        # dry-run acknowledging the intent without running anything.
-        if intent_meta.get("destructive") and (recipe is None or execute):
+        # Stubbed destructive intents — carry a `phase:` marker pointing
+        # at the phase that lands the live recipe. Return a dry-run
+        # acknowledging the intent without running anything.
+        if intent_meta.get("destructive") and intent_meta.get("phase"):
             return {
                 "ok": True, "intent": intent, "dry_run": True,
                 "reason": (
                     f"destructive intent '{intent}' is planned for Phase "
-                    f"{intent_meta.get('phase', '?')} — returning dry-run plan"
+                    f"{intent_meta['phase']} — returning dry-run plan"
                 ),
                 "plan": self._plan(recipe, pr_number=ctx.get("pr_number"),
                                    ctx=ctx) if recipe else [],
@@ -107,12 +114,42 @@ class GitExpertAgent:
             return {"ok": True, "intent": intent, "dry_run": True, "plan": plan}
 
         steps, ok, error = self._run(plan)
-        return {
+        report: Dict[str, Any] = {
             "ok": ok, "intent": intent, "dry_run": False,
             "plan": plan, "steps": steps,
-            **({"error": error} if error else {}),
-            "next_actions": self._next_actions(intent, steps),
         }
+        if error:
+            report["error"] = error
+
+        # Post-processors declared in the recipe: classify_blockers /
+        # review_draft. Both are deterministic; the LLM-backed half of
+        # review_draft runs only when an LLM is available.
+        if ok and recipe.get("post_classify") == "blockers":
+            report["blockers"] = self.classify_blockers(steps)
+        if ok and recipe.get("post_analyze") == "review_draft":
+            report["review_draft"] = self._build_review_draft(steps, ctx)
+
+        # pr_merge is the only destructive live intent in Phase 3: only
+        # proceed to merge_pr when the blocker list is empty AND the user
+        # passed execute=True (the default, but kept explicit here).
+        if ok and intent == "pr_merge":
+            blockers = report.get("blockers") or []
+            if blockers:
+                report["merge_result"] = {
+                    "ok": False,
+                    "error": f"{len(blockers)} blocker(s) — refusing to merge",
+                }
+            else:
+                report["merge_result"] = self._perform_merge(pr_number, ctx)
+
+        # review_flow only submits when the caller opted in explicitly.
+        if ok and intent == "review_flow" and ctx.get("submit"):
+            report["submit_result"] = self._submit_review(
+                pr_number, ctx, report.get("review_draft") or {},
+            )
+
+        report["next_actions"] = self._next_actions(intent, steps, report)
+        return report
 
     def classify_intent(self, task: str) -> str:
         """Return one of _VALID_INTENTS for the task."""
@@ -264,8 +301,10 @@ class GitExpertAgent:
 
     def _next_actions(
         self, intent: str, steps: List[Dict[str, Any]],
+        report: Optional[Dict[str, Any]] = None,
     ) -> List[str]:
         """Lightweight, deterministic hints based on observed results."""
+        report = report or {}
         hints: List[str] = []
         if intent == "inspect":
             for s in steps:
@@ -318,4 +357,356 @@ class GitExpertAgent:
                         )
                     else:
                         hints.append("no stale branches")
+
+        if intent in ("merge_readiness", "pr_merge"):
+            blockers = report.get("blockers") or []
+            if blockers:
+                hints.append(
+                    f"{len(blockers)} blocker(s): "
+                    + ", ".join(b["code"] for b in blockers[:5])
+                )
+                for b in blockers:
+                    if b.get("fix_hint"):
+                        hints.append(f"→ {b['code']}: {b['fix_hint']}")
+            else:
+                hints.append("no blockers — PR is ready to merge")
+            mr = report.get("merge_result")
+            if mr is not None:
+                if mr.get("ok"):
+                    hints.append("merge completed")
+                else:
+                    hints.append(f"merge refused: {mr.get('error', 'unknown')}")
+
+        if intent == "review_flow":
+            draft = report.get("review_draft") or {}
+            findings = draft.get("findings") or {}
+            secrets = findings.get("secrets") or []
+            if secrets:
+                hints.append(
+                    f"{len(secrets)} possible secret(s) in diff — review before "
+                    f"approving"
+                )
+            if findings.get("unrelated_paths"):
+                hints.append(
+                    "changes span unrelated top-level paths — check for "
+                    "scope sprawl"
+                )
+            sev = (draft.get("severity") or "").lower()
+            if sev:
+                hints.append(f"draft severity: {sev}")
+            sub = report.get("submit_result")
+            if sub is not None:
+                if sub.get("ok"):
+                    hints.append(f"review submitted ({sub.get('event', '?')})")
+                else:
+                    hints.append(f"submit failed: {sub.get('error', 'unknown')}")
         return hints
+
+    # === Phase 3 — merge-readiness classifier =============================
+
+    # Mapping from observed signal to a structured blocker entry.
+    # Each entry carries a code, a human description, and an optional
+    # fix_hint that `next_actions` surfaces to the user.
+    _BLOCKER_SPECS = {
+        "draft": {
+            "description": "PR is still in draft",
+            "fix_hint": "call github.pr_ready_for_review(number)",
+        },
+        "conflict": {
+            "description": "Merge conflict with base branch",
+            "fix_hint": "rebase onto base (Phase-4 sync_flow)",
+        },
+        "out_of_date": {
+            "description": "Branch is behind its base",
+            "fix_hint": "rebase onto base (Phase-4 sync_flow)",
+        },
+        "failing_check": {
+            "description": "One or more required checks are failing",
+            "fix_hint": "call github.pr_rerun_failed_checks(number)",
+        },
+        "unresolved_thread": {
+            "description": "Open review threads are unresolved",
+            "fix_hint": "resolve threads or address the feedback",
+        },
+        "missing_review": {
+            "description": "Required review has not been submitted",
+            "fix_hint": "request reviewers via github.pr_request_reviewers",
+        },
+        "blocked": {
+            "description": "GitHub reports mergeStateStatus=BLOCKED (catch-all)",
+            "fix_hint": "inspect the PR page for the specific blocker",
+        },
+    }
+
+    def classify_blockers(
+        self, steps: List[Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        """Turn raw merge-readiness signals into structured blocker entries.
+
+        Accepts the step results collected by the merge_readiness or
+        pr_merge recipes. Order-independent; missing signals are tolerated.
+        """
+        detail: Dict[str, Any] = {}
+        checks: List[Dict[str, Any]] = []
+        threads: List[Dict[str, Any]] = []
+        for s in steps:
+            if s["method"] == "pr_mergeable_detail" and isinstance(s["result"], dict):
+                detail = s["result"]
+            elif s["method"] == "pr_checks" and isinstance(s["result"], list):
+                checks = s["result"]
+            elif s["method"] == "pr_review_threads" and isinstance(s["result"], list):
+                threads = s["result"]
+
+        codes: List[str] = []
+        if detail.get("isDraft"):
+            codes.append("draft")
+        mss = (detail.get("mergeStateStatus") or "").upper()
+        if mss in ("DIRTY", "CONFLICTING"):
+            codes.append("conflict")
+        elif mss == "BEHIND":
+            codes.append("out_of_date")
+        elif mss == "BLOCKED" and not codes:
+            # Only surface the generic BLOCKED catch-all when no more
+            # specific signal already explains the block.
+            codes.append("blocked")
+
+        failing = [
+            c for c in checks
+            if (c.get("conclusion") or "").upper()
+            in ("FAILURE", "CANCELLED", "TIMED_OUT")
+        ]
+        if failing:
+            codes.append("failing_check")
+
+        unresolved = [t for t in threads if t.get("isResolved") is False]
+        if unresolved:
+            codes.append("unresolved_thread")
+
+        if (detail.get("reviewDecision") or "").upper() == "REVIEW_REQUIRED":
+            codes.append("missing_review")
+
+        return [
+            {
+                "code": c,
+                "description": self._BLOCKER_SPECS[c]["description"],
+                "fix_hint": self._BLOCKER_SPECS[c]["fix_hint"],
+            }
+            for c in codes
+        ]
+
+    # === Phase 3 — review flow helpers ====================================
+
+    # Regex set for quick secret detection in PR diff text. Narrower than
+    # the full pre_commit_secret_scan so unified-diff noise doesn't
+    # flood the findings list.
+    _DIFF_SECRET_PATTERNS = [
+        re.compile(r"AKIA[0-9A-Z]{16}"),
+        re.compile(r"ghp_[A-Za-z0-9]{30,}"),
+        re.compile(r"github_pat_[A-Za-z0-9_]{50,}"),
+        re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----"),
+        re.compile(r"sk-[A-Za-z0-9]{20,}"),
+        re.compile(r"(?i)api[_-]?key\s*[:=]\s*[\"'][A-Za-z0-9_\-]{16,}[\"']"),
+    ]
+
+    def _build_review_draft(
+        self, steps: List[Dict[str, Any]], ctx: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Assemble a structured review draft from the review_flow results.
+
+        Deterministic findings always run (secret scan on diff, unrelated-
+        path detection). The LLM summary/inline-comments portion runs
+        only when an LLM is available AND ctx['skip_llm'] is not set.
+        """
+        detail: Dict[str, Any] = {}
+        files: List[Dict[str, Any]] = []
+        diff = ""
+        threads: List[Dict[str, Any]] = []
+        for s in steps:
+            m = s["method"]
+            if m == "pr_mergeable_detail" and isinstance(s["result"], dict):
+                detail = s["result"]
+            elif m == "pr_files" and isinstance(s["result"], list):
+                files = s["result"]
+            elif m == "pr_diff" and isinstance(s["result"], str):
+                diff = s["result"]
+            elif m == "pr_review_threads" and isinstance(s["result"], list):
+                threads = s["result"]
+
+        findings = self._scan_review_findings(diff, files, detail)
+        draft: Dict[str, Any] = {
+            "title": detail.get("title"),
+            "files_changed": len(files),
+            "existing_threads": len(threads),
+            "findings": findings,
+        }
+
+        llm_part = None
+        if not ctx.get("skip_llm"):
+            llm_part = self._llm_review_draft(detail, files, diff)
+        if llm_part:
+            draft.update(llm_part)
+        else:
+            # Fall back to a deterministic severity: request_changes on
+            # secrets, comment on unrelated paths, otherwise comment.
+            if findings.get("secrets"):
+                draft["severity"] = "request_changes"
+            else:
+                draft["severity"] = "comment"
+            draft["summary"] = self._deterministic_summary(detail, files, findings)
+            draft["inline_comments"] = self._deterministic_inline_comments(
+                findings
+            )
+        return draft
+
+    def _scan_review_findings(
+        self, diff: str, files: List[Dict[str, Any]],
+        detail: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        secrets: List[Dict[str, Any]] = []
+        for i, line in enumerate(diff.splitlines(), start=1):
+            if not line.startswith("+"):
+                continue
+            for pat in self._DIFF_SECRET_PATTERNS:
+                if pat.search(line):
+                    secrets.append({
+                        "diff_line": i,
+                        "pattern": pat.pattern[:60],
+                        "preview": line[:120],
+                    })
+                    break
+
+        top_dirs = {
+            (f.get("path", "").split("/", 1)[0] or "<root>")
+            for f in files if f.get("path")
+        }
+        unrelated = len(top_dirs) >= 3
+        return {
+            "secrets": secrets,
+            "top_level_dirs": sorted(top_dirs),
+            "unrelated_paths": unrelated,
+        }
+
+    def _deterministic_summary(
+        self, detail: Dict[str, Any], files: List[Dict[str, Any]],
+        findings: Dict[str, Any],
+    ) -> str:
+        parts = [f"PR touches {len(files)} file(s)"]
+        if findings.get("secrets"):
+            parts.append(
+                f"{len(findings['secrets'])} possible secret(s) in diff"
+            )
+        if findings.get("unrelated_paths"):
+            parts.append(
+                f"changes span {len(findings['top_level_dirs'])} top-level dirs"
+            )
+        return "; ".join(parts) + "."
+
+    def _deterministic_inline_comments(
+        self, findings: Dict[str, Any],
+    ) -> List[Dict[str, Any]]:
+        comments: List[Dict[str, Any]] = []
+        # We don't know the real path/line for diff-level matches, so we
+        # leave inline comments empty here and surface secrets via the
+        # findings block + next_actions hints. The LLM path produces
+        # anchored comments when available.
+        return comments
+
+    def _llm_review_draft(
+        self, detail: Dict[str, Any], files: List[Dict[str, Any]],
+        diff: str,
+    ) -> Optional[Dict[str, Any]]:
+        llm = self._llm or getattr(self.llm_provider, "llm", None)
+        if llm is None:
+            return None
+        try:
+            from langchain_core.messages import HumanMessage, SystemMessage
+        except Exception:
+            return None
+        try:
+            prompt = CONFIG["prompt_templates"]["review_system"]
+            # Bound diff size so we don't blow up the prompt budget.
+            diff_trimmed = diff[:20000]
+            filled = (prompt
+                      .replace("{title}", str(detail.get("title") or "?"))
+                      .replace("{files}", ", ".join(
+                          f.get("path", "?") for f in files[:30]))
+                      .replace("{diff}", diff_trimmed))
+            reply = llm.invoke([
+                SystemMessage(content=filled),
+                HumanMessage(content="Produce the JSON review object now."),
+            ])
+            text = getattr(reply, "content", str(reply)).strip()
+            # Extract JSON — tolerate leading/trailing prose.
+            import json as _json
+            start = text.find("{")
+            end = text.rfind("}")
+            if start == -1 or end == -1 or end <= start:
+                return None
+            data = _json.loads(text[start:end + 1])
+            if not isinstance(data, dict):
+                return None
+            return {
+                "severity": str(data.get("severity", "comment")).lower(),
+                "summary": str(data.get("summary", "")),
+                "inline_comments": [
+                    {
+                        "path": c.get("path"),
+                        "line": c.get("line"),
+                        "body": c.get("body"),
+                    }
+                    for c in (data.get("inline_comments") or [])
+                    if isinstance(c, dict)
+                ],
+            }
+        except Exception:
+            return None
+
+    def _submit_review(
+        self, pr_number: Optional[int], ctx: Dict[str, Any],
+        draft: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        if not pr_number:
+            return {"ok": False, "error": "no pr_number"}
+        submit = str(ctx.get("submit") or "").lower()
+        event_map = {
+            "approve": "APPROVE",
+            "request_changes": "REQUEST_CHANGES",
+            "comment": "COMMENT",
+        }
+        event = event_map.get(submit)
+        if event is None:
+            return {"ok": False, "error": f"invalid submit={submit}"}
+        body = ctx.get("review_body") or draft.get("summary") or ""
+        result = self.github.pr_submit_review(
+            number=pr_number, event=event, body=body,
+        )
+        # Optionally post the inline comments the LLM drafted, one by one.
+        inline = draft.get("inline_comments") or []
+        posted = []
+        failed = []
+        if ctx.get("post_inline_comments") and inline:
+            for c in inline:
+                if not (c.get("path") and c.get("line") and c.get("body")):
+                    continue
+                r = self.github.pr_add_review_comment(
+                    number=pr_number,
+                    path=c["path"], line=int(c["line"]), body=c["body"],
+                )
+                (posted if r.get("ok") else failed).append(c)
+        return {
+            "ok": bool(result.get("ok")),
+            "event": event,
+            "message": result.get("message") or result.get("error"),
+            "inline_posted": len(posted),
+            "inline_failed": len(failed),
+        }
+
+    def _perform_merge(
+        self, pr_number: Optional[int], ctx: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        if not pr_number:
+            return {"ok": False, "error": "no pr_number"}
+        method = ctx.get("merge_method", "squash")
+        if method not in ("squash", "merge", "rebase"):
+            return {"ok": False, "error": f"invalid merge_method={method}"}
+        return self.github.merge_pr(number=pr_number, method=method)

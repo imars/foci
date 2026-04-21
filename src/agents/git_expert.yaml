@@ -1,14 +1,14 @@
 # src/agents/git_expert.yaml
 name: git_expert
-version: "0.1.0"
-codename: git_expert_scaffold
+version: "0.2.0"
+codename: git_expert_review_and_merge
 type: orchestrator
 last_updated: "2026-04-21"
 author: systems_architect
 
-# Phase 2 scaffold — read-only flows ship end-to-end; destructive flows
-# return a plan without executing (dry-run) until Phase 3/4 lands the
-# review + rebase drivers.
+# Phase 3 — review flow (fetch + scan + optional LLM draft, no
+# auto-submit) and merge-readiness gate (deterministic blocker
+# classification). sync_flow / recover_flow still stubbed for Phase 4.
 
 intents:
   # Classified from the user task. The deterministic classifier in
@@ -17,6 +17,20 @@ intents:
   # pr 77" should be ci_inspect, not pr_inspect).
   # The LLM classifier (when enabled) is prompted with this same list
   # and MUST return one of these names verbatim.
+  - name: merge_readiness
+    summary: "Classify what's blocking a PR from merging + propose fixes."
+    keywords: ["merge readiness", "ready to merge", "is pr ready", "what's blocking", "what is blocking", "can i merge", "blocking pr", "blockers"]
+    recipe: "merge_readiness"
+    destructive: false
+
+  - name: pr_merge
+    summary: "Merge a PR if all gates are green (refuses otherwise)."
+    keywords: ["merge pr", "merge the pr", "land this pr", "squash and merge"]
+    recipe: "pr_merge"
+    destructive: true
+    # No phase: marker — pr_merge is LIVE in Phase 3. Dry-run still
+    # achievable via execute=False.
+
   - name: ci_inspect
     summary: "Summarize failing check-runs on a PR."
     keywords: ["check ci", "check the ci", "checks", "failing checks", "build failed", "why failed", "check-run", "check runs"]
@@ -56,11 +70,10 @@ intents:
     phase: 4
 
   - name: review_flow
-    summary: "Act as reviewer on a PR — summarize diff, post inline comments."
-    keywords: ["review pr", "review the pr", "reviewer on", "request changes", "approve pr"]
+    summary: "Act as reviewer on a PR — fetch, scan, optionally draft a review. Submit is gated on an explicit submit=... in context."
+    keywords: ["review pr", "review the pr", "reviewer on", "request changes", "approve pr", "draft a review"]
     recipe: "review_flow"
-    destructive: true
-    phase: 3
+    destructive: false  # draft only; submit is gated separately
 
   - name: recover_flow
     summary: "Find and restore commits lost to reset/rebase."
@@ -112,6 +125,72 @@ recipes:
         method: list_stale_branches
         args: {days: 30}
 
+  # Phase 3: fetch all merge-readiness signals in one pass. The agent
+  # then runs classify_blockers() over the collected results to produce
+  # a structured list of {code, description, fix_action} entries that
+  # surface in next_actions.
+  merge_readiness:
+    description: "Collect merge-readiness signals (mergeable detail, checks, threads, branch protection)."
+    requires: ["pr_number"]
+    post_classify: blockers
+    steps:
+      - skill: github_skill
+        method: pr_mergeable_detail
+        args: {number: "{pr_number}"}
+      - skill: github_skill
+        method: pr_checks
+        args: {number: "{pr_number}"}
+      - skill: github_skill
+        method: pr_review_threads
+        args: {number: "{pr_number}"}
+      - skill: github_skill
+        method: branch_protection_rules
+        args: {branch: "main"}
+
+  # Phase 3: review flow fetches the PR's change surface and runs
+  # deterministic checks. If an LLM is available, the agent invokes the
+  # review_system prompt to generate a draft (summary + inline comments
+  # + severity). Submission is NOT part of this recipe — the caller
+  # must pass context={"submit": "approve|request_changes|comment"}
+  # with execute=True to actually post the review.
+  review_flow:
+    description: "Fetch + scan + (optionally) draft a PR review. Does not submit."
+    requires: ["pr_number"]
+    post_analyze: review_draft
+    steps:
+      - skill: github_skill
+        method: pr_mergeable_detail
+        args: {number: "{pr_number}"}
+      - skill: github_skill
+        method: pr_files
+        args: {number: "{pr_number}"}
+      - skill: github_skill
+        method: pr_diff
+        args: {number: "{pr_number}"}
+      - skill: github_skill
+        method: pr_review_threads
+        args: {number: "{pr_number}"}
+
+  # Phase 3: merge gate. Same signal collection as merge_readiness,
+  # followed by classify_blockers → refuse-if-blockers → actually merge.
+  pr_merge:
+    description: "Merge a PR after running the blocker classifier. Refuses on any blocker."
+    requires: ["pr_number"]
+    post_classify: blockers
+    steps:
+      - skill: github_skill
+        method: pr_mergeable_detail
+        args: {number: "{pr_number}"}
+      - skill: github_skill
+        method: pr_checks
+        args: {number: "{pr_number}"}
+      - skill: github_skill
+        method: pr_review_threads
+        args: {number: "{pr_number}"}
+      - skill: github_skill
+        method: branch_protection_rules
+        args: {branch: "main"}
+
 # Access-model guard. These git users may push to main directly; all
 # others are routed through a PR. Matches the Foci access model memory.
 access_model:
@@ -144,7 +223,35 @@ prompt_templates:
     Output exactly one token from the list above.
 
   review_system: |
-    # Phase-3 placeholder. Populated when review_flow lands.
+    You are the code-review specialist for the git_expert agent.
+
+    Review the provided PR diff and produce a JSON object with three
+    fields (no prose outside the JSON):
+
+        {
+          "summary": "<2-4 sentences describing what the PR does + notable risks>",
+          "severity": "approve" | "comment" | "request_changes",
+          "inline_comments": [
+            {"path": "<file>", "line": <int>, "body": "<concrete, actionable>"}
+          ]
+        }
+
+    Guidance:
+    - severity=approve when the diff is small/low-risk AND has tests (or
+      clearly doesn't need them) AND no issues jump out.
+    - severity=comment when there are nits or suggestions but nothing
+      blocking.
+    - severity=request_changes when you see secrets, missing tests for
+      new behaviour, clear bugs, or scope sprawl (unrelated edits
+      bundled in).
+    - Prefer 0-5 concrete inline comments over a long prose summary.
+    - Skip style-only nits unless the repo CLAUDE.md clearly calls them out.
+    - Flag any file in the diff whose path looks unrelated to the PR title.
+
+    PR TITLE: {title}
+    PR FILES: {files}
+    DIFF:
+    {diff}
 
   conflict_resolver_system: |
     # Phase-4 placeholder. Populated when sync_flow lands.
