@@ -294,61 +294,15 @@ class PublisherAgent:
              the subject's angle or title — loaded as a single
              source each (first ~2000 chars of content as snippet).
         """
-        sources: List[Dict[str, Any]] = []
-
-        # 1. Commits (rich: subject, body, sha, date)
-        git = _shell(
-            f'git log --since="{since_hours} hours ago" main '
-            "--format=%H%x1f%s%x1f%cs%x1f%b%x1e",
-            cwd=self.repo_root,
-            timeout=20,
+        from src.agents.inward_corpus import build_inward_corpus
+        return build_inward_corpus(
+            self.repo_root,
+            scan_texts=(subject.angle or "", subject.title or ""),
+            since_hours=since_hours,
+            # Pass this module's `_shell` so tests that patch
+            # `src.agents.publisher._shell` keep working.
+            shell=_shell,
         )
-        if git["exit_code"] == 0 and git["stdout"].strip():
-            for entry in git["stdout"].split("\x1e"):
-                entry = entry.strip()
-                if not entry:
-                    continue
-                parts = entry.split("\x1f")
-                if len(parts) < 3:
-                    continue
-                sha = parts[0][:12]
-                subj = parts[1].strip()
-                cdate = parts[2].strip()
-                body = parts[3].strip() if len(parts) > 3 else ""
-                snippet = (subj + "\n" + body).strip()[:800]
-                sources.append({
-                    "title": subj,
-                    "url": f"commit:{sha}",
-                    "snippet": snippet,
-                    "date": cdate,
-                })
-
-        # 2. Referenced files (design docs, yaml, source)
-        referenced: List[str] = []
-        for field_ in (subject.angle or "", subject.title or ""):
-            for m in self._DOC_PATH_RE.finditer(field_):
-                p = m.group(1)
-                if p not in referenced:
-                    referenced.append(p)
-
-        for rel in referenced[:5]:
-            path = self.repo_root / rel
-            if not path.exists() or not path.is_file():
-                continue
-            try:
-                text = path.read_text(encoding="utf-8", errors="replace")
-            except Exception:
-                continue
-            if not text.strip():
-                continue
-            sources.append({
-                "title": rel,
-                "url": f"file:{rel}",
-                "snippet": text[:2000],
-                "date": "",
-            })
-
-        return sources
 
     def _gather_inward_context(self, *, since_hours: int = 36) -> Dict[str, Any]:
         """Return recent commits + task_history entries for subject selection."""
