@@ -115,12 +115,79 @@ def _prefs_path(slug: str, sub_project: Optional[str],
     return Path(project_dir(slug, sub_project, out_root)) / PREFERENCES_FILENAME
 
 
-def _cluster_id(slug: str) -> str:
-    """Return the project-cluster id for a slug (design §5 prefix
-    heuristic). ``rubiks-cube-demo`` → ``rubiks``; ``equation-solver``
-    → ``equation``. Cheap and covers the Rubik's case; refine later if
-    false-positive rate bites.
+# Stopwords stripped before token-overlap cluster matching. Mirrors
+# the set used in ``runtime_wrapper._determine_iterative_mode`` (which
+# decides whether two turns belong to the same project). A slug like
+# ``fix-mathjax-preview`` should share a cluster with ``mathjax-editor``
+# — the discriminating token is ``mathjax``, not ``fix`` or ``preview``.
+# Keeping both sets in sync is intentional: the likes cluster match
+# and the iterative-mode gate should agree on what counts as "same
+# project", so a user pin mirrors what the pipeline already infers.
+_CLUSTER_STOPWORDS = frozenset({
+    # Structural filler
+    "the", "a", "an",
+    # Language / format
+    "latex", "html", "python", "web", "app", "js", "javascript",
+    "template", "document", "file", "code", "script",
+    # Generic/empty qualifiers
+    "simple", "basic", "new", "test", "hello", "world",
+    # Action-verb prefixes the slug picker leans on when the prompt
+    # is a fix request rather than a fresh build — these muddy the
+    # cluster boundary if left in.
+    "fix", "update", "build", "add", "make", "create",
+    # Project-neutral containers
+    "project", "demo", "example", "sample",
+})
+
+
+def _significant_tokens(slug: str) -> frozenset[str]:
+    """Split a slug into kebab-tokens and strip non-discriminating ones.
+
+    An empty slug or one that consists entirely of stopwords returns
+    an empty frozenset; callers treat that as "can't cluster reliably"
+    and fall back to exact-slug matching or decline to redirect.
     """
+    if not slug:
+        return frozenset()
+    return frozenset(
+        t for t in slug.split("-")
+        if t and t not in _CLUSTER_STOPWORDS
+    )
+
+
+def _slugs_same_cluster(slug_a: str, slug_b: str) -> bool:
+    """Two slugs share a cluster iff their significant-token sets
+    overlap. This is strictly more permissive than the earlier prefix
+    heuristic (``rubiks-cube-demo`` ≈ ``rubiks-cube-sim`` via the
+    ``rubiks`` prefix) AND catches the conv6 acceptance-test case
+    (``fix-mathjax-preview`` ≈ ``mathjax-editor`` via the ``mathjax``
+    token) that the prefix check missed.
+    """
+    if not slug_a or not slug_b or slug_a == slug_b:
+        return slug_a == slug_b and bool(slug_a)
+    a = _significant_tokens(slug_a)
+    b = _significant_tokens(slug_b)
+    if not a or not b:
+        return False
+    return bool(a & b)
+
+
+def _cluster_id(slug: str) -> str:
+    """Return the project-cluster id for a slug.
+
+    Now emits a canonical form derived from the significant-token set
+    (sorted, ``|``-joined) so two slugs with overlapping tokens get
+    related ids even when the prefix differs. Retained as the sidecar
+    field ``project_cluster_id`` for v1→v2 backcompat (old sidecars
+    store the prefix form). Cluster membership at query time is
+    decided by ``_slugs_same_cluster``, not this id — the id is a
+    stable storage breadcrumb, not the matching predicate.
+    """
+    tokens = _significant_tokens(slug)
+    if tokens:
+        return "|".join(sorted(tokens))
+    # Fallback: all-stopword slug — preserve the old behaviour so
+    # sidecars still round-trip without losing a cluster key.
     if not slug:
         return ""
     return slug.split("-", 1)[0] or slug
@@ -439,23 +506,39 @@ def resolve_base_version(slug: str,
 
 def find_cluster_like(slug: str,
                       out_root: str = "out") -> Optional[Like]:
-    """Return a fresh like from any slug in the same cluster.
+    """Return a fresh like from any slug in the same cluster as ``slug``.
 
-    Used by the anti-slug-spawn check (design §1.1). Returns the
-    most-recent active like across cluster siblings, or None.
+    Used by the anti-slug-spawn check (design §1.1). Cluster membership
+    is decided by ``_slugs_same_cluster`` — significant-token overlap
+    after stopword filtering — so the redirect fires not just for
+    prefix-matched siblings (``rubiks-cube-sim`` ↔ ``rubiks-cube-demo``)
+    but also for slug-drift cases where the picker emits an action-verb
+    slug for a fix turn (``fix-mathjax-preview`` ↔ ``mathjax-editor``),
+    which the previous prefix-only heuristic missed (see the conv6
+    acceptance-test note on #375).
+
+    Returns the most-recent active like across cluster siblings, or
+    None when no sibling carries a fresh active pin.
     """
-    cluster = _cluster_id(slug)
-    if not cluster:
+    if not slug:
         return None
     root = Path(out_root)
     if not root.is_dir():
+        return None
+    query_tokens = _significant_tokens(slug)
+    if not query_tokens:
         return None
     best: Optional[Like] = None
     now = time.time()
     for child in root.iterdir():
         if not child.is_dir():
             continue
-        if _cluster_id(child.name) != cluster:
+        if child.name == slug:
+            # Same slug — not a cluster *sibling*. The ``load_like``
+            # path in PA_Runtime handles self-lookups separately; the
+            # cluster check exists for redirect-to-other-slug cases.
+            continue
+        if not _slugs_same_cluster(slug, child.name):
             continue
         like = load_like(child.name, None, out_root)
         if like is None or not like.is_active(now):
