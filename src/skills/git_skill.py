@@ -43,7 +43,7 @@ def git_commit(
     coder-authored commit.
     """
     repo_dir = normalize_repo_path(repo_path)
-    if not re.match(r"^(feat|fix|refactor|docs|test|chore|style|perf|ci|build|revert)(\(\w+\))?!?: .+", message.strip()):
+    if not validate_conventional_message(message):
         return "Error: Commit message must use conventional format"
     try:
         repo = git.Repo(repo_dir, search_parent_directories=True)
@@ -117,6 +117,25 @@ def git_create_focus_branch(focus_id: str, title: str = "") -> str:
 # src.skills.permissions the same way commit_and_push does.
 
 _PROTECTED_BRANCHES = {"main", "master"}
+
+# Single source of truth for the conventional-commit format gate. Used by
+# git_commit, amend, and git_expert's commit_flow validator so a change to
+# the accepted type set lands everywhere at once.
+_CONVENTIONAL_COMMIT_RE = re.compile(
+    r"^(feat|fix|refactor|docs|test|chore|style|perf|ci|build|revert)"
+    r"(\(\w+\))?!?: .+"
+)
+
+
+def validate_conventional_message(message: str) -> bool:
+    """Return True when `message` matches the conventional-commit format."""
+    return bool(_CONVENTIONAL_COMMIT_RE.match((message or "").strip()))
+
+
+# Directories to skip when recursing into a path supplied to
+# pre_commit_secret_scan. Walking into .git/ is pathological (pack files,
+# hooks, etc.) and nothing there should be staged anyway.
+_SCAN_SKIP_DIRS = {".git"}
 
 _SECRET_PATTERNS = [
     re.compile(r"(?i)aws_secret_access_key\s*=\s*[\"']?[A-Za-z0-9/+=]{20,}"),
@@ -677,10 +696,7 @@ def amend(
             "Refusing to amend: HEAD matches upstream (already pushed). "
             "Pass allow_if_pushed=True to override."
         )
-    if message is not None and not re.match(
-        r"^(feat|fix|refactor|docs|test|chore|style|perf|ci|build|revert)"
-        r"(\(\w+\))?!?: .+", message.strip()
-    ):
+    if message is not None and not validate_conventional_message(message):
         return "Error: Commit message must use conventional format"
     try:
         args = ["--amend"]
@@ -756,6 +772,14 @@ def delete_local_branch(
         return denied
     try:
         repo = _open_repo(repo_path)
+        # Only refuse when HEAD is attached to the branch we're about to
+        # delete — git itself permits `git branch -d <name>` under a
+        # detached HEAD (even one sitting at that branch's tip), so we
+        # match the underlying tool's behaviour. A caller on detached
+        # HEAD at the branch tip therefore *can* delete the branch; the
+        # commit stays reachable via the detached HEAD until they move
+        # off it. Callers that want stricter safety should check
+        # `repo.head.is_detached` themselves before invoking this.
         if not repo.head.is_detached and repo.active_branch.name == name:
             return f"Refusing to delete the currently checked-out branch '{name}'."
         if name not in [b.name for b in repo.heads]:
@@ -790,7 +814,12 @@ def pre_commit_secret_scan(
     paths: Optional[List[str]] = None,
     repo_path: Optional[str] = None,
 ) -> List[Dict]:
-    """Scan paths for secret-like patterns. If paths is None, scan staged files."""
+    """Scan paths for secret-like patterns. If paths is None, scan staged
+    files. Directory entries in `paths` are walked recursively, skipping
+    `.git/`. Files that can't be read surface as scan_error findings so
+    the commit gate blocks by default — a safety-critical scan must fail
+    closed rather than silently pass an unreadable file through.
+    """
     try:
         repo = _open_repo(repo_path)
     except git.exc.InvalidGitRepositoryError:
@@ -800,18 +829,20 @@ def pre_commit_secret_scan(
         paths = [p for p in staged if p]
     findings: List[Dict] = []
     root = Path(repo.working_dir)
-    for rel in paths:
-        full = root / rel
-        if not full.is_file():
-            continue
+
+    def _scan_file(full: Path, rel: str) -> None:
         if _SECRET_FILENAME_HINTS.search(rel):
             findings.append({
                 "path": rel, "line": 0, "pattern": "suspicious-filename",
             })
         try:
             text = full.read_text(errors="replace")
-        except Exception:
-            continue
+        except Exception as exc:
+            findings.append({
+                "path": rel, "line": 0, "pattern": "UNREADABLE",
+                "kind": "scan_error", "error": str(exc),
+            })
+            return
         for lineno, line in enumerate(text.splitlines(), start=1):
             for pat in _SECRET_PATTERNS:
                 if pat.search(line):
@@ -820,6 +851,27 @@ def pre_commit_secret_scan(
                         "pattern": pat.pattern[:60],
                     })
                     break
+
+    for rel in paths:
+        full = root / rel
+        if full.is_file():
+            _scan_file(full, rel)
+            continue
+        if full.is_dir():
+            # Recurse — callers passing a directory expect the whole
+            # subtree scanned. Skip _SCAN_SKIP_DIRS (e.g. .git/) to
+            # avoid pathological walks over packed objects.
+            for sub in full.rglob("*"):
+                if not sub.is_file():
+                    continue
+                try:
+                    sub_rel_path = sub.relative_to(root)
+                except ValueError:
+                    continue
+                parts = sub_rel_path.parts
+                if any(p in _SCAN_SKIP_DIRS for p in parts):
+                    continue
+                _scan_file(sub, str(sub_rel_path))
     return findings
 
 
