@@ -22,8 +22,13 @@ validation:
     require_documentclass: true
     require_end_document: true
     min_bytes: 100
+  # Promoted 2026-04-21 from miner pass 2 P1 candidate. Minimum-viable
+  # gate for Common Lisp output — balanced parens, no raw HTML tags,
+  # size sanity. Not a full Lisp linter.
+  lisp:
+    max_bytes: 1000000
   max_iterations: 5
-  supported_filetypes: [".html", ".htm", ".py", ".tex"]
+  supported_filetypes: [".html", ".htm", ".py", ".tex", ".lisp", ".cl", ".el"]
 
 system_prompt: |
   You are the Tester agent in Foci. Your job is to validate generated code files.
