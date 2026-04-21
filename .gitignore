@@ -31,6 +31,11 @@ data/
 !data/
 data/*
 !data/concept_seq2seq_training.jsonl
+# Replay sets for the M3 eval harness (docs/design/self_improvement_loop.md)
+# are human-curated, commit-able artefacts — they are the "diverse
+# benchmark" §5 calls out as the guard against overfit-to-recent-sessions.
+!data/eval/
+!data/eval/**
 
 # Logs
 *.log
@@ -61,4 +66,9 @@ out/miner/*
 !out/miner/reports/*.md
 !out/miner/promotions/
 !out/miner/promotions/*.md
+# M3 eval reports — same rationale as miner reports and promotion
+# provenance: they are the reviewable artefact that answers "did this
+# candidate actually move the measured metric?"
+!out/miner/eval/
+!out/miner/eval/*.md
 *.pth
