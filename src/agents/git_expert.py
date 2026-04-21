@@ -154,12 +154,17 @@ class GitExpertAgent:
             report["error"] = error
 
         # Post-processors declared in the recipe: classify_blockers /
-        # review_draft. Both are deterministic; the LLM-backed half of
-        # review_draft runs only when an LLM is available.
+        # review_draft / rebase_driver / recover. All are deterministic;
+        # the LLM-backed halves of review_draft and rebase_driver (conflict
+        # merge suggestions) run only when an LLM is available.
         if ok and recipe.get("post_classify") == "blockers":
             report["blockers"] = self.classify_blockers(steps)
         if ok and recipe.get("post_analyze") == "review_draft":
             report["review_draft"] = self._build_review_draft(steps, ctx)
+        if ok and recipe.get("post_process") == "rebase_driver":
+            report["rebase_result"] = self._rebase_driver(steps, ctx)
+        if ok and recipe.get("post_process") == "recover":
+            report["recover_result"] = self._recover(steps, ctx)
 
         # pr_merge is the only destructive live intent in Phase 3: only
         # proceed to merge_pr when the blocker list is empty AND the user
@@ -301,9 +306,14 @@ class GitExpertAgent:
             if isinstance(v, str) and v.startswith("{") and v.endswith("}"):
                 key = v[1:-1]
                 if key == "pr_number":
-                    out[k] = pr_number
+                    resolved = pr_number
                 else:
-                    out[k] = ctx.get(key)
+                    resolved = ctx.get(key)
+                # Drop unresolved placeholders so the skill's own
+                # default kicks in (vs. passing None and overriding it).
+                if resolved is None:
+                    continue
+                out[k] = resolved
             else:
                 out[k] = v
         return out
@@ -443,6 +453,57 @@ class GitExpertAgent:
                     hints.append(f"review submitted ({sub.get('event', '?')})")
                 else:
                     hints.append(f"submit failed: {sub.get('error', 'unknown')}")
+
+        if intent == "sync_flow":
+            r = report.get("rebase_result") or {}
+            if not r.get("ok"):
+                hints.append(f"rebase error: {r.get('error', 'unknown')}")
+            else:
+                status = r.get("status")
+                if status == "clean":
+                    hints.append(f"rebased onto {r.get('base', '?')} cleanly")
+                    if r.get("stashed"):
+                        hints.append("stash popped")
+                elif status == "conflicts":
+                    conflicts = r.get("conflicts") or []
+                    hints.append(
+                        f"paused on {len(conflicts)} conflict(s): "
+                        + ", ".join(c["path"] for c in conflicts[:3])
+                    )
+                    gen = [c for c in conflicts if c.get("generated")]
+                    if gen:
+                        hints.append(
+                            f"{len(gen)} generated file(s) — regenerate rather"
+                            f" than merge"
+                        )
+                    hints.append(
+                        "resolve each, then call again with "
+                        "context={\"action\": \"continue\"}"
+                    )
+                elif status == "aborted":
+                    hints.append("rebase aborted; reflog can restore prior tip")
+                elif status == "skipped":
+                    hints.append("commit skipped; rebase continuing")
+                elif status == "error":
+                    hints.append(
+                        f"rebase failed: {r.get('rebase_output', '')[:80]}"
+                    )
+
+        if intent == "recover_flow":
+            r = report.get("recover_result") or {}
+            count = r.get("count", 0)
+            if count == 0:
+                hints.append("no lost commits found in the time window")
+            else:
+                hints.append(f"{count} lost commit(s) found")
+            rr = r.get("restore_result")
+            if rr is not None:
+                if rr.get("ok"):
+                    hints.append(
+                        f"restored {rr['sha'][:9]} to branch '{rr['branch']}'"
+                    )
+                else:
+                    hints.append(f"restore failed: {rr.get('error')}")
         return hints
 
     # === Phase 3 — merge-readiness classifier =============================
@@ -802,3 +863,297 @@ class GitExpertAgent:
         if method not in ("squash", "merge", "rebase"):
             return {"ok": False, "error": f"invalid merge_method={method}"}
         return self.github.merge_pr(number=pr_number, method=method)
+
+    # === Phase 4 — rebase driver =========================================
+
+    _VALID_REBASE_ACTIONS = ("start", "continue", "abort", "skip")
+
+    # Filenames that conflict frequently and should be regenerated vs.
+    # manually merged. Classified as "generated" so LLM suggestions are
+    # suppressed and the user is told to regenerate.
+    _GENERATED_FILENAME_RE = re.compile(
+        r"(^|/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|poetry\.lock|"
+        r"uv\.lock|Cargo\.lock|go\.sum|Gemfile\.lock|composer\.lock|"
+        r"Pipfile\.lock)$|\.snap$|\.min\.(js|css)$"
+    )
+
+    def _rebase_driver(
+        self, steps: List[Dict[str, Any]], ctx: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Execute the requested rebase action and report a classified
+        status. Never applies LLM conflict suggestions automatically.
+        """
+        action = (ctx.get("action") or "start").lower()
+        if action not in self._VALID_REBASE_ACTIONS:
+            return {
+                "ok": False,
+                "error": f"invalid action={action!r}; "
+                         f"want one of {self._VALID_REBASE_ACTIONS}",
+            }
+
+        repo_path = ctx.get("repo_path")
+
+        pre_status: Dict[str, Any] = {}
+        pre_branch: Dict[str, Any] = {}
+        for s in steps:
+            if s["method"] == "classify_status" and isinstance(s["result"], dict):
+                pre_status = s["result"]
+            elif s["method"] == "branch_info" and isinstance(s["result"], dict):
+                pre_branch = s["result"]
+
+        result: Dict[str, Any] = {
+            "ok": True, "action": action,
+            "pre_branch": pre_branch.get("name"),
+        }
+
+        if action == "start":
+            if pre_status.get("conflicts"):
+                result.update({
+                    "ok": False,
+                    "error": "repo already mid-conflict; pass "
+                             "action=continue|abort|skip instead",
+                })
+                return result
+
+            stash_ref: Optional[str] = None
+            dirty = bool(
+                pre_status.get("unstaged") or pre_status.get("staged")
+                or pre_status.get("untracked")
+            )
+            if dirty and not ctx.get("skip_stash"):
+                stash_out = self.git.stash_save(
+                    message="git_expert/sync_flow auto-stash",
+                    include_untracked=True,
+                    repo_path=repo_path,
+                )
+                stash_ref = "stash@{0}"
+                result["stashed"] = True
+                result["stash_message"] = stash_out
+            elif dirty:
+                result.update({
+                    "ok": False,
+                    "error": "dirty worktree with skip_stash=True",
+                })
+                return result
+
+            base = ctx.get("base") or "main"
+            rebase_out = self.git.rebase_onto(base=base, repo_path=repo_path)
+            result["base"] = base
+            result["rebase_output"] = rebase_out
+            result.update(
+                self._classify_rebase_outcome(rebase_out, ctx, repo_path)
+            )
+            # Pop stash only on clean success. Paused / failed rebases
+            # keep the stash intact — popping mid-rebase would add more
+            # conflicts.
+            if stash_ref and result.get("status") == "clean":
+                pop_out = self.git.stash_pop(
+                    ref=stash_ref, repo_path=repo_path,
+                )
+                result["stash_pop_output"] = pop_out
+            return result
+
+        # continue / abort / skip
+        driver_call = {
+            "continue": self.git.rebase_continue,
+            "abort": self.git.rebase_abort,
+            "skip": self.git.rebase_skip,
+        }[action]
+        out = driver_call(repo_path=repo_path)
+        result["rebase_output"] = out
+        result.update(self._classify_rebase_outcome(out, ctx, repo_path))
+        return result
+
+    def _classify_rebase_outcome(
+        self, rebase_output: str, ctx: Dict[str, Any],
+        repo_path: Optional[str],
+    ) -> Dict[str, Any]:
+        """Turn a rebase command's output into a structured status.
+
+        Status values:
+          - clean         : rebase completed with no pause
+          - conflicts     : paused with ≥1 conflict file
+          - aborted       : rebase --abort ran successfully
+          - skipped       : rebase --skip ran successfully
+          - error         : git command failed for another reason
+        """
+        out = rebase_output or ""
+        low = out.lower()
+        if "aborted" in low:
+            return {"status": "aborted"}
+        if "skipped" in low:
+            return {"status": "skipped"}
+
+        conflicts = self.git.conflict_files(repo_path=repo_path)
+        if conflicts:
+            classified = self._classify_conflicts(conflicts, repo_path, ctx)
+            return {
+                "status": "conflicts",
+                "conflicts": classified,
+            }
+
+        if "failed" in low or "fatal" in low:
+            return {"status": "error"}
+        return {"status": "clean"}
+
+    def _classify_conflicts(
+        self,
+        conflicts: List[Dict[str, Any]],
+        repo_path: Optional[str],
+        ctx: Dict[str, Any],
+    ) -> List[Dict[str, Any]]:
+        """Expand each conflict_files entry with generated-file detection
+        and optional LLM merge suggestions. Never applies the suggestion.
+        """
+        out: List[Dict[str, Any]] = []
+        for c in conflicts:
+            path = c.get("path", "")
+            kind = c.get("kind")
+            entry: Dict[str, Any] = {
+                "path": path,
+                "kind": kind,
+                "binary": bool(c.get("binary")),
+            }
+            if self._GENERATED_FILENAME_RE.search(path):
+                entry["generated"] = True
+                entry["recommended_strategy"] = "regenerate"
+            elif kind == "binary":
+                entry["recommended_strategy"] = "ask_user"
+            elif kind in ("delete_modify", "both_deleted"):
+                entry["recommended_strategy"] = "ask_user"
+            elif kind == "text":
+                entry["recommended_strategy"] = "merge"
+                if not entry.get("binary") and not ctx.get("skip_llm"):
+                    suggestion = self._llm_conflict_suggestion(
+                        path=path, repo_path=repo_path,
+                    )
+                    if suggestion:
+                        entry["llm_suggestion"] = suggestion
+            else:
+                entry["recommended_strategy"] = "ask_user"
+            out.append(entry)
+        return out
+
+    def _llm_conflict_suggestion(
+        self, path: str, repo_path: Optional[str],
+    ) -> Optional[Dict[str, Any]]:
+        """Ask the LLM (if wired) for a merged version of a conflicted file.
+        Returns parsed JSON or None; NEVER writes the file.
+        """
+        llm = self._llm or getattr(self.llm_provider, "llm", None)
+        if llm is None:
+            return None
+        try:
+            from langchain_core.messages import HumanMessage, SystemMessage
+        except Exception:
+            return None
+        base = Path(repo_path).resolve() if repo_path else Path.cwd()
+        try:
+            content = (base / path).read_text(errors="replace")
+        except Exception:
+            return None
+        # Keep the prompt bounded so very large conflicted files don't
+        # blow up the LLM provider.
+        content = content[:30000]
+        try:
+            prompt = (CONFIG["prompt_templates"]["conflict_resolver_system"]
+                      .replace("{path}", path)
+                      .replace("{content}", content))
+            reply = llm.invoke([
+                SystemMessage(content=prompt),
+                HumanMessage(content="Produce the JSON merge object now."),
+            ])
+            text = getattr(reply, "content", str(reply)).strip()
+            import json as _json
+            start = text.find("{")
+            end = text.rfind("}")
+            if start == -1 or end == -1 or end <= start:
+                return None
+            data = _json.loads(text[start:end + 1])
+            if not isinstance(data, dict):
+                return None
+            merged = str(data.get("merged", ""))
+            if "<<<<<<<" in merged or ">>>>>>>" in merged:
+                # Reject suggestions that still contain conflict markers.
+                return {
+                    "confidence": "low",
+                    "notes": "LLM returned markers; suggestion discarded",
+                }
+            return {
+                "confidence": str(data.get("confidence", "low")).lower(),
+                "notes": str(data.get("notes", "")),
+                "merged": merged,
+            }
+        except Exception:
+            return None
+
+    # === Phase 4 — recover_flow ===========================================
+
+    def _recover(
+        self, steps: List[Dict[str, Any]], ctx: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Summarise lost commits; optionally restore one to a new branch.
+
+        Restore is gated on ctx={"restore": {"sha": "...", "branch": "..."}}.
+        Refuses if the requested sha isn't in the lost-commits list (avoids
+        arbitrary branch creation via the recover pathway).
+        """
+        lost: List[Dict[str, Any]] = []
+        for s in steps:
+            if s["method"] == "find_lost_commits" and isinstance(s["result"], list):
+                lost = s["result"]
+                break
+
+        result: Dict[str, Any] = {"lost": lost, "count": len(lost)}
+
+        restore = ctx.get("restore")
+        if not restore:
+            return result
+        if not isinstance(restore, dict):
+            result["restore_result"] = {
+                "ok": False, "error": "context.restore must be a dict",
+            }
+            return result
+        sha = restore.get("sha")
+        branch = restore.get("branch")
+        if not sha or not branch:
+            result["restore_result"] = {
+                "ok": False, "error": "restore requires both 'sha' and 'branch'",
+            }
+            return result
+        # Refuse to create a branch at a sha we didn't surface. Prevents
+        # the recover flow being used as a generic branch-creator.
+        if not any(sha == e.get("full_sha") or sha.startswith(e.get("sha", ""))
+                   for e in lost):
+            result["restore_result"] = {
+                "ok": False,
+                "error": f"sha {sha!r} is not in the lost-commits list",
+            }
+            return result
+
+        # Use gitpython directly for branch-at-sha since git_branch()
+        # creates at HEAD. Wrapping in a narrow helper keeps the blast
+        # radius small.
+        repo_path = ctx.get("repo_path")
+        try:
+            import git as _git
+            from src.skills.git_skill import normalize_repo_path
+            repo = _git.Repo(
+                normalize_repo_path(repo_path),
+                search_parent_directories=True,
+            )
+            if branch in [b.name for b in repo.heads]:
+                result["restore_result"] = {
+                    "ok": False,
+                    "error": f"branch '{branch}' already exists",
+                }
+                return result
+            repo.create_head(branch, sha)
+            result["restore_result"] = {
+                "ok": True, "branch": branch, "sha": sha,
+            }
+        except Exception as exc:
+            result["restore_result"] = {
+                "ok": False, "error": f"restore failed: {exc}",
+            }
+        return result
