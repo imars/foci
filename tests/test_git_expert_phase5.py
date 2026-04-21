@@ -144,6 +144,29 @@ def test_commit_flow_blocks_on_secrets(agent, tmp_path):
     assert "secret" in hints.lower()
 
 
+def test_commit_flow_blocks_on_secret_in_directory_path(agent, tmp_path):
+    """When ctx['paths'] includes a directory, recursion into the subtree
+    must still catch a secret inside a nested file."""
+    _init_repo(tmp_path)
+    subdir = tmp_path / "bundle"
+    subdir.mkdir()
+    (subdir / "nested.py").write_text(
+        'API_KEY = "abcdef1234567890abcdef"\n'
+    )
+    out = agent.process(
+        "commit changes",
+        context={
+            "repo_path": str(tmp_path),
+            "message": "feat: bundle",
+            "paths": ["bundle"],
+        },
+    )
+    r = out["commit_result"]
+    assert r["ok"] is False
+    assert "secret" in r["error"].lower()
+    assert any("nested.py" in f["path"] for f in r["secrets"])
+
+
 def test_commit_flow_skip_secret_scan_overrides_block(agent, tmp_path):
     repo = _init_repo(tmp_path)
     (tmp_path / "config.py").write_text(

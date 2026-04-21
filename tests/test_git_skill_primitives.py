@@ -309,6 +309,79 @@ def test_pre_commit_secret_scan_ignores_clean_files(tmp_path):
     assert findings == []
 
 
+def test_pre_commit_secret_scan_unreadable_file_fails_closed(
+    tmp_path, monkeypatch,
+):
+    """Unreadable files must surface as scan_error findings so the commit
+    gate blocks by default — a safety-critical scan must fail closed."""
+    _init_repo(tmp_path)
+    target = tmp_path / "protected.py"
+    target.write_text("print('ok')\n")
+
+    real_read_text = Path.read_text
+
+    def _fake_read_text(self, *a, **kw):
+        if self.name == "protected.py":
+            raise PermissionError("simulated unreadable file")
+        return real_read_text(self, *a, **kw)
+
+    monkeypatch.setattr(Path, "read_text", _fake_read_text)
+    findings = pre_commit_secret_scan(
+        paths=["protected.py"], repo_path=str(tmp_path),
+    )
+    assert any(
+        f.get("kind") == "scan_error" and f["path"] == "protected.py"
+        for f in findings
+    ), findings
+    # And the error message is captured, not swallowed.
+    scan_errors = [f for f in findings if f.get("kind") == "scan_error"]
+    assert "simulated unreadable file" in scan_errors[0]["error"]
+
+
+def test_pre_commit_secret_scan_recurses_directory(tmp_path):
+    """Passing a directory recursively scans every file under it."""
+    _init_repo(tmp_path)
+    subdir = tmp_path / "secrets_here"
+    subdir.mkdir()
+    (subdir / "nested.py").write_text(
+        'API_KEY = "abcdef1234567890abcdef"\n'
+    )
+    (subdir / "clean.py").write_text("print('hi')\n")
+    findings = pre_commit_secret_scan(
+        paths=["secrets_here"], repo_path=str(tmp_path),
+    )
+    hit_paths = {f["path"] for f in findings}
+    assert any("nested.py" in p for p in hit_paths), findings
+
+
+def test_pre_commit_secret_scan_skips_dot_git_dir(tmp_path):
+    """Walking a directory must not recurse into .git/ — pack files etc.
+    are not something a contributor would stage, and the walk would
+    otherwise be pathological."""
+    _init_repo(tmp_path)
+    # Sanity — the fixture created .git/ with content in it.
+    assert (tmp_path / ".git").is_dir()
+    findings = pre_commit_secret_scan(
+        paths=["."], repo_path=str(tmp_path),
+    )
+    for f in findings:
+        assert not f["path"].startswith(".git/"), (
+            f"secret scan leaked into .git/: {f}"
+        )
+
+
+# --- conventional-commit validator (shared helper) ------------------------
+
+def test_validate_conventional_message_happy_and_sad():
+    from src.skills.git_skill import validate_conventional_message
+    assert validate_conventional_message("feat: x") is True
+    assert validate_conventional_message("fix(scope): y") is True
+    assert validate_conventional_message("chore!: breaking") is True
+    assert validate_conventional_message("random text") is False
+    assert validate_conventional_message("") is False
+    assert validate_conventional_message(None) is False  # type: ignore[arg-type]
+
+
 # --- sanity: class surface exposes primitives -----------------------------
 
 def test_gitskill_class_exposes_primitives():

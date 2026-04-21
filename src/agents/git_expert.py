@@ -80,13 +80,14 @@ def _is_stuck_check(check: Dict[str, Any]) -> bool:
 
 
 def _validate_conventional_message(message: str) -> bool:
-    """Same conventional-commit gate git_commit enforces."""
-    import re as _re
-    return bool(_re.match(
-        r"^(feat|fix|refactor|docs|test|chore|style|perf|ci|build|revert)"
-        r"(\(\w+\))?!?: .+",
-        (message or "").strip(),
-    ))
+    """Same conventional-commit gate git_commit enforces.
+
+    Thin wrapper over git_skill.validate_conventional_message — the skill
+    owns the regex so the agent, the commit primitive, and amend() can't
+    drift apart on the accepted type set.
+    """
+    from src.skills.git_skill import validate_conventional_message
+    return validate_conventional_message(message)
 
 # Load-time schema check: every destructive intent must declare either
 # `live: true` (explicitly approved to skip the dry-run gate) or
