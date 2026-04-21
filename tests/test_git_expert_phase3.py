@@ -403,3 +403,200 @@ def test_review_flow_submit_posts_inline_comments_when_requested(agent):
     assert submit_calls[0]["event"] == "REQUEST_CHANGES"
     assert inline_calls[0]["path"] == "a.py"
     assert inline_calls[0]["line"] == 3
+
+
+# --- Phase-3.1 follow-ups: access gate, schema check, broadened
+# --- failing_check set, UNKNOWN mergeability blocker, LLM secret
+# --- redaction.
+
+def _stub_pr_merge_ready(agent, calls, base_branch=None):
+    """Stub a PR whose blocker set is empty — caller decides baseRefName."""
+    detail = {
+        "mergeStateStatus": "CLEAN", "isDraft": False,
+        "reviewDecision": "APPROVED", "mergeable": "MERGEABLE",
+    }
+    if base_branch is not None:
+        detail["baseRefName"] = base_branch
+    _stub_github(
+        agent,
+        pr_mergeable_detail=lambda number: detail,
+        pr_checks=lambda number: [
+            {"name": "build", "conclusion": "SUCCESS", "link": ""},
+        ],
+        pr_review_threads=lambda number: [],
+        branch_protection_rules=lambda branch: {"protected": False},
+        merge_pr=lambda **kw: (calls.append(kw) or {"ok": True}),
+    )
+
+
+def test_pr_merge_refuses_when_base_main_without_allowlist(agent):
+    calls = []
+    _stub_pr_merge_ready(agent, calls, base_branch="main")
+    out = agent.process("merge pr 42")
+    assert out["merge_result"]["ok"] is False
+    assert "access denied" in out["merge_result"]["error"]
+    assert calls == [], "merge_pr must not fire without an allowlisted identity"
+
+
+def test_pr_merge_proceeds_when_base_main_and_user_allowlisted(agent):
+    calls = []
+    _stub_pr_merge_ready(agent, calls, base_branch="main")
+    out = agent.process("merge pr 42", context={"user": "imars"})
+    assert out["merge_result"]["ok"] is True
+    assert calls and calls[0]["number"] == 42
+
+
+def test_pr_merge_proceeds_when_base_main_and_email_allowlisted(agent):
+    calls = []
+    _stub_pr_merge_ready(agent, calls, base_branch="main")
+    out = agent.process("merge pr 42", context={"email": "ian@foqi.org"})
+    assert out["merge_result"]["ok"] is True
+    assert calls and calls[0]["number"] == 42
+
+
+def test_pr_merge_refuses_when_base_main_and_email_not_allowlisted(agent):
+    calls = []
+    _stub_pr_merge_ready(agent, calls, base_branch="main")
+    out = agent.process("merge pr 42", context={"email": "attacker@evil.test"})
+    assert out["merge_result"]["ok"] is False
+    assert "access denied" in out["merge_result"]["error"]
+    assert calls == []
+
+
+def test_pr_merge_skips_access_gate_for_non_main_base(agent):
+    """A feature-branch merge (stacked PR workflow) must not require
+    the access-model allowlist — only main is gated."""
+    calls = []
+    _stub_pr_merge_ready(agent, calls, base_branch="feature/parent")
+    out = agent.process("merge pr 42")  # no user/email in ctx
+    assert out["merge_result"]["ok"] is True
+    assert calls and calls[0]["number"] == 42
+
+
+# --- Broadened failing_check conclusions ---------------------------------
+
+@pytest.mark.parametrize("conclusion", [
+    "FAILURE", "CANCELLED", "TIMED_OUT", "ERROR", "ACTION_REQUIRED",
+])
+def test_blockers_failing_check_covers_all_conclusions(agent, conclusion):
+    steps = _mk_steps(
+        detail={"mergeStateStatus": "CLEAN"},
+        checks=[{"name": "x", "conclusion": conclusion}],
+    )
+    codes = [b["code"] for b in agent.classify_blockers(steps)]
+    assert "failing_check" in codes, f"conclusion {conclusion} should fail"
+
+
+@pytest.mark.parametrize("conclusion", ["SUCCESS", "NEUTRAL", "SKIPPED"])
+def test_blockers_failing_check_ignores_non_failing(agent, conclusion):
+    steps = _mk_steps(
+        detail={"mergeStateStatus": "CLEAN"},
+        checks=[{"name": "x", "conclusion": conclusion}],
+    )
+    codes = [b["code"] for b in agent.classify_blockers(steps)]
+    assert "failing_check" not in codes
+
+
+# --- UNKNOWN mergeability defensive blocker ------------------------------
+
+def test_blockers_unknown_mergeability_surfaces(agent):
+    steps = _mk_steps(detail={"mergeable": "UNKNOWN", "mergeStateStatus": ""})
+    codes = [b["code"] for b in agent.classify_blockers(steps)]
+    assert "unknown_mergeability" in codes
+
+
+def test_pr_merge_refuses_on_unknown_mergeability(agent):
+    """Defensive: GitHub returning UNKNOWN while recomputing must not
+    let pr_merge slip through as 'no blockers'."""
+    calls = []
+    _stub_github(
+        agent,
+        pr_mergeable_detail=lambda number: {
+            "mergeable": "UNKNOWN", "mergeStateStatus": "",
+            "baseRefName": "main",
+        },
+        pr_checks=lambda number: [],
+        pr_review_threads=lambda number: [],
+        branch_protection_rules=lambda branch: {"protected": False},
+        merge_pr=lambda **kw: (calls.append(kw) or {"ok": True}),
+    )
+    out = agent.process("merge pr 42", context={"user": "imars"})
+    assert out["merge_result"]["ok"] is False
+    assert "refusing to merge" in out["merge_result"]["error"]
+    assert calls == []
+
+
+# --- LLM secret redaction ------------------------------------------------
+
+class _RedactionCapturingLLM:
+    """Test LLM that remembers the prompt it was invoked with so we can
+    assert secrets were redacted before the outbound LLM call."""
+    def __init__(self):
+        self.last_diff_seen = None
+
+    def invoke(self, messages):
+        self.last_diff_seen = messages[0].content
+        return SimpleNamespace(content=json.dumps({
+            "severity": "comment", "summary": "ok",
+            "inline_comments": [],
+        }))
+
+
+def test_llm_review_draft_redacts_secrets_before_invocation():
+    llm = _RedactionCapturingLLM()
+    agent = GitExpertAgent(llm=llm)
+    diff = (
+        "diff --git a/app.py b/app.py\n"
+        "+AWS_KEY = \"AKIAIOSFODNN7EXAMPLE\"\n"
+        "+token = \"ghp_" + "a" * 36 + "\"\n"
+    )
+    _stub_review(agent, diff, [{"path": "app.py"}])
+    agent.process("review pr 42")
+    prompt_seen = llm.last_diff_seen
+    assert "AKIAIOSFODNN7EXAMPLE" not in prompt_seen
+    assert "ghp_" + "a" * 36 not in prompt_seen
+    assert "[REDACTED_SECRET]" in prompt_seen
+    # Deterministic scan still surfaces the originals to the caller
+    # (scan runs against the raw diff, not the redacted copy).
+    # (Verified in test_review_flow_secret_scan_surfaces_in_findings.)
+
+
+# --- YAML schema check ---------------------------------------------------
+
+def test_schema_check_refuses_destructive_without_phase_or_live(tmp_path):
+    """A destructive intent missing both `live: true` and `phase:` must
+    fail at module-import time. Uses a fresh module loader so we can
+    rebuild CONFIG from a temporary bad YAML."""
+    import importlib
+    import importlib.util
+    import sys
+
+    src_module = sys.modules["src.agents.git_expert"]
+    src_path = src_module.__file__
+    yaml_path = tmp_path / "git_expert.yaml"
+    # Minimal YAML with ONE destructive intent missing both markers.
+    yaml_path.write_text(
+        "name: test\nversion: \"0.0\"\n"
+        "intents:\n"
+        "  - name: evil\n"
+        "    summary: bad\n"
+        "    keywords: []\n"
+        "    recipe: evil\n"
+        "    destructive: true\n"
+        "recipes:\n"
+        "  evil: {description: x, steps: []}\n"
+        "access_model:\n"
+        "  main_push_allowed_users: []\n"
+        "  main_push_allowed_emails: []\n"
+        "prompt_templates: {classifier_system: \"x\"}\n"
+    )
+    # Patch the BOOTSTRAP_PATH so a fresh import sees our bad YAML.
+    spec = importlib.util.spec_from_file_location("_gx_test_load", src_path)
+    mod = importlib.util.module_from_spec(spec)
+    import unittest.mock as _mock
+    with _mock.patch.object(
+        __import__("pathlib").Path, "__truediv__",
+        lambda self, other: yaml_path if other == "git_expert.yaml" else self / other,
+    ):
+        with pytest.raises(RuntimeError, match="must declare either 'live: true'"):
+            spec.loader.exec_module(mod)
