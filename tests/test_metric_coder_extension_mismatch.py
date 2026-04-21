@@ -221,6 +221,33 @@ def test_event_matches_missing_payload():
     ) is False
 
 
+def test_event_matches_false_positive_vs_session_level():
+    """Demonstrates the per-event / session-level asymmetry documented
+    on ``event_matches``. A session whose manifest_name carries a Lisp
+    cue but whose project_slug is generic will be FLAGGED by the
+    per-event classifier (slug has no cue → mismatch) but CLEARED by
+    session-level ``session_fires`` (manifest has cue → not a
+    mismatch). The harness should prefer ``measure()`` for authoritative
+    rates; this test locks the asymmetry in so the docstring stays
+    honest.
+    """
+    build_event = _event(
+        "priority-queue-session", "build_outcome",
+        project_slug="priority-queue",  # generic slug, no cue
+        success=True,
+        output_file="out/priority-queue/v1/priority-queue.lisp",
+    )
+    arch_event = _event(
+        "priority-queue-session", "architect_decomposition",
+        project_slug="priority-queue",
+        manifest_name="priority_queue_common_lisp",  # cue IS in manifest
+    )
+    # Per-event classifier: flags (it can't see the manifest).
+    assert event_matches(build_event) is True
+    # Session-level: clears (manifest carries the cue).
+    assert session_fires([arch_event, build_event]) is False
+
+
 # ---------------------------------------------------------------------------
 # measure() over a synthetic log
 # ---------------------------------------------------------------------------

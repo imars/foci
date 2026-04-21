@@ -156,18 +156,38 @@ def event_matches(event: Dict) -> bool:
     This mirrors the approach output_file_exists takes for a
     session-shaped regression: return True on the marker event and
     let the runner de-dupe by session_id.
+
+    Divergence from session-level ``measure()`` — not strictly
+    conservative. The per-event classifier sees only ``project_slug``
+    on a single event; session-level ``measure()`` sees
+    ``manifest_name ∪ project_slug`` across the whole session. That
+    asymmetry can cut both ways:
+
+    * **False-negative** relative to session view: the historical
+      slicer aggregates by session, so a niche-extension build_outcome
+      whose slug happens to carry a cue is cleared here even if the
+      session's manifest_name would also have cleared it — no miss in
+      that case. But if a session has multiple build_outcomes and only
+      some carry a cue-bearing slug, the slicer may miss the session
+      depending on dedup order. Observed harness rate 0.0305 vs
+      session-level 0.3333 on the current corpus reflects this
+      under-count.
+    * **False-positive** relative to session view: a session whose
+      manifest_name carries a Lisp cue (e.g.
+      ``priority_queue_common_lisp``) but whose project_slug is
+      generic (``priority-queue``) will be flagged here — the
+      classifier can't see the manifest — while session-level
+      ``measure()`` correctly clears it.
+
+    Use session-level ``measure()`` for authoritative rates. The
+    per-event classifier exists so the harness can slice an explicit
+    ``[start, end)`` event range without re-running the full metric.
     """
     if event.get("event_type") != "build_outcome":
         return False
     out = (event.get("payload") or {}).get("output_file") or ""
     if not _niche_extension(out):
         return False
-    # We don't have the architect event in hand; approximate using
-    # project_slug on this event alone. Misses manifest-only cues, but
-    # historical slicing aggregates by session so the session-level
-    # check in _metric_on_window picks up the full predicate when it
-    # iterates events. The one-event path here is conservative: any
-    # event the full check would flag, this flags too.
     project_slug = event.get("project_slug") or ""
     return not _has_language_cue(project_slug)
 

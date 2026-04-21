@@ -309,52 +309,35 @@ class PARuntime:
         return None
 
     def _learn_extension(self, ext: str, query: str) -> None:
-        """Persist a newly discovered extension to pa_runtime.yaml so future
-        runs don't need the LLM call."""
+        """Log (but do NOT persist) a newly discovered extension.
+
+        The historical behaviour was to extract query tokens and persist
+        ``lang_extensions[ext] = [token, token]`` to pa_runtime.yaml so
+        future runs short-circuit the LLM call. That was unsafe: the
+        upstream ``infer_extension`` LLM fallback has observed
+        hallucinations (PR #387, P2 ``bench-expression-evaluator`` —
+        parenthesised arithmetic biased the LLM toward ``.lisp``), and
+        persisting the hallucinated extension with query-derived
+        keywords meant the next similar prompt would hit the cache and
+        silently repeat the mistake, without even re-invoking the LLM
+        that might otherwise course-correct.
+
+        Gating this path on session success + tester validation (the
+        "only learn when the session landed and the tester validated
+        the extension's content class" option) is the right
+        structural fix but requires post-session state carrying that
+        doesn't exist at this call site. Until that's wired up, this
+        function is a no-op for persistence — the extension is still
+        used for this session (``_infer_extension`` returns it), but
+        nothing is written to disk. The yaml stays curated by hand.
+        """
         from src.utils.llm_utils import is_source_extension
         if not is_source_extension(ext):
             print(f"⚠️ [PA] Refusing to learn non-source extension: {ext}")
             return
-        try:
-            # Extract a keyword from the query to use as the match term
-            import re as _re
-            words = _re.findall(r'\b[a-z]{2,}\b', query.lower())
-            stop = {"a", "an", "the", "of", "for", "to", "and", "in", "on", "with",
-                    "produce", "create", "build", "make", "implement", "write",
-                    "generate", "program", "that", "using", "please", "output",
-                    "counts", "count", "file", "code", "simple", "basic", "new"}
-            keywords = [w for w in words if w not in stop][:2]
-            if not keywords:
-                return
-            # Update the in-memory config
-            lang_ext = _BOOTSTRAP.setdefault("lang_extensions", {})
-            if ext not in lang_ext:
-                lang_ext[ext] = keywords
-                # Persist to YAML
-                with open(BOOTSTRAP_PATH, encoding="utf-8") as f:
-                    content = f.read()
-                # Append under lang_extensions
-                entry = f"  {ext}: [{', '.join(keywords)}]\n"
-                if "lang_extensions:" in content:
-                    # Insert before the next top-level key (line starting without indent)
-                    lines = content.split("\n")
-                    insert_idx = None
-                    in_lang = False
-                    for i, line in enumerate(lines):
-                        if line.startswith("lang_extensions:"):
-                            in_lang = True
-                            continue
-                        if in_lang:
-                            if line and not line.startswith(" ") and not line.startswith("#"):
-                                insert_idx = i
-                                break
-                    if insert_idx is not None:
-                        lines.insert(insert_idx, entry.rstrip())
-                        with open(BOOTSTRAP_PATH, "w", encoding="utf-8") as f:
-                            f.write("\n".join(lines))
-                        print(f"📝 [PA] Learned new extension: {ext} → {keywords} (saved to pa_runtime.yaml)")
-        except Exception as e:
-            print(f"⚠️ [PA] Failed to persist extension {ext}: {e}")
+        print(f"[PA] LLM-inferred extension {ext} (not persisted — "
+              f"pa_runtime.yaml is hand-curated to avoid hallucination "
+              f"poisoning; see _learn_extension docstring)")
 
     def _derive_filename(self, manifest: Dict, user_input: str) -> str:
         combined_text = user_input
