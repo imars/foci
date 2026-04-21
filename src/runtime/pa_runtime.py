@@ -26,6 +26,7 @@ from src.utils.llm_utils import classify_complexity, infer_extension
 from src.agents.tester import TesterAgent
 from src.agents.researcher import ResearcherAgent
 from src.agents.architect import ArchitectAgent
+from src.agents.git_expert import GitExpertAgent
 from src.types.agent_state import AgentState
 from src.observation import EventType, Layer, call_context, record as _obs_record
 
@@ -136,6 +137,7 @@ class PARuntime:
         self.tester = TesterAgent(llm=self.llm_provider.llm, signal_bus=self.signal_bus)
         self.researcher = ResearcherAgent({}, self.llm_provider, self.llm_provider.llm)
         self.architect = ArchitectAgent({}, self.llm_provider, self.llm_provider.llm, mode=self.mode)
+        self.git_expert = GitExpertAgent({}, self.llm_provider, self.llm_provider.llm)
         self.vector_memory = get_vector_memory()
         self.graph = self._build_graph()
         self.out_dir = Path("out").resolve()
