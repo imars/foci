@@ -301,6 +301,25 @@ class GitExpertAgent:
         self, args: Dict[str, Any], pr_number: Optional[int],
         ctx: Dict[str, Any],
     ) -> Dict[str, Any]:
+        """Substitute `{placeholder}` values in a recipe's args dict.
+
+        Contract for None-drop (introduced in Phase 4):
+
+        When a placeholder resolves to None (either `pr_number` is None
+        or `ctx` has no entry for the key), the argument is **omitted
+        from the returned dict** rather than passed through as None.
+        This lets the skill method's own default (e.g.
+        `find_lost_commits(since_minutes=60)`) take effect instead of
+        being shadowed by an explicit None.
+
+        Invariant every new placeholder-using recipe must uphold: the
+        target skill method must accept the argument as a keyword with
+        a sensible default, OR the recipe must declare the ctx key in
+        `requires:` so upstream validation rejects missing inputs
+        before they reach here. Any placeholder whose skill-side default
+        is meaningful-different-from-None must be audited against this
+        change before being introduced.
+        """
         out: Dict[str, Any] = {}
         for k, v in args.items():
             if isinstance(v, str) and v.startswith("{") and v.endswith("}"):
@@ -309,8 +328,6 @@ class GitExpertAgent:
                     resolved = pr_number
                 else:
                     resolved = ctx.get(key)
-                # Drop unresolved placeholders so the skill's own
-                # default kicks in (vs. passing None and overriding it).
                 if resolved is None:
                     continue
                 out[k] = resolved
@@ -937,6 +954,18 @@ class GitExpertAgent:
                 return result
 
             base = ctx.get("base") or "main"
+            # Reject flag-like values before handing to git. gitpython
+            # passes args as argv (no shell), so this isn't a shell-
+            # injection surface — but `--exec` et al. would still be
+            # interpreted as git options and confuse the rebase.
+            if base.startswith("-"):
+                result.update({
+                    "ok": False,
+                    "error": (
+                        f"invalid base {base!r}: must not start with '-'"
+                    ),
+                })
+                return result
             rebase_out = self.git.rebase_onto(base=base, repo_path=repo_path)
             result["base"] = base
             result["rebase_output"] = rebase_out
@@ -1122,9 +1151,15 @@ class GitExpertAgent:
             }
             return result
         # Refuse to create a branch at a sha we didn't surface. Prevents
-        # the recover flow being used as a generic branch-creator.
-        if not any(sha == e.get("full_sha") or sha.startswith(e.get("sha", ""))
-                   for e in lost):
+        # the recover flow being used as a generic branch-creator. The
+        # `e.get("sha")` truthy-guard is load-bearing: `startswith("")`
+        # returns True for every sha, so an entry with a missing/empty
+        # short sha must not participate in the membership check.
+        if not any(
+            sha == e.get("full_sha")
+            or (e.get("sha") and sha.startswith(e["sha"]))
+            for e in lost
+        ):
             result["restore_result"] = {
                 "ok": False,
                 "error": f"sha {sha!r} is not in the lost-commits list",
