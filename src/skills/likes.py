@@ -29,6 +29,18 @@ from pathlib import Path
 from typing import Optional
 
 from src.skills.slug_resolver import project_dir
+from src.skills.slug_tokens import (
+    SLUG_STOPWORDS,
+    significant_tokens,
+    slugs_share_tokens,
+)
+
+# Backward-compat aliases — older tests / callers imported the
+# underscored names directly from this module. The canonical location
+# is now ``src.skills.slug_tokens``.
+_CLUSTER_STOPWORDS = SLUG_STOPWORDS
+_significant_tokens = significant_tokens
+_slugs_same_cluster = slugs_share_tokens
 
 LIKES_FILENAME = ".likes.json"
 PREFERENCES_FILENAME = ".preferences.json"
@@ -113,63 +125,6 @@ def _reactions_path(slug: str, sub_project: Optional[str],
 def _prefs_path(slug: str, sub_project: Optional[str],
                 out_root: str = "out") -> Path:
     return Path(project_dir(slug, sub_project, out_root)) / PREFERENCES_FILENAME
-
-
-# Stopwords stripped before token-overlap cluster matching. Mirrors
-# the set used in ``runtime_wrapper._determine_iterative_mode`` (which
-# decides whether two turns belong to the same project). A slug like
-# ``fix-mathjax-preview`` should share a cluster with ``mathjax-editor``
-# — the discriminating token is ``mathjax``, not ``fix`` or ``preview``.
-# Keeping both sets in sync is intentional: the likes cluster match
-# and the iterative-mode gate should agree on what counts as "same
-# project", so a user pin mirrors what the pipeline already infers.
-_CLUSTER_STOPWORDS = frozenset({
-    # Structural filler
-    "the", "a", "an",
-    # Language / format
-    "latex", "html", "python", "web", "app", "js", "javascript",
-    "template", "document", "file", "code", "script",
-    # Generic/empty qualifiers
-    "simple", "basic", "new", "test", "hello", "world",
-    # Action-verb prefixes the slug picker leans on when the prompt
-    # is a fix request rather than a fresh build — these muddy the
-    # cluster boundary if left in.
-    "fix", "update", "build", "add", "make", "create",
-    # Project-neutral containers
-    "project", "demo", "example", "sample",
-})
-
-
-def _significant_tokens(slug: str) -> frozenset[str]:
-    """Split a slug into kebab-tokens and strip non-discriminating ones.
-
-    An empty slug or one that consists entirely of stopwords returns
-    an empty frozenset; callers treat that as "can't cluster reliably"
-    and fall back to exact-slug matching or decline to redirect.
-    """
-    if not slug:
-        return frozenset()
-    return frozenset(
-        t for t in slug.split("-")
-        if t and t not in _CLUSTER_STOPWORDS
-    )
-
-
-def _slugs_same_cluster(slug_a: str, slug_b: str) -> bool:
-    """Two slugs share a cluster iff their significant-token sets
-    overlap. This is strictly more permissive than the earlier prefix
-    heuristic (``rubiks-cube-demo`` ≈ ``rubiks-cube-sim`` via the
-    ``rubiks`` prefix) AND catches the conv6 acceptance-test case
-    (``fix-mathjax-preview`` ≈ ``mathjax-editor`` via the ``mathjax``
-    token) that the prefix check missed.
-    """
-    if not slug_a or not slug_b or slug_a == slug_b:
-        return slug_a == slug_b and bool(slug_a)
-    a = _significant_tokens(slug_a)
-    b = _significant_tokens(slug_b)
-    if not a or not b:
-        return False
-    return bool(a & b)
 
 
 def _cluster_id(slug: str) -> str:
