@@ -622,24 +622,47 @@ class PARuntime:
                     )
         # Anti-slug-spawn (design §1.1 + §2.8, Rubik's mitigation).
         # If the slug picker would have spawned a fresh slug (no
-        # versioned dirs under it) but a sibling in the same prefix
-        # cluster has a fresh active like, redirect to the liked
-        # sibling so the fix turn builds v{N+1} there rather than
-        # inventing a new project.
+        # versioned dirs under it), try two complementary lookups
+        # before committing to a new slug:
+        #   1. cluster-sibling — any slug with overlapping significant
+        #      tokens that holds a fresh active like. Handles the
+        #      common case (``fix-mathjax-preview`` ↔ ``mathjax-editor``)
+        #      where the slugs share a discriminating token.
+        #   2. index-description — the cross-slug likes index
+        #      (``out/likes_index.json``) queried by the current
+        #      prompt's tokens. Handles deep-history cases where the
+        #      pinned slug shares no token with the active one (the
+        #      Rubik's case: user says "the one with the nice rotation
+        #      handling" three weeks later).
+        # The log line names which path fired so telemetry can
+        # distinguish recall-by-cluster from recall-by-description.
         if (target_mode != "in_place" and not workspace_root
                 and pinned_version is None and task_slug):
             if self._latest_version_number(task_slug, sub_project) is None:
-                from src.skills.likes import find_cluster_like
-                cluster_like = find_cluster_like(task_slug,
-                                                 out_root=str(self.out_dir))
-                if cluster_like is not None:
+                from src.skills.likes import (
+                    find_cluster_like,
+                    find_like_by_description,
+                )
+                redirect_like = find_cluster_like(
+                    task_slug, out_root=str(self.out_dir))
+                redirect_path = "cluster-sibling"
+                if redirect_like is None:
+                    # Description-based fallback. ``min_overlap=2``
+                    # matches the design §2.8 confidence bar — a
+                    # single shared token between prompt and stored
+                    # keywords is too noisy to override slug routing.
+                    redirect_like = find_like_by_description(
+                        user_query,
+                        out_root=str(self.out_dir),
+                        min_overlap=2)
+                    redirect_path = "index-description"
+                if redirect_like is not None:
                     print(
-                        f"[PA] ⎘ anti-slug-spawn: redirecting "
-                        f"{task_slug} → {cluster_like.slug} "
-                        f"(cluster has fresh like on "
-                        f"{cluster_like.base_version})")
-                    task_slug = cluster_like.slug
-                    sub_project = cluster_like.sub_project
+                        f"[PA] ⎘ anti-slug-spawn ({redirect_path}): "
+                        f"redirecting {task_slug} → {redirect_like.slug} "
+                        f"(fresh like on {redirect_like.base_version})")
+                    task_slug = redirect_like.slug
+                    sub_project = redirect_like.sub_project
         # Per-version reactions (design: docs/design/per_version_likes.md).
         # When the user has NOT explicitly referenced a version via a
         # nested out/<slug>/v<N>/ path, consult .likes.json for a like
