@@ -80,6 +80,48 @@ CANDIDATES: Dict[str, Candidate] = {
         metric_id="output_file_exists",
         observed_count=4,
     ),
+    # P2 from miner pass 2 (out/miner/reports/2026-04-21-01-09-next-steps.md).
+    # Registered for measurement but NOT landed as a coder rule — the fix
+    # surface is upstream of the coder (pa_runtime._infer_extension via
+    # src.utils.llm_utils._EXTENSION_PROMPT). Promoting a coder
+    # negative-example here would be measurement-theatre: the coder has
+    # no latitude to change the extension it was handed. See the
+    # provenance record under out/miner/promotions/ for the full
+    # diagnosis and next-review plan.
+    "p2-coder-extension-pin": Candidate(
+        id="p2-coder-extension-pin",
+        # Recorded as coder_negative_example for now so the M3 harness's
+        # gate-eligible set (design §6 authority levels (a)/(b)) can
+        # measure the baseline. Kind is provisional — if/when a
+        # planner-prompt promotion path lands, this candidate moves to
+        # that kind and the rule text follows. No invariant text is
+        # promoted in this PR; the rule field is a placeholder that
+        # would only be appended to the coder prompt if a reviewer
+        # re-classifies the candidate as coder-shaped.
+        kind="coder_negative_example",
+        rule=(
+            "[DEFERRED] The architect's manifest and the target filename's extension "
+            "should not contradict. When the user_request does not explicitly name a "
+            "niche target language (Lisp, Scheme, Clojure, Haskell, Elixir, etc.), the "
+            "coder MUST not emit output to a niche-language extension unless the "
+            "architect's decomposition manifest carries an explicit cue for it."
+        ),
+        source_report="out/miner/reports/2026-04-21-01-09-next-steps.md",
+        source_sessions=[
+            "bench-expression-evaluator-default-1776714438",
+            "bench-conways-life-lisp-1776715631",
+        ],
+        miner_note=(
+            "Planner-adjacent LLM extension classifier (pa_runtime._infer_extension + "
+            "_EXTENSION_PROMPT) hallucinated .lisp from parenthesised arithmetic text. "
+            "Architect manifest_name carried no lisp cue; coder wrote .lisp anyway "
+            "because target_filename was pinned at pipeline-init. Fix surface is the "
+            "classifier prompt, not the coder — deferred pending a planner-prompt "
+            "promotion path."
+        ),
+        metric_id="coder_extension_mismatch",
+        observed_count=2,
+    ),
 }
 
 
@@ -377,6 +419,9 @@ def _run_baseline_metric(metric_id: str, window: str) -> Dict:
     """
     if metric_id == "output_file_exists":
         from src.learner.metrics.output_file_exists import measure
+        return measure(window=window)
+    if metric_id == "coder_extension_mismatch":
+        from src.learner.metrics.coder_extension_mismatch import measure
         return measure(window=window)
     raise ValueError(f"unknown metric_id: {metric_id!r}")
 

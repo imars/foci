@@ -197,6 +197,12 @@ def _load_builtin_metrics() -> None:
             event_matches as _ofe_cls,
         )
         register_metric("output_file_exists", _ofe, _ofe_cls)
+    if "coder_extension_mismatch" not in METRIC_DISPATCH:
+        from src.learner.metrics.coder_extension_mismatch import (
+            measure as _cem,
+            event_matches as _cem_cls,
+        )
+        register_metric("coder_extension_mismatch", _cem, _cem_cls)
 
 
 # ---------------------------------------------------------------------------
