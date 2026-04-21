@@ -66,6 +66,7 @@ DEFAULT_PROMOTIONS_YAML = Path("src/agents/coder_promotions.yaml")
 # ≤ baseline-rate. Configurable per-run via CLI; candidate-specific
 # thresholds can live on the Candidate dataclass in a later PR.
 DEFAULT_MAX_POST_RATE_DELTA = 0.0  # post <= baseline
+DEFAULT_MIN_SESSIONS = 10  # per side; below this, gate returns partial rather than risk a 1/1-vs-0/1 flip clearing a promotion
 DEFAULT_WINDOW = "7d"
 
 
@@ -162,18 +163,40 @@ def load_replay_set(name_or_path: str, search_dir: Path = DEFAULT_REPLAY_SET_DIR
 # metric modules know nothing about eval. Mirrors the dispatch shape in
 # promotions.py::_run_baseline_metric so both paths land on the same
 # measurement code.
+#
+# METRIC_DISPATCH runs the metric end-to-end (window-based).
+# METRIC_CLASSIFIERS exposes the per-event classifier so historical
+# mode can slice an explicit [start, end) without round-tripping
+# through the metric's window-parsing API. Every registered metric
+# must provide both — see `_load_builtin_metrics` for the shape.
 METRIC_DISPATCH: Dict[str, Callable[..., Dict[str, Any]]] = {}
+METRIC_CLASSIFIERS: Dict[str, Callable[[Dict[str, Any]], bool]] = {}
 
 
-def register_metric(metric_id: str, fn: Callable[..., Dict[str, Any]]) -> None:
+def register_metric(
+    metric_id: str,
+    fn: Callable[..., Dict[str, Any]],
+    event_matches: Optional[Callable[[Dict[str, Any]], bool]] = None,
+) -> None:
+    """Register a metric's window-level measure fn and per-event classifier.
+
+    ``event_matches`` is required for historical-mode slicing. Metrics
+    that only need window-level measurement can pass None, but they
+    won't be available to :func:`historical_slice`.
+    """
     METRIC_DISPATCH[metric_id] = fn
+    if event_matches is not None:
+        METRIC_CLASSIFIERS[metric_id] = event_matches
 
 
 def _load_builtin_metrics() -> None:
     """Lazy-register metrics so importing eval.py never pulls heavy deps."""
     if "output_file_exists" not in METRIC_DISPATCH:
-        from src.learner.metrics.output_file_exists import measure as _ofe
-        METRIC_DISPATCH["output_file_exists"] = _ofe
+        from src.learner.metrics.output_file_exists import (
+            measure as _ofe,
+            event_matches as _ofe_cls,
+        )
+        register_metric("output_file_exists", _ofe, _ofe_cls)
 
 
 # ---------------------------------------------------------------------------
@@ -214,12 +237,12 @@ def _metric_on_window(
     appear, we extend their APIs rather than forking this helper.
     """
     _load_builtin_metrics()
-    if metric_id != "output_file_exists":
-        # Generic path would dispatch by id; for v1 we only have one.
+    event_matches = METRIC_CLASSIFIERS.get(metric_id)
+    if event_matches is None:
         raise ValueError(
-            f"historical-mode eval only supports metric_id='output_file_exists' in v1 "
-            f"(got {metric_id!r}). Extend src.learner.eval._metric_on_window when a "
-            f"second metric lands."
+            f"no historical-mode classifier registered for metric_id={metric_id!r}. "
+            f"Known: {sorted(METRIC_CLASSIFIERS)}. "
+            f"Register via src.learner.eval.register_metric(metric_id, measure_fn, event_matches_fn)."
         )
     # Import lazily to keep the module cheap to load.
     from src.learner.miner import (
@@ -228,7 +251,6 @@ def _metric_on_window(
         _session_key,
         load_events,
     )
-    from src.learner.metrics.output_file_exists import event_matches
 
     if log_paths is None:
         roots = _candidate_roots()
@@ -419,22 +441,55 @@ def compute_verdict(
     baseline: SliceResult,
     post: SliceResult,
     max_post_rate_delta: float = DEFAULT_MAX_POST_RATE_DELTA,
+    min_sessions: int = DEFAULT_MIN_SESSIONS,
 ) -> EvalVerdict:
     """Pure function of the two slice results — no I/O, testable.
 
     Rules:
-      * If either side is empty (0 sessions), mark ``partial`` and
-        do NOT pass. An unmeasurable delta can't satisfy a gate.
+      * If either side has fewer than ``min_sessions`` sessions, mark
+        ``partial`` and do NOT pass. Distinguishes three sub-cases so
+        the reason string can guide the caller:
+          - empty_post: novel candidate with no post-promotion data
+            (historical mode can't gate an un-landed candidate — live
+            mode is the fix once wired).
+          - empty_baseline: candidate was measured post but never pre
+            (unusual — implies metric didn't exist before promotion).
+          - insufficient_data: both sides non-empty but at least one
+            below ``min_sessions`` — a 1/1 vs 0/1 flip would otherwise
+            clear vacuously. Pass ``min_sessions=0`` to disable.
       * Else compare ``post.rate - baseline.rate <= threshold``.
     """
     delta = round(post.regression_rate - baseline.regression_rate, 4)
-    partial = baseline.is_empty or post.is_empty
-    if partial:
-        which = []
-        if baseline.is_empty:
-            which.append("baseline")
-        if post.is_empty:
-            which.append("post")
+    # Three partial sub-cases, ordered most-specific first.
+    partial_reason: Optional[str] = None
+    if post.is_empty and not baseline.is_empty:
+        partial_reason = (
+            f"empty_post: no post-slice data for candidate "
+            f"(baseline={baseline.sessions_total} sessions, post=0). "
+            f"Historical mode can't gate an un-landed candidate in v1 — "
+            f"requires live mode once wired."
+        )
+    elif baseline.is_empty and not post.is_empty:
+        partial_reason = (
+            f"empty_baseline: no pre-slice data "
+            f"(baseline=0 sessions, post={post.sessions_total}). "
+            f"Metric may not have existed before the cut date."
+        )
+    elif baseline.is_empty and post.is_empty:
+        partial_reason = (
+            "both slices empty — candidate never observed in the "
+            "observation log window"
+        )
+    elif (baseline.sessions_total < min_sessions
+          or post.sessions_total < min_sessions):
+        partial_reason = (
+            f"insufficient_data: baseline={baseline.sessions_total}, "
+            f"post={post.sessions_total}, min_sessions={min_sessions}. "
+            f"Small-n comparisons (e.g. 1/1 vs 0/1) flip vacuously — "
+            f"pass --min-sessions=0 to gate anyway, or wait for more data."
+        )
+
+    if partial_reason is not None:
         return EvalVerdict(
             candidate_id=candidate_id,
             metric_id=metric_id,
@@ -444,7 +499,7 @@ def compute_verdict(
             delta=delta,
             threshold=max_post_rate_delta,
             passes=False,
-            reason=f"partial: {','.join(which)} slice empty — no data to gate on",
+            reason=f"partial: {partial_reason}",
             partial=True,
         )
     passes = delta <= max_post_rate_delta
@@ -700,6 +755,7 @@ def evaluate(
     log_paths: Optional[Iterable[Path]] = None,
     promotions_path: Path = DEFAULT_PROMOTIONS_YAML,
     max_post_rate_delta: float = DEFAULT_MAX_POST_RATE_DELTA,
+    min_sessions: int = DEFAULT_MIN_SESSIONS,
     live_submit_fn: Optional[Callable[[ReplayTask], Dict[str, Any]]] = None,
 ) -> EvalReport:
     """Run the harness and return a structured report.
@@ -773,6 +829,7 @@ def evaluate(
         baseline=baseline,
         post=post,
         max_post_rate_delta=max_post_rate_delta,
+        min_sessions=min_sessions,
     )
     gate = gate_decision(verdict, cand.kind)
 
@@ -824,6 +881,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--promotions-path", type=Path, default=DEFAULT_PROMOTIONS_YAML)
     p.add_argument("--max-post-rate-delta", type=float, default=DEFAULT_MAX_POST_RATE_DELTA,
                    help="Gate threshold — max allowed (post - baseline) rate (default 0.0 = must not regress).")
+    p.add_argument("--min-sessions", type=int, default=DEFAULT_MIN_SESSIONS,
+                   help=(
+                       f"Minimum sessions per side to gate (default {DEFAULT_MIN_SESSIONS}). "
+                       f"Below this, the verdict is 'partial' rather than a possibly-vacuous "
+                       f"small-n pass/fail. Pass 0 to gate regardless of sample size."
+                   ))
     p.add_argument("--report-root", type=Path, default=DEFAULT_REPORT_ROOT)
     p.add_argument("--no-write", action="store_true",
                    help="Skip writing the report file; print the verdict and exit.")
@@ -862,6 +925,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             log_paths=args.log_path,
             promotions_path=args.promotions_path,
             max_post_rate_delta=args.max_post_rate_delta,
+            min_sessions=args.min_sessions,
         )
     except NotImplementedError as e:
         print(f"[eval] live mode not fully wired in v1: {e}", file=sys.stderr)
@@ -882,9 +946,12 @@ def main(argv: Optional[List[str]] = None) -> int:
             "metric": report.metric_id,
             "mode": report.mode,
             "baseline_rate": v.baseline.regression_rate,
+            "baseline_sessions": v.baseline.sessions_total,
             "post_rate": v.post.regression_rate,
+            "post_sessions": v.post.sessions_total,
             "delta": v.delta,
             "threshold": v.threshold,
+            "min_sessions": args.min_sessions,
             "passes": v.passes,
             "partial": v.partial,
             "reason": v.reason,
@@ -895,7 +962,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     else:
         badge = "PASS" if v.passes else ("PARTIAL" if v.partial else "FAIL")
         print(f"[eval] {badge} candidate={report.candidate_id} "
-              f"baseline={v.baseline.regression_rate:.4f} post={v.post.regression_rate:.4f} "
+              f"baseline={v.baseline.regression_rate:.4f} (n={v.baseline.sessions_total}) "
+              f"post={v.post.regression_rate:.4f} (n={v.post.sessions_total}) "
               f"delta={v.delta:+.4f} threshold={v.threshold:+.4f}")
         print(f"[eval] {v.reason}")
         print(f"[eval] gate: blocks_promotion={report.gate.get('blocks_promotion')} — {report.gate.get('note')}")

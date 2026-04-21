@@ -302,6 +302,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--eval-max-delta", type=float, default=0.0,
                    help="Threshold for --eval-gate: max allowed (post - baseline) "
                         "regression rate (default: 0.0 = must not regress).")
+    p.add_argument("--eval-min-sessions", type=int, default=None,
+                   help="Minimum sessions per side before the eval gate clears. "
+                        "Below this the verdict is 'partial' and the gate blocks "
+                        "(default: src.learner.eval.DEFAULT_MIN_SESSIONS). Pass 0 "
+                        "to gate regardless of sample size.")
     p.add_argument("--eval-report-root", type=Path, default=None,
                    help="Where --eval-gate writes its report (default: "
                         "src.learner.eval.DEFAULT_REPORT_ROOT).")
@@ -326,6 +331,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 mode=args.eval_mode,
                 window=args.eval_window,
                 max_post_rate_delta=args.eval_max_delta,
+                min_sessions=args.eval_min_sessions,
                 promotions_path=args.promotions_path,
                 report_root=args.eval_report_root,
             )
@@ -381,6 +387,7 @@ def _run_eval_gate(
     mode: str,
     window: str,
     max_post_rate_delta: float,
+    min_sessions: Optional[int],
     promotions_path: Path,
     report_root: Optional[Path] = None,
 ) -> bool:
@@ -391,7 +398,9 @@ def _run_eval_gate(
     harness can never break the standard ``promote`` path — the gate is
     opt-in via ``--eval-gate``.
     """
-    from src.learner.eval import DEFAULT_REPORT_ROOT, evaluate, write_report
+    from src.learner.eval import (
+        DEFAULT_MIN_SESSIONS, DEFAULT_REPORT_ROOT, evaluate, write_report,
+    )
 
     report = evaluate(
         candidate_id=candidate_id,
@@ -399,6 +408,9 @@ def _run_eval_gate(
         window=window,
         promotions_path=promotions_path,
         max_post_rate_delta=max_post_rate_delta,
+        min_sessions=(
+            DEFAULT_MIN_SESSIONS if min_sessions is None else min_sessions
+        ),
     )
     v = report.verdict
     path = write_report(report, report_root=report_root or DEFAULT_REPORT_ROOT)

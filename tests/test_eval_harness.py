@@ -190,7 +190,8 @@ def test_compute_verdict_partial_when_baseline_empty():
     )
     assert v.partial is True
     assert v.passes is False
-    assert "baseline" in v.reason
+    assert "empty_baseline" in v.reason
+    assert "baseline=0" in v.reason
 
 
 def test_compute_verdict_partial_when_post_empty():
@@ -201,7 +202,8 @@ def test_compute_verdict_partial_when_post_empty():
     )
     assert v.partial is True
     assert v.passes is False
-    assert "post" in v.reason
+    assert "empty_post" in v.reason
+    assert "un-landed" in v.reason or "live mode" in v.reason
 
 
 # ---------------------------------------------------------------------------
@@ -344,6 +346,7 @@ def test_historical_slice_end_to_end_verdict(synthetic_log: Path):
         mode="historical",
         baseline=slices["baseline"],
         post=slices["post"],
+        min_sessions=0,  # synthetic log is tiny — bypass the sample guard
     )
     assert verdict.passes is True
     assert verdict.delta < 0                    # rate fell
@@ -460,6 +463,7 @@ def test_evaluate_historical_end_to_end(synthetic_log: Path, tmp_path: Path):
         window="7d",
         log_paths=[synthetic_log],
         promotions_path=prom,
+        min_sessions=0,  # synthetic log is tiny — bypass the sample guard
     )
     assert report.verdict.passes is True
     assert report.gate["blocks_promotion"] is False
@@ -551,3 +555,165 @@ def test_render_report_partial_shows_warning():
     )
     body = render_report(report)
     assert "PARTIAL" in body
+
+
+# ---------------------------------------------------------------------------
+# Min-sample-size guard — small-n protection from vacuous pass/fail flips
+# ---------------------------------------------------------------------------
+
+def test_compute_verdict_blocks_when_baseline_below_min_sessions():
+    """baseline=5 vs post=50 looks like a clear pass on rate alone, but
+    5 sessions is too small to trust — gate blocks and explains why."""
+    v = compute_verdict(
+        candidate_id="x", metric_id="m", mode="historical",
+        baseline=_slice("baseline", 5, 0),    # 0.0 on 5 sessions
+        post=_slice("post", 50, 0),           # 0.0 on 50 sessions
+        min_sessions=10,
+    )
+    assert v.partial is True
+    assert v.passes is False
+    assert "insufficient_data" in v.reason
+    assert "baseline=5" in v.reason
+
+
+def test_compute_verdict_blocks_when_post_below_min_sessions():
+    v = compute_verdict(
+        candidate_id="x", metric_id="m", mode="historical",
+        baseline=_slice("baseline", 50, 5),
+        post=_slice("post", 3, 0),
+        min_sessions=10,
+    )
+    assert v.partial is True
+    assert "insufficient_data" in v.reason
+    assert "post=3" in v.reason
+
+
+def test_compute_verdict_clears_when_both_meet_min_sessions():
+    v = compute_verdict(
+        candidate_id="x", metric_id="m", mode="historical",
+        baseline=_slice("baseline", 10, 5),
+        post=_slice("post", 10, 1),
+        min_sessions=10,
+    )
+    assert v.partial is False
+    assert v.passes is True
+
+
+def test_compute_verdict_min_sessions_zero_disables_guard():
+    """Operator escape hatch for tiny-corpus exploration or CI smoke."""
+    v = compute_verdict(
+        candidate_id="x", metric_id="m", mode="historical",
+        baseline=_slice("baseline", 1, 1),      # 1/1 = 100%
+        post=_slice("post", 1, 0),              # 0/1 = 0%
+        min_sessions=0,
+    )
+    assert v.partial is False
+    assert v.passes is True                     # vacuous clear, but caller asked for it
+
+
+def test_compute_verdict_small_n_trap_blocked_by_default():
+    """The motivating case from the #410 review: 1/1 vs 0/1 should NOT
+    clear under the default config, even though delta is negative."""
+    v = compute_verdict(
+        candidate_id="x", metric_id="m", mode="historical",
+        baseline=_slice("baseline", 1, 1),
+        post=_slice("post", 1, 0),
+        # min_sessions intentionally default
+    )
+    assert v.partial is True
+    assert v.passes is False
+    assert "insufficient_data" in v.reason
+
+
+def test_compute_verdict_novel_candidate_reason_mentions_live_mode():
+    """Empty post slice (novel candidate) produces the distinct
+    empty_post reason that points at live mode as the fix."""
+    v = compute_verdict(
+        candidate_id="x", metric_id="m", mode="historical",
+        baseline=_slice("baseline", 50, 3),
+        post=_slice("post", 0, 0),
+    )
+    assert v.partial is True
+    assert "empty_post" in v.reason
+    assert "live mode" in v.reason or "un-landed" in v.reason
+
+
+def test_evaluate_threads_min_sessions_from_caller(synthetic_log, tmp_path):
+    """Integration guard: the min_sessions param must reach compute_verdict
+    through evaluate()'s signature, not be silently ignored."""
+    prom = tmp_path / "coder_promotions.yaml"
+    prom.write_text(yaml.safe_dump({
+        "invariants": [{
+            "id": "output-file-exists",
+            "kind": "coder_negative_example",
+            "rule": "fake",
+            "promoted_at": "2026-04-20",
+        }],
+    }), encoding="utf-8")
+
+    # Default min_sessions (10) blocks on synthetic log.
+    report_default = evaluate(
+        candidate_id="output-file-exists",
+        mode="historical",
+        window="7d",
+        log_paths=[synthetic_log],
+        promotions_path=prom,
+    )
+    assert report_default.verdict.partial is True
+
+    # Explicit min_sessions=0 lets the same data through.
+    report_zero = evaluate(
+        candidate_id="output-file-exists",
+        mode="historical",
+        window="7d",
+        log_paths=[synthetic_log],
+        promotions_path=prom,
+        min_sessions=0,
+    )
+    assert report_zero.verdict.partial is False
+
+
+# ---------------------------------------------------------------------------
+# METRIC_CLASSIFIERS registry — multi-metric readiness
+# ---------------------------------------------------------------------------
+
+def test_metric_classifiers_registry_round_trips():
+    """Registering a second metric's event_matches fn must land it in
+    METRIC_CLASSIFIERS without affecting the first metric's entry."""
+    from src.learner.eval import (
+        METRIC_CLASSIFIERS, METRIC_DISPATCH, _load_builtin_metrics,
+        register_metric,
+    )
+    _load_builtin_metrics()
+    assert "output_file_exists" in METRIC_CLASSIFIERS
+    assert "output_file_exists" in METRIC_DISPATCH
+
+    try:
+        register_metric(
+            "fake_metric",
+            fn=lambda **kw: {"sessions_total": 0, "regression_rate": 0.0,
+                             "sessions_with_regression": 0},
+            event_matches=lambda ev: ev.get("kind") == "fake_hit",
+        )
+        assert "fake_metric" in METRIC_DISPATCH
+        assert "fake_metric" in METRIC_CLASSIFIERS
+        # First metric still resolvable.
+        assert METRIC_CLASSIFIERS["output_file_exists"] is not \
+            METRIC_CLASSIFIERS["fake_metric"]
+    finally:
+        # Don't leak the fake metric into other tests in the module.
+        METRIC_DISPATCH.pop("fake_metric", None)
+        METRIC_CLASSIFIERS.pop("fake_metric", None)
+
+
+def test_metric_on_window_rejects_unknown_metric_id():
+    """Unknown metric_id must produce a clear error, not the old hard-
+    coded 'v1 only supports output_file_exists' message."""
+    from datetime import datetime, timezone
+    from src.learner.eval import _metric_on_window
+    with pytest.raises(ValueError, match="no historical-mode classifier"):
+        _metric_on_window(
+            "never-registered-metric",
+            start=datetime(2026, 4, 1, tzinfo=timezone.utc),
+            end=datetime(2026, 4, 8, tzinfo=timezone.utc),
+        )
