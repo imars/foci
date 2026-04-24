@@ -30,6 +30,7 @@ from src.observation import (
     prompt_shape_hash as _obs_prompt_shape_hash,
     record as _obs_record,
 )
+from src.api.loki_planner import LokiActionPlan, plan  # ← Loki planner integration
 from .db_visualiser import DatabaseVisualiser  # ← Database Visualiser component
 from .output_preview import OutputPreview      # ← Output Preview component
 
@@ -237,12 +238,43 @@ class Assistant:
                 f"Focus complete. File: {filename}\nPreview: {preview}\nSuccess: {result.get('success')}",
                 is_focus_result=True,
             )
-        else:
-            # ── DEFAULT: conversation ─────────────────────
-            # Clear any pending topic if the user moved on
-            if pending_topic and not is_confirmation:
-                self._pending_topic = None
-            reply = self._generate_loki_reply(user_input)
+        # ── LOKI PLANNER INTEGRATION (Proactivity Level 1) ─────────────────────
+        elif self.proactivity >= 1:
+            # Convert history to planner format (last 6 turns)
+            planner_history = []
+            for item in self.history[-12:]:  # Last 6 turns (2 messages per turn)
+                if item.startswith("Human: "):
+                    planner_history.append({"role": "human", "content": item[7:]})
+                elif item.startswith("Assistant: "):
+                    planner_history.append({"role": "assistant", "content": item[12:]})
+
+            # Call Loki planner to analyze intent and decide on actions
+            llm = self._llm_provider.get_llm(remote=True)
+            try:
+                action_plan = plan(
+                    user_prompt=user_input,
+                    conversation_history=planner_history,
+                    notes=[],
+                    deferred=[],
+                    proactivity=self.proactivity,
+                    llm=llm,
+                    last_result=None
+                )
+
+                if action_plan.run_pipeline and len(action_plan.actions) > 0:
+                    # This is a task that needs the full pipeline
+                    print(f"🚀 [Loki Proactive] Running pipeline for: {user_input[:60]}...")
+                    reply = action_plan.reply
+                    # Launch the pipeline in background (simplified for now)
+                    self._launch_pipeline_from_plan(action_plan, user_input)
+                else:
+                    # Simple conversation - just use the planner's reply
+                    reply = action_plan.reply
+
+            except Exception as e:
+                print(f"⚠️ [Loki Planner Error] {e}")
+                # Fallback to simple conversation
+                reply = self._generate_loki_reply(user_input)
 
         self.history.append(f"Assistant: {reply}")
         self._update_rolling_summary()
@@ -254,6 +286,23 @@ class Assistant:
         ])
 
         return reply
+
+    def _launch_pipeline_from_plan(self, action_plan, user_input):
+        """Launch the Foci pipeline based on Loki's action plan."""
+        # For now, treat this as equivalent to a !focus command
+        # This is a simplified implementation - in production, we'd parse the actions
+        task_id, init_state = self.runtime.add_task(user_input)
+        # Run the pipeline in background (this could be async in future)
+        result = self.runtime.run(init_state, max_steps=self.max_steps_focus)
+        self.focus_count += 1
+        memory.set("focus_count", self.focus_count)
+        manifest = result.get("generated_manifest", {})
+        filename = self._derive_filename(manifest, user_input)
+        preview = result.get("output_file", "unknown")
+        self._last_output_file = preview
+        self.output_preview._current_file = preview
+
+        print(f"✅ [Loki Proactive] Pipeline complete: {filename}, Preview: {preview}")
 
     def cli_loop(self):
         self.console.print(Panel(self.greeting, title=f"[bold green]{self.name}[/bold green]"))
