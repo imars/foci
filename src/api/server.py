@@ -1850,6 +1850,93 @@ async def get_tasks_history():
     return {"tasks": list(reversed(tasks[-50:]))}
 
 
+@app.get("/api/async/tasks")
+async def list_async_tasks():
+    """List all async tasks."""
+    from src.agents.assistant.async_runtime import get_async_task_manager
+    manager = get_async_task_manager()
+    tasks = manager.list_tasks()
+
+    return {
+        "tasks": [{
+            "task_id": task.task_id,
+            "status": task.status.value,
+            "progress": task.progress,
+            "created_at": task.created_at,
+            "updated_at": task.updated_at,
+            "user_input": task.user_input[:100] + "..." if len(task.user_input) > 100 else task.user_input
+        } for task in tasks]
+    }
+
+
+@app.get("/api/async/tasks/{task_id}")
+async def get_async_task_status(task_id: str):
+    """Get status of a specific async task."""
+    from src.agents.assistant.async_runtime import get_async_task_manager
+    manager = get_async_task_manager()
+
+    task = manager.get_task_status(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+
+    return {
+        "task_id": task.task_id,
+        "status": task.status.value,
+        "progress": task.progress,
+        "created_at": task.created_at,
+        "updated_at": task.updated_at,
+        "user_input": task.user_input,
+        "result": task.result,
+        "error": task.error
+    }
+
+
+@app.delete("/api/async/tasks/{task_id}")
+async def cancel_async_task(task_id: str):
+    """Cancel an async task."""
+    from src.agents.assistant.async_runtime import get_async_task_manager
+    manager = get_async_task_manager()
+
+    success = manager.cancel_task(task_id)
+    if not success:
+        raise HTTPException(status_code=404, detail="Task not found or already completed")
+
+    return {"success": True, "message": f"Task {task_id[:8]}... cancelled"}
+
+
+@app.get("/api/async/tasks/sse")
+async def async_tasks_sse(request: Request):
+    """Server-Sent Events endpoint for real-time async task updates."""
+    from src.agents.assistant.async_runtime import get_async_task_manager
+    manager = get_async_task_manager()
+
+    async def event_stream():
+        last_id = 0
+        while True:
+            # Check for new updates
+            tasks = manager.list_tasks()
+            current_id = hash(frozenset(task.task_id for task in tasks))
+
+            if current_id != last_id:
+                yield {
+                    "data": json.dumps([{
+                        "task_id": task.task_id,
+                        "status": task.status.value,
+                        "progress": task.progress,
+                        "updated_at": task.updated_at
+                    } for task in tasks])
+                }
+                last_id = current_id
+
+            await asyncio.sleep(1)
+
+            # Check if client disconnected
+            if await request.is_disconnected():
+                break
+
+    return StreamingResponse(event_stream(), media_type="text/event-stream")
+
+
 # Dashboard route — serve from ui/public or out/
 # ── Browser automation (Chrome extension bridge) ────────────────────
 
