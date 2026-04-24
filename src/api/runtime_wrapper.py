@@ -2828,7 +2828,7 @@ class EventEmittingRuntime(PARuntime):
         elif agent_name == "triage":
             from src.agents.foci import FociAgent
             from src.runtime.agent_spawner import get_spawner
-            foci_agent = FociAgent()
+            foci_agent = FociAgent(getattr(self, 'skill_registry', None), getattr(self, 'agent_registry', None))
             result = foci_agent.run_triage_cycle(spawner=get_spawner())
             return f"Triage complete: {result}"
         elif agent_name == "learner":
