@@ -71,4 +71,13 @@ out/miner/*
 # candidate actually move the measured metric?"
 !out/miner/eval/
 !out/miner/eval/*.md
+
+# Claude AI
+.claude/*
+!.claude/settings.json.example
+.openclaude-profile.json
+
+# External tools
+tools/arc/data/
+
 *.pth
