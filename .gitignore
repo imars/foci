@@ -61,4 +61,11 @@ out/miner/*
 !out/miner/reports/*.md
 !out/miner/promotions/
 !out/miner/promotions/*.md
-*.pth
+# Claude AI
+.claude/*
+!.claude/settings.json.example
+.openclaude-profile.json
+
+# External tools
+tools/arc/data/
+
