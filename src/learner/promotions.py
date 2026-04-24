@@ -80,6 +80,48 @@ CANDIDATES: Dict[str, Candidate] = {
         metric_id="output_file_exists",
         observed_count=4,
     ),
+    # P2 from miner pass 2 (out/miner/reports/2026-04-21-01-09-next-steps.md).
+    # Registered for measurement but NOT landed as a coder rule — the fix
+    # surface is upstream of the coder (pa_runtime._infer_extension via
+    # src.utils.llm_utils._EXTENSION_PROMPT). Promoting a coder
+    # negative-example here would be measurement-theatre: the coder has
+    # no latitude to change the extension it was handed. See the
+    # provenance record under out/miner/promotions/ for the full
+    # diagnosis and next-review plan.
+    "p2-coder-extension-pin": Candidate(
+        id="p2-coder-extension-pin",
+        # Recorded as coder_negative_example for now so the M3 harness's
+        # gate-eligible set (design §6 authority levels (a)/(b)) can
+        # measure the baseline. Kind is provisional — if/when a
+        # planner-prompt promotion path lands, this candidate moves to
+        # that kind and the rule text follows. No invariant text is
+        # promoted in this PR; the rule field is a placeholder that
+        # would only be appended to the coder prompt if a reviewer
+        # re-classifies the candidate as coder-shaped.
+        kind="coder_negative_example",
+        rule=(
+            "[DEFERRED] The architect's manifest and the target filename's extension "
+            "should not contradict. When the user_request does not explicitly name a "
+            "niche target language (Lisp, Scheme, Clojure, Haskell, Elixir, etc.), the "
+            "coder MUST not emit output to a niche-language extension unless the "
+            "architect's decomposition manifest carries an explicit cue for it."
+        ),
+        source_report="out/miner/reports/2026-04-21-01-09-next-steps.md",
+        source_sessions=[
+            "bench-expression-evaluator-default-1776714438",
+            "bench-conways-life-lisp-1776715631",
+        ],
+        miner_note=(
+            "Planner-adjacent LLM extension classifier (pa_runtime._infer_extension + "
+            "_EXTENSION_PROMPT) hallucinated .lisp from parenthesised arithmetic text. "
+            "Architect manifest_name carried no lisp cue; coder wrote .lisp anyway "
+            "because target_filename was pinned at pipeline-init. Fix surface is the "
+            "classifier prompt, not the coder — deferred pending a planner-prompt "
+            "promotion path."
+        ),
+        metric_id="coder_extension_mismatch",
+        observed_count=2,
+    ),
 }
 
 
@@ -286,6 +328,30 @@ def main(argv: Optional[List[str]] = None) -> int:
                    help="Window for the baseline metric query (default 7d).")
     p.add_argument("--skip-baseline", action="store_true",
                    help="Skip the baseline metric query (useful in tests).")
+    # M3 authority-level gate. Off by default for backward compatibility —
+    # the existing --skip-baseline path still works. Opt-in because the
+    # eval harness is new and the first weeks of real use need the human
+    # in the loop while we calibrate the threshold for novel candidates.
+    p.add_argument("--eval-gate", action="store_true",
+                   help="Run the M3 eval harness before promoting. If the harness "
+                        "verdict blocks (per src.learner.eval.gate_decision), the "
+                        "promotion is aborted. Only coder_negative_example and "
+                        "tester_rule kinds are gate-eligible per design §6.")
+    p.add_argument("--eval-mode", choices=["historical", "live"], default="historical",
+                   help="Mode for --eval-gate (default: historical).")
+    p.add_argument("--eval-window", default="7d",
+                   help="Window for --eval-gate historical slices (default: 7d).")
+    p.add_argument("--eval-max-delta", type=float, default=0.0,
+                   help="Threshold for --eval-gate: max allowed (post - baseline) "
+                        "regression rate (default: 0.0 = must not regress).")
+    p.add_argument("--eval-min-sessions", type=int, default=None,
+                   help="Minimum sessions per side before the eval gate clears. "
+                        "Below this the verdict is 'partial' and the gate blocks "
+                        "(default: src.learner.eval.DEFAULT_MIN_SESSIONS). Pass 0 "
+                        "to gate regardless of sample size.")
+    p.add_argument("--eval-report-root", type=Path, default=None,
+                   help="Where --eval-gate writes its report (default: "
+                        "src.learner.eval.DEFAULT_REPORT_ROOT).")
     p.add_argument("--dry-run", action="store_true",
                    help="Compute what would land without writing anything.")
     args = p.parse_args(argv)
@@ -296,6 +362,27 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"  - {cid} ({c.kind}, {c.observed_count} sessions)")
             print(f"      source: {c.source_report}")
         return 0 if args.list else 2
+
+    # M3 gate runs BEFORE baseline collection and BEFORE any YAML write.
+    # The gate's job is to stop the landing; everything below is
+    # measurement + provenance only.
+    if args.eval_gate:
+        try:
+            blocked = _run_eval_gate(
+                candidate_id=args.candidate,
+                mode=args.eval_mode,
+                window=args.eval_window,
+                max_post_rate_delta=args.eval_max_delta,
+                min_sessions=args.eval_min_sessions,
+                promotions_path=args.promotions_path,
+                report_root=args.eval_report_root,
+            )
+        except Exception as e:                                              # noqa: BLE001
+            print(f"[promotions] eval gate raised: {type(e).__name__}: {e}", file=sys.stderr)
+            return 4
+        if blocked:
+            print(f"[promotions] BLOCKED by --eval-gate — promotion aborted.", file=sys.stderr)
+            return 1
 
     baseline: Optional[Dict] = None
     if not args.skip_baseline:
@@ -333,7 +420,54 @@ def _run_baseline_metric(metric_id: str, window: str) -> Dict:
     if metric_id == "output_file_exists":
         from src.learner.metrics.output_file_exists import measure
         return measure(window=window)
+    if metric_id == "coder_extension_mismatch":
+        from src.learner.metrics.coder_extension_mismatch import measure
+        return measure(window=window)
     raise ValueError(f"unknown metric_id: {metric_id!r}")
+
+
+def _run_eval_gate(
+    *,
+    candidate_id: str,
+    mode: str,
+    window: str,
+    max_post_rate_delta: float,
+    min_sessions: Optional[int],
+    promotions_path: Path,
+    report_root: Optional[Path] = None,
+) -> bool:
+    """Invoke `src.learner.eval.evaluate` and print the verdict.
+
+    Returns True if the gate blocks (promotion should abort), False if
+    it clears or is inapplicable. Import is lazy so that a broken eval
+    harness can never break the standard ``promote`` path — the gate is
+    opt-in via ``--eval-gate``.
+    """
+    from src.learner.eval import (
+        DEFAULT_MIN_SESSIONS, DEFAULT_REPORT_ROOT, evaluate, write_report,
+    )
+
+    report = evaluate(
+        candidate_id=candidate_id,
+        mode=mode,
+        window=window,
+        promotions_path=promotions_path,
+        max_post_rate_delta=max_post_rate_delta,
+        min_sessions=(
+            DEFAULT_MIN_SESSIONS if min_sessions is None else min_sessions
+        ),
+    )
+    v = report.verdict
+    path = write_report(report, report_root=report_root or DEFAULT_REPORT_ROOT)
+    badge = "PASS" if v.passes else ("PARTIAL" if v.partial else "FAIL")
+    print(f"[promotions/eval-gate] {badge} baseline={v.baseline.regression_rate:.4f} "
+          f"post={v.post.regression_rate:.4f} delta={v.delta:+.4f} "
+          f"threshold={v.threshold:+.4f}")
+    print(f"[promotions/eval-gate] {v.reason}")
+    print(f"[promotions/eval-gate] gate: blocks_promotion={report.gate.get('blocks_promotion')} "
+          f"— {report.gate.get('note')}")
+    print(f"[promotions/eval-gate] report: {path}")
+    return bool(report.gate.get("blocks_promotion"))
 
 
 if __name__ == "__main__":

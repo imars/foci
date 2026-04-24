@@ -25,6 +25,7 @@ import json
 import os
 import re
 import sys
+import time
 from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -38,12 +39,12 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 # behaviour they affect.
 # ---------------------------------------------------------------------------
 
-DEFAULT_MODEL = "claude-sonnet-4-5"           # Sonnet 4.5 — conservative default that all accounts can reach.
+DEFAULT_MODEL = "claude-sonnet-4-5"           # Sonnet 4.5 — only used by the direct anthropic/openrouter callers. The runtime route ignores this and lets the pipeline pool choose.
 DEFAULT_WINDOW_DAYS = 7                       # Design §8 M1 — weekly cadence.
 DEFAULT_TOKEN_CEILING = 120_000               # Total input+output across all 4 categories.
 DEFAULT_MAX_OUTPUT_TOKENS = 4096              # Per-category output cap.
 DEFAULT_REPORT_ROOT = Path("out/miner/reports")
-DEFAULT_PROVIDER = "auto"                     # auto|anthropic|openrouter — auto prefers anthropic then openrouter.
+DEFAULT_PROVIDER = "runtime"                  # runtime|auto|anthropic|openrouter — 'runtime' routes through src.runtime.llm_provider's health-aware pool (PR #<runtime-wire>); direct callers remain for override.
 
 CATEGORY_ORDER = [
     "regression_classes",
@@ -57,6 +58,19 @@ CATEGORY_TITLE = {
     "tester_rules":         "Tester rules",
     "candidate_skills":     "Candidate skills",
     "decomposition_priors": "Decomposition priors",
+}
+
+# Per-category capability hints. These are currently declarative — the
+# pipeline's ProviderHealthRegistry + model_selector already pick by
+# health, latency, and complexity tier, and there's no capability schema
+# in config/model_priority.yaml yet. We surface the hints in the report
+# so when a capability schema lands (follow-up), wiring becomes a local
+# edit to _runtime_caller rather than a prompt-contract change.
+CATEGORY_CAPABILITIES = {
+    "regression_classes":   ["long_context", "structured_markdown"],
+    "tester_rules":         ["long_context", "structured_markdown"],
+    "candidate_skills":     ["structured_markdown"],
+    "decomposition_priors": ["structured_markdown"],
 }
 
 
@@ -100,6 +114,10 @@ class CategoryResult:
     input_tokens: int
     output_tokens: int
     error: Optional[str] = None
+    # Which provider actually served the call. Populated by the runtime
+    # caller; None for the direct callers (anthropic/openrouter — their
+    # identity is already in the report's `model` field).
+    served_by: Optional[str] = None
 
 
 @dataclass
@@ -115,6 +133,10 @@ class MinerReport:
     token_ceiling: int
     aborted: bool = False
     abort_reason: Optional[str] = None
+    # Which provider mode was used. 'runtime' means categories.served_by is
+    # the actual provider per call; 'anthropic'/'openrouter'/'auto' means
+    # the model field above is the truthful identifier.
+    provider_mode: Optional[str] = None
     # schema v2 — rolled up from EventType.PROVIDER_CALL events. Empty
     # list if the window has no provider_call events (logs predate v2).
     provider_spend: List["ProviderSpendRow"] = field(default_factory=list)
@@ -504,8 +526,13 @@ def provider_spend_stats(events: List[Dict[str, Any]]) -> List[ProviderSpendRow]
 # LLM call
 # ---------------------------------------------------------------------------
 
-LlmCallable = Callable[[str, str, int], Tuple[str, int, int]]
-"""(system, user, max_tokens) -> (text, input_tokens, output_tokens).
+LlmCallable = Callable[[str, str, int], Tuple[str, int, int, Optional[str]]]
+"""(system, user, max_tokens) -> (text, input_tokens, output_tokens, served_by).
+
+``served_by`` is the provider name that actually handled the call when the
+miner routes via the runtime pool (e.g. ``"cerebras"``, ``"mistral"``),
+or ``None`` for the direct Anthropic / OpenRouter callers where the
+provider identity is already implicit in the report's ``model`` field.
 
 Error sentinel: if the returned text starts with ``LLM_ERROR_PREFIX``,
 ``run_miner`` treats the category as failed — it records the text as
@@ -522,7 +549,7 @@ def _anthropic_caller(model: str) -> LlmCallable:
     import anthropic
     client = anthropic.Anthropic()
 
-    def call(system: str, user: str, max_tokens: int) -> Tuple[str, int, int]:
+    def call(system: str, user: str, max_tokens: int) -> Tuple[str, int, int, Optional[str]]:
         try:
             resp = client.messages.create(
                 model=model,
@@ -545,9 +572,9 @@ def _anthropic_caller(model: str) -> LlmCallable:
                 + getattr(resp.usage, "cache_creation_input_tokens", 0)
             )
             out_tok = getattr(resp.usage, "output_tokens", 0)
-            return (text, int(in_tok), int(out_tok))
+            return (text, int(in_tok), int(out_tok), None)
         except Exception as e:                                              # noqa: BLE001
-            return (f"{LLM_ERROR_PREFIX}anthropic call failed: {type(e).__name__}: {e}", 0, 0)
+            return (f"{LLM_ERROR_PREFIX}anthropic call failed: {type(e).__name__}: {e}", 0, 0, None)
 
     return call
 
@@ -562,13 +589,13 @@ def _openrouter_caller(model: str) -> LlmCallable:
     api_key = os.environ.get("OPENROUTER_API_KEY")
     if not api_key:
         def _noop(_s, _u, _m):
-            return ("[miner] OPENROUTER_API_KEY unset", 0, 0)
+            return ("[miner] OPENROUTER_API_KEY unset", 0, 0, None)
         return _noop
     if "/" not in model:
         model = f"anthropic/{model}"
     client = OpenAI(base_url="https://openrouter.ai/api/v1", api_key=api_key)
 
-    def call(system: str, user: str, max_tokens: int) -> Tuple[str, int, int]:
+    def call(system: str, user: str, max_tokens: int) -> Tuple[str, int, int, Optional[str]]:
         try:
             resp = client.chat.completions.create(
                 model=model,
@@ -582,9 +609,96 @@ def _openrouter_caller(model: str) -> LlmCallable:
             usage = getattr(resp, "usage", None)
             in_tok = int(getattr(usage, "prompt_tokens", 0) or 0)
             out_tok = int(getattr(usage, "completion_tokens", 0) or 0)
-            return (text, in_tok, out_tok)
+            return (text, in_tok, out_tok, None)
         except Exception as e:                                              # noqa: BLE001
-            return (f"{LLM_ERROR_PREFIX}openrouter call failed: {type(e).__name__}: {e}", 0, 0)
+            return (f"{LLM_ERROR_PREFIX}openrouter call failed: {type(e).__name__}: {e}", 0, 0, None)
+
+    return call
+
+
+def _runtime_caller(capabilities: Optional[List[str]] = None) -> LlmCallable:
+    """Route miner calls through src.runtime.llm_provider's pre-warmed pool.
+
+    Pipeline-agnostic: the miner no longer assumes a specific provider.
+    Iteration order follows ``_REMOTE_PROVIDERS`` in llm_provider.py, filtered
+    by ``ProviderHealthRegistry.is_available()`` so rate-limited / 402'd /
+    403'd providers are skipped. On failure we call ``record_failure()`` with
+    the same error classifier the main pipeline uses, so the miner's traffic
+    contributes to the shared health signal instead of running in a silo.
+
+    ``capabilities`` is currently informational — the pipeline's selector
+    routes by complexity tier and health, not by explicit capability flags.
+    Wired up here so a future capability schema in model_priority.yaml is
+    a local edit.
+    """
+    try:
+        from src.runtime.llm_provider import (
+            _REMOTE_PROVIDERS,
+            _classify_error,
+            _extract_usage,
+            _get_provider_pool,
+        )
+        from src.runtime.provider_health import ProviderHealthRegistry
+        from langchain_core.messages import HumanMessage, SystemMessage
+    except ImportError as e:
+        def _no_runtime(_s, _u, _m, _err=str(e)):
+            return (f"{LLM_ERROR_PREFIX}runtime pipeline import failed: {_err}", 0, 0, None)
+        return _no_runtime
+
+    pool = _get_provider_pool()
+    if not pool:
+        def _no_pool(_s, _u, _m):
+            return (
+                f"{LLM_ERROR_PREFIX}runtime pool is empty — no provider credentials in env",
+                0, 0, None,
+            )
+        return _no_pool
+
+    health = ProviderHealthRegistry.get_instance()
+    # Ordered provider name list from the pipeline registry, intersected
+    # with what actually got built in the pool (envs set + SDK available).
+    ordered = [name for (name, *_) in _REMOTE_PROVIDERS if name in pool]
+
+    def call(system: str, user: str, max_tokens: int) -> Tuple[str, int, int, Optional[str]]:
+        messages = [SystemMessage(content=system), HumanMessage(content=user)]
+        attempts: List[str] = []
+        for name in ordered:
+            if not health.is_available(name):
+                attempts.append(f"{name}:unavailable")
+                continue
+            llm = pool.get(name)
+            if llm is None:
+                continue
+            start = time.time()
+            try:
+                # max_tokens honours the per-category remaining budget. Some
+                # providers need it as model_kwargs rather than top-level; we
+                # try top-level first and fall back if the SDK complains.
+                try:
+                    resp = llm.invoke(messages, max_tokens=max_tokens)
+                except TypeError:
+                    resp = llm.invoke(messages)
+            except Exception as exc:                                        # noqa: BLE001
+                latency_ms = (time.time() - start) * 1000
+                err_type = _classify_error(str(exc))
+                health.record_failure(name, err_type)
+                attempts.append(f"{name}:{err_type}")
+                print(f"[miner] runtime call to {name} failed ({err_type}): {type(exc).__name__}: {str(exc)[:120]}", file=sys.stderr)
+                continue
+            latency_ms = (time.time() - start) * 1000
+            health.record_success(name, latency_ms)
+            usage = _extract_usage(resp)
+            text = (getattr(resp, "content", "") or "").strip() or "[miner] empty response from model"
+            return (
+                text,
+                int(usage.get("input_tokens") or 0),
+                int(usage.get("output_tokens") or 0),
+                name,
+            )
+        return (
+            f"{LLM_ERROR_PREFIX}all runtime providers failed — attempts: {', '.join(attempts) or '(none)'}",
+            0, 0, None,
+        )
 
     return call
 
@@ -592,11 +706,17 @@ def _openrouter_caller(model: str) -> LlmCallable:
 def _default_claude_caller(model: str, provider: str = DEFAULT_PROVIDER) -> LlmCallable:
     """Build an LLM caller, selecting a provider.
 
-    `provider="auto"` prefers the Anthropic SDK if ANTHROPIC_API_KEY is
-    set, otherwise falls through to OpenRouter (which routes to Claude
-    models when the model ID is anthropic-namespaced).
+    - ``runtime`` (default): route via src.runtime.llm_provider's pool, which
+      is health-aware, round-robin-capable, and honors the pipeline's circuit
+      breaker. Pipeline-agnostic; no Claude assumption.
+    - ``auto``: legacy behaviour — direct Anthropic SDK if ANTHROPIC_API_KEY,
+      else direct OpenRouter. Kept as an override for runs that need a
+      Claude-specific prompt contract.
+    - ``anthropic`` / ``openrouter``: hard overrides for the direct callers.
     """
     resolved = provider
+    if resolved == "runtime":
+        return _runtime_caller()
     if resolved == "auto":
         if os.environ.get("ANTHROPIC_API_KEY"):
             resolved = "anthropic"
@@ -604,7 +724,7 @@ def _default_claude_caller(model: str, provider: str = DEFAULT_PROVIDER) -> LlmC
             resolved = "openrouter"
         else:
             def _no_key(_s, _u, _m):
-                return (f"{LLM_ERROR_PREFIX}no LLM credentials: set ANTHROPIC_API_KEY or OPENROUTER_API_KEY", 0, 0)
+                return (f"{LLM_ERROR_PREFIX}no LLM credentials: set ANTHROPIC_API_KEY or OPENROUTER_API_KEY, or use --provider runtime", 0, 0, None)
             return _no_key
 
     if resolved == "anthropic":
@@ -612,13 +732,13 @@ def _default_claude_caller(model: str, provider: str = DEFAULT_PROVIDER) -> LlmC
             return _anthropic_caller(model)
         except ImportError as e:
             def _no_sdk(_s, _u, _m, _err=str(e)):
-                return (f"{LLM_ERROR_PREFIX}anthropic SDK import failed: {_err}", 0, 0)
+                return (f"{LLM_ERROR_PREFIX}anthropic SDK import failed: {_err}", 0, 0, None)
             return _no_sdk
     if resolved == "openrouter":
         return _openrouter_caller(model)
 
     def _unknown(_s, _u, _m, _p=resolved):
-        return (f"{LLM_ERROR_PREFIX}unknown provider: {_p}", 0, 0)
+        return (f"{LLM_ERROR_PREFIX}unknown provider: {_p}", 0, 0, None)
     return _unknown
 
 
@@ -815,7 +935,14 @@ def run_miner(
                 continue
             user = CATEGORY_PROMPT_FN[name](summaries)
             mx = min(max_output_tokens, remaining)
-            text, in_tok, out_tok = caller(SYSTEM_PROMPT, user, mx)
+            result = caller(SYSTEM_PROMPT, user, mx)
+            # 4-tuple is the post-runtime-wire shape; older callers returned
+            # a 3-tuple. Accept both so test fixtures aren't forced to update.
+            if len(result) == 4:
+                text, in_tok, out_tok, served_by = result
+            else:
+                text, in_tok, out_tok = result
+                served_by = None
             total_in += in_tok
             total_out += out_tok
             # If the caller signalled failure, record it as `error` so the
@@ -826,7 +953,7 @@ def run_miner(
                 err = text[len(LLM_ERROR_PREFIX):].strip()
             categories.append(CategoryResult(
                 name=name, markdown=text, input_tokens=in_tok,
-                output_tokens=out_tok, error=err,
+                output_tokens=out_tok, error=err, served_by=served_by,
             ))
 
     return MinerReport(
@@ -842,6 +969,7 @@ def run_miner(
         aborted=aborted,
         abort_reason=abort_reason,
         provider_spend=provider_spend_stats(events),
+        provider_mode=provider,
     )
 
 
@@ -859,7 +987,20 @@ def render_report(report: MinerReport, summaries: List[SessionSummary]) -> str:
     lines.append("## Run metadata\n")
     lines.append(f"- Window: last `{report.window}`")
     lines.append(f"- Project filter: `{report.project_filter or 'none'}`")
-    lines.append(f"- Model: `{report.model}`")
+    if report.provider_mode == "runtime":
+        # Model field is meaningless here — the runtime pool picks whichever
+        # healthy provider is first in _REMOTE_PROVIDERS. Per-category actual
+        # provider is shown under each section; roll it up in the metadata
+        # too so readers don't have to hunt.
+        served = [c.served_by for c in report.categories if c.served_by]
+        uniq = sorted(set(served)) if served else []
+        if uniq:
+            lines.append(f"- Provider mode: `runtime` (health-aware pool) — categories served by: {', '.join(f'`{p}`' for p in uniq)}")
+        else:
+            lines.append(f"- Provider mode: `runtime` (health-aware pool) — no successful calls")
+    else:
+        lines.append(f"- Provider mode: `{report.provider_mode or 'auto'}`")
+        lines.append(f"- Model: `{report.model}`")
     lines.append(f"- Token ceiling: `{report.token_ceiling:,}`")
     lines.append(f"- Tokens used: `{report.total_input_tokens:,}` in + `{report.total_output_tokens:,}` out = `{report.total_input_tokens + report.total_output_tokens:,}` total")
     if report.aborted:
@@ -935,6 +1076,14 @@ def render_report(report: MinerReport, summaries: List[SessionSummary]) -> str:
     # Category sections.
     for cat in report.categories:
         lines.append(f"## {CATEGORY_TITLE[cat.name]}\n")
+        caps = CATEGORY_CAPABILITIES.get(cat.name)
+        meta_bits: List[str] = []
+        if caps:
+            meta_bits.append(f"Capabilities: {', '.join(f'`{c}`' for c in caps)}")
+        if cat.served_by:
+            meta_bits.append(f"served by: `{cat.served_by}`")
+        if meta_bits:
+            lines.append(f"_{' — '.join(meta_bits)}. Runtime selection is by health + latency today; capability hints are informational until `config/model_priority.yaml` grows a `capabilities:` schema._\n")
         if cat.error:
             lines.append(f"*[error] {cat.error}*\n")
         lines.append(cat.markdown.strip())
@@ -1019,8 +1168,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                    help="Time window — e.g. 7d, 24h, 90m (default: 7d).")
     p.add_argument("--project", default=None, help="Restrict to a single project slug.")
     p.add_argument("--model", default=DEFAULT_MODEL, help=f"Claude model (default: {DEFAULT_MODEL}).")
-    p.add_argument("--provider", default=DEFAULT_PROVIDER, choices=["auto", "anthropic", "openrouter"],
-                   help="LLM provider. 'auto' prefers Anthropic key, falls through to OpenRouter.")
+    p.add_argument("--provider", default=DEFAULT_PROVIDER, choices=["runtime", "auto", "anthropic", "openrouter"],
+                   help="LLM provider. 'runtime' (default) routes via src.runtime.llm_provider's health-aware pool. 'auto' prefers Anthropic key, falls through to OpenRouter. 'anthropic'/'openrouter' are hard overrides.")
     p.add_argument("--token-ceiling", type=int, default=DEFAULT_TOKEN_CEILING,
                    help=f"Total token ceiling across all categories (default: {DEFAULT_TOKEN_CEILING:,}).")
     p.add_argument("--max-output-tokens", type=int, default=DEFAULT_MAX_OUTPUT_TOKENS,

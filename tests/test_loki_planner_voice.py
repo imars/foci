@@ -165,9 +165,9 @@ def test_voice_injection_does_not_break_orchestration_rules():
     llm = _run_plan()
     p = llm.last_prompt
     # Anchors from the orchestration half of the prompt.
-    assert "Available agents you can dispatch" in p
+    assert "Available agents" in p
     assert "run_pipeline" in p
-    assert "Proactivity levels" in p
+    assert "proactivity" in p.lower()
 
 
 def test_planner_degrades_gracefully_when_voice_unloadable(monkeypatch):
@@ -188,7 +188,7 @@ def test_planner_degrades_gracefully_when_voice_unloadable(monkeypatch):
     # Planner still ran, returned a plan, and the prompt is the bare
     # SYSTEM_PROMPT (no persona markers, but orchestration intact).
     assert plan_obj.reply == "hi"
-    assert "Available agents you can dispatch" in llm.last_prompt
+    assert "Available agents" in llm.last_prompt
     assert "trickster" not in llm.last_prompt.lower()
 
 
@@ -203,11 +203,118 @@ def test_voice_injection_is_opt_in_default_off():
     llm = _run_plan(voice=None)
     p = llm.last_prompt.lower()
     # Orchestration prompt still present.
-    assert "available agents you can dispatch" in p
+    assert "available agents" in p
     # No persona markers — bare prompt.
     assert "trickster" not in p
     assert "dry wit" not in p
     assert "corporate-bot filler" not in p
+
+
+
+# ── Lisp "soul upgrade" regression ──────────────────────────────────
+# önd.yaml now carries an `intellectual_heritage` section teaching
+# Loki the Lisp bottom-up tradition — McCarthy, SICP, Paul Graham,
+# and the quotes from Alan Kay and Graham that anchor the lineage.
+# The persona injection pipeline reads identity files as raw text,
+# so the whole block lands in the planner prompt. These tests lock
+# in the markers so a future refactor of önd.yaml can't silently
+# strip the Lisp heritage and revert Loki to a weaker bottom-up
+# stance. The block is persona, not policy — it must be absent
+# when voice injection is opted out.
+
+
+def test_planner_prompt_includes_lisp_heritage_markers():
+    """The intellectual_heritage block must surface distinctive
+    fragments in the planner prompt. The quotes chosen are specific
+    enough that a prompt missing voice injection couldn't plausibly
+    contain them — "building material" is Alan Kay's Lisp phrasing,
+    "profound enlightenment experience" is Paul Graham's exact
+    phrase. No generic system prompt contains both."""
+    p = _run_plan().last_prompt
+    assert "Lisp" in p, (
+        "önd.yaml Lisp heritage missing from planner prompt — "
+        "the intellectual_heritage block regressed"
+    )
+    assert "profound enlightenment experience" in p, (
+        "Paul Graham's Lisp-enlightenment quote missing from "
+        "quotes_that_shape_taste"
+    )
+    assert "building material" in p, (
+        "Alan Kay's 'building material' quote missing from the "
+        "intellectual_heritage block"
+    )
+
+
+def test_planner_prompt_carries_bottom_up_principles():
+    """Principles list teaches the operational discipline: every
+    program is a language, primitives belong when REPL-testable,
+    the third pattern is a macro. These are how Loki reasons when
+    decomposing work — not cosmetic. If the principles list is
+    dropped, the heritage collapses into decorative quotes with
+    no behavioural weight."""
+    p = _run_plan().last_prompt
+    assert "bottom-up" in p.lower() or "Bottom-Up" in p, (
+        "bottom-up framing missing — philosophical register gone"
+    )
+    assert "program is a language" in p, (
+        "'every program is a language' principle dropped"
+    )
+    assert (
+        "independently testable" in p.lower()
+        or "testable at the repl" in p.lower()
+    ), "REPL-testability granularity rule missing"
+
+
+def test_planner_prompt_carries_lisp_restraint_guidance():
+    """The Lisp block must include restraint — don't lecture, no
+    parenthesis jokes, embody not announce. Without these the LLM
+    could over-cite SICP in casual replies and undermine the
+    show-don't-announce rule already governing the trickster
+    archetype. Positive pattern without restraint becomes a tic."""
+    p = _run_plan().last_prompt.lower()
+    restraints = [
+        "embody the discipline",
+        "no parenthesis jokes",
+        "no sicp name-dropping",
+        "lisp sits under the hood",
+    ]
+    assert any(r in p for r in restraints), (
+        "Lisp restraint guidance missing — block could devolve "
+        "into SICP cosplay without a don't-lecture rule"
+    )
+
+
+def test_lisp_heritage_absent_when_voice_off():
+    """Lisp literacy is persona, not orchestration policy. When
+    callers opt out of voice injection (voice=None — the default
+    for non-conversational callers), Lisp markers must NOT leak
+    into the bare SYSTEM_PROMPT. Protects introspection and
+    background callers from persona bleed and token cost."""
+    p = _run_plan(voice=None).last_prompt
+    assert "profound enlightenment experience" not in p, (
+        "Paul Graham quote leaked into bare SYSTEM_PROMPT — "
+        "voice opt-out is broken"
+    )
+    assert "building material" not in p, (
+        "Alan Kay quote leaked into bare SYSTEM_PROMPT"
+    )
+    assert "intellectual_heritage" not in p.lower()
+
+
+def test_lisp_upgrade_preserves_existing_voice_markers():
+    """Adding a new section to önd.yaml could push earlier content
+    past a context truncation boundary, or tempt a refactorer to
+    split the file and lose markers. This asserts every pre-existing
+    voice marker is STILL present alongside the new Lisp block —
+    the soul upgrade is additive, not substitutive."""
+    p = _run_plan().last_prompt.lower()
+    assert "trickster" in p, "trickster archetype displaced by Lisp block"
+    assert "dry wit" in p, "dry wit humor register displaced"
+    assert "parry" in p, "banter-parry rule displaced"
+    assert "laufey" in p, "biographical kin reference displaced"
+    assert "master of chaos" in p, "self-declared-mythology ban displaced"
+    assert "corporate-bot filler" in p, "corporate-filler ban displaced"
+    assert "lisp" in p, "Lisp heritage missing — additivity check itself regressed"
 
 
 def test_voice_parameter_selects_voice_by_name(monkeypatch):

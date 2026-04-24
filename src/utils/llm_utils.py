@@ -101,6 +101,47 @@ def accumulate_token_usage(response, model_name: str = "") -> dict:
     return usage
 
 
+def accumulate_planner_timing(
+    total_ms: float,
+    llm_ms: float,
+    voice: str = "none",
+    streamed: bool = False,
+    prompt_tokens_approx: int = 0,
+) -> dict:
+    """Accumulate a single Loki-planner call's wall-clock timing into
+    SimpleMemory under the ``planner_timing`` key.
+
+    Mirrors ``accumulate_token_usage`` — the StatusLine / analyst agent
+    can read the rolling totals to answer voice-mechanism tradeoff
+    questions (does persona injection or a post-hoc critic add
+    noticeable latency?) without grepping logs. Never raises; a missing
+    SimpleMemory is a silent no-op.
+    """
+    try:
+        from src.memory.simple_memory import get_memory
+        mem = get_memory()
+        current = mem.get("planner_timing", {}) or {}
+        calls = int(current.get("calls") or 0) + 1
+        total_sum = float(current.get("total_ms_sum") or 0.0) + float(total_ms)
+        llm_sum = float(current.get("llm_ms_sum") or 0.0) + float(llm_ms)
+        new_stats = {
+            "calls": calls,
+            "total_ms_sum": total_sum,
+            "llm_ms_sum": llm_sum,
+            "avg_total_ms": total_sum / calls,
+            "avg_llm_ms": llm_sum / calls,
+            "last_total_ms": float(total_ms),
+            "last_llm_ms": float(llm_ms),
+            "last_voice": voice,
+            "last_streamed": bool(streamed),
+            "last_prompt_tokens_approx": int(prompt_tokens_approx),
+        }
+        mem.set("planner_timing", new_stats)
+        return new_stats
+    except Exception:
+        return {}
+
+
 def context_window_for(model_name: str) -> int:
     """Return the known context window for a model, or 0 when unknown.
 

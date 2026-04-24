@@ -179,12 +179,21 @@ class ModelSelector:
             return 100.0
         return 0.0
 
-    def select_model(self, query: str, preference: str = None) -> str:
+    def select_model(self, query: str, preference: str = None,
+                     iterative_refinement: bool = False) -> str:
         """Select the best available model for a task.
         Args:
             query: The task description (used for complexity classification).
             preference: User preference — "local" forces local-only models,
                        "cloud" prefers cloud, or a specific model name.
+            iterative_refinement: When True, the coder is running a
+                       conversational fix turn where surgical SEARCH/REPLACE
+                       edits are strongly preferred. Tool mode requires a
+                       model large enough to emit valid structured JSON
+                       (~3B params — see coder._should_use_tool_mode
+                       min_model_params_b floor), so "simple"-classified
+                       prompts get bumped to the "moderate" tier to unblock
+                       surgical edits. Fresh builds ignore this flag.
         """
         models = self._usable_models()
         if not models:
@@ -224,6 +233,12 @@ class ModelSelector:
 
         complexity = self.classify_complexity(query)
         tier = self._tier_for_complexity(complexity)
+        # Iterative refinement needs surgical tool-mode edits, which gate on
+        # ~3B params. Bump "simple" up to "moderate" so a tool-mode-capable
+        # model wins even for short fix prompts like "typo on line 42".
+        if iterative_refinement and tier == "simple":
+            print(f"🔧 [ModelSelector] Iterative refinement — bumping simple → moderate for tool-mode capability")
+            tier = "moderate"
         min_params = self._min_params_for_tier(tier)
 
         # Handle "local" preference — skip remote APIs, but still

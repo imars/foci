@@ -1,0 +1,355 @@
+# src/agents/git_expert.yaml
+name: git_expert
+version: "0.4.0"
+codename: git_expert_cleanup_and_ci
+type: orchestrator
+last_updated: "2026-04-21"
+author: systems_architect
+
+# Phase 5 — commit_flow live; stale_cleanup gains gated deletion (local +
+# remote); ci_inspect gains stuck-pending detection and optional LLM
+# triage; new worktree_cleanup intent; shallow-clone hint on inspect.
+# Closes the original plan: all eight intents are now live.
+
+intents:
+  # Classified from the user task. The deterministic classifier in
+  # git_expert.py matches keywords in list order — more specific intents
+  # appear first so they win when keywords overlap (e.g. "check ci on
+  # pr 77" should be ci_inspect, not pr_inspect).
+  # The LLM classifier (when enabled) is prompted with this same list
+  # and MUST return one of these names verbatim.
+  - name: merge_readiness
+    summary: "Classify what's blocking a PR from merging + propose fixes."
+    keywords: ["merge readiness", "ready to merge", "is pr ready", "what's blocking", "what is blocking", "can i merge", "blocking pr", "blockers"]
+    recipe: "merge_readiness"
+    destructive: false
+
+  - name: pr_merge
+    summary: "Merge a PR if all gates are green (refuses otherwise)."
+    keywords: ["merge pr", "merge the pr", "land this pr", "squash and merge"]
+    recipe: "pr_merge"
+    destructive: true
+    # Destructive intents are dry-run by default. `live: true` is the
+    # explicit opt-in that makes this flow skip the dry-run gate. Typos
+    # in the marker silently fall back to dry-run (safe direction). A
+    # schema check at load time refuses any destructive intent that
+    # declares neither `live: true` nor a `phase: <N>` stub marker.
+    live: true
+
+  - name: ci_inspect
+    summary: "Summarize failing check-runs on a PR."
+    keywords: ["check ci", "check the ci", "checks", "failing checks", "build failed", "why failed", "check-run", "check runs"]
+    recipe: "ci_inspect"
+    destructive: false
+
+  - name: stale_cleanup
+    summary: "List stale branches; optionally delete (local + remote) via context={\"delete_branches\": [...]}."
+    keywords: ["stale", "old branches", "prune branches", "cleanup branches", "delete stale"]
+    recipe: "stale_cleanup"
+    destructive: false  # list only; deletion gated separately
+
+  - name: pr_inspect
+    summary: "Report a PR's mergeability, checks, and open review threads."
+    keywords: ["pull request", "mergeable", "why is pr", "pr #", "pr status", " pr "]
+    recipe: "pr_inspect"
+    destructive: false
+
+  - name: inspect
+    summary: "Report local repo state — branch, ahead/behind, dirty files, conflicts."
+    keywords: ["status", "inspect", "repo state", "dirty", "what's changed", "ahead", "behind"]
+    recipe: "inspect"
+    destructive: false
+
+  - name: commit_flow
+    summary: "Scoped commit with secret-scan pre-flight and conventional-message validation."
+    keywords: ["commit my", "stage and commit", "make a commit", "commit changes", "commit staged"]
+    recipe: "commit_flow"
+    destructive: true
+    live: true
+
+  - name: worktree_cleanup
+    summary: "List git worktrees; optionally prune orphaned ones."
+    keywords: ["worktree", "list worktrees", "prune worktree", "orphan worktree"]
+    recipe: "worktree_cleanup"
+    destructive: false  # list only; prune gated via context
+
+  - name: sync_flow
+    summary: "Rebase driver — start/continue/abort/skip with classified conflict report."
+    keywords: ["rebase onto", "rebase my", "sync with main", "pull --rebase", "continue rebase", "abort rebase", "skip rebase"]
+    recipe: "sync_flow"
+    destructive: true
+    live: true
+
+  - name: review_flow
+    summary: "Act as reviewer on a PR — fetch, scan, optionally draft a review. Submit is gated on an explicit submit=... in context."
+    keywords: ["review pr", "review the pr", "reviewer on", "request changes", "approve pr", "draft a review"]
+    recipe: "review_flow"
+    destructive: false  # draft only; submit is gated separately
+
+  - name: recover_flow
+    summary: "Find commits lost to reset/rebase; optional restore via context={\"restore\": {\"sha\": ..., \"branch\": ...}}."
+    keywords: ["lost commits", "recover commit", "reflog", "restore commit", "find lost", "find my lost"]
+    recipe: "recover_flow"
+    destructive: false  # read-only by default; restore gated separately
+
+# Deterministic recipes. Each step is one skill method call. The
+# executor runs them in order, halts on first error, and returns the
+# collected outputs.
+recipes:
+  inspect:
+    description: "Local status + current branch info."
+    steps:
+      - skill: git_skill
+        method: classify_status
+        args: {}
+      - skill: git_skill
+        method: branch_info
+        args: {}
+
+  pr_inspect:
+    description: "PR mergeability + checks + review threads."
+    requires: ["pr_number"]
+    steps:
+      - skill: github_skill
+        method: pr_mergeable_detail
+        args: {number: "{pr_number}"}
+      - skill: github_skill
+        method: pr_checks
+        args: {number: "{pr_number}"}
+      - skill: github_skill
+        method: pr_review_threads
+        args: {number: "{pr_number}"}
+
+  ci_inspect:
+    description: "Check-run summary for a PR."
+    requires: ["pr_number"]
+    steps:
+      - skill: github_skill
+        method: pr_checks
+        args: {number: "{pr_number}"}
+
+  stale_cleanup:
+    description: "List stale branches; optional gated deletion (local + remote)."
+    post_process: stale_cleanup
+    steps:
+      - skill: git_skill
+        method: list_stale_branches
+        args: {days: 30}
+
+  # Phase 3: fetch all merge-readiness signals in one pass. The agent
+  # then runs classify_blockers() over the collected results to produce
+  # a structured list of {code, description, fix_action} entries that
+  # surface in next_actions.
+  merge_readiness:
+    description: "Collect merge-readiness signals (mergeable detail, checks, threads, branch protection)."
+    requires: ["pr_number"]
+    post_classify: blockers
+    steps:
+      - skill: github_skill
+        method: pr_mergeable_detail
+        args: {number: "{pr_number}"}
+      - skill: github_skill
+        method: pr_checks
+        args: {number: "{pr_number}"}
+      - skill: github_skill
+        method: pr_review_threads
+        args: {number: "{pr_number}"}
+      - skill: github_skill
+        method: branch_protection_rules
+        args: {branch: "main"}
+
+  # Phase 3: review flow fetches the PR's change surface and runs
+  # deterministic checks. If an LLM is available, the agent invokes the
+  # review_system prompt to generate a draft (summary + inline comments
+  # + severity). Submission is NOT part of this recipe — the caller
+  # must pass context={"submit": "approve|request_changes|comment"}
+  # with execute=True to actually post the review.
+  review_flow:
+    description: "Fetch + scan + (optionally) draft a PR review. Does not submit."
+    requires: ["pr_number"]
+    post_analyze: review_draft
+    steps:
+      - skill: github_skill
+        method: pr_mergeable_detail
+        args: {number: "{pr_number}"}
+      - skill: github_skill
+        method: pr_files
+        args: {number: "{pr_number}"}
+      - skill: github_skill
+        method: pr_diff
+        args: {number: "{pr_number}"}
+      - skill: github_skill
+        method: pr_review_threads
+        args: {number: "{pr_number}"}
+
+  # Phase 3: merge gate. Same signal collection as merge_readiness,
+  # followed by classify_blockers → refuse-if-blockers → actually merge.
+  pr_merge:
+    description: "Merge a PR after running the blocker classifier. Refuses on any blocker."
+    requires: ["pr_number"]
+    post_classify: blockers
+    steps:
+      - skill: github_skill
+        method: pr_mergeable_detail
+        args: {number: "{pr_number}"}
+      - skill: github_skill
+        method: pr_checks
+        args: {number: "{pr_number}"}
+      - skill: github_skill
+        method: pr_review_threads
+        args: {number: "{pr_number}"}
+      - skill: github_skill
+        method: branch_protection_rules
+        args: {branch: "main"}
+
+  # Phase 4: rebase driver. Pre-flight snapshot; the post-processor
+  # drives the actual rebase based on ctx["action"] ∈ {start (default),
+  # continue, abort, skip}. On a conflict pause, the result carries a
+  # classified conflict list and — when an LLM is wired — suggested
+  # merged content. Conflicts are never auto-applied.
+  sync_flow:
+    description: "Rebase driver (start/continue/abort/skip) with conflict classification."
+    post_process: rebase_driver
+    steps:
+      - skill: git_skill
+        method: classify_status
+        args: {}
+      - skill: git_skill
+        method: branch_info
+        args: {}
+      - skill: git_skill
+        method: reflog
+        args: {limit: 3}
+
+  # Phase 4: recover lost commits. Read-only by default. To actually
+  # restore a lost commit to a new branch, the caller passes
+  # context={"restore": {"sha": "<full-sha>", "branch": "<name>"}}
+  # with execute=True.
+  recover_flow:
+    description: "Find commits lost to reset/rebase; optionally create a branch at a chosen sha."
+    post_process: recover
+    steps:
+      - skill: git_skill
+        method: find_lost_commits
+        args: {since_minutes: "{since_minutes}"}
+
+  # Phase 5: commit_flow. Pre-flight secret scan over staged + specified
+  # paths, then a scoped git_commit. Never pushes — callers who need
+  # push compose commit_flow + commit_and_push themselves.
+  commit_flow:
+    description: "Scoped commit with secret-scan pre-flight."
+    requires: ["message"]
+    post_process: commit
+    steps:
+      - skill: git_skill
+        method: classify_status
+        args: {}
+      - skill: git_skill
+        method: pre_commit_secret_scan
+        args: {}
+
+  # Phase 5: worktree cleanup. List is free; prune is gated on
+  # context={"prune": true} + execute=True.
+  worktree_cleanup:
+    description: "List git worktrees; optionally prune orphaned worktrees."
+    post_process: worktree_cleanup
+    steps:
+      - skill: git_skill
+        method: worktree_list
+        args: {}
+
+# Access-model guard. These git users may push to main directly; all
+# others are routed through a PR. Matches the Foci access model memory.
+access_model:
+  main_push_allowed_users: ["imars"]
+  main_push_allowed_emails: ["imars@protonmail.com", "ian@foqi.org"]
+
+# Prompt templates. Only `classifier_system` is used in Phase 2; the
+# rest are stubs for Phase 3/4 to fill in.
+prompt_templates:
+  classifier_system: |
+    You are the intent classifier for the git_expert agent.
+
+    Given a user task, return EXACTLY ONE of the following intent names
+    (no prose, no punctuation):
+
+        inspect, pr_inspect, ci_inspect, stale_cleanup,
+        commit_flow, sync_flow, review_flow, recover_flow
+
+    Rules:
+    - If the task asks for local repo state, return "inspect".
+    - If it names a PR by number/URL and asks about it, return "pr_inspect".
+    - If it asks why checks are failing, return "ci_inspect".
+    - If it mentions stale or old branches, return "stale_cleanup".
+    - If it asks to commit, return "commit_flow".
+    - If it asks to rebase or sync, return "sync_flow".
+    - If it asks to review a PR, return "review_flow".
+    - If it asks to recover lost commits, return "recover_flow".
+    - If ambiguous, prefer "inspect".
+
+    Output exactly one token from the list above.
+
+  review_system: |
+    You are the code-review specialist for the git_expert agent.
+
+    Review the provided PR diff and produce a JSON object with three
+    fields (no prose outside the JSON):
+
+        {
+          "summary": "<2-4 sentences describing what the PR does + notable risks>",
+          "severity": "approve" | "comment" | "request_changes",
+          "inline_comments": [
+            {"path": "<file>", "line": <int>, "body": "<concrete, actionable>"}
+          ]
+        }
+
+    Guidance:
+    - severity=approve when the diff is small/low-risk AND has tests (or
+      clearly doesn't need them) AND no issues jump out.
+    - severity=comment when there are nits or suggestions but nothing
+      blocking.
+    - severity=request_changes when you see secrets, missing tests for
+      new behaviour, clear bugs, or scope sprawl (unrelated edits
+      bundled in).
+    - Prefer 0-5 concrete inline comments over a long prose summary.
+    - Skip style-only nits unless the repo CLAUDE.md clearly calls them out.
+    - Flag any file in the diff whose path looks unrelated to the PR title.
+
+    PR TITLE: {title}
+    PR FILES: {files}
+    DIFF:
+    {diff}
+
+  conflict_resolver_system: |
+    You are the conflict-resolver specialist for the git_expert agent.
+
+    The user is mid-rebase and a text file has merge-conflict markers.
+    You'll be given the conflicting file's raw content. Propose a merged
+    version that combines both sides intelligently, NOT an arbitrary
+    pick-one-side decision.
+
+    Output a JSON object (no prose outside the JSON):
+
+        {
+          "merged": "<full file content with NO conflict markers>",
+          "confidence": "high" | "medium" | "low",
+          "notes": "<one sentence on what you changed or why you couldn't>"
+        }
+
+    Rules:
+    - NEVER include `<<<<<<< `, `=======`, or `>>>>>>> ` markers in
+      `merged`. If you cannot reconcile, set confidence=low and put the
+      "ours" side in `merged` unchanged; explain in notes.
+    - If one side only adds imports / dependencies / unrelated lines,
+      keep both additions (union).
+    - If both sides modify the SAME line differently, prefer the side
+      whose intent matches the surrounding context; explain in notes.
+    - If the conflict is in a generated file (lockfile / snapshot /
+      minified output), set confidence=low and recommend regeneration
+      in notes; put either side in `merged`.
+    - The caller will NOT auto-apply your merged content — it's a
+      suggestion the user will review.
+
+    PATH: {path}
+    CONTENT (with conflict markers):
+    {content}

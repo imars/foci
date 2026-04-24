@@ -11,6 +11,11 @@ from pathlib import Path
 import yaml
 from src.skills.file_skill import get_file_skill
 from src.runtime.knowledge import apply_tester_checks, validate_step_test
+from src.agents.lisp_validator import (
+    DEFAULT_MAX_BYTES as _LISP_DEFAULT_MAX,
+    is_lisp_filename,
+    validate_lisp,
+)
 
 # Load config from sibling YAML
 _TESTER_YAML = Path(__file__).parent / "tester.yaml"
@@ -76,7 +81,9 @@ class TesterAgent:
 
         is_python = filename.endswith(".py")
         is_latex = filename.endswith(".tex")
+        is_lisp = is_lisp_filename(filename)
         tex_cfg = self.config.get("validation", {}).get("latex", {})
+        lisp_cfg = self.config.get("validation", {}).get("lisp", {})
 
         if is_html:
             if html_cfg.get("require_doctype", True) and "<!DOCTYPE" not in content.upper()[:50]:
@@ -107,6 +114,13 @@ class TesterAgent:
             close_b = content.count("}")
             if open_b != close_b:
                 issues.append(f"LaTeX has mismatched braces: {open_b} open vs {close_b} close.")
+        elif is_lisp:
+            # P1 promotion (2026-04-21): miner pass 2 found 9/10 .lisp
+            # sessions ending success=True after the tester short-
+            # circuited with "No validation rules for .lisp files."
+            # See out/miner/promotions/2026-04-21-*-lisp-validator.md.
+            max_bytes = lisp_cfg.get("max_bytes", _LISP_DEFAULT_MAX)
+            issues.extend(validate_lisp(content, filename, max_bytes=max_bytes))
         return issues
 
     def _check_js_syntax(self, content: str, filename: str) -> List[str]:

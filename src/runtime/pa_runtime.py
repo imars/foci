@@ -26,6 +26,7 @@ from src.utils.llm_utils import classify_complexity, infer_extension
 from src.agents.tester import TesterAgent
 from src.agents.researcher import ResearcherAgent
 from src.agents.architect import ArchitectAgent
+from src.agents.git_expert import GitExpertAgent
 from src.types.agent_state import AgentState
 from src.observation import EventType, Layer, call_context, record as _obs_record
 
@@ -136,6 +137,7 @@ class PARuntime:
         self.tester = TesterAgent(llm=self.llm_provider.llm, signal_bus=self.signal_bus)
         self.researcher = ResearcherAgent({}, self.llm_provider, self.llm_provider.llm)
         self.architect = ArchitectAgent({}, self.llm_provider, self.llm_provider.llm, mode=self.mode)
+        self.git_expert = GitExpertAgent({}, self.llm_provider, self.llm_provider.llm)
         self.vector_memory = get_vector_memory()
         self.graph = self._build_graph()
         self.out_dir = Path("out").resolve()
@@ -176,6 +178,32 @@ class PARuntime:
         except Exception as exc:  # noqa: BLE001
             print(f"⚠️ [PARuntime] markdown agent loader skipped: {exc}")
         print(f"✅ [PARuntime] Initialized in {mode.upper()} mode with REAL ChromaDB + hybrid semantic routing")
+
+    def _latest_version_number(self, task_slug: str,
+                               sub_project: Optional[str] = None) -> int | None:
+        """Return the highest ``N`` for which ``out/<slug>/<sub?>/v<N>/``
+        exists on disk, or None when no versioned output is present.
+
+        Used by the dislike-resolution path in ``_create_init_state``
+        to find ``v_latest`` before stepping past any disliked versions.
+        """
+        if not task_slug:
+            return None
+        slug_dir = self.out_dir / task_slug
+        if sub_project:
+            slug_dir = slug_dir / sub_project
+        if not slug_dir.is_dir():
+            return None
+        best: int | None = None
+        for p in slug_dir.iterdir():
+            if not p.is_dir():
+                continue
+            if not (p.name.startswith("v") and p.name[1:].isdigit()):
+                continue
+            n = int(p.name[1:])
+            if best is None or n > best:
+                best = n
+        return best
 
     def _detect_prior_extension(self, task_slug: str) -> str | None:
         """Return the extension of the most recent prior file for ``task_slug``.
@@ -281,52 +309,35 @@ class PARuntime:
         return None
 
     def _learn_extension(self, ext: str, query: str) -> None:
-        """Persist a newly discovered extension to pa_runtime.yaml so future
-        runs don't need the LLM call."""
+        """Log (but do NOT persist) a newly discovered extension.
+
+        The historical behaviour was to extract query tokens and persist
+        ``lang_extensions[ext] = [token, token]`` to pa_runtime.yaml so
+        future runs short-circuit the LLM call. That was unsafe: the
+        upstream ``infer_extension`` LLM fallback has observed
+        hallucinations (PR #387, P2 ``bench-expression-evaluator`` —
+        parenthesised arithmetic biased the LLM toward ``.lisp``), and
+        persisting the hallucinated extension with query-derived
+        keywords meant the next similar prompt would hit the cache and
+        silently repeat the mistake, without even re-invoking the LLM
+        that might otherwise course-correct.
+
+        Gating this path on session success + tester validation (the
+        "only learn when the session landed and the tester validated
+        the extension's content class" option) is the right
+        structural fix but requires post-session state carrying that
+        doesn't exist at this call site. Until that's wired up, this
+        function is a no-op for persistence — the extension is still
+        used for this session (``_infer_extension`` returns it), but
+        nothing is written to disk. The yaml stays curated by hand.
+        """
         from src.utils.llm_utils import is_source_extension
         if not is_source_extension(ext):
             print(f"⚠️ [PA] Refusing to learn non-source extension: {ext}")
             return
-        try:
-            # Extract a keyword from the query to use as the match term
-            import re as _re
-            words = _re.findall(r'\b[a-z]{2,}\b', query.lower())
-            stop = {"a", "an", "the", "of", "for", "to", "and", "in", "on", "with",
-                    "produce", "create", "build", "make", "implement", "write",
-                    "generate", "program", "that", "using", "please", "output",
-                    "counts", "count", "file", "code", "simple", "basic", "new"}
-            keywords = [w for w in words if w not in stop][:2]
-            if not keywords:
-                return
-            # Update the in-memory config
-            lang_ext = _BOOTSTRAP.setdefault("lang_extensions", {})
-            if ext not in lang_ext:
-                lang_ext[ext] = keywords
-                # Persist to YAML
-                with open(BOOTSTRAP_PATH, encoding="utf-8") as f:
-                    content = f.read()
-                # Append under lang_extensions
-                entry = f"  {ext}: [{', '.join(keywords)}]\n"
-                if "lang_extensions:" in content:
-                    # Insert before the next top-level key (line starting without indent)
-                    lines = content.split("\n")
-                    insert_idx = None
-                    in_lang = False
-                    for i, line in enumerate(lines):
-                        if line.startswith("lang_extensions:"):
-                            in_lang = True
-                            continue
-                        if in_lang:
-                            if line and not line.startswith(" ") and not line.startswith("#"):
-                                insert_idx = i
-                                break
-                    if insert_idx is not None:
-                        lines.insert(insert_idx, entry.rstrip())
-                        with open(BOOTSTRAP_PATH, "w", encoding="utf-8") as f:
-                            f.write("\n".join(lines))
-                        print(f"📝 [PA] Learned new extension: {ext} → {keywords} (saved to pa_runtime.yaml)")
-        except Exception as e:
-            print(f"⚠️ [PA] Failed to persist extension {ext}: {e}")
+        print(f"[PA] LLM-inferred extension {ext} (not persisted — "
+              f"pa_runtime.yaml is hand-curated to avoid hallucination "
+              f"poisoning; see _learn_extension docstring)")
 
     def _derive_filename(self, manifest: Dict, user_input: str) -> str:
         combined_text = user_input
@@ -501,7 +512,10 @@ class PARuntime:
                   workspace_root: Optional[str] = None,
                   slug_hint: Optional[str] = None,
                   session_id: Optional[str] = None,
-                  api_task_id: Optional[str] = None) -> Tuple[str, AgentState]:
+                  api_task_id: Optional[str] = None,
+                  sub_project_override: Optional[str] = None,
+                  target_filename_override: Optional[str] = None,
+                  ) -> Tuple[str, AgentState]:
         """Build the initial AgentState for a new pipeline task.
 
         target_mode / target_files are the self-modify pipeline mode
@@ -510,6 +524,13 @@ class PARuntime:
         graph.invoke time — that's the fix for the Increment 1
         finding that post-hoc init_state[key] = val assignments
         were being dropped by LangGraph channel propagation.
+
+        sub_project_override / target_filename_override pin the
+        sub-project layout for a first-time build where the nested
+        path doesn't exist on disk yet (M1 multi-page fan-out). Unlike
+        extract_pinned_file, these overrides don't require the file to
+        exist — the orchestrator drives this call once per page +
+        composition and expects the coder to create the files.
         """
         task_id = uuid.uuid4().hex[:12]
         focus_branch = f"agent/focus-{task_id}"
@@ -540,8 +561,20 @@ class PARuntime:
         sub_project: Optional[str] = None
         pinned_version: Optional[int] = None
         pinned_is_fix = False
-        if target_mode != "in_place" and not workspace_root:
-            from src.skills.slug_resolver import extract_pinned_file
+        # Explicit override wins (M1 multi-page fan-out): the caller
+        # already knows the sub-project and filename and the nested
+        # path doesn't exist on disk yet, so extract_pinned_file would
+        # return None. When the override is set, skip the extractor and
+        # skip the fix-turn flag — a first-time build starts at v0.
+        if sub_project_override:
+            sub_project = sub_project_override
+            if target_filename_override:
+                target_filename = target_filename_override
+        elif target_mode != "in_place" and not workspace_root:
+            from src.skills.slug_resolver import (
+                extract_pinned_file,
+                extract_pinned_filename,
+            )
             pinned = extract_pinned_file(user_query, self.out_dir)
             if pinned is not None:
                 task_slug = pinned.app
@@ -550,17 +583,129 @@ class PARuntime:
                 pinned_version = pinned.version
                 # A nested path that resolves to an existing file is a
                 # fix-turn by construction — "change X in this file".
-                # Mark iterative_refinement so the coder's is_incremental
-                # check fires even on the first session turn (no
-                # tester_feedback, no prior step_idx). This is what
-                # lets the fix-turn contract (PR #337) see existing_code
-                # non-empty and route through surgical edits.
                 pinned_is_fix = True
                 print(
                     f"[PA] sub-project routing: task_slug={task_slug} "
                     f"sub_project={sub_project} "
                     f"target_filename={target_filename} "
                     f"version={pinned_version}")
+            else:
+                # Explicit-filename pin (no nested path on disk): user
+                # said "build an HTML file named display-tex.html" but
+                # the slug picker gave us <topic-slug>.html. Honour the
+                # explicit name. Directory still comes from the slug —
+                # the user's basename only overrides the final file.
+                # Gated behind the same `target_mode != in_place and
+                # not workspace_root` guard as extract_pinned_file so
+                # we don't clobber in-place or workspace targets.
+                pinned_name = extract_pinned_filename(user_query)
+                if pinned_name:
+                    target_filename = pinned_name
+                    print(
+                        f"[PA] explicit-filename pin: task_slug={task_slug} "
+                        f"target_filename={target_filename} (from user prompt)"
+                    )
+        # Anti-slug-spawn (design §1.1 + §2.8, Rubik's mitigation).
+        # If the slug picker would have spawned a fresh slug (no
+        # versioned dirs under it), try two complementary lookups
+        # before committing to a new slug:
+        #   1. cluster-sibling — any slug with overlapping significant
+        #      tokens that holds a fresh active like. Handles the
+        #      common case (``fix-mathjax-preview`` ↔ ``mathjax-editor``)
+        #      where the slugs share a discriminating token.
+        #   2. index-description — the cross-slug likes index
+        #      (``out/likes_index.json``) queried by the current
+        #      prompt's tokens. Handles deep-history cases where the
+        #      pinned slug shares no token with the active one (the
+        #      Rubik's case: user says "the one with the nice rotation
+        #      handling" three weeks later).
+        # The log line names which path fired so telemetry can
+        # distinguish recall-by-cluster from recall-by-description.
+        if (target_mode != "in_place" and not workspace_root
+                and pinned_version is None and task_slug):
+            if self._latest_version_number(task_slug, sub_project) is None:
+                from src.skills.likes import (
+                    find_cluster_like,
+                    find_like_by_description,
+                )
+                redirect_like = find_cluster_like(
+                    task_slug, out_root=str(self.out_dir))
+                redirect_path = "cluster-sibling"
+                if redirect_like is None:
+                    # Description-based fallback. ``min_overlap=2``
+                    # matches the design §2.8 confidence bar — a
+                    # single shared token between prompt and stored
+                    # keywords is too noisy to override slug routing.
+                    redirect_like = find_like_by_description(
+                        user_query,
+                        out_root=str(self.out_dir),
+                        min_overlap=2)
+                    redirect_path = "index-description"
+                if redirect_like is not None:
+                    print(
+                        f"[PA] ⎘ anti-slug-spawn ({redirect_path}): "
+                        f"redirecting {task_slug} → {redirect_like.slug} "
+                        f"(fresh like on {redirect_like.base_version})")
+                    task_slug = redirect_like.slug
+                    sub_project = redirect_like.sub_project
+        # Per-version reactions (design: docs/design/per_version_likes.md).
+        # When the user has NOT explicitly referenced a version via a
+        # nested out/<slug>/v<N>/ path, consult .likes.json for a like
+        # (pin the base) or dislikes (step past rejected versions).
+        # Explicit user references always win — we only activate the
+        # reaction path when the user would otherwise have fallen
+        # through to v_latest.
+        if (target_mode != "in_place" and not workspace_root
+                and pinned_version is None and task_slug):
+            from src.skills.likes import (load_reactions, resolve_base_version)
+            reactions = load_reactions(task_slug, sub_project=sub_project,
+                                       out_root=str(self.out_dir))
+            liked_v = reactions.liked_version()
+            if liked_v is not None:
+                # Liked base wins outright.
+                try:
+                    liked_n = int(liked_v[1:])
+                except (ValueError, IndexError):
+                    liked_n = None
+                if liked_n is not None and liked_n > 0:
+                    r = reactions.by_version[liked_v]
+                    pinned_version = liked_n
+                    pinned_is_fix = True
+                    print(
+                        f"[PA] ♥ likes: pinning base to {liked_v} "
+                        f"for slug={task_slug}"
+                        f"{f'/sub={sub_project}' if sub_project else ''}"
+                        f"{f' (reason: {r.reason})' if r.reason else ''}")
+            elif reactions.disliked_versions():
+                # No like but some versions are disliked: step past
+                # disliked v_latest to the most-recent non-disliked one.
+                latest_n = self._latest_version_number(
+                    task_slug, sub_project)
+                if latest_n is not None:
+                    resolved_n, _ = resolve_base_version(
+                        task_slug, sub_project, latest_n,
+                        out_root=str(self.out_dir))
+                    if resolved_n and resolved_n != latest_n:
+                        pinned_version = resolved_n
+                        pinned_is_fix = True
+                        disliked = ", ".join(reactions.disliked_versions())
+                        print(
+                            f"[PA] ⊘ dislikes: stepping past v_latest="
+                            f"v{latest_n} to v{resolved_n} for slug="
+                            f"{task_slug} (disliked: {disliked})")
+        # Iterative refinement signal: pinned-fix turns (M3) OR a prior
+        # versioned file exists for this slug. Read by CoderAgent.run()
+        # to gate surgical tool-mode edits (preserves adjacent code).
+        # Without this, conv3 E2E showed the coder dropping/commenting
+        # out unrelated lines on every "fix this one bug" turn; the
+        # M3 path catches the same property for nested-path fix turns
+        # before any v_N exists.
+        is_iterative_refinement = pinned_is_fix or (prior_ext is not None)
+        if is_iterative_refinement and not pinned_is_fix:
+            print(
+                f"[PA] Iterative refinement detected for slug={task_slug} "
+                f"(prior_ext={prior_ext}) — coder will use surgical edits"
+            )
         # In-place mode: the coder edits allowlisted files, so the
         # target_filename must be one of them (not a fresh task_slug
         # derived from the prompt). Use the first allowlist entry as
@@ -606,7 +751,7 @@ class PARuntime:
             # output_version counter at the named version so _write_and_return
             # writes v{N+1} and _read_existing_file reads v{N} first.
             "output_version": pinned_version if pinned_version else 0,
-            "iterative_refinement": pinned_is_fix,
+            "iterative_refinement": is_iterative_refinement,
             "model_preference": None,
             "coding_mode": None,
             "target_mode": target_mode,
@@ -985,6 +1130,7 @@ class PARuntime:
             # so fall back to the inner pipeline task_id.
             turn_id=state.get("api_task_id") or state.get("task_id"),
             project_slug=state.get("task_slug"),
+            sub_project=state.get("sub_project"),
             payload={
                 "manifest_name": manifest.get("name") if isinstance(manifest, dict) else None,
                 "build_steps_count": len(step_state.get("build_steps") or []),
@@ -1049,6 +1195,7 @@ class PARuntime:
             session_id=state.get("session_id"),
             turn_id=state.get("api_task_id") or state.get("task_id"),
             project_slug=state.get("task_slug"),
+            sub_project=state.get("sub_project"),
             payload={
                 "next_role": str(next_role),
                 "output_version": state.get("output_version", 0),
@@ -1315,6 +1462,7 @@ class PARuntime:
             session_id=state.get("session_id"),
             turn_id=state.get("api_task_id") or state.get("task_id"),
             project_slug=state.get("task_slug"),
+            sub_project=state.get("sub_project"),
             payload={
                 "next_role": str(next_role),
                 "success": bool(state.get("success", False)),

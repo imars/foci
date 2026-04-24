@@ -65,6 +65,8 @@ def call_context(
     session_id: Optional[str] = None,
     turn_id: Optional[str] = None,
     pipeline_task_id: Optional[str] = None,
+    project_slug: Optional[str] = None,
+    sub_project: Optional[str] = None,
 ) -> Iterator[Dict[str, Any]]:
     """Stash call attribution for any `record()` invoked within the block.
 
@@ -73,6 +75,16 @@ def call_context(
     prior context on exit, even if an exception propagates through the
     caller. Yields a usage accumulator dict that the wrapper increments
     on every successful provider call.
+
+    ``sub_project`` is the M1 multi-page slice tag — the fan-out
+    orchestrator in ``_run_multipage_pipeline`` (#370) can wrap each
+    inner pipeline invocation in its own context so every
+    ``provider_call`` / ``coder_run`` / ``tester_verdict`` deep in the
+    agent code carries the page slug without explicit plumbing. The
+    ``record()`` entry point auto-looks-up both ``project_slug`` and
+    ``sub_project`` from the context when the caller didn't pass them
+    explicitly, so LLMWrapper rows (which have no state in scope) get
+    stamped too.
     """
     current = dict(_call_context.get())
     if caller is not None:
@@ -83,6 +95,10 @@ def call_context(
         current["turn_id"] = turn_id
     if pipeline_task_id is not None:
         current["pipeline_task_id"] = pipeline_task_id
+    if project_slug is not None:
+        current["project_slug"] = project_slug
+    if sub_project is not None:
+        current["sub_project"] = sub_project
     # Fresh accumulator per context entry — nested `with call_context`
     # blocks each see their own slice, and the outer frame is restored
     # when this block exits.

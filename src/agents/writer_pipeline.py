@@ -66,6 +66,17 @@ DEFAULT_AGENT_DIR = "config/agents"
 FACT_COVERAGE_THRESHOLD = 0.40
 FACT_MIN_CANDIDATES = 4  # need this many extracted specifics to judge
 
+# Tighter threshold used when grounding comes from an inward corpus
+# (git + design docs). Matches PublisherAgent's inward policy: the
+# corpus is curated internal sources and an untraceable claim is more
+# likely invention than editorial observation.
+INWARD_FACT_COVERAGE_THRESHOLD = 0.70
+
+# Floor for auto-gathered inward corpora. Falls back to web research
+# when fewer entries are found — one stray commit in the window is
+# not enough to anchor a dispatch.
+AUTO_INWARD_MIN_SOURCES = 1
+
 
 # ─── data models ──────────────────────────────────────────────────────
 @dataclass
@@ -87,6 +98,25 @@ class WriterRequest:
     # If provided, overrides the voice's byline template for this call.
     byline: Optional[str] = None
     research_enabled: Optional[bool] = None  # None = voice default
+    # Pre-seeded grounding sources for inward / non-web pieces. Each
+    # dict matches the shape that _research_brief builds: title, url,
+    # snippet, optional date, optional query. When present AND
+    # non-empty, the writer skips the web-research step and uses these
+    # as both the Sources block in the draft prompt AND the haystack
+    # for the fact-check / forced-rewrite. Empty list or None = no
+    # pre-seeded corpus; behaviour falls back to the research_enabled
+    # flag.
+    context_sources: Optional[List[Dict[str, Any]]] = None
+    # Explicit subject/angle pair used alongside context_sources to
+    # render the "Chosen subject / Intended angle" header in the
+    # sources block. Ignored when sources come from web research.
+    context_subject: str = ""
+    context_angle: str = ""
+    # Per-request override of FACT_COVERAGE_THRESHOLD. Inward pieces
+    # pass a tighter value (e.g. 0.70) because the grounding corpus
+    # is a curated internal set and a claim that doesn't trace to it
+    # is more likely an invention than an editorial observation.
+    fact_coverage_threshold: Optional[float] = None
     n_candidates: int = 1                    # ensemble size
     # When calling inside a pipeline, the caller may already have
     # pooled an LLM — pass it in to skip provider init on this call.
@@ -189,6 +219,74 @@ _PROPER_NOUN_BLACKLIST = frozenset({
 })
 
 
+def _render_sources_block(sources: List[Dict[str, Any]], *,
+                          subject: str = "", angle: str = "",
+                          provenance: str = "web") -> str:
+    """Render the Sources block + citation rules for a draft prompt.
+
+    Shared between the web-research path and the inward pre-seeded
+    corpus path so the LLM sees an identical shape regardless of
+    where the grounding came from. `provenance` only changes one
+    sentence describing the origin of the sources.
+    """
+    preamble = {
+        "web": (
+            "These are REAL web search results retrieved moments ago. "
+            "They are the ONLY sources you may cite."
+        ),
+        "inward": (
+            "These are REAL grounding excerpts drawn from the "
+            "codebase, git history, and design documents of the "
+            "project you write about. They are the ONLY sources you "
+            "may cite. Do not invent commits, releases, metrics, "
+            "dates, or personnel that do not appear below — if it's "
+            "not here, it did not happen."
+        ),
+    }.get(provenance, "These are the ONLY sources you may cite.")
+
+    lines: List[str] = []
+    if subject:
+        lines.append(f"**Chosen subject:** {subject}")
+    if angle:
+        lines.append(f"**Intended angle:** {angle}")
+    if lines:
+        lines.append("")
+    lines.append(preamble)
+    lines.append("")
+    lines.append(
+        "**Citation rules (a programmatic check will verify these):**"
+    )
+    lines.append(
+        "- Every named person, institution, paper title, product, "
+        "event, date, or number in your draft MUST appear in at "
+        "least one source's title or snippet below, OR be marked "
+        "as your own direct observation."
+    )
+    lines.append(
+        "- Follow each cited fact with an inline `[n]` marker. "
+        "Multiple sources: `[1][3]`."
+    )
+    lines.append(
+        "- Do NOT invent citations or paper titles. Do NOT invent "
+        "anonymous anecdotes (\"a CFO at a Berlin fintech…\"). "
+        "These are the writer's documented failure modes."
+    )
+    lines.append("")
+    lines.append("### Sources")
+    for i, s in enumerate(sources, 1):
+        title = s.get("title") or "(untitled)"
+        date_ = f"  — {s['date']}" if s.get("date") else ""
+        snippet = (s.get("snippet") or "").replace("\n", " ")
+        lines.append(f"[{i}] **{title}**{date_}")
+        url = s.get("url", "")
+        if url:
+            lines.append(f"    {url}")
+        if snippet:
+            lines.append(f"    > {snippet}")
+        lines.append("")
+    return "\n".join(lines)
+
+
 def _extract_specifics(text: str) -> List[str]:
     """Extract named-entity-like tokens and numeric spans from prose.
 
@@ -258,6 +356,33 @@ def _extract_specifics(text: str) -> List[str]:
             r"(?:%|percent|million|billion|trillion|participants|"
             r"executives|users|engineers|scans|workers|respondents|"
             r"hours|minutes|days|years|times|cases|scripts))\b",
+            text, _re.IGNORECASE):
+        out.append(m.group(1))
+
+    # Cardinal word-numbers followed by a noun — e.g. "four M0-class
+    # leaks", "seventeen channels", "three days of integration chaos".
+    # These sneak past the proper-noun and numeric-span extractors and
+    # are a common vehicle for invented precision. Capture the number
+    # word + the noun head so the fact-check can see them as specifics.
+    _WORD_NUMBERS = (
+        r"(?:two|three|four|five|six|seven|eight|nine|ten|eleven|"
+        r"twelve|thirteen|fourteen|fifteen|sixteen|seventeen|"
+        r"eighteen|nineteen|twenty|thirty|forty|fifty|sixty|"
+        r"seventy|eighty|ninety|hundred|thousand|million|billion)"
+    )
+    for m in _re.finditer(
+            rf"\b({_WORD_NUMBERS}(?:[- ]{_WORD_NUMBERS})?\s+"
+            r"[a-z][a-zA-Z0-9\-]{2,}"
+            r"(?:\s+[a-z][a-zA-Z0-9\-]{2,})?)\b",
+            text, _re.IGNORECASE):
+        out.append(m.group(1))
+
+    # "N of M" / "N of the M" phrasings that attach invented counts
+    # to real anchors — e.g. "six of eleven calls", "four of the
+    # twelve providers".
+    for m in _re.finditer(
+            rf"\b({_WORD_NUMBERS}\s+of\s+(?:the\s+)?{_WORD_NUMBERS}"
+            r"\s+[a-z][a-zA-Z0-9\-]+)\b",
             text, _re.IGNORECASE):
         out.append(m.group(1))
 
@@ -462,6 +587,64 @@ class WriterService:
             return out if len(out) >= len(out2) else out2
         return out
 
+    # ── inward auto-gather ──────────────────────────────────────────
+    @staticmethod
+    def _find_repo_root(start: Optional[Path] = None) -> Optional[Path]:
+        """Walk up from `start` until a directory containing `.git`
+        is found. Returns None if not inside a repo."""
+        p = (start or Path(__file__)).resolve()
+        for cand in (p, *p.parents):
+            if (cand / ".git").exists():
+                return cand
+        return None
+
+    def _auto_inward_corpus(
+        self, req: WriterRequest, voice,
+    ) -> List[Dict[str, Any]]:
+        """Gather an inward grounding corpus when the writer is invoked
+        directly (planner / ad-hoc route) and the task names internal
+        topics or paths. Returns [] when no grounding should apply.
+
+        Mirrors PublisherAgent._build_inward_corpus but takes
+        `req.task` as the scan text instead of a Subject.
+        """
+        try:
+            from src.agents.inward_corpus import (
+                build_inward_corpus,
+                has_inward_vocabulary,
+                has_referenced_paths,
+            )
+        except Exception as exc:
+            print(f"⚠️ [writer] inward_corpus import failed: {exc}")
+            return []
+
+        task = req.task or ""
+        # Gate: only auto-gather when the prompt actually names
+        # something internal. A generic factual task ("op-ed on GPU
+        # supply") should not get grounded against unrelated commits.
+        if not (has_inward_vocabulary(task)
+                or has_referenced_paths(task)):
+            return []
+
+        repo = self._find_repo_root()
+        if repo is None:
+            return []
+
+        try:
+            corpus = build_inward_corpus(
+                repo, scan_texts=(task,),
+            )
+        except Exception as exc:
+            print(
+                f"⚠️ [writer:{voice.name}] inward corpus build "
+                f"failed: {exc}"
+            )
+            return []
+
+        if len(corpus) < AUTO_INWARD_MIN_SOURCES:
+            return []
+        return corpus
+
     # ── research step ───────────────────────────────────────────────
     def _research_brief(self, req: WriterRequest, voice, llm,
                         identity: str, style_block: str
@@ -567,48 +750,9 @@ class WriterService:
         if not sources:
             return "", [], subject, angle
 
-        lines: List[str] = []
-        if subject:
-            lines.append(f"**Chosen subject:** {subject}")
-        if angle:
-            lines.append(f"**Intended angle:** {angle}")
-        if lines:
-            lines.append("")
-        lines.append(
-            "These are REAL web search results retrieved moments ago. "
-            "They are the ONLY sources you may cite."
+        block = _render_sources_block(
+            sources, subject=subject, angle=angle, provenance="web",
         )
-        lines.append("")
-        lines.append(
-            "**Citation rules (a programmatic check will verify these):**"
-        )
-        lines.append(
-            "- Every named person, institution, paper title, product, "
-            "event, date, or number in your draft MUST appear in at "
-            "least one source's title or snippet below, OR be marked "
-            "as your own direct observation."
-        )
-        lines.append(
-            "- Follow each cited fact with an inline `[n]` marker. "
-            "Multiple sources: `[1][3]`."
-        )
-        lines.append(
-            "- Do NOT invent citations or paper titles. Do NOT invent "
-            "anonymous anecdotes (\"a CFO at a Berlin fintech…\"). "
-            "These are the writer's documented failure modes."
-        )
-        lines.append("")
-        lines.append("### Sources")
-        for i, s in enumerate(sources, 1):
-            title = s["title"] or "(untitled)"
-            date_ = f"  — {s['date']}" if s.get("date") else ""
-            snippet = s["snippet"].replace("\n", " ")
-            lines.append(f"[{i}] **{title}**{date_}")
-            lines.append(f"    {s['url']}")
-            if snippet:
-                lines.append(f"    > {snippet}")
-            lines.append("")
-
         print(
             f"✅ [research] collected {len(sources)} source(s) across "
             f"{len(queries)} quer(y/ies):"
@@ -618,7 +762,7 @@ class WriterService:
                 f"   [{i}] {s.get('title', '(untitled)')[:70]}  "
                 f"{s.get('url', '')}"
             )
-        return "\n".join(lines), sources, subject, angle
+        return block, sources, subject, angle
 
     # ── main draft routine ──────────────────────────────────────────
     def draft(self, req: WriterRequest) -> WriterResult:
@@ -730,17 +874,70 @@ class WriterService:
         research_block = ""
         sources: List[Dict[str, Any]] = []
         subject = angle = ""
-        if research_enabled:
-            try:
-                research_block, sources, subject, angle = (
-                    self._research_brief(
-                        req, voice, llm, identity, style_block)
+        auto_inward_used = False
+        if req.context_sources:
+            sources = list(req.context_sources)
+            subject = req.context_subject
+            angle = req.context_angle
+            research_block = _render_sources_block(
+                sources, subject=subject, angle=angle,
+                provenance="inward",
+            )
+            print(
+                f"🧭 [writer:{voice.name}] using {len(sources)} "
+                f"pre-seeded inward source(s); skipping web research"
+            )
+        else:
+            # Auto-gather an inward corpus when the writer is called
+            # directly (planner / ad-hoc tasks, i.e. the
+            # `loki_prompt → writer` route) on a factual content type.
+            # Publisher-routed callers already pre-seed context_sources
+            # and are handled above.
+            auto_inward: List[Dict[str, Any]] = []
+            if voice.is_factual(req.content_type):
+                auto_inward = self._auto_inward_corpus(req, voice)
+
+            if research_enabled:
+                try:
+                    research_block, sources, subject, angle = (
+                        self._research_brief(
+                            req, voice, llm, identity, style_block)
+                    )
+                except Exception as exc:
+                    print(
+                        f"⚠️ [writer:{voice.name}] research step "
+                        f"failed ({exc})"
+                    )
+
+            if auto_inward:
+                auto_inward_used = True
+                web_n = len(sources)
+                seen_urls = {s.get("url", "") for s in sources}
+                merged = list(sources)
+                for s in auto_inward:
+                    url = s.get("url") or ""
+                    if url and url in seen_urls:
+                        continue
+                    merged.append(s)
+                    if url:
+                        seen_urls.add(url)
+                sources = merged
+                # "inward" preamble when inward is the only grounding;
+                # keep "web" framing when web results are also present
+                # so the LLM isn't told "if it's not here it didn't
+                # happen" about topics the web results DO cover.
+                provenance = "web" if web_n else "inward"
+                research_block = _render_sources_block(
+                    sources, subject=subject, angle=angle,
+                    provenance=provenance,
                 )
-            except Exception as exc:
-                print(
-                    f"⚠️ [writer:{voice.name}] research step "
-                    f"failed ({exc})"
+                msg = (
+                    f"🧭 [writer:{voice.name}] auto-gathered "
+                    f"{len(auto_inward)} inward source(s)"
                 )
+                if web_n:
+                    msg += f" (merged with {web_n} web source(s))"
+                print(msg)
 
         # ── draft turn ───────────────────────────────────────────────
         draft_prompt = self._build_draft_prompt(
@@ -814,7 +1011,16 @@ class WriterService:
                     f"{unsupported[:8]}"
                     + ("..." if len(unsupported) > 8 else "")
                 )
-            if (cov < FACT_COVERAGE_THRESHOLD
+            if req.fact_coverage_threshold is not None:
+                threshold = req.fact_coverage_threshold
+            elif auto_inward_used:
+                # Writer auto-gathered an inward corpus (planner /
+                # ad-hoc route). Apply the same tightened bar the
+                # publisher does when it pre-seeds inward sources.
+                threshold = INWARD_FACT_COVERAGE_THRESHOLD
+            else:
+                threshold = FACT_COVERAGE_THRESHOLD
+            if (cov < threshold
                     and specifics_n >= FACT_MIN_CANDIDATES):
                 print("🚨 [fact-check] coverage below threshold "
                       "— forcing fact-rewrite")

@@ -22,6 +22,7 @@ from src.api.loki_planner import plan as loki_plan, LokiActionPlan
 from src.scheduler.engine import SchedulerEngine
 from src.scheduler.store import JobStore
 from src.skills.scheduler_skill import SchedulerSkill
+from src.skills.slug_tokens import slugs_share_tokens
 from src.observation import EventType, Layer, call_context, record as _obs_record
 
 
@@ -797,6 +798,14 @@ class EventEmittingRuntime(PARuntime):
                 self._maybe_transition_parent_chip(ctx.session_id, metadata)
             except Exception:
                 pass
+            # Heimdall M0: if the session originated from a channel
+            # (webhook stashed `session:<sid>:channel` metadata), close
+            # the loop by posting the final reply back through the
+            # channel adapter. Best-effort; never blocks task teardown.
+            try:
+                self._maybe_reply_to_channel(ctx.session_id, content, metadata)
+            except Exception:
+                pass
 
     # --- Interactive permission prompt (focus_017 inc.1+2) ---
 
@@ -881,6 +890,95 @@ class EventEmittingRuntime(PARuntime):
             store.mark_chip_completed(parent_sid, chip_id)
         else:
             store.mark_chip_failed(parent_sid, chip_id)
+
+    def _maybe_reply_to_channel(self, session_id: str,
+                                 content: str,
+                                 metadata: Dict[str, Any]) -> None:
+        """If the session has Heimdall channel metadata, send the
+        task's final reply back through the channel adapter.
+
+        Closes the M0 round-trip for Telegram (and any future adapter
+        that stashes the same shape): the webhook writes
+        `session:<sid>:channel = {channel, thread_id,
+        reply_to_message_id}` when it spawns the task; task_complete
+        reads it here and posts the reply.
+
+        `content` is the task_complete event's body (the final reply);
+        `metadata` is currently unused but kept on the signature for
+        future per-channel flags (e.g. a `suppress_reply` hint set by
+        an agent). No-op for sessions that didn't come from a channel
+        (e.g. web-UI tasks), sessions whose metadata names a channel
+        the registry doesn't know, and sessions where the reply body
+        is empty. Errors are swallowed — this path must not block
+        pipeline teardown or mask the original task result.
+        """
+        body = str(content or "").strip()
+        if not body:
+            return
+        from src.memory.session_store import get_session_store
+        store = get_session_store()
+        meta = store.get_setting(f"session:{session_id}:channel")
+        if not isinstance(meta, dict):
+            return
+        channel = str(meta.get("channel") or "")
+        target = str(meta.get("thread_id") or "")
+        if not channel or not target:
+            return
+        reply_to = meta.get("reply_to_message_id") or None
+
+        from src.channels.registry import get_channel_registry
+        adapter = get_channel_registry().get_adapter(channel)
+        if adapter is None:
+            return
+
+        # adapter.send is async. Schedule onto the running loop; fall
+        # back to a dedicated worker if we're on a thread without one
+        # (pipeline background threads), matching the ergonomics of
+        # TelegramSkill.send's sync wrapper.
+        import asyncio
+
+        async def _do_send():
+            try:
+                result = await adapter.send(
+                    target=target, content=body,
+                    reply_to_message_id=(str(reply_to) if reply_to else None),
+                )
+                if not getattr(result, "ok", False):
+                    # Visible failure signal — the error itself is still
+                    # not raised (pipeline teardown must not block), but
+                    # an operator-inspectable line is cheap and catches
+                    # revoked tokens / rate limits / chat-not-found.
+                    print(f"⚠️ [channel-reply] {channel}.send not ok: "
+                          f"{getattr(result, 'error', '?')}")
+            except Exception as exc:  # noqa: BLE001
+                print(f"⚠️ [channel-reply] {channel}.send failed: "
+                      f"{type(exc).__name__}: {exc}")
+
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if loop is not None:
+            # Hold a reference so the task isn't GC'd mid-flight —
+            # asyncio.create_task's handle is weakly referenced per
+            # the 3.11+ docs, and a fire-and-forget task that the
+            # caller drops can be collected before it runs.
+            if not hasattr(self, "_channel_reply_tasks"):
+                self._channel_reply_tasks = set()
+            task = loop.create_task(_do_send())
+            self._channel_reply_tasks.add(task)
+            task.add_done_callback(self._channel_reply_tasks.discard)
+            return
+        import threading
+
+        def _runner():
+            try:
+                asyncio.run(_do_send())
+            except Exception as exc:  # noqa: BLE001
+                print(f"⚠️ [channel-reply] thread-runner failed: "
+                      f"{type(exc).__name__}: {exc}")
+
+        threading.Thread(target=_runner, daemon=True).start()
 
     def _emit(self, event_type: str, agent: str = "", content: str = "", **metadata) -> None:
         """Emit to current thread's task bus (backward compat for node overrides)."""
@@ -1273,6 +1371,7 @@ class EventEmittingRuntime(PARuntime):
         current = get_session_store().list_todos(ctx.session_id) or []
         if not current:
             return
+        phase_tokens = set(self._AGENT_TODO_TOKEN.values())
         updated: List[Dict[str, Any]] = []
         changed = False
         for t in current:
@@ -1282,9 +1381,14 @@ class EventEmittingRuntime(PARuntime):
                 if new_t.get("status") != to_status:
                     new_t["status"] = to_status
                     changed = True
-            elif to_status == "in_progress" and new_t.get("status") == "in_progress":
+            elif (to_status == "in_progress"
+                  and new_t.get("status") == "in_progress"
+                  and content in phase_tokens):
                 # Defensive: a previous agent's in_progress was never
-                # closed. Close it now so the invariant holds.
+                # closed. Close it now so the invariant holds. Scoped
+                # to the phase-todo family so multi-page sub-project
+                # todos (tracked by a separate mechanism) stay
+                # in_progress across the inner phase-todo churn.
                 new_t["status"] = "done"
                 changed = True
             updated.append(new_t)
@@ -2724,7 +2828,7 @@ class EventEmittingRuntime(PARuntime):
         elif agent_name == "triage":
             from src.agents.foci import FociAgent
             from src.runtime.agent_spawner import get_spawner
-            foci_agent = FociAgent()
+            foci_agent = FociAgent(getattr(self, 'skill_registry', None), getattr(self, 'agent_registry', None))
             result = foci_agent.run_triage_cycle(spawner=get_spawner())
             return f"Triage complete: {result}"
         elif agent_name == "learner":
@@ -3039,8 +3143,14 @@ class EventEmittingRuntime(PARuntime):
 
     # === Loki thinking (extracted for reuse) ===
 
-    async def _loki_think(self, user_prompt: str, session_id: Optional[str] = None) -> LokiActionPlan:
-        """Run Loki's LLM planning — fast, non-blocking."""
+    async def _loki_think(self, user_prompt: str, session_id: Optional[str] = None,
+                          ctx: Optional[TaskContext] = None) -> LokiActionPlan:
+        """Run Loki's LLM planning — fast, non-blocking.
+
+        When `ctx` is provided, the planner's lookup-progress callback
+        is wired so the user sees "🔎 Looking at: ..." messages between
+        tool-use rounds (focus_018+ inc.4).
+        """
         history, notes, deferred, last_result = self._load_context(session_id)
         # Surface this session's already-active scheduled jobs so Loki
         # can reference them and avoid creating duplicates.
@@ -3087,6 +3197,26 @@ class EventEmittingRuntime(PARuntime):
             return self._emit_partial_tokens(
                 chunk_iter, agent="loki",
             )
+
+        # focus_018+ inc.4 — emit a one-line summary to the chat before
+        # each lookup round runs. Without this, the user stares at silence
+        # while reads/greps execute (typically 100-500ms total).
+        on_lookup_round = None
+        if ctx is not None:
+            from src.api.loki_tools import describe_lookup
+
+            def _on_lookup_round(lookups: List[Dict[str, Any]]) -> None:
+                if not lookups:
+                    return
+                summary = ", ".join(describe_lookup(lk) for lk in lookups)
+                self._emit_to_ctx(
+                    ctx, "agent_message", agent="loki",
+                    content=f"🔎 Looking at: {summary}",
+                    is_lookup_progress=True,
+                )
+
+            on_lookup_round = _on_lookup_round
+
         # asyncio.to_thread propagates the current contextvars.Context into
         # the worker thread, so call_context(caller=…) set here survives
         # into loki_plan()'s llm.invoke inside the thread.
@@ -3099,7 +3229,7 @@ class EventEmittingRuntime(PARuntime):
             return await asyncio.to_thread(
                 loki_plan, user_prompt, history, notes, deferred,
                 self._proactivity, llm, last_result, scheduled_jobs,
-                last_error, _stream_fn, build_outcomes, "loki",
+                last_error, _stream_fn, on_lookup_round, build_outcomes, "loki",
             )
 
     # === Message interjection (user sends while pipeline runs) ===
@@ -3144,7 +3274,7 @@ class EventEmittingRuntime(PARuntime):
                 return reply
 
             # Loki processes the interjection in parallel
-            action_plan = await self._loki_think(message, session_id=ctx.session_id)
+            action_plan = await self._loki_think(message, session_id=ctx.session_id, ctx=ctx)
             self._emit_to_ctx(ctx, "agent_message", agent="loki",
                               content=action_plan.reply)
             return action_plan.reply
@@ -3514,7 +3644,7 @@ class EventEmittingRuntime(PARuntime):
 
             # Loki thinks (fast LLM call)
             history, notes, deferred, last_result = self._load_context(session_id)
-            action_plan = await self._loki_think(stripped, session_id=session_id)
+            action_plan = await self._loki_think(stripped, session_id=session_id, ctx=ctx)
 
             # Apply proactivity change if requested
             if action_plan.set_proactivity is not None:
@@ -3897,6 +4027,18 @@ class EventEmittingRuntime(PARuntime):
                     elif any(kw in _lower for kw in ("full file", "full-file", "regenerate full")):
                         coding_mode = "full"
 
+                # Detect target output language. Planner is primary —
+                # it reads intent in context; regex below is a belt-and-
+                # braces fallback for phrasings the planner missed.
+                language = action_plan.language
+                if not language:
+                    if any(kw in _lower for kw in (
+                        "in lisp", "in common lisp", "in scheme",
+                        "in racket", "in clojure", "a lisp version",
+                        "write lisp", "port to lisp", "output lisp",
+                    )):
+                        language = "lisp"
+
                 _obs_record(
                     Layer.L1, EventType.DISPATCHED_TASK,
                     session_id=session_id,
@@ -3905,6 +4047,7 @@ class EventEmittingRuntime(PARuntime):
                         "pipeline_query_length": len(pipeline_query or ""),
                         "model_preference": model_pref,
                         "coding_mode": coding_mode,
+                        "language": language,
                         "workspace_id": ws_id_for_task,
                         "target_files_count": len(workspace_target_files or []),
                         "slug_hint": action_plan.slug_hint,
@@ -3916,6 +4059,7 @@ class EventEmittingRuntime(PARuntime):
                     pipeline_query, task_id, ctx, task_start,
                     model_preference=model_pref,
                     coding_mode=coding_mode,
+                    language=language,
                     workspace_id=ws_id_for_task,
                     target_files=(
                         workspace_target_files
@@ -4037,6 +4181,7 @@ class EventEmittingRuntime(PARuntime):
                                        ctx: TaskContext, task_start: float,
                                        model_preference: str = None,
                                        coding_mode: str = None,
+                                       language: str = None,
                                        target_mode: Optional[str] = None,
                                        target_files: Optional[List[str]] = None,
                                        workspace_id: Optional[str] = None,
@@ -4061,6 +4206,92 @@ class EventEmittingRuntime(PARuntime):
                 f"task={task_id} target_mode={target_mode} "
                 f"target_files={target_files}\n")
             _sys.stdout.flush()
+
+        # Multi-page sub-project fan-out (per_concept_sub_projects §7 M1).
+        # Only applies to sandbox runs — in_place / workspace modes have
+        # their own file-scoping and don't produce out/<app>/... layouts.
+        # Two detection paths:
+        #   1. User-explicit — detect_multi_page: the prompt names
+        #      out/<app>/ + a clean page list. No LLM call.
+        #   2. Architect-proposed — propose_multi_page_manifest: the
+        #      prompt carries multi-page intent (keyword match) but no
+        #      explicit path. A bounded LLM call fills in the manifest.
+        if target_mode is None and not workspace_id:
+            manifest = None
+            proposer_used = False
+            try:
+                from src.runtime.multipage import (
+                    detect_multi_page,
+                    has_multi_page_intent,
+                    propose_multi_page_manifest,
+                )
+                manifest = detect_multi_page(query)
+                if manifest is None and has_multi_page_intent(query):
+                    try:
+                        llm = self.llm_provider.get_llm(remote=True)
+                    except Exception as llm_exc:
+                        llm = None
+                        print(
+                            f"⚠️ [Pipeline] proposer LLM unavailable: "
+                            f"{llm_exc}")
+                    if llm is not None:
+                        with call_context(
+                            caller="multi_page_proposer",
+                            session_id=ctx.session_id,
+                            turn_id=task_id,
+                            pipeline_task_id=task_id,
+                        ):
+                            manifest = propose_multi_page_manifest(
+                                query, llm)
+                        if manifest is not None:
+                            proposer_used = True
+            except Exception as exc:
+                print(f"⚠️ [Pipeline] multi-page detect failed: {exc}")
+                manifest = None
+            if manifest is not None:
+                source = (
+                    "architect-proposed" if proposer_used
+                    else "user-explicit")
+                print(
+                    f"📦 [Pipeline] multi-page manifest ({source}): "
+                    f"app={manifest.app_slug} "
+                    f"pages={manifest.page_slugs()}")
+                if proposer_used:
+                    # Mirror Claude Code's plan-mode signal — let the
+                    # user see the proposed decomposition before the
+                    # pipelines fire, so they can cancel if it's
+                    # wrong. M1 doesn't wait for ack; M3's approval
+                    # gate is the place to add a pause if needed.
+                    self._emit_to_ctx(
+                        ctx, "agent_message", agent="architect",
+                        content=(
+                            f"Proposing a multi-page build for "
+                            f"out/{manifest.app_slug}/: "
+                            f"{', '.join(manifest.page_slugs())} "
+                            f"+ composition."),
+                    )
+                    _obs_record(
+                        Layer.L1, EventType.ARCHITECT_DECOMPOSITION,
+                        session_id=ctx.session_id,
+                        turn_id=task_id,
+                        project_slug=manifest.app_slug,
+                        payload={
+                            "kind": "multi_page_proposed",
+                            "app_slug": manifest.app_slug,
+                            "pages": manifest.page_slugs(),
+                            "page_count": len(manifest.pages),
+                            "scopes_populated": sum(
+                                1 for p in manifest.pages if p.scope),
+                        },
+                        raw_ref=(
+                            f"session:{ctx.session_id}"
+                            if ctx.session_id else None),
+                    )
+                await self._run_multipage_pipeline(
+                    manifest, query, task_id, ctx, task_start,
+                )
+                return
+
         # Seed the per-session todo checklist with the pipeline shape
         # (L1 dispatch boundary — per_concept_sub_projects §6.5 item 3).
         # Single point of seeding for all three callers (run_task full
@@ -4189,14 +4420,11 @@ class EventEmittingRuntime(PARuntime):
             # no meaningful words, this is a new task and should get its own slug/dir.
             if is_iterative and prior_slug:
                 new_slug = init_state.get("task_slug", "")
-                # Words that describe format/type rather than task content
-                _generic = {"the", "a", "an", "latex", "html", "python", "web", "app",
-                            "simple", "basic", "hello", "world", "template", "document",
-                            "file", "code", "script", "project", "new", "test"}
-                prior_words = set(prior_slug.split("-")) - _generic
-                new_words = set(new_slug.split("-")) - _generic
-                overlap = prior_words & new_words
-                if not overlap:
+                # Shared stopword + overlap check lives in
+                # src.skills.slug_tokens so the likes cluster match and
+                # this iterative-mode gate agree on what counts as
+                # "same project" (see PR #393 + follow-up).
+                if not slugs_share_tokens(prior_slug, new_slug):
                     print(f"🆕 [Pipeline] New task detected: prior={prior_slug}, new={new_slug} — skipping iterative mode")
                     is_iterative = False
 
@@ -4261,6 +4489,13 @@ class EventEmittingRuntime(PARuntime):
                 init_state["coding_mode"] = coding_mode
                 self.memory.set("task_coding_mode", coding_mode)
                 print(f"🎯 [Pipeline] Coding mode: {coding_mode}")
+            if language:
+                init_state["language"] = language
+                # Deliberately not persisted to self.memory: language is
+                # strictly per-task (see coder.py coding-preferences read
+                # site). A prior Lisp build must not silently make the
+                # next task a Lisp build.
+                print(f"🎯 [Pipeline] Target language: {language}")
 
             # Self-modify mode: emit observability event. The flag
             # itself was already set in init_state by add_task() — no
@@ -4381,10 +4616,23 @@ class EventEmittingRuntime(PARuntime):
                     sm_session.__exit__(None, None, None)
 
             status = "complete"
+            # Carry task_slug / sub_project / output_version into the
+            # task_complete metadata so the UI's heart indicator knows
+            # which project/version this event refers to. Design:
+            # docs/design/per_version_likes.md §2.5.
+            _result_slug = (result.get("task_slug")
+                            if isinstance(result, dict) else None)
+            _result_sub = (result.get("sub_project")
+                           if isinstance(result, dict) else None)
+            _result_ver = (result.get("output_version")
+                           if isinstance(result, dict) else None)
             self._emit_to_ctx(ctx, "task_complete", agent="system",
                               content=result.get("output_file", ""),
                               success=result.get("success", False),
-                              task_id=task_id)
+                              task_id=task_id,
+                              task_slug=_result_slug,
+                              sub_project=_result_sub,
+                              output_version=_result_ver)
             _obs_record(
                 Layer.L1, EventType.BUILD_OUTCOME,
                 session_id=ctx.session_id,
@@ -4517,6 +4765,281 @@ class EventEmittingRuntime(PARuntime):
                     print(f"💾 [Pipeline] Persisted {len(ctx.event_log)} events to session {ctx.session_id}")
                 except Exception as pe:
                     print(f"⚠️ [Pipeline] Failed to persist events: {pe}")
+            self._teardown_bus(task_id, ctx)
+
+    # ── Multi-page sub-project fan-out ────────────────────────────────
+    #
+    # per_concept_sub_projects.md §7 M1. One outer task_id + ctx drives
+    # N+1 pipeline runs (one per page + one for composition). Events,
+    # observations, and todos all group under the outer task so the UI
+    # sees a single session-level stream.
+
+    def _seed_multipage_todos(self, ctx: Optional[TaskContext],
+                                manifest) -> None:
+        """Seed the session todo list with per-page + composition entries.
+
+        Each todo carries a `sub_project` key so transitions can find
+        the right entry without depending on content-string matching.
+        Tolerant of missing ctx/session (same contract as the phase-todo
+        seed).
+        """
+        if ctx is None or not ctx.session_id:
+            return
+        from src.api.todo_events import write_todos
+        from src.runtime.multipage import COMPOSITION_SLUG
+        todos: List[Dict[str, Any]] = []
+        for p in manifest.pages:
+            todos.append({
+                "content": f"Build page: {p.slug}",
+                "active_form": f"Building page: {p.slug}",
+                "status": "pending",
+                "owner": "planner",
+                "sub_project": p.slug,
+            })
+        todos.append({
+            "content": "Compose shared shell",
+            "active_form": "Composing shared shell",
+            "status": "pending",
+            "owner": "planner",
+            "sub_project": COMPOSITION_SLUG,
+        })
+        write_todos(
+            ctx.session_id, todos, owner="planner",
+            emit=lambda sid, b, a, o: self._emit_todo_change(ctx, sid, b, a, o),
+        )
+
+    def _transition_multipage_todo(self, ctx: Optional[TaskContext],
+                                     sub_slug: str,
+                                     to_status: str) -> None:
+        """Update the todo whose sub_project matches `sub_slug`."""
+        if ctx is None or not ctx.session_id:
+            return
+        if to_status not in ("in_progress", "done", "completed"):
+            return
+        canonical = "done" if to_status == "completed" else to_status
+        from src.memory.session_store import get_session_store
+        from src.api.todo_events import write_todos
+        current = get_session_store().list_todos(ctx.session_id) or []
+        if not current:
+            return
+        updated: List[Dict[str, Any]] = []
+        changed = False
+        for t in current:
+            new_t = dict(t)
+            if new_t.get("sub_project") == sub_slug:
+                if new_t.get("status") != canonical:
+                    new_t["status"] = canonical
+                    changed = True
+            updated.append(new_t)
+        if not changed:
+            return
+        write_todos(
+            ctx.session_id, updated, owner="pa_runtime",
+            emit=lambda sid, b, a, o: self._emit_todo_change(ctx, sid, b, a, o),
+        )
+
+    async def _run_multipage_pipeline(self, manifest, query: str,
+                                       task_id: str,
+                                       ctx: TaskContext,
+                                       task_start: float) -> None:
+        """Drive N+1 pipeline runs (pages, then composition).
+
+        Runs sequentially (design doc §7 M1 non-goal: L2 parallelism).
+        Emits events + observations under the outer task_id so the UI
+        sees one coherent session stream. A failed page does not abort
+        the run — composition still fires so the user can inspect
+        partial output.
+        """
+        from src.runtime.multipage import (
+            build_composition_query,
+            build_page_query,
+            COMPOSITION_SLUG,
+        )
+        self._seed_multipage_todos(ctx, manifest)
+        self._emit_to_ctx(
+            ctx, "agent_message", agent="loki",
+            content=(
+                f"Multi-page build → {manifest.app_slug}: "
+                f"{len(manifest.pages)} pages "
+                f"({', '.join(manifest.page_slugs())}) + composition."
+            ),
+        )
+        _obs_record(
+            Layer.L1, EventType.DISPATCHED_TASK,
+            session_id=ctx.session_id,
+            turn_id=task_id,
+            project_slug=manifest.app_slug,
+            payload={
+                "kind": "multi_page",
+                "app_slug": manifest.app_slug,
+                "pages": manifest.page_slugs(),
+                "sub_project_count": len(manifest.pages) + 1,
+            },
+            raw_ref=(
+                f"session:{ctx.session_id}" if ctx.session_id else None
+            ),
+        )
+        status = "unknown"
+        per_run: List[Dict[str, Any]] = []
+        try:
+            items = list(manifest.pages) + [None]  # None = composition step
+            for spec in items:
+                is_composition = spec is None
+                sub_slug = COMPOSITION_SLUG if is_composition else spec.slug
+                self._transition_multipage_todo(ctx, sub_slug, "in_progress")
+                if is_composition:
+                    run_query = build_composition_query(manifest)
+                    target_filename = "index.html"
+                else:
+                    run_query = build_page_query(manifest, spec)
+                    target_filename = f"{spec.slug}.html"
+                self._emit_to_ctx(
+                    ctx, "agent_message", agent="loki",
+                    content=(
+                        f"→ {'Composition' if is_composition else 'Page ' + spec.slug}: "
+                        f"out/{manifest.app_slug}/{sub_slug}/v1/{target_filename}"
+                    ),
+                )
+                # Fresh init_state per sub-project. task_slug comes from
+                # extract_pinned_slug on the run_query (which names the
+                # path); the overrides pin the sub-project and filename
+                # for this first-time build where nothing exists on disk.
+                _, init_state = self.add_task(
+                    run_query,
+                    slug_hint=manifest.app_slug,
+                    sub_project_override=sub_slug,
+                    target_filename_override=target_filename,
+                    session_id=ctx.session_id,
+                    api_task_id=task_id,
+                )
+                # Belt-and-braces: prompt text extraction should give us
+                # the app slug, but force it here so a regex miss on
+                # unusual phrasings can't drop the run into a different
+                # project tree.
+                init_state["task_slug"] = manifest.app_slug
+
+                def _run_child(state=init_state):
+                    self._thread_task_id.value = task_id
+                    try:
+                        from src.skills.permissions import set_thread_session
+                        set_thread_session(
+                            ctx.session_id if ctx else None)
+                    except Exception:
+                        pass
+                    return self.run(state)
+
+                # Wrap the per-sub-project dispatch in call_context so
+                # provider_call rows emitted by LLMWrapper deep in the
+                # pipeline auto-stamp project_slug + sub_project (#389).
+                # asyncio.to_thread copies the current contextvars into
+                # the worker thread, so the context is visible inside
+                # self.run().
+                try:
+                    with call_context(
+                        project_slug=manifest.app_slug,
+                        sub_project=sub_slug,
+                        session_id=ctx.session_id,
+                        turn_id=task_id,
+                        pipeline_task_id=task_id,
+                    ):
+                        result = await asyncio.to_thread(_run_child)
+                    per_run.append(result or {})
+                except Exception as exc:
+                    per_run.append({
+                        "success": False, "error": str(exc),
+                        "sub_project": sub_slug,
+                    })
+                    self._emit_to_ctx(
+                        ctx, "error", agent="system",
+                        content=f"Sub-project {sub_slug} failed: {exc}",
+                    )
+
+                if is_composition:
+                    _obs_record(
+                        Layer.L2, EventType.COMPOSITION_STEP,
+                        session_id=ctx.session_id,
+                        turn_id=task_id,
+                        project_slug=manifest.app_slug,
+                        sub_project=COMPOSITION_SLUG,
+                        payload={
+                            "pages": manifest.page_slugs(),
+                            "success": bool(
+                                per_run[-1].get("success")),
+                            "output_file": (
+                                per_run[-1].get("output_file")
+                                if isinstance(per_run[-1], dict)
+                                else None),
+                        },
+                        raw_ref=(
+                            f"session:{ctx.session_id}"
+                            if ctx.session_id else None),
+                    )
+                self._transition_multipage_todo(ctx, sub_slug, "completed")
+
+            all_success = bool(per_run) and all(
+                r.get("success") for r in per_run)
+            landing = (
+                f"out/{manifest.app_slug}/composition/v1/index.html"
+            )
+            self._emit_to_ctx(
+                ctx, "task_complete", agent="system",
+                content=landing,
+                success=all_success,
+                task_id=task_id,
+            )
+            _obs_record(
+                Layer.L1, EventType.BUILD_OUTCOME,
+                session_id=ctx.session_id,
+                turn_id=task_id,
+                project_slug=manifest.app_slug,
+                payload={
+                    "success": all_success,
+                    "duration_s": round(time.time() - task_start, 2),
+                    "target_mode": "sandbox",
+                    "kind": "multi_page",
+                    "pages": manifest.page_slugs(),
+                    "sub_project_count": len(manifest.pages) + 1,
+                    "per_run_success": [
+                        bool(r.get("success")) for r in per_run],
+                },
+                raw_ref=(
+                    f"session:{ctx.session_id}"
+                    if ctx.session_id else None),
+            )
+            status = "complete"
+            # Persist session memory from the composition run so a
+            # follow-up conversational turn can iterate on the site.
+            if per_run:
+                self._save_pipeline_result(
+                    per_run[-1], session_id=ctx.session_id)
+        except BaseException as e:
+            status = "failed"
+            _exc_type = type(e).__name__
+            _exc_str = str(e) or "(empty exception message)"
+            _tb_tail = _tb.format_exc()[-2000:]
+            print(
+                f"❌ [MultiPage] task={task_id} failed with "
+                f"{_exc_type}: {_exc_str}\n{_tb_tail}")
+            self._emit_to_ctx(
+                ctx, "error", agent="system",
+                content=f"{_exc_type}: {_exc_str}",
+                traceback_tail=_tb_tail,
+                task_id=task_id,
+            )
+            raise
+        finally:
+            self._record_task(task_id, query, status,
+                              "loki → multipage", task_start)
+            self._append_build_outcome(
+                ctx.session_id, task_id, query, status,
+                slug=manifest.app_slug)
+            if ctx.session_id and ctx.event_log:
+                try:
+                    from src.memory.session_store import get_session_store
+                    store = get_session_store()
+                    store.append_events(ctx.session_id, ctx.event_log)
+                except Exception as pe:
+                    print(f"⚠️ [MultiPage] Failed to persist events: {pe}")
             self._teardown_bus(task_id, ctx)
 
     async def _run_pipeline(self, query: str,

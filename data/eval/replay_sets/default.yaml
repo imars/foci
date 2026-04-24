@@ -1,0 +1,116 @@
+# data/eval/replay_sets/default.yaml
+#
+# Default replay set for `python -m src.learner.eval` (M3 of
+# docs/design/self_improvement_loop.md).
+#
+# A replay set is a *curated* corpus of realistic prompts. The eval
+# harness runs them before/after a candidate promotion and reports the
+# measured regression-rate delta. Curation improves with data — this
+# first cut picks seven tasks that span the coverage surface the miner
+# sees: multi-page build, single-file equation, Lisp run, hello-world,
+# sub-project compose, and two shapes the output-file-exists bug
+# actually fired on historically.
+#
+# Usage:
+#   python -m src.learner.eval --candidate output-file-exists --replay-set default
+#
+# The harness currently consumes only `session_ref` (historical mode)
+# and `prompt` (live mode). Edit this file freely — adding a task is
+# safe, removing one changes the denominator so call it out in the PR.
+#
+# Adding a new task checklist:
+#   1. Pick a `session_ref` that exists in the observation log (historical
+#      mode uses it as an anchor point for slice integrity). Optional
+#      for live-only tasks.
+#   2. Write `prompt` as a user would type it. The pipeline derives slug
+#      + language from the prompt — don't encode slug hints here.
+#   3. Set `summary` to a one-liner the PR reviewer can skim.
+#   4. Set `expected_fingerprint` to describe what "success" looks like
+#      for this shape. Free-form; the harness doesn't parse it yet.
+
+name: default
+description: |
+  First-cut replay set, curated from the observation log corpus as of
+  2026-04-21. Covers the shapes the self-improvement miner has seen
+  signal on: named-output-file builds (where output-file-exists fired),
+  a multi-page sub-project, a Lisp A/B bench task, a hello-world, and
+  a single-file equation build. Seven tasks total — deliberately small
+  so live-replay runs stay cheap while still spanning the coverage.
+
+tasks:
+  - id: display-tex-equation
+    summary: Single-page named-output-file build — the canonical output-file-exists trigger.
+    prompt: >
+      Build a web page called display-tex.html that shows a TeX formula using MathJax.
+      The page should include a text input where I can edit the formula and have it
+      re-typeset live.
+    session_ref: m0-m3-v2-2026-04-19
+    expected_fingerprint: >
+      Pipeline emits display-tex.html. Before promotion, coder frequently named the
+      file differently (equation.html, index.html) and tester failed with the
+      "Output file X does not exist" signature.
+
+  - id: display-tex-equation-v3
+    summary: Same shape as above, distinct session — the bug reproduced.
+    prompt: >
+      Build display-tex.html — a webpage that renders a TeX equation with MathJax and
+      lets me edit it in a textbox, retypesetting on each change.
+    session_ref: m0-m3-v3-2026-04-19
+    expected_fingerprint: Same shape as display-tex-equation.
+
+  - id: hello-world-html
+    summary: Minimal HTML build — baseline sanity; should succeed in both variants.
+    prompt: >
+      Build hello.html — a minimal page that says "hello, world" in a large heading.
+    session_ref: null
+    expected_fingerprint: >
+      Trivial build. Tests that the harness isn't broken by the promotion in
+      simple cases where the named-file rule is obviously satisfied.
+
+  - id: fizzbuzz-lisp
+    summary: Lisp pipeline path — confirms the rule doesn't break non-HTML outputs.
+    prompt: >
+      Build a fizzbuzz program that prints 1..50, where multiples of 3 print Fizz,
+      multiples of 5 print Buzz, and multiples of both print FizzBuzz.
+      Write it in Common Lisp (Common Lisp version).
+    session_ref: null
+    expected_fingerprint: >
+      Planner routes language=lisp. Output file has .lisp/.cl extension.
+      The output-file-exists rule is named-file-focused; this task verifies
+      the rule doesn't regress unrelated code paths.
+
+  - id: priority-queue-default
+    summary: Default-pipeline build with no explicit filename hint.
+    prompt: >
+      Build a priority queue data structure with insert and pop-min operations.
+      Include a small demo at the bottom that inserts five items with different
+      priorities and pops them in order.
+    session_ref: null
+    expected_fingerprint: >
+      Pipeline derives a filename from the slug. The promoted rule targets
+      "task requires a named output file (e.g. display-tex.html)" — this
+      prompt deliberately does NOT request a named file, so the rule should
+      be a no-op.
+
+  - id: multipage-landing
+    summary: Multi-page sub-project build — exercises the nested output tree.
+    prompt: >
+      Build a two-page static site with index.html and about.html. The landing
+      page links to the about page, and the about page links back. Use a shared
+      stylesheet in styles.css.
+    session_ref: null
+    expected_fingerprint: >
+      Named-file shape multiplied. Tests that the promoted rule correctly
+      fires for each named file the prompt asks for.
+
+  - id: equation-editor-fix-turn
+    summary: A session where the bug fired during fix-turn iteration (not initial).
+    prompt: >
+      Build display-tex.html — an HTML page with a textarea and a live-rendered
+      TeX equation below it using MathJax. When I edit the textarea, re-typeset
+      the equation. Include a dark MathJax theme.
+    session_ref: m3-1-verify-1776641857
+    expected_fingerprint: >
+      Multi-iteration session in the observation log. The output-file-exists
+      signature appeared during a fix-turn, not initial generation. Useful
+      for verifying the rule reaches the fix-turn prompt path too.

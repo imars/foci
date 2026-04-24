@@ -33,6 +33,12 @@ SCHEMA_VERSION = 2
 # required fields change; v1 readers still parse v2 events because
 # unknown event_types are retained as-is and payload is schema-free
 # by contract.
+#
+# v2 additive (2026-04-20): added `sub_project` top-level field for
+# multi-page sub-project runs (per_concept_sub_projects.md §7 M1).
+# Optional; null on L0/L1 and on L2 runs that aren't sub-project-
+# bound. Field is additive — absent in records written before this
+# landed; downstream consumers treat None and missing as equivalent.
 
 # Default subdirectory under the active slate's data root. Sits
 # alongside sessions.json so retention policy
@@ -93,11 +99,11 @@ class EventType(str, enum.Enum):
 class Observation:
     """One row in the observation log.
 
-    If the sub-project proposal (per_concept_sub_projects.md) lands
-    later, add `sub_project` as a new optional field under
-    `schema_version = 2` — v1 readers ignore unknown keys, so no
-    migration is required. Reserving the slot pre-emptively was the
-    wrong default.
+    ``sub_project`` was added in v2 (additive; optional) when the M1
+    multi-page fan-out landed — each page's pipeline run stamps its
+    sub-project name so downstream miners/metrics can group by page
+    inside an app. Null for single-page builds and for L0/L1 events
+    that don't have a pipeline-scoped sub-project.
     """
     timestamp: str                              # ISO 8601 UTC (ends with Z)
     layer: str                                  # Layer.value
@@ -106,6 +112,7 @@ class Observation:
     session_id: Optional[str] = None            # from session_store when available
     turn_id: Optional[str] = None               # API task_id when available; falls back to pipeline task_id; null for L0
     project_slug: Optional[str] = None          # out/<slug>/ slug when known
+    sub_project: Optional[str] = None           # sub-project segment (M1 multi-page); null when absent
     payload: Dict[str, Any] = field(default_factory=dict)
     raw_ref: Optional[str] = None               # pointer to session archive
 
@@ -228,6 +235,7 @@ def record(
     session_id: Optional[str] = None,
     turn_id: Optional[str] = None,
     project_slug: Optional[str] = None,
+    sub_project: Optional[str] = None,
     payload: Optional[Dict[str, Any]] = None,
     raw_ref: Optional[str] = None,
 ) -> None:
@@ -236,8 +244,29 @@ def record(
     This is the single entry point callers use. If the writer throws
     for any reason (disk full, perms, serialization oddity) it is
     logged to stderr and the call returns silently.
+
+    When ``project_slug`` / ``sub_project`` are omitted but the active
+    ``call_context`` carries them, the context values are used.
+    ``LLMWrapper`` emits ``provider_call`` records from a site that
+    has no ``state`` in scope — without the fallback those rows would
+    stay untagged even when the enclosing pipeline is clearly
+    sub-project-bound. Explicit kwargs always win over the context.
     """
     try:
+        if project_slug is None or sub_project is None:
+            try:
+                from src.observation.call_context import get_call_context
+                ctx = get_call_context()
+                if project_slug is None:
+                    ctx_proj = ctx.get("project_slug")
+                    if ctx_proj:
+                        project_slug = ctx_proj
+                if sub_project is None:
+                    ctx_sub = ctx.get("sub_project")
+                    if ctx_sub:
+                        sub_project = ctx_sub
+            except Exception:
+                pass
         obs = Observation(
             timestamp=utcnow(),
             layer=layer.value if isinstance(layer, Layer) else str(layer),
@@ -248,6 +277,7 @@ def record(
             session_id=session_id,
             turn_id=turn_id,
             project_slug=project_slug,
+            sub_project=sub_project,
             payload=dict(payload or {}),
             raw_ref=raw_ref,
         )

@@ -241,6 +241,69 @@ class PublisherAgent:
 
     # ── Context gathering ──────────────────────────────────────────────
 
+    _DOC_PATH_RE = re.compile(
+        r"(?:(?<=[\s\"'(])|^)"
+        r"((?:docs|loki-site|src)/[A-Za-z0-9_./\-]+?\.(?:md|yaml|py))"
+        r"(?=[\s\"'.,;:)]|$)"
+    )
+
+    # Vocabulary that names something internal to Foci. When a subject
+    # the LLM labelled `source: outside` contains any of these tokens,
+    # we reclassify it as inward: web search will find nothing
+    # relevant, the fact-check will skip on an empty haystack, and the
+    # LLM will invent. Reclassifying forces the inward-corpus path so
+    # the piece is grounded against git + design docs instead.
+    _INWARD_VOCAB_RE = re.compile(
+        r"\b("
+        r"valhalla|loki|foci|heimdall|self[_-]modify|learner|coder|"
+        r"planner|tester|architect|researcher|publisher|"
+        r"call[_-]context|observation[_\s-]?log|miner|proactivity|"
+        r"task[_-]slug|sub[_-]project|out[/_]node|pa[_-]runtime|"
+        r"writer[_\s-]?pipeline|önd|scheduler"
+        r")\b",
+        re.IGNORECASE,
+    )
+
+    def _looks_inward(self, subject: Subject) -> bool:
+        """Detect branded-subject bypass: subject labelled outward but
+        clearly about an internal Foci topic.
+        """
+        for field_ in (subject.title or "", subject.slug or "",
+                       subject.angle or "", subject.category or ""):
+            if self._INWARD_VOCAB_RE.search(field_):
+                return True
+        return False
+
+    def _build_inward_corpus(
+        self,
+        subject: Subject,
+        *,
+        since_hours: int = 36,
+    ) -> List[Dict[str, Any]]:
+        """Assemble grounding 'sources' for an inward draft.
+
+        Returns entries shaped like writer_pipeline's web-research
+        sources (title/url/snippet/date) so the writer's existing
+        fact-check path can run without branching.
+
+        Sources gathered:
+          1. Git commits on main since `since_hours` hours ago —
+             subject line as title, full body as snippet, short sha
+             as url, commit date as date.
+          2. Design / source files whose paths appear verbatim in
+             the subject's angle or title — loaded as a single
+             source each (first ~2000 chars of content as snippet).
+        """
+        from src.agents.inward_corpus import build_inward_corpus
+        return build_inward_corpus(
+            self.repo_root,
+            scan_texts=(subject.angle or "", subject.title or ""),
+            since_hours=since_hours,
+            # Pass this module's `_shell` so tests that patch
+            # `src.agents.publisher._shell` keep working.
+            shell=_shell,
+        )
+
     def _gather_inward_context(self, *, since_hours: int = 36) -> Dict[str, Any]:
         """Return recent commits + task_history entries for subject selection."""
         commits: List[str] = []
@@ -400,6 +463,60 @@ Return ONLY a JSON array, no prose. Schema per item:
                 "not the body."
             )
 
+        # Creative-fabrication escape hatch. Categories that explicitly
+        # frame a piece as invented (submissions, parody) opt out of
+        # the grounding corpus so the writer is free to invent.
+        cat_lower = (subject.category or "").lower()
+        creative_category = any(
+            tok in cat_lower for tok in (
+                "submission", "parody", "satire", "fiction",
+            )
+        )
+
+        # Reclassify branded-outward subjects as inward. The LLM's
+        # subject-picker sometimes tags an obviously internal topic
+        # (Heimdall, Valhalla, a PR slug) as source="outside" — then
+        # web search finds nothing, the fact-check skips on an empty
+        # haystack, and invention slips through. If the subject names
+        # anything in our internal vocabulary, force inward so the
+        # grounding corpus runs.
+        if (subject.source == "outside"
+                and not creative_category
+                and self._looks_inward(subject)):
+            emit("info",
+                 f"🧭 reclassifying {subject.slug} outward→inward "
+                 "(branded subject)")
+            subject = Subject(
+                slug=subject.slug, kind=subject.kind,
+                category=subject.category, title=subject.title,
+                angle=subject.angle,
+                attribution="filed from the pipeline",
+                source="inward",
+            )
+
+        # For inward factual pieces, pre-seed a grounding corpus so
+        # the writer's fact-check / forced-rewrite loop runs against
+        # real commits + referenced files instead of an empty
+        # haystack (which is what silently allowed hallucinated
+        # inward dispatches before 2026-04-20).
+        context_sources: Optional[List[Dict[str, Any]]] = None
+        if subject.source == "inward" and not creative_category:
+            try:
+                corpus = self._build_inward_corpus(subject)
+            except Exception as exc:
+                emit("warn",
+                     f"📰 inward corpus build failed for {subject.slug}: {exc}")
+                corpus = []
+            if corpus:
+                context_sources = corpus
+                emit("info",
+                     f"🧭 inward grounding for {subject.slug}: "
+                     f"{len(corpus)} source(s)")
+            else:
+                emit("warn",
+                     f"🧭 inward grounding EMPTY for {subject.slug} — "
+                     "writer will proceed without fact-check corpus")
+
         try:
             req = WriterRequest(
                 task=brief,
@@ -413,7 +530,17 @@ Return ONLY a JSON array, no prose. Schema per item:
                 # we want to wrap it with frontmatter first, so leave
                 # target_file unset and handle persistence ourselves.
                 target_file=None,
-                research_enabled=(subject.source == "outside"),
+                research_enabled=(subject.source == "outside"
+                                  and not creative_category),
+                context_sources=context_sources,
+                context_subject=subject.title,
+                context_angle=subject.angle,
+                # Inward corpora are curated internal sources; a
+                # claim that doesn't trace to them is more likely
+                # invention than observation. Raise the bar.
+                fact_coverage_threshold=(
+                    0.70 if context_sources else None
+                ),
                 n_candidates=1,
                 llm_override=self._get_llm(),
             )

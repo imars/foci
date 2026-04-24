@@ -88,6 +88,31 @@ def _append_promoted_invariants(prompt: str) -> str:
 CODER_SYSTEM_PROMPT = _resolve_system_prompt(_BOOTSTRAP["system_prompt"], _BOOTSTRAP)
 TEXT_EXTRACTION_PROMPT = _BOOTSTRAP.get("text_extraction_prompt", "Write the complete code. Output ONLY code, no explanations.")
 INCREMENTAL_PROMPT = _BOOTSTRAP.get("incremental_prompt", "")
+# Lisp target-language variant (experimental, optional). Non-empty only
+# when coder.yaml defines lisp_prompt. Prepended to initial and
+# incremental prompts when AgentState.language == "lisp". Empty string
+# when absent — language-unspecified tasks are unaffected.
+LISP_PROMPT = _BOOTSTRAP.get("lisp_prompt", "")
+
+
+def _language_guidance(language: str | None) -> str:
+    """Return the target-language prompt block for `language`, or "".
+
+    Currently only "lisp" has a registered variant; any other value
+    returns "" and the coder falls back to the default language
+    detection (by target_filename extension) that's lived in
+    text_extraction_prompt / incremental_prompt for years.
+
+    Keeping this as a single switch — rather than a per-language
+    registry — is deliberate: Lisp is an experiment ("can we
+    outperform the legacy pipeline?"); if it earns its place, later
+    languages get added here one at a time rather than up-front.
+    """
+    if not language:
+        return ""
+    if language.lower() == "lisp":
+        return LISP_PROMPT
+    return ""
 
 
 def create_coder_chain(llm: BaseLanguageModel, tools: list[BaseTool]) -> Runnable:
@@ -918,15 +943,32 @@ class CoderAgent:
     def _build_incremental_prompt(self, user_request: str, target_filename: str,
                                    existing_code: str, tester_feedback: str,
                                    current_step: dict = None,
-                                   research_context: str = "") -> str:
-        """Build a prompt that asks the LLM to extend/fix existing code."""
+                                   research_context: str = "",
+                                   state: dict = None,
+                                   language: str | None = None) -> str:
+        """Build a prompt that asks the LLM to extend/fix existing code.
+
+        When ``state`` carries a ``task_slug``, per-project preferences
+        (``.preferences.json`` — must_preserve/must_avoid) and
+        per-version dislikes (``.likes.json`` reactions of kind
+        ``dislike``) are injected as a USER PREFERENCES block. Design:
+        docs/design/per_version_likes.md §2.3 item 1, §2.7.
+        ``language`` optionally selects a Lisp-bottom-up guidance
+        block; see coder.yaml:lisp_prompt.
+        """
         prompt_parts = [INCREMENTAL_PROMPT or TEXT_EXTRACTION_PROMPT]
+        lang_block = _language_guidance(language)
+        if lang_block:
+            prompt_parts.append(lang_block)
         domain_rules = get_coder_rules(user_request)
         if domain_rules:
             prompt_parts.append(f"\n{domain_rules}")
         loki_site_block = self._loki_site_context(target_filename)
         if loki_site_block:
             prompt_parts.append(loki_site_block)
+        prefs_block = self._user_preferences_context(state)
+        if prefs_block:
+            prompt_parts.append(prefs_block)
         if research_context:
             prompt_parts.append(f"\n=== RESEARCH FINDINGS (use this data for content) ===\n{research_context}\n=== END RESEARCH FINDINGS ===")
         step_ctx = self._step_context(current_step)
@@ -941,6 +983,72 @@ class CoderAgent:
             prompt_parts.append(f"\nTESTER FEEDBACK (fix these specific issues):\n{tester_feedback}")
         prompt_parts.append(f"\nOutput the COMPLETE updated file. Include ALL existing code plus your fixes/additions. Do NOT rewrite or replace existing functions.")
         return "\n".join(prompt_parts)
+
+    def _user_preferences_context(self, state: dict | None) -> str:
+        """Format the user's ``must_preserve`` + ``must_avoid`` entries
+        and any disliked-version reasons as a prompt block.
+
+        Returns an empty string when ``state`` is missing, the slug is
+        absent, or neither sidecar has any content — the block only
+        appears when there's actual content to convey, so regular
+        builds don't carry empty-section noise.
+        """
+        if not state:
+            return ""
+        task_slug = state.get("task_slug")
+        if not task_slug:
+            return ""
+        sub_project = state.get("sub_project") or None
+        # Prefer an explicit out_root from state; fall back to the
+        # file_skill's out_dir when it's a real path (string or Path);
+        # finally, the module default. Guarding against MagicMocks
+        # matters for unit tests that stub file_skill — without the
+        # check the Mock leaks into the loader and path joins break.
+        out_root: str | None = None
+        raw = state.get("out_root")
+        if isinstance(raw, (str, Path)):
+            out_root = str(raw)
+        if not out_root:
+            out_dir = getattr(getattr(self, "file_skill", None), "out_dir", None)
+            if isinstance(out_dir, (str, Path)):
+                out_root = str(out_dir)
+        try:
+            from src.skills.likes import load_preferences, load_reactions
+            kwargs: dict[str, object] = {"sub_project": sub_project}
+            if out_root:
+                kwargs["out_root"] = out_root
+            prefs = load_preferences(task_slug, **kwargs)
+            reactions = load_reactions(task_slug, **kwargs)
+        except Exception as exc:   # noqa: BLE001
+            print(f"⚠️ [CoderAgent] preferences load failed: {exc}")
+            return ""
+        must_preserve = list(prefs.must_preserve)
+        must_avoid = list(prefs.must_avoid)
+        disliked_notes: list[str] = []
+        for v, r in reactions.by_version.items():
+            if r.kind != "dislike":
+                continue
+            if r.reason:
+                disliked_notes.append(f"{v}: {r.reason}")
+            else:
+                disliked_notes.append(v)
+        if not must_preserve and not must_avoid and not disliked_notes:
+            return ""
+        parts = ["\n=== USER PREFERENCES (honour these across this edit) ==="]
+        if must_preserve:
+            parts.append("MUST PRESERVE (do not remove, restyle, or regress):")
+            for entry in must_preserve:
+                parts.append(f"  - {entry}")
+        if must_avoid:
+            parts.append("MUST AVOID (the user has rejected these):")
+            for entry in must_avoid:
+                parts.append(f"  - {entry}")
+        if disliked_notes:
+            parts.append("DISLIKED PRIOR VERSIONS (do not regress toward these shapes):")
+            for note in disliked_notes:
+                parts.append(f"  - {note}")
+        parts.append("=== END USER PREFERENCES ===")
+        return "\n".join(parts)
 
     _LOKI_SITE_ROOT = Path(__file__).resolve().parent.parent.parent / "loki-site"
 
@@ -990,7 +1098,8 @@ class CoderAgent:
 
     def _build_initial_prompt(self, user_request: str, target_filename: str,
                                current_step: dict = None,
-                               research_context: str = "") -> str:
+                               research_context: str = "",
+                               language: str | None = None) -> str:
         """Build a prompt for the first iteration (no existing code)."""
         domain_rules = get_coder_rules(user_request)
         domain_block = f"\n{domain_rules}\n" if domain_rules else ""
@@ -1000,8 +1109,10 @@ class CoderAgent:
         step_ctx = self._step_context(current_step)
         env_block = self._get_available_packages(target_filename)
         loki_site_block = self._loki_site_context(target_filename)
+        lang_guidance = _language_guidance(language)
+        lang_block = f"\n{lang_guidance}\n" if lang_guidance else ""
         return (
-            f"{TEXT_EXTRACTION_PROMPT}\n{domain_block}{loki_site_block}{research_block}{env_block}{step_ctx}\n"
+            f"{TEXT_EXTRACTION_PROMPT}\n{lang_block}{domain_block}{loki_site_block}{research_block}{env_block}{step_ctx}\n"
             f"Task: {user_request}\n"
             f"Target file: {target_filename}\n"
         )
@@ -1086,12 +1197,21 @@ class CoderAgent:
         _mem = SimpleMemory()
         model_preference = state.get("model_preference") or _mem.get("task_model_preference")
         coding_mode = state.get("coding_mode") or _mem.get("task_coding_mode")
+        # Language is strictly per-task — no SimpleMemory fallback. Unlike
+        # model_preference and coding_mode (which persist as "sticky user
+        # preferences"), language is a per-build instruction: a user who
+        # once said "in Lisp" must not have every subsequent task silently
+        # inherit that target. Observed 2026-04-20 in PR live test — an
+        # HTML build following a Lisp build picked up language=lisp via
+        # singleton memory; file-extension detection rescued the output
+        # but the leak would bite smaller models.
+        language = state.get("language")
         # Domain knowledge can override model (e.g. PDF tasks use faster provider)
         domain_model_hint = get_model_hint(user_request)
         if domain_model_hint:
             model_preference = domain_model_hint
             print(f"🎯 [CoderAgent] Domain model hint: {domain_model_hint}")
-        print(f"🎯 [CoderAgent] Preferences: model={model_preference}, coding={coding_mode}")
+        print(f"🎯 [CoderAgent] Preferences: model={model_preference}, coding={coding_mode}, language={language or 'auto'}")
 
         # Self-modify mode observable (Increment 1 — behavior unchanged,
         # just proves the flag reaches the coder node).
@@ -1125,7 +1245,8 @@ class CoderAgent:
                         print(f"⚠️ [CoderAgent] Escalation to {next_model} failed: {e}")
         elif not current_model and self.model_selector and user_request:
             selected = self.model_selector.select_model(
-                user_request, preference=model_preference
+                user_request, preference=model_preference,
+                iterative_refinement=is_iterative_refinement,
             )
             if selected:
                 # Health check: verify Ollama model is responsive before committing
@@ -1374,7 +1495,7 @@ class CoderAgent:
 
         if is_incremental:
             print(f"🔧 [CoderAgent] INCREMENTAL BUILD: extending {target_filename} based on tester feedback")
-            prompt = self._build_incremental_prompt(user_request, target_filename, existing_code, tester_feedback, current_step, research_context=_research_context)
+            prompt = self._build_incremental_prompt(user_request, target_filename, existing_code, tester_feedback, current_step, research_context=_research_context, state=state, language=language)
         else:
             print(f"🔧 [CoderAgent] INITIAL BUILD for: {user_request[:60]}...")
             # Try the chain response first
@@ -1386,7 +1507,7 @@ class CoderAgent:
                     return self._write_and_return(state, target_filename, content, current_model)
                 print(f"⚠️ [CoderAgent] Initial response invalid: {feedback}")
             # Fall back to focused prompt
-            prompt = self._build_initial_prompt(user_request, target_filename, current_step, research_context=_research_context)
+            prompt = self._build_initial_prompt(user_request, target_filename, current_step, research_context=_research_context, language=language)
 
         # Invoke LLM with the constructed prompt — retry with escalation on failure
         max_gen_attempts = 3

@@ -110,6 +110,69 @@ def test_add_task_without_nested_path_leaves_sub_project_none(runtime):
     assert init_state["output_version"] == 0
 
 
+def test_add_task_pins_explicit_filename_from_prompt(runtime):
+    # M2 smoke-test regression (2026-04-20): prompt named display-tex.html
+    # but pipeline wrote mathjax-formula-display.html (slug-derived).
+    # Expectation: target_filename comes from the user's explicit mention,
+    # sub_project stays None (no nested path), and the slug is still
+    # whatever _generate_task_slug returns — only the basename overrides.
+    prompt = (
+        "Build a tiny HTML file named display-tex.html that renders "
+        "the LaTeX formula $E=mc^2$ using MathJax."
+    )
+    with patch("src.runtime.pa_runtime.git_create_focus_branch",
+               return_value="stub-branch"):
+        task_id, init_state = runtime.add_task(prompt)
+
+    assert init_state["target_filename"] == "display-tex.html"
+    # Explicit-filename pin is NOT a sub-project pin and NOT a fix-turn.
+    assert init_state["sub_project"] is None
+    assert init_state["output_version"] == 0
+    assert init_state["iterative_refinement"] is False
+
+
+def test_add_task_explicit_filename_does_not_fire_for_plain_prompt(runtime):
+    # Marker-required: a prompt without "named"/"called"/etc. uses the
+    # slug-derived default. Slug stub returns "stub-slug"; ext stub
+    # returns ".html" → "stub-slug.html".
+    prompt = "make a page that shows the weather"
+    with patch("src.runtime.pa_runtime.git_create_focus_branch",
+               return_value="stub-branch"):
+        task_id, init_state = runtime.add_task(prompt)
+    assert init_state["target_filename"] == "stub-slug.html"
+
+
+def test_add_task_explicit_filename_yields_to_nested_path(runtime):
+    # Nested-path pin (M3) wins over explicit-filename pin when both
+    # appear, because a nested path on disk is a fix-turn signal.
+    prompt = (
+        "In `out/equation-solver/display-tex/v1/display-tex.html`, "
+        "change to a file named OTHER.html"
+    )
+    with patch("src.runtime.pa_runtime.git_create_focus_branch",
+               return_value="stub-branch"):
+        task_id, init_state = runtime.add_task(prompt)
+    assert init_state["task_slug"] == "equation-solver"
+    assert init_state["sub_project"] == "display-tex"
+    assert init_state["target_filename"] == "display-tex.html"
+
+
+def test_add_task_explicit_filename_yields_to_override_param(runtime):
+    # sub_project_override / target_filename_override (M1 fan-out)
+    # are set by orchestrator callers who already know the target;
+    # the prompt-side extractor must not clobber them.
+    prompt = "Build an HTML file named whatever.html that does X"
+    with patch("src.runtime.pa_runtime.git_create_focus_branch",
+               return_value="stub-branch"):
+        task_id, init_state = runtime.add_task(
+            prompt,
+            sub_project_override="home",
+            target_filename_override="home.html",
+        )
+    assert init_state["sub_project"] == "home"
+    assert init_state["target_filename"] == "home.html"
+
+
 def test_coder_read_existing_file_honours_sub_project(m0_fixture):
     """The coder's read path must reach the nested fixture."""
     from src.agents.coder import CoderAgent

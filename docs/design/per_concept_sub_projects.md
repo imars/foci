@@ -39,6 +39,21 @@ This already exists in Loki as the researcher agent (see #328/#332 where we taug
 
 Trigger heuristic options: (a) declarative — the decomposition step marks which sub-projects need research, (b) on-demand — the coder asks for research if its first build attempt fails a test, (c) both. (c) is probably right: declarative for known-hard domains (math, crypto, parsing), on-demand for surprises.
 
+### 2.2 Landed work mapped to Lisp idioms
+
+The proposal is a restatement of Lisp's bottom-up tradition (see §6.1 for the philosophical lineage) applied to agentic code generation. Each piece we've already shipped is an enactment of that tradition:
+
+| Landed PR                              | Lisp idiom it realises                                                  |
+|----------------------------------------|--------------------------------------------------------------------------|
+| Edit-only coder contract (#337)        | Respecting existing definitions; no silent redefinition of working code  |
+| Todos (#340)                           | One-primitive-at-a-time progression through a REPL-like session          |
+| Observation log (#338 + #351/#353/#354) | The REPL transcript — every call visible, inspectable, mineable          |
+| Miner M1 (#349)                        | Pattern recognition over usage: "what primitive is waiting to exist?"    |
+| First promotion (#356)                 | Promoting a recurring pattern into a named, reusable invariant           |
+| Sub-project routing (#346/#348/#350)   | Namespaced primitives that compose predictably                           |
+
+The self-improvement loop as a whole is **bottom-up abstraction-raising**: observed patterns get lifted into named primitives (rules, skills, decomposition priors), and those primitives become the vocabulary the next layer reasons in. That's how `car`/`cdr`/`cons` produced Lisp, and it's how our coder-prompt invariants will accumulate.
+
 ## 3. Pros
 
 - **Concept-level isolation prevents adjacent-code regressions** of the kind observed in conv2/3/4. A rewrite in `display-tex/` cannot touch the textarea wiring because the textarea wiring isn't in the file.
@@ -52,11 +67,14 @@ Trigger heuristic options: (a) declarative — the decomposition step marks whic
 
 ## 4. Cons / risks — honest
 
-- **The composition layer is itself a feature that has to be built and tested, and it's where the integration bugs live.** MathJax timing, CSS cascade clashes, global-variable collisions, event ordering — these bugs *only* manifest after composition. A `display-tex` that passes its isolation test does not guarantee it composes. In the conv2/3/4 data, the bugs the user actually hit (preview not updating, MathJax async-init race) are integration bugs. Decomposition reduces regression blast radius but **does not catch the class of bug that broke these sessions**.
-- **This is a workaround for a coder-model behaviour, not a fix for it.** The coder rewriting from scratch on a one-line ask is the real pathology. Shrinking files reduces damage per rewrite; it does not teach the coder to respect existing code. If the coder model improves (or if we can make surgical mode non-bypassable), decomposition becomes less necessary.
-- **Sub-project granularity is a judgement call.** Too coarse (`math`/`ui`) loses the benefit; too fine (`theme-colors`/`theme-fonts`) creates orchestration overhead the build can't afford. The 6-piece decomposition above is probably too fine for a 50-line HTML demo. Picking the right grain is itself a new agent capability.
-- **Tightly-coupled concepts share contracts.** Parser ↔ renderer ↔ UI for a math feature share a data shape (e.g. a parsed-equation AST). Splitting them means defining that contract upfront and enforcing it across sub-projects — a design discipline Loki doesn't currently impose and which adds friction for exploratory builds where the shape is being discovered.
-- **Where do shared assets live?** Dark-theme CSS, utility functions, type definitions. Either duplicated per sub-project (drift, regression) or extracted to a shared base (a new kind of dependency the orchestrator has to manage). Monorepos solved this with workspaces + hoisting; Loki would need an analogue.
+Several of the concerns in earlier drafts have clean answers in the Lisp bottom-up tradition (see §6.1), so the honest set of remaining risks is narrower than it first appeared. What's left:
+
+- **Ambient-state composition hazards.** Browser runtime has global scope, CSS cascade, MathJax timing, and window-level event ordering — more like Lisp's dynamic `*special*` variables than pure lexical closure. Primitives can be individually clean and still clash at compose time. This is a real tax on composition testing that Lisp doesn't pay, and it's where the bugs the user actually hit in conv2/3/4 (preview not updating, MathJax async-init race) lived. Decomposition reduces per-primitive regression blast radius but does not catch this class. The composition-layer tester has to be sharp, not just a smoke test.
+- **The discipline has to be tooled, not trusted.** A human Lisper practises bottom-up as culture — they write `car`, test it, write `cdr`, test it, never rewrite `car` when they meant to extend `cdr`. An LLM practises whatever its prompt and affordances push it toward. The coder's rewrite-from-scratch habit was the discipline failing. Edit-only (#337) + todos (#340) + observation log (#338) encode the discipline; without those, the LLM regresses. So the cons here are not about decomposition — they're about *maintaining the bottom-up discipline inside an agent*, which is a tooling investment we have to keep paying.
+- **Sub-project granularity.** Not a judgement call in the vague sense — the Lisp answer is sharp: *a primitive belongs if it has a clear isolation test.* `display-tex` qualifies (tester checks `<mjx-math>` appeared). A speculative `theme-colors` wouldn't — no isolation test, so it's not a primitive, it's a CSS snippet. The risk isn't "picking the right grain" so much as "not over-decomposing into primitives without testers."
+- **Workspace UX explosion.** `out/<app>/<sub>/v{N}/` nesting is Nx5–Nx10 more directories than today. The web UI's file browser has to evolve to summarise sub-project heads without flooding the user. Real cost, already known.
+- **Cost and latency multiply.** N sub-projects ≈ N× pipeline invocations, N× tester runs, N× LLM spend. For a 50-line demo that today builds in one pass for cents, per-build cost can climb sharply. Parallelism mitigates latency, not cost. M2-promoted primitives (rules, skills) amortise this over time but the early phase is net more expensive.
+- **Conversation-intent mapping adds a dimension.** "Fix that bug" was a slug-disambiguation problem at project granularity, solved by #327/#330. Sub-project granularity adds a second dimension — the L1 planner now has to decide both *which project* and *which sub-project*. Sub-project-aware routing is §7 M3 and is itself a tooling-investment item.
 - **Workspace explosion.** `out/equation-solver/v3/equation-solver.html` becomes `out/equation-solver/{display-tex,edit-tex,linear-solver,quadratic-solver,shell,composition}/v{N}/…`. The UI is already cluttered; this is Nx5–N×10. Users inspecting artefacts will struggle.
 - **Cost and latency multiply.** N sub-projects ≈ N× pipeline invocations, N× tester runs, N× LLM spend. For a 50-line demo that today builds in one pass for a few cents, the per-build cost could climb sharply. Parallelism mitigates latency, not cost.
 - **Conversation-intent mapping gets harder.** "Fix that bug" is already a slug-disambiguation problem (solved in #327/#330 at project granularity). Sub-project granularity adds a second dimension — the L1 planner now has to decide both *which project* and *which sub-project* a vague reference points at. The user wants to say "fix the typesetting"; Loki has to route that to `display-tex` without ambiguity.
@@ -77,11 +95,32 @@ Trigger heuristic options: (a) declarative — the decomposition step marks whic
 - **Workspace UX:** flat `out/<app>/v{N}/` is navigable today. Nested `out/<app>/<sub>/v{N}/` needs a UI story — probably a summary view at `out/<app>/` showing sub-project heads and the composed artifact.
 - **Research cache invalidation:** per-sub-project research output at `out/<app>/<sub>/research/` is cheap to cache but can go stale (library APIs change, the sub-project's scope widens mid-conversation). Policies: TTL, manual re-research flag, or invalidate-on-scope-change detected by the planner. Start simple (no expiry, manual re-run), add policy when it bites.
 
-## 6. Comparison to prior art — Claude Code is the gold standard
+## 6. Comparison to prior art — Lisp bottom-up, Claude Code gold standard
 
-Gold mode is explicitly targeting Claude Code's level of decomposition and compartmentalisation. Claude Code is the closest prior art because it's doing agentic code generation with the same underlying model family; the analogy is tight enough that its architectural choices should be read as recommendations, not just comparisons.
+Two reference points ground this proposal. **Lisp bottom-up programming** is the philosophical lineage — a 60-year tradition of building small things that work, testing them interactively, and combining them into applications. **Claude Code** is the modern agentic crystallisation of that tradition and the execution framework Gold mode is explicitly targeting. Read together, Lisp says *why* the pattern works and Claude Code says *how it's been made to work at scale for LLM-driven development*.
 
-### 6.1 What Claude Code does that we should match
+### 6.1 Lisp / bottom-up programming — the philosophical lineage
+
+Lisp is a language that writes languages that write languages. You begin with atoms, pair them with `cons`, and the pair is itself an atom in the next layer's vocabulary — a building block that builds the building blocks. Code is data; data is code; a macro is a program that writes programs, which can themselves be macros that write macros. The REPL is Lisp talking to Lisp about Lisp. Its metacircular evaluator describes Lisp in Lisp on a single page, and from that page every other feature grows. Sixty years on, the fixed point still hasn't moved — which is itself the point.
+
+> "Lisp isn't a language, it's a building material." — Alan Kay
+>
+> "Lisp is so great not because of some magic quality visible only to devotees, but because it is simply the most powerful language available." — Paul Graham
+>
+> "Lisp is worth learning for the profound enlightenment experience you will have when you finally get it; that experience will make you a better programmer for the rest of your days, even if you never actually use Lisp itself a lot." — Paul Graham
+
+The Lisp tradition, from McCarthy's 1958 paper through SICP (Abelson/Sussman, 1984) and Paul Graham's "Programming Bottom-Up" (*ANSI Common Lisp*, 1995), treats a program as a language being grown from primitives. You don't architect top-down and hope the leaves implement cleanly; you build small procedures that solve well-defined sub-problems, test each interactively at the REPL, then use them as vocabulary for higher-level ones. By the time you reach the "application" layer, most of the work is already done in the primitives, and the top-level program reads almost declaratively.
+
+Four specific lessons from that tradition directly inform the sub-project pattern:
+
+- **"Every program is a language."** The sub-projects are Loki's way of growing the domain language for a given app. A math app's language is `{display-tex, edit-tex, linear-solver, quadratic-solver, shell}`; a portfolio site's language is `{home, about, contact, composition}`. The composition layer is a program *in* that language, not a container around it.
+- **A primitive belongs when it's independently testable.** This gives us a sharp granularity test (§4 above). `display-tex` has a tester that asserts `<mjx-math>` appeared — it's a primitive. `theme-colors` has no such test — it's a CSS snippet, not a primitive. The REPL-testability criterion is how Lispers decide what gets a name; it's how we should decide what gets a sub-project.
+- **Recurring patterns get hoisted to shared vocabulary.** In Lisp, the third time you write the same three-line idiom, you factor it into a macro or a helper. In Loki, the third time the miner sees a pattern (a regression class, a tester rule, a successful recipe), it's a promotion candidate. The self-improvement loop is literally this idiom-lifting discipline, automated. See §2.2 for the PR-by-PR mapping.
+- **Wishful thinking — name the abstraction first, build the primitives that fulfill it.** SICP's planning technique: write the solution at the abstraction level you want to work at, treating not-yet-existing functions as if they exist, then implement them. This is exactly what an architect agent does when it emits a decomposition manifest. The user says "a 3-page portfolio site"; the architect names the four sub-projects; the orchestrator dispatches builds to fulfill the names.
+
+Where the Lisp analogy strains: ambient runtime state. Lisp functions on clean data; HTML runs in a browser with global scope, CSS cascade, MathJax timing, and window-level event ordering. Primitives can be individually correct and still collide at compose time (this is the one remaining honest con in §4). That's why the composition layer's tester matters more in our setting than in a pure-function Lisp environment.
+
+### 6.2 What Claude Code does that we should match
 
 - **Sub-agents with isolated context windows.** `Agent(subagent_type=..., prompt=...)` spawns a task with its own context window, narrow tool allowlist, and a self-contained prompt. The parent thread gets back a summary, not a transcript. Parent context stays clean; the sub-agent's exploration or build can be verbose without polluting the driver. This is our sub-project pipeline run, almost literally.
 - **Worktree isolation as a first-class flag.** `Agent(isolation: "worktree")` gives the sub-agent a physical copy of the repo on its own branch. Loki already uses worktrees for `!self_modify`; extending the same mechanism to sub-project runs gives us parallel Level-2 execution with zero new plumbing around file conflicts.
@@ -92,7 +131,7 @@ Gold mode is explicitly targeting Claude Code's level of decomposition and compa
 - **Todos for per-task progress.** Lightweight per-task state kept outside the model — a pattern we could adopt for sub-project status without needing a full workflow engine.
 - **Layered context (CLAUDE.md).** Global, project, and subdirectory context are merged automatically. The shared-assets question in §5 has a direct answer in this pattern: `out/<app>/CLAUDE.md` or equivalent holds the shared theme/contract, each sub-project directory inherits it.
 
-### 6.2 Mapping onto Gold mode and Level-2
+### 6.3 Mapping onto Gold mode and Level-2
 
 | Claude Code concept              | Gold mode (conversational)                                 | Level-2 (auto-coding)                                        |
 |----------------------------------|------------------------------------------------------------|--------------------------------------------------------------|
@@ -101,24 +140,24 @@ Gold mode is explicitly targeting Claude Code's level of decomposition and compa
 | `run_in_background`              | Rarely needed — user is waiting                            | Default for sub-projects; compose on completion fan-in       |
 | `EnterPlanMode`                  | Scope/confirmation turns already do this informally        | Explicit architect step before coder fan-out                 |
 | Skills                           | Reusable sub-project templates cited by name               | Same, but also the composition-layer templates               |
-| Edit / Write / Read              | Coder's fix-turn affordance (see 6.3 below)                | Same contract, enforced at the coder-tool layer              |
+| Edit / Write / Read              | Coder's fix-turn affordance (see 6.4 below)                | Same contract, enforced at the coder-tool layer              |
 | Todos                            | Per-session sub-project checklist                          | Per-run sub-project status board for the orchestrator        |
 
-### 6.3 Where Claude Code's approach diverges from ours — and why it matters
+### 6.4 Where Claude Code's approach diverges from ours — and why it matters
 
 - **Rewrite-from-scratch is prevented at the tool layer, not the workspace layer.** This is the most important observation in this section. The conv2/3/4 regressions aren't structurally inevitable — Claude Code avoids them on files orders of magnitude larger by offering only `Edit(old_string, new_string)` as the mutation affordance in fix-turn-like contexts. Loki's surgical-edit mode (#304/#335) is a *routing* decision — the coder can still produce a full-file replacement even when the mode is "active." Matching Claude Code means making the diff the *only* affordance during fix turns, with full-file `Write` reserved for `create` turns. Decomposition is orthogonal to this fix and cannot substitute for it.
 - **Sub-agents report findings, the parent mutates.** Claude Code sub-agents almost never write files that land directly in the user's tree; they return summaries that the parent thread uses to drive an Edit. Our sub-project pipelines write directly into `out/<app>/<sub>/v{N}/`. Mirroring Claude Code more faithfully would route sub-project output through a composition step that owns the app tree — sub-projects propose, the composer disposes. This is a bigger structural shift than the sub-project proposal as written, and deserves discussion before we commit.
 - **Composition is ambient for Claude Code, explicit for us.** Claude Code operates on existing code, so integration is already in the repo. Loki generates from scratch, so every sub-project decomposition inherits a composition problem Claude Code never has. This is the single hardest part of the analogy — the composition layer has no Claude Code analogue and will need to be invented, not ported.
 - **Claude Code's Read-before-Edit is enforced.** The Edit tool errors if the file hasn't been Read in the current session. This forces the model to establish context before mutating. Loki's coder gets the file contents injected into context; there's no ritual that makes the coder *attend* to them. Matching Claude Code means treating the read as a distinct step with its own output the coder must quote from.
 
-### 6.4 Other prior art (brief)
+### 6.5 Other prior art (brief)
 
 - **Monorepo layouts (Lerna/Turborepo/Nx).** Lesson: task-routing tooling ("only rebuild what changed") is the hard part, not the directory structure. Nx's dependency graph is the analogue to per-edit sub-project routing if we ever need it.
 - **Component-driven dev (Storybook).** Lesson: isolation catches style/prop bugs cheaply; integration bugs require a separate layer. Supports our prediction that composition-layer testing is load-bearing.
 - **Microservices vs monolith.** Lesson: decomposition is cheap to do early, expensive to reverse. Keep sub-project boundaries loose and revisit per project.
 - **Agent ensembles (CrewAI/AutoGen).** Lesson: the coordinator becomes the bottleneck. Relevant to composition-layer design, not to sub-project design.
 
-### 6.5 The complementary fixes
+### 6.6 The complementary fixes
 
 Taken together, the Claude Code comparison points at three fixes that are complementary, not alternatives, and all should be pursued:
 
@@ -154,4 +193,4 @@ Run M0 this week. Treat it as a falsification test for the decomposition hypothe
 
 Parallel track, regardless of M0 outcome: keep pressing on the coder-model root cause. The rewrite-from-scratch habit is the actual pathology; decomposition is a containment strategy, not a cure. A harder surgical-mode contract (coder emits only a diff, never a full file, in fix-turn mode) is the complementary fix and probably cheaper to attempt.
 
-Second parallel track: land todos (§6.5 item 3). They're near-zero risk, user-visible within a day, and unlock clean observation-log signal for the self-improvement loop. Worth doing independent of whether M0 or the tool-layer fix hits their targets.
+Second parallel track: land todos (§6.6 item 3). They're near-zero risk, user-visible within a day, and unlock clean observation-log signal for the self-improvement loop. Worth doing independent of whether M0 or the tool-layer fix hits their targets.
