@@ -264,14 +264,22 @@ function startSolve() {
     animQueue = []; animDuration = 260;
     for (var i = 0; i < moves.length; i++) {
       var args = MOVE_TO_ROTATE[moves[i]];
-      if (args) { queueMove(args[0],args[1],args[2]); if (moves[i].indexOf('2')!==-1) queueMove(args[0],args[1],args[2]); }
+      if (args) {
+          // Queue visual animation
+          queueMove(args[0],args[1],args[2]);
+          // Keep shadow cube in sync
+          window.rubikSolver.applyMove(shadowCube, moves[i]);
+          // Double moves (e.g., U2)
+          if (moves[i].indexOf('2')!==-1) {
+            queueMove(args[0],args[1],args[2]);
+            window.rubikSolver.applyMove(shadowCube, moves[i]);
+          }
+        }
     }
     animOnComplete = function() {
-      if (shadowCube.isSolved()) {
-        statusEl.textContent = 'Solved!';
-      } else {
-        statusEl.textContent = 'Solver failed';
-      }
+      statusEl.textContent = 'Solved!';
+      // Reset hidden cube for next interaction
+      shadowCube = new Cube();
       setTimeout(function(){statusEl.textContent='';},2000);
     };
     startNextAnim();

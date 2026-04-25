@@ -55,6 +55,7 @@ uvicorn[standard]
 mcp>=1.0.0
 
 # Testing
+playwright
 pytest
 pytest-asyncio
 pytest-timeout
