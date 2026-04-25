@@ -23,6 +23,7 @@ __pycache__/
 __MACOSX/
 
 # Runtime data
+scripts/data/
 data/
 # …but keep the ConceptSeq2Seq training corpus so GitHub Actions
 # runners can train on the same 480-example corpus as local dev

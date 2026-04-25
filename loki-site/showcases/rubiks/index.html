@@ -22,6 +22,7 @@ body{margin:0;overflow:hidden;background:#1a1a2e}
 <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/cubejs@1.1.0/lib/cube.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/cubejs@1.1.0/lib/solve.js"></script>
+<script src="solver.js"></script>
 <script>
 
 var scene = new THREE.Scene();
@@ -226,13 +227,13 @@ var statusEl = document.getElementById('status');
 function onMoveApplied(axis,layer,dir) {
   if (!shadowCube) return;
   var m = rotateToMove(axis,layer,dir);
-  if (m) shadowCube.move(m);
+  if (m) window.rubikSolver.applyMove(shadowCube, m);
 }
 function initSolver() {
   statusEl.textContent = 'Initializing solver...';
   setTimeout(function() {
-    Cube.initSolver();
-    shadowCube = new Cube();
+    // Cube library already initialized in solver.js
+    shadowCube = window.rubikSolver.createShadowCube();
     solverReady = true;
     statusEl.textContent = '';
   }, 100);
@@ -241,7 +242,6 @@ var AXES=['x','y','z'], LAYERS=[-1,1], DIRS=[1,-1];
 function startScramble() {
   setButtons(false); statusEl.textContent = 'Scrambling...';
   animQueue = []; animDuration = 220;
-  if (shadowCube) shadowCube = new Cube();
   for (var i = 0; i < 20; i++) {
     var a=AXES[Math.floor(Math.random()*3)];
     var l=LAYERS[Math.floor(Math.random()*2)];
@@ -258,7 +258,7 @@ function startSolve() {
   if (shadowCube.isSolved()) { statusEl.textContent='Already solved!'; setTimeout(function(){statusEl.textContent='';},1500); return; }
   setButtons(false); statusEl.textContent = 'AI Solving...';
   setTimeout(function() {
-    var solution = shadowCube.solve();
+    var solution = window.rubikSolver.solve(shadowCube);
     var moves = solution.trim().split(/\s+/);
     statusEl.textContent = 'AI Solving... ('+moves.length+' moves)';
     animQueue = []; animDuration = 260;
@@ -267,8 +267,11 @@ function startSolve() {
       if (args) { queueMove(args[0],args[1],args[2]); if (moves[i].indexOf('2')!==-1) queueMove(args[0],args[1],args[2]); }
     }
     animOnComplete = function() {
-      shadowCube = new Cube(); animDuration = 280;
-      statusEl.textContent = 'Solved!';
+      if (shadowCube.isSolved()) {
+        statusEl.textContent = 'Solved!';
+      } else {
+        statusEl.textContent = 'Solver failed';
+      }
       setTimeout(function(){statusEl.textContent='';},2000);
     };
     startNextAnim();

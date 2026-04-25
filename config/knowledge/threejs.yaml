@@ -197,6 +197,8 @@ build_steps:
           if (animQueue.length === 0) {
             animating = false; setButtons(true);
             if (animOnComplete) { var cb = animOnComplete; animOnComplete = null; cb(); }
+          }
+        }
             return;
           }
           var move = animQueue.shift();
