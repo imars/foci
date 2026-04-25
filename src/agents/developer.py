@@ -20,7 +20,7 @@ def run_openclaude(prompt: str) -> str:
     try:
         # Using `-` to read prompt from stdin (if the CLI supports it).
         result = subprocess.run(
-            ["claude", "-"],
+            ["openclaude", "-"],
             input=prompt,
             text=True,
             capture_output=True,
