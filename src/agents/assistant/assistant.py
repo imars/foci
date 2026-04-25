@@ -255,6 +255,29 @@ class Assistant:
             self._update_rolling_summary()
             return reply
 
+        # ── SYSTEM REPORT COMMANDS ─────────────────────
+        if stripped == "!system" or ("system" in stripped.lower() and "report" in stripped.lower()):
+            print("📊 [Analyst] Generating system report...")
+            try:
+                from src.agents.analyst import AnalystAgent
+                from src.runtime.llm_provider import get_hybrid_router
+
+                analyst = AnalystAgent(
+                    signal_bus=self.signal_bus,
+                    llm=get_hybrid_router().provider.get_llm()
+                )
+                report = analyst.analyze(query=stripped, scope="full")
+                reply = f"### 📊 System Analysis Report
+
+{report}"
+            except Exception as e:
+                print(f"❌ [Analyst] Error generating report: {e}")
+                reply = f"❌ Failed to generate system report: {str(e)}"
+
+            self.history.append(f"Assistant: {reply}")
+            self._update_rolling_summary()
+            return reply
+
         # ── PENDING PLAN CONFIRMATION ─────────────────────
         confirm_keywords = ["yes", "yeah", "yep", "sure", "do it", "go ahead", "let's go", "please", "ok", "okay", "go for it"]
         lower = stripped.lower()
