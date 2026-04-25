@@ -3962,7 +3962,7 @@ class EventEmittingRuntime(PARuntime):
                 or (
                     not _is_discussion
                     and not _only_standalone
-                    and any(a.get("agent") in ("architect", "coder", "tester", "executor") for a in action_plan.actions)
+                    and any(a.get("agent") in ("architect", "coder", "tester", "executor", "analyst") for a in action_plan.actions)
                 )
             )
 
@@ -4071,10 +4071,13 @@ class EventEmittingRuntime(PARuntime):
             # Analyst fallback: if the query looks like an analysis request
             # but Loki didn't dispatch the analyst, inject it.
             _analyst_keywords = ("analy", "health", "status", "diagnos",
-                                 "monitor", "metric", "observ")
+                                 "monitor", "metric", "observ",
+                                 "report", "cpu", "memory", "usage",
+                                 "task", "tasks", "load", "system",
+                                 "resource", "resources", "metrics")
             _wants_analyst = any(kw in _lower for kw in _analyst_keywords)
             _has_analyst = any(a.get("agent") == "analyst" for a in action_plan.actions)
-            if _wants_analyst and not _has_analyst and not needs_pipeline:
+            if _wants_analyst and not _has_analyst:
                 action_plan.actions.append({"agent": "analyst", "task": stripped})
                 print(f"🔍 [Loki] Analyst fallback: injected analyst for query: {stripped[:60]}")
 

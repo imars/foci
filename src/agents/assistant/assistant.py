@@ -14,6 +14,7 @@ import uuid
 import yaml
 from pathlib import Path
 from typing import Optional, Dict, Any
+from enum import Enum
 import gradio as gr
 from rich.console import Console
 from rich.markdown import Markdown
@@ -22,6 +23,7 @@ from rich.panel import Panel
 from src.runtime.pa_runtime import get_runtime
 from src.memory.simple_memory import memory
 from src.agents.assistant.hybrid_llm_router import get_hybrid_router
+from src.agents.assistant.async_runtime import get_async_task_manager, TaskStatus
 from src.runtime.llm_provider import LLMProvider
 from src.observation import (
     EventType as _ObsEvent,
@@ -55,6 +57,9 @@ class Assistant:
         self.db_visualiser = DatabaseVisualiser()
         self.output_preview = OutputPreview()
         self._last_output_file = None
+        # Async task management
+        self.async_manager = get_async_task_manager()
+        self.pending_tasks = {}
         # L0 observation context: only captured when invoked from the
         # single-shot CLI front-end (loki <prompt> style). The web path
         # is Gold-mode / L1 territory; its observations are emitted by
@@ -215,6 +220,64 @@ class Assistant:
             self._update_rolling_summary()
             return reply
 
+        # ── ASYNC TASK STATUS COMMANDS ─────────────────────
+        if stripped == "!status":
+            print("📊 [Async] Checking task status...")
+            reply = self.check_task_status()
+            self.history.append(f"Assistant: {reply}")
+            self._update_rolling_summary()
+            return reply
+
+        if stripped == "!tasks":
+            print("📋 [Async] Listing all tasks...")
+            reply = self.check_task_status()  # List all tasks when no ID specified
+            self.history.append(f"Assistant: {reply}")
+            self._update_rolling_summary()
+            return reply
+
+        if stripped.startswith("!status "):
+            task_id = stripped[8:].strip()
+            print(f"📊 [Async] Checking status of task {task_id[:8]}...")
+            reply = self.check_task_status(task_id)
+            self.history.append(f"Assistant: {reply}")
+            self._update_rolling_summary()
+            return reply
+
+        if stripped.startswith("!cancel "):
+            task_id = stripped[8:].strip()
+            print(f"🚫 [Async] Cancelling task {task_id[:8]}...")
+            success = self.async_manager.cancel_task(task_id)
+            if success:
+                reply = f"✅ Task {task_id[:8]}... cancelled successfully."
+            else:
+                reply = f"❌ Failed to cancel task {task_id[:8]}... (not found or already completed)"
+            self.history.append(f"Assistant: {reply}")
+            self._update_rolling_summary()
+            return reply
+
+        # ── SYSTEM REPORT COMMANDS ─────────────────────
+        if stripped == "!system" or ("system" in stripped.lower() and "report" in stripped.lower()):
+            print("📊 [Analyst] Generating system report...")
+            try:
+                from src.agents.analyst import AnalystAgent
+                from src.runtime.llm_provider import get_hybrid_router
+
+                analyst = AnalystAgent(
+                    signal_bus=self.signal_bus,
+                    llm=get_hybrid_router().provider.get_llm()
+                )
+                report = analyst.analyze(query=stripped, scope="full")
+                reply = f"### 📊 System Analysis Report
+
+{report}"
+            except Exception as e:
+                print(f"❌ [Analyst] Error generating report: {e}")
+                reply = f"❌ Failed to generate system report: {str(e)}"
+
+            self.history.append(f"Assistant: {reply}")
+            self._update_rolling_summary()
+            return reply
+
         # ── PENDING PLAN CONFIRMATION ─────────────────────
         confirm_keywords = ["yes", "yeah", "yep", "sure", "do it", "go ahead", "let's go", "please", "ok", "okay", "go for it"]
         lower = stripped.lower()
@@ -288,21 +351,97 @@ class Assistant:
         return reply
 
     def _launch_pipeline_from_plan(self, action_plan, user_input):
-        """Launch the Foci pipeline based on Loki's action plan."""
-        # For now, treat this as equivalent to a !focus command
-        # This is a simplified implementation - in production, we'd parse the actions
-        task_id, init_state = self.runtime.add_task(user_input)
-        # Run the pipeline in background (this could be async in future)
-        result = self.runtime.run(init_state, max_steps=self.max_steps_focus)
-        self.focus_count += 1
-        memory.set("focus_count", self.focus_count)
-        manifest = result.get("generated_manifest", {})
-        filename = self._derive_filename(manifest, user_input)
-        preview = result.get("output_file", "unknown")
-        self._last_output_file = preview
-        self.output_preview._current_file = preview
+        """Launch the Foci pipeline based on Loki's action plan asynchronously."""
+        # Submit async task for background execution
+        task_id = self.async_manager.submit_task(
+            user_input=user_input,
+            action_plan=action_plan,
+            callback=lambda task: self._on_task_completion(task, user_input)
+        )
 
-        print(f"✅ [Loki Proactive] Pipeline complete: {filename}, Preview: {preview}")
+        # Store task reference
+        self.pending_tasks[task_id] = {
+            'user_input': user_input,
+            'submitted_at': time.time()
+        }
+
+        # Return immediate acknowledgment
+        return f"🚀 Pipeline launched! Task ID: {task_id[:8]}... " \
+               f"I'll notify you when it's complete. " \
+               f"You can continue chatting or check status with `!status`."
+
+    def _on_task_completion(self, task: Any, user_input: str):
+        """Callback for when async task completes."""
+        if task.status == TaskStatus.COMPLETED:
+            self.focus_count += 1
+            memory.set("focus_count", self.focus_count)
+            manifest = task.result.get("generated_manifest", {})
+            filename = self._derive_filename(manifest, user_input)
+            preview = task.result.get("output_file", "unknown")
+            self._last_output_file = preview
+            self.output_preview._current_file = preview
+
+            print(f"✅ [Async] Task {task.task_id[:8]}... completed: {filename}")
+
+            # Notify user in next interaction
+            if hasattr(self, '_completion_notifications'):
+                self._completion_notifications[task.task_id] = {
+                    'message': f"✅ Task completed! Result: {filename}",
+                    'filename': filename,
+                    'preview': preview
+                }
+        else:
+            print(f"❌ [Async] Task {task.task_id[:8]}... failed: {task.error}")
+
+    def check_task_status(self, task_id: str = None) -> str:
+        """Check status of async tasks."""
+        if task_id:
+            task = self.async_manager.get_task_status(task_id)
+            if not task:
+                return f"❌ Task {task_id} not found."
+
+            status_emoji = {
+                TaskStatus.PENDING: "⏳",
+                TaskStatus.RUNNING: "🔄",
+                TaskStatus.COMPLETED: "✅",
+                TaskStatus.FAILED: "❌"
+            }
+
+            emoji = status_emoji.get(task.status, "⚠️")
+            progress = int(task.progress * 100) if task.progress else 0
+
+            if task.status == TaskStatus.COMPLETED:
+                filename = task.result.get('generated_manifest', {}).get('codename', 'output')
+                return f"{emoji} Task {task_id[:8]}... COMPLETED ({progress}%)\n" \
+                       f"📄 Result: {filename}\n" \
+                       f"👁️ Preview: {task.result.get('output_file', 'unknown')}"
+            elif task.status == TaskStatus.FAILED:
+                return f"{emoji} Task {task_id[:8]}... FAILED\n" \
+                       f"💥 Error: {task.error}"
+            else:
+                duration = int(time.time() - task.created_at)
+                return f"{emoji} Task {task_id[:8]}... {task.status.value.upper()} " \
+                       f"({progress}%) - Running for {duration}s"
+        else:
+            # List all tasks
+            tasks = self.async_manager.list_tasks()
+            if not tasks:
+                return "📋 No active or recent tasks."
+
+            status_lines = ["### Active/Recent Tasks:"]
+            for task in sorted(tasks, key=lambda t: t.updated_at, reverse=True):
+                status_emoji = {
+                    TaskStatus.PENDING: "⏳",
+                    TaskStatus.RUNNING: "🔄",
+                    TaskStatus.COMPLETED: "✅",
+                    TaskStatus.FAILED: "❌"
+                }
+                emoji = status_emoji.get(task.status, "⚠️")
+                status_lines.append(
+                    f"{emoji} {task.task_id[:8]}... {task.status.value.upper()} " \
+                    f"- {task.user_input[:50]}..."
+                )
+            return "\n".join(status_lines)
 
     def cli_loop(self):
         self.console.print(Panel(self.greeting, title=f"[bold green]{self.name}[/bold green]"))
