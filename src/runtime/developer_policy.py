@@ -33,17 +33,20 @@ Tradeoffs and why this list is conservative:
 from typing import List
 
 #: Permission mode forwarded to Claude Code as `--permission-mode`.
-#: We use `bypassPermissions` because it skips all tool prompts and
-#: lets the deny list do the actual gating. Note: contrary to a
-#: tempting myth, `dontAsk`, `acceptEdits`, and `bypassPermissions`
-#: ALL run cleanly through `-p` (only `default` hangs — it triggers
-#: a workspace-trust prompt). The choice of bypass over dontAsk is
-#: practical, not "the only one that works" — under bypass, denied
-#: patterns surface as clean tool errors and the model keeps going;
-#: dontAsk has similar denial behavior but tighter built-in defaults
-#: that aren't easy to predict across Claude Code versions.
-#: Sandboxing comes from `TOOLS` + `DISALLOWED_TOOLS`, not from this
-#: flag.
+#: We use `bypassPermissions` because it's the most explicit "no
+#: prompts" signal — pairs naturally with the deny list as the actual
+#: gating mechanism.
+#:
+#: Note: contrary to a tempting myth, `dontAsk`, `acceptEdits`, and
+#: `bypassPermissions` ALL run cleanly through `-p` (only `default`
+#: hangs — it triggers a workspace-trust prompt). Probes against
+#: `claude -p` showed both `dontAsk` and `bypassPermissions` allowing
+#: unrestricted Bash when only `--allowedTools Read` was set, which
+#: confirmed two things at once: (a) the choice between the two is
+#: not behavioral in our setup, and (b) `--allowedTools` is auto-
+#: approval, not a sandbox. Sandboxing comes from `TOOLS` +
+#: `DISALLOWED_TOOLS` instead — see #427's PR description for the
+#: full receipts.
 PERMISSION_MODE: str = "bypassPermissions"
 
 #: Toolset Claude has access to. Anything outside this set isn't even
