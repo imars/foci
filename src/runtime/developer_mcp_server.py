@@ -24,10 +24,19 @@ that sandbox. The Coder tool below makes LLM API calls, which require
 network — so under the default sandbox, `foci.coder.run` will fail.
 Operators who want both sandbox AND Coder dispatch need a relaxed
 profile (or the SSE transport, deferred to a later PR).
+
+⚠ First-call latency: `_get_runtime()` lazy-loads PARuntime in this
+subprocess on the first tool call. PARuntime's `__init__` is heavy
+(LLMProvider, ChromaDB, signal bus, sanity checks) — typically 2-5
+seconds. The MCP JSON-RPC response is delayed for that whole window;
+the model sees a slow tool. Subsequent calls reuse the singleton and
+return at normal speed. If Claude Code surfaces a "tool is slow"
+warning on the first call, that's why — it's not a hang.
 """
 
 from __future__ import annotations
 
+import sys
 from typing import Any, Dict, Optional
 
 from mcp.server.fastmcp import FastMCP
@@ -55,10 +64,26 @@ def _get_runtime():
 # ---------------------------------------------------------------------------
 
 
+_FALLBACK_TASK_SLUG = "mcp-coder-call"
+
+
+def _log_tool_error(tool: str, error: str) -> None:
+    """Emit a tool error to this subprocess's stderr.
+
+    FastMCP separates stderr from the JSON-RPC stdout channel, so this
+    surfaces cleanly to operators (whoever's tailing the MCP server's
+    stderr) without corrupting the protocol stream. The model still
+    receives the structured `{"ok": False, "error": ...}` payload via
+    the normal tool-result return path.
+    """
+    print(f"⚠️ [foci-mcp] {tool}: {error}", file=sys.stderr, flush=True)
+
+
 @mcp.tool()
 def coder_run(
     prompt: str,
     target_file: Optional[str] = None,
+    task_slug: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Delegate code generation to Foci's Coder agent.
 
@@ -73,6 +98,11 @@ def coder_run(
             Be specific about behavior, not just style.
         target_file: Optional filename hint. If omitted, the Coder
             picks one based on the prompt.
+        task_slug: Pass the parent task's slug here so the Coder
+            writes under `out/<task_slug>/...`. Without it, all MCP-
+            dispatched coder calls collide on a shared fallback slug
+            ("mcp-coder-call"); two parallel calls would race on the
+            same directory.
 
     Returns:
         {"ok": bool, "output": str, "target_file": str|None,
@@ -83,12 +113,16 @@ def coder_run(
     try:
         rt = _get_runtime()
     except Exception as e:  # noqa: BLE001 — boundary; surface cleanly
+        msg = f"failed to initialize Foci runtime: {e}"
+        _log_tool_error("coder_run", msg)
         return {
             "ok": False,
             "output": "",
             "target_file": target_file,
-            "error": f"failed to initialize Foci runtime: {e}",
+            "error": msg,
         }
+
+    effective_slug = task_slug or _FALLBACK_TASK_SLUG
 
     # Minimum state the Coder/executor expects. Many fields are
     # nominally typed Optional in AgentState but the executor reads
@@ -99,7 +133,7 @@ def coder_run(
             "target_filename": target_file or "foci.py",
             "description": prompt[:500],
         },
-        "task_slug": "mcp-coder-call",
+        "task_slug": effective_slug,
         "current_role": "coder",
         "next_role": "coder",
         "focus_id": "mcp",
@@ -119,11 +153,13 @@ def coder_run(
     try:
         response, _next_role = rt.executor.execute(state, state["focus_manifest"])
     except Exception as e:  # noqa: BLE001 — boundary; surface cleanly
+        msg = f"Coder execution failed: {e}"
+        _log_tool_error("coder_run", msg)
         return {
             "ok": False,
             "output": "",
             "target_file": target_file,
-            "error": f"Coder execution failed: {e}",
+            "error": msg,
         }
 
     return {

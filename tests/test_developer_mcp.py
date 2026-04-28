@@ -238,14 +238,84 @@ def test_server_coder_run_passes_prompt_to_executor(monkeypatch):
     assert manifest["target_filename"] == "fb.py"
 
 
+def test_server_coder_run_uses_caller_task_slug(monkeypatch):
+    """Without an explicit task_slug, two MCP coder calls collide on
+    out/mcp-coder-call/. Callers must pass the parent task's slug to
+    isolate writes."""
+    fake_runtime = Mock()
+    fake_runtime.executor.execute.return_value = ("ok", "END")
+    monkeypatch.setattr(
+        developer_mcp_server,
+        "_get_runtime",
+        lambda: fake_runtime,
+    )
+
+    developer_mcp_server.coder_run(prompt="hi", task_slug="parent-task")
+    state = fake_runtime.executor.execute.call_args.args[0]
+    assert state["task_slug"] == "parent-task"
+
+
+def test_server_coder_run_falls_back_to_shared_slug_without_caller_slug(monkeypatch):
+    """Documented degradation: no task_slug ⇒ everyone shares
+    'mcp-coder-call'. We assert the constant explicitly so a future
+    rename forces this test to update intentionally."""
+    fake_runtime = Mock()
+    fake_runtime.executor.execute.return_value = ("ok", "END")
+    monkeypatch.setattr(
+        developer_mcp_server,
+        "_get_runtime",
+        lambda: fake_runtime,
+    )
+
+    developer_mcp_server.coder_run(prompt="hi")  # no task_slug
+    state = fake_runtime.executor.execute.call_args.args[0]
+    assert state["task_slug"] == developer_mcp_server._FALLBACK_TASK_SLUG
+
+
+def test_server_coder_run_logs_init_failure_to_stderr(monkeypatch, capsys):
+    """Operators tailing the MCP subprocess's stderr need to see
+    failures — the structured `{"ok": False, ...}` only reaches the
+    model, not the human."""
+    def boom():
+        raise RuntimeError("pretend init exploded")
+
+    monkeypatch.setattr(developer_mcp_server, "_get_runtime", boom)
+    developer_mcp_server.coder_run(prompt="hi")
+
+    err = capsys.readouterr().err
+    assert "[foci-mcp] coder_run" in err
+    assert "pretend init exploded" in err
+
+
+def test_server_coder_run_logs_executor_failure_to_stderr(monkeypatch, capsys):
+    fake_runtime = Mock()
+    fake_runtime.executor.execute.side_effect = RuntimeError("kaboom")
+    monkeypatch.setattr(
+        developer_mcp_server,
+        "_get_runtime",
+        lambda: fake_runtime,
+    )
+
+    developer_mcp_server.coder_run(prompt="hi")
+    err = capsys.readouterr().err
+    assert "[foci-mcp] coder_run" in err
+    assert "Coder execution failed" in err
+    assert "kaboom" in err
+
+
 # ── Real-binary integration: server actually starts and lists tools ────────
 
 
+@pytest.mark.timeout(30)
 def test_mcp_server_subprocess_responds_to_tools_list():
     """Spawn the real MCP server as a subprocess and exchange the
     minimum JSON-RPC handshake to enumerate tools. Catches "import
     breaks at boot" / "tool not registered" / "stdio transport
     misconfigured" regressions that the Python-level tests miss.
+
+    The timeout guards CI: if the MCP SDK ever changes how it handles
+    stdin EOF (or the handshake stalls for any reason), we'd rather
+    fail fast than hang the build for 10 minutes.
     """
     proc = subprocess.Popen(
         [sys.executable, "-m", "src.runtime.developer_mcp_server"],
