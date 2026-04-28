@@ -145,6 +145,14 @@ class PARuntime:
             data_dir=Path("data") / "developer",
             sandbox=make_developer_sandbox(),
         )
+        # Optional in-process MCP server over SSE. Lets a sandboxed
+        # Developer CLI keep MCP-tool access (`coder_run`, `git_*`,
+        # etc.) even under network-deny, because the MCP server lives
+        # here in PARuntime (not sandboxed) and the Developer just
+        # opens an HTTP connection to 127.0.0.1.
+        # See `_start_developer_mcp_sse` for the lifecycle details.
+        self.developer_mcp_url: Optional[str] = None
+        self._start_developer_mcp_sse()
         self.vector_memory = get_vector_memory()
         self.graph = self._build_graph()
         self.out_dir = Path("out").resolve()
@@ -1362,6 +1370,20 @@ class PARuntime:
         task_slug = state.get("task_slug")
         cwd = state.get("workspace_root") or state.get("self_modify_worktree")
 
+        # Pick stdio vs SSE based on whether PARuntime started its
+        # in-process MCP server. SSE is opt-in via env; without it,
+        # `developer_mcp_url` is None and we use the existing stdio
+        # subprocess shape — bit-identical to pre-SSE behavior.
+        # `getattr` tolerates bare PARuntime instances built via
+        # __new__ (test pattern shared with `_close_developer_for_task`).
+        sse_url = getattr(self, "developer_mcp_url", None)
+        if sse_url:
+            mcp_config = developer_policy.make_mcp_config(
+                transport="sse", url=sse_url,
+            )
+        else:
+            mcp_config = developer_policy.MCP_CONFIG
+
         if task_slug:
             sid = self.developer.find_or_new(
                 task_slug=task_slug,
@@ -1369,7 +1391,7 @@ class PARuntime:
                 permission_mode=developer_policy.PERMISSION_MODE,
                 tools=developer_policy.TOOLS,
                 disallowed_tools=developer_policy.DISALLOWED_TOOLS,
-                mcp_config=developer_policy.MCP_CONFIG,
+                mcp_config=mcp_config,
             )
             try:
                 response = self.developer.send(sid, prompt)
@@ -1383,7 +1405,7 @@ class PARuntime:
                 permission_mode=developer_policy.PERMISSION_MODE,
                 tools=developer_policy.TOOLS,
                 disallowed_tools=developer_policy.DISALLOWED_TOOLS,
-                mcp_config=developer_policy.MCP_CONFIG,
+                mcp_config=mcp_config,
             )
 
         state["developer_runs"] = state.get("developer_runs", 0) + 1
@@ -1703,6 +1725,76 @@ print("Python version:", sys.version)
         print(f"✅ [PA] Full memory saved → {self.memory.path}")
         print(f"Success: {success}")
         return result
+
+    def _start_developer_mcp_sse(self) -> None:
+        """Start the Foci MCP server in-process over SSE if opted in.
+
+        Trigger: `FOCI_DEVELOPER_MCP_TRANSPORT=sse` in the env. Default
+        behavior is unchanged — every existing deployment keeps using
+        the stdio MCP subprocess that Claude Code spawns, which is
+        what `developer_policy.MCP_CONFIG` describes.
+
+        When opted in:
+        - Pick an ephemeral port via `socket.bind(('127.0.0.1', 0))`,
+          read it back, then close the socket. Tiny race window
+          between close and FastMCP's bind, acceptable on a single-
+          user dev machine.
+        - Mutate the module-level FastMCP instance's settings to bind
+          127.0.0.1:<port>, then run it in a daemon thread (so the
+          process can still exit cleanly without an explicit
+          shutdown).
+        - Store `self.developer_mcp_url` so `developer_node` can
+          plumb the URL into the Developer's mcp_config.
+
+        Why in-process and not a separate subprocess: the motivating
+        problem (sandboxed Claude session can't make LLM API calls
+        because the stdio MCP child inherits the sandbox) is solved
+        only when the MCP server lives in a process that ISN'T
+        sandboxed. PARuntime fits the bill — it owns the LLM
+        provider already, no extra hops.
+
+        Local-only by design: we bind 127.0.0.1, never 0.0.0.0. No
+        auth on the SSE endpoint because the trust boundary is
+        process-local — anything that can talk to 127.0.0.1 on this
+        port already has the same privileges as PARuntime itself.
+        """
+        if os.environ.get("FOCI_DEVELOPER_MCP_TRANSPORT", "stdio").lower() != "sse":
+            return
+
+        import socket as _socket
+        import threading as _threading
+        from src.runtime import developer_mcp_server
+
+        # Ephemeral port discovery.
+        sock = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+        try:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        finally:
+            sock.close()
+
+        # FastMCP reads host/port from its `.settings` at run time.
+        # Mutating before `run()` is the documented way to reconfigure
+        # an already-constructed instance.
+        developer_mcp_server.mcp.settings.host = "127.0.0.1"
+        developer_mcp_server.mcp.settings.port = port
+
+        thread = _threading.Thread(
+            target=developer_mcp_server.mcp.run,
+            kwargs={"transport": "sse"},
+            name="foci-developer-mcp-sse",
+            daemon=True,
+        )
+        thread.start()
+        self._developer_mcp_thread = thread
+        self.developer_mcp_url = (
+            f"http://127.0.0.1:{port}"
+            f"{developer_mcp_server.mcp.settings.sse_path}"
+        )
+        print(
+            f"✅ [PARuntime] Developer MCP SSE server started → "
+            f"{self.developer_mcp_url}"
+        )
 
     def _close_developer_for_task(self, task_slug: str) -> int:
         """Close any active Developer sessions whose `task_slug` matches.
