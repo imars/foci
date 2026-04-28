@@ -20,6 +20,7 @@ from src.runtime.sandbox import (
     NullSandbox,
     Sandbox,
     SandboxExecBackend,
+    UnshareSandbox,
     make_developer_sandbox,
 )
 
@@ -88,12 +89,12 @@ def test_factory_explicit_none(monkeypatch):
 
 
 def test_factory_explicit_sandbox_exec_on_macos():
-    sb = make_developer_sandbox("sandbox-exec", is_macos=True)
+    sb = make_developer_sandbox("sandbox-exec", system="Darwin")
     assert isinstance(sb, SandboxExecBackend)
 
 
 def test_factory_sandbox_exec_falls_back_on_non_macos(capsys):
-    sb = make_developer_sandbox("sandbox-exec", is_macos=False)
+    sb = make_developer_sandbox("sandbox-exec", system="Linux")
     assert isinstance(sb, NullSandbox)
     err = capsys.readouterr().err
     assert "macOS-only" in err or "macos-only" in err.lower()
@@ -107,20 +108,20 @@ def test_factory_unknown_value_falls_back_with_warning(capsys):
 
 def test_factory_reads_env_var(monkeypatch):
     monkeypatch.setenv("FOCI_DEVELOPER_SANDBOX", "sandbox-exec")
-    sb = make_developer_sandbox(is_macos=True)
+    sb = make_developer_sandbox(system="Darwin")
     assert isinstance(sb, SandboxExecBackend)
 
 
 def test_factory_explicit_arg_overrides_env(monkeypatch):
     monkeypatch.setenv("FOCI_DEVELOPER_SANDBOX", "sandbox-exec")
-    sb = make_developer_sandbox("none", is_macos=True)
+    sb = make_developer_sandbox("none", system="Darwin")
     assert isinstance(sb, NullSandbox)
 
 
 def test_factory_case_insensitive(monkeypatch):
     monkeypatch.delenv("FOCI_DEVELOPER_SANDBOX", raising=False)
     assert isinstance(
-        make_developer_sandbox("SANDBOX-EXEC", is_macos=True),
+        make_developer_sandbox("SANDBOX-EXEC", system="Darwin"),
         SandboxExecBackend,
     )
 
@@ -363,13 +364,13 @@ def test_repr_includes_level():
 
 
 def test_factory_explicit_sandbox_exec_strict_on_macos():
-    sb = make_developer_sandbox("sandbox-exec-strict", is_macos=True)
+    sb = make_developer_sandbox("sandbox-exec-strict", system="Darwin")
     assert isinstance(sb, SandboxExecBackend)
     assert sb.level == "strict"
 
 
 def test_factory_sandbox_exec_strict_falls_back_on_non_macos(capsys):
-    sb = make_developer_sandbox("sandbox-exec-strict", is_macos=False)
+    sb = make_developer_sandbox("sandbox-exec-strict", system="Linux")
     assert isinstance(sb, NullSandbox)
     err = capsys.readouterr().err
     assert "sandbox-exec-strict" in err
@@ -378,14 +379,14 @@ def test_factory_sandbox_exec_strict_falls_back_on_non_macos(capsys):
 
 def test_factory_env_var_sandbox_exec_strict(monkeypatch):
     monkeypatch.setenv("FOCI_DEVELOPER_SANDBOX", "sandbox-exec-strict")
-    sb = make_developer_sandbox(is_macos=True)
+    sb = make_developer_sandbox(system="Darwin")
     assert isinstance(sb, SandboxExecBackend)
     assert sb.level == "strict"
 
 
 def test_factory_case_insensitive_strict(monkeypatch):
     monkeypatch.delenv("FOCI_DEVELOPER_SANDBOX", raising=False)
-    sb = make_developer_sandbox("SANDBOX-EXEC-STRICT", is_macos=True)
+    sb = make_developer_sandbox("SANDBOX-EXEC-STRICT", system="Darwin")
     assert isinstance(sb, SandboxExecBackend)
     assert sb.level == "strict"
 
@@ -523,3 +524,202 @@ def test_strict_real_binary_claude_version_does_not_hang(tmp_path):
     # Output is "<version> (Claude Code)" — pin a substring rather
     # than the version itself so this doesn't break on every release.
     assert "Claude Code" in result.stdout or "claude" in result.stdout.lower()
+
+
+# ── UnshareSandbox: argv shape (mocked) ────────────────────────────────────
+
+
+def test_unshare_sandbox_name():
+    assert UnshareSandbox().name == "unshare"
+
+
+def test_unshare_sandbox_prepends_runner():
+    """Argv is wrapped with `unshare --net <argv>` exactly. Pinning
+    the argv shape so a future refactor that adds extra flags
+    (e.g. --user, --pid) requires intentional test updates."""
+    sb = UnshareSandbox()
+    argv = ["claude", "-p", "--session-id", "abc"]
+    out = sb.wrap_argv(argv)
+    assert out == ["unshare", "--net", "claude", "-p", "--session-id", "abc"]
+
+
+def test_unshare_sandbox_ignores_cwd():
+    """unshare doesn't take a cwd parameter — the namespace primitive
+    is purely network. cwd is informational only; passing one must
+    not change argv."""
+    sb = UnshareSandbox()
+    out_no_cwd = sb.wrap_argv(["echo", "hi"])
+    out_with_cwd = sb.wrap_argv(["echo", "hi"], cwd="/tmp/anywhere")
+    assert out_no_cwd == out_with_cwd
+
+
+def test_unshare_sandbox_defensive_copy():
+    """Caller mutating its argv shouldn't affect the returned list,
+    and vice versa — same contract NullSandbox enforces."""
+    sb = UnshareSandbox()
+    argv = ["claude", "-p"]
+    out = sb.wrap_argv(argv)
+    out.append("--mutated")
+    assert "--mutated" not in argv
+
+
+def test_unshare_sandbox_repr():
+    assert repr(UnshareSandbox()) == "<UnshareSandbox>"
+
+
+def test_unshare_sandbox_satisfies_protocol():
+    sb: Sandbox = UnshareSandbox()
+    assert sb.wrap_argv(["x"])[0] == "unshare"
+
+
+# ── UnshareSandbox: factory selection (mocked) ────────────────────────────
+
+
+def test_factory_explicit_unshare_on_linux():
+    sb = make_developer_sandbox("unshare", system="Linux")
+    assert isinstance(sb, UnshareSandbox)
+
+
+def test_factory_unshare_falls_back_on_non_linux(capsys):
+    """Symmetric with the sandbox-exec / Darwin fallback. macOS users
+    who set the wrong env var get a clear warning, not a silent
+    NullSandbox."""
+    sb = make_developer_sandbox("unshare", system="Darwin")
+    assert isinstance(sb, NullSandbox)
+    err = capsys.readouterr().err
+    assert "unshare" in err
+    assert "Linux-only" in err or "linux-only" in err.lower()
+
+
+def test_factory_unshare_falls_back_on_windows(capsys):
+    """Defense in depth: anything that isn't 'Linux' falls back. The
+    factory shouldn't try to second-guess what other Unix-likes do or
+    don't have unshare — Linux is the only platform we've verified."""
+    sb = make_developer_sandbox("unshare", system="Windows")
+    assert isinstance(sb, NullSandbox)
+    err = capsys.readouterr().err
+    assert "Linux-only" in err or "linux-only" in err.lower()
+
+
+def test_factory_env_var_unshare(monkeypatch):
+    monkeypatch.setenv("FOCI_DEVELOPER_SANDBOX", "unshare")
+    sb = make_developer_sandbox(system="Linux")
+    assert isinstance(sb, UnshareSandbox)
+
+
+def test_factory_case_insensitive_unshare(monkeypatch):
+    monkeypatch.delenv("FOCI_DEVELOPER_SANDBOX", raising=False)
+    sb = make_developer_sandbox("UNSHARE", system="Linux")
+    assert isinstance(sb, UnshareSandbox)
+
+
+# ── Cross-platform parity ─────────────────────────────────────────────────
+
+
+def test_factory_cross_platform_parity_sandbox_exec_only_on_darwin():
+    """sandbox-exec is macOS-only; any non-Darwin system gets the
+    fallback. Pin the boundary so a future 'maybe Linux has its own
+    sandbox-exec' refactor breaks loudly."""
+    for sys_name in ("Linux", "FreeBSD", "Windows"):
+        sb = make_developer_sandbox(
+            "sandbox-exec", system=sys_name,
+        )
+        assert isinstance(sb, NullSandbox), (
+            f"sandbox-exec must NOT be selected on {sys_name}"
+        )
+
+
+def test_factory_cross_platform_parity_unshare_only_on_linux():
+    """And the symmetric pin: unshare is Linux-only."""
+    for sys_name in ("Darwin", "FreeBSD", "Windows"):
+        sb = make_developer_sandbox(
+            "unshare", system=sys_name,
+        )
+        assert isinstance(sb, NullSandbox), (
+            f"unshare must NOT be selected on {sys_name}"
+        )
+
+
+# ── UnshareSandbox: real-binary integration ────────────────────────────────
+
+
+def _unshare_works_for_current_user() -> bool:
+    """Probe whether `unshare --net /bin/true` actually runs as the
+    current user. On most distros this requires CAP_SYS_ADMIN (i.e.
+    root) or a kernel built with unprivileged-userns; a plain
+    user-mode account on a vanilla server hits EPERM. We probe rather
+    than assume so the integration test self-skips on environments
+    where the privilege isn't available — including macOS, where
+    `unshare` doesn't exist at all and the binary lookup fails."""
+    if shutil.which("unshare") is None:
+        return False
+    try:
+        result = subprocess.run(
+            ["unshare", "--net", "/bin/true"],
+            capture_output=True, timeout=5,
+        )
+        return result.returncode == 0
+    except (subprocess.TimeoutExpired, OSError):
+        return False
+
+
+_UNSHARE_AVAILABLE = (
+    platform.system() == "Linux" and _unshare_works_for_current_user()
+)
+
+
+@pytest.mark.skipif(
+    not _UNSHARE_AVAILABLE,
+    reason="real unshare --net needs Linux + sufficient privileges",
+)
+def test_unshare_real_binary_actually_blocks_network():
+    """End-to-end against the real unshare binary: under the network
+    namespace, curl must fail to reach example.com.
+
+    Same regression-anchor pattern as the sandbox-exec network test
+    on macOS. If the kernel changes the unshare contract, or the
+    namespace setup goes wrong, this surfaces immediately. The
+    mocked argv-shape tests would not."""
+    sb = UnshareSandbox()
+    argv = sb.wrap_argv([
+        "/usr/bin/curl",
+        "-s",
+        "--max-time", "3",
+        "-o", "/dev/null",
+        "-w", "%{http_code}",
+        "https://example.com",
+    ])
+    result = subprocess.run(
+        argv, capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode != 0, (
+        f"network should have been blocked; got rc={result.returncode}, "
+        f"stdout={result.stdout!r}"
+    )
+    # http_code=000 means no response received — same shape the
+    # macOS test asserts. Some curl versions may print "000" or empty;
+    # accept both.
+    assert result.stdout.strip() in ("000", ""), (
+        f"expected http_code=000 (no response); got {result.stdout!r}"
+    )
+
+
+@pytest.mark.skipif(
+    not _UNSHARE_AVAILABLE,
+    reason="real unshare --net needs Linux + sufficient privileges",
+)
+def test_unshare_real_binary_allows_non_network_commands():
+    """A simple non-network command runs cleanly — pinning that
+    unshare's namespace doesn't accidentally break basic exec.
+    /bin/echo has no network deps; if it fails under unshare,
+    something more fundamental is broken (PATH, namespace setup)."""
+    sb = UnshareSandbox()
+    argv = sb.wrap_argv(["/bin/echo", "hello-from-unshare"])
+    result = subprocess.run(
+        argv, capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode == 0, (
+        f"non-network command failed under unshare; "
+        f"rc={result.returncode}, stderr={result.stderr!r}"
+    )
+    assert "hello-from-unshare" in result.stdout

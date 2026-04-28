@@ -25,6 +25,10 @@ Env-var contract:
                                                         warning elsewhere)
     FOCI_DEVELOPER_SANDBOX = "sandbox-exec-strict" →  SandboxExecBackend
                                                        (level="strict")
+    FOCI_DEVELOPER_SANDBOX = "unshare"              →  UnshareSandbox
+                                                       (Linux only; falls
+                                                        back to Null +
+                                                        warning elsewhere)
 """
 
 from __future__ import annotations
@@ -195,6 +199,52 @@ class SandboxExecBackend:
 
 
 # ---------------------------------------------------------------------------
+# Linux unshare
+# ---------------------------------------------------------------------------
+
+
+class UnshareSandbox:
+    """Wraps argv with `unshare --net <argv>` (Linux only).
+
+    `unshare(1)` runs the child in a new network namespace where only
+    the loopback interface exists (and it's down by default), so DNS
+    resolution and external egress fail. Same threat-class as
+    SandboxExecBackend's network-deny on macOS — different primitive,
+    same effect: a misbehaving CLI in this subprocess can't curl out
+    to the internet.
+
+    Privilege note: bare `unshare --net` typically requires
+    `CAP_SYS_ADMIN` (i.e. root on most distros). On systems where
+    `unshare --net /bin/true` works as a normal user (because of
+    user-namespace permission grants), this works as-is. On systems
+    where it doesn't, the call raises `EPERM` and the wrapped
+    subprocess exits non-zero with a clear unshare error — that's
+    the right failure mode (loud, not silent fall-through to no
+    sandbox).
+
+    The integration test in this module uses a probe-then-skip
+    pattern so it auto-skips on environments that lack the privilege.
+    Operators wiring this in production are expected to have either
+    root access or a configured user-ns environment.
+
+    Filesystem restriction is not part of this backend; for that on
+    Linux the right primitive is bubblewrap or a pivoted mount
+    namespace, which is a meatier follow-up. v1 ships network-deny
+    parity with the macOS network-deny profile.
+    """
+
+    name: str = "unshare"
+
+    def wrap_argv(
+        self, argv: List[str], cwd: Optional[str] = None
+    ) -> List[str]:
+        return ["unshare", "--net", *argv]
+
+    def __repr__(self) -> str:
+        return "<UnshareSandbox>"
+
+
+# ---------------------------------------------------------------------------
 # Factory
 # ---------------------------------------------------------------------------
 
@@ -205,7 +255,7 @@ _ENV_VAR = "FOCI_DEVELOPER_SANDBOX"
 def make_developer_sandbox(
     selection: Optional[str] = None,
     *,
-    is_macos: Optional[bool] = None,
+    system: Optional[str] = None,
 ) -> Sandbox:
     """Pick a sandbox impl based on caller selection or env var.
 
@@ -220,10 +270,13 @@ def make_developer_sandbox(
       else NullSandbox + warning.
     - `"sandbox-exec-strict"` → SandboxExecBackend(level="strict") on
       macOS, else NullSandbox + warning.
+    - `"unshare"` → UnshareSandbox on Linux, else NullSandbox + warning.
 
     Unknown values fall back to NullSandbox with a warning.
 
-    `is_macos` is injectable for tests; defaults to runtime detection.
+    `system` is injectable for tests; takes the `platform.system()`
+    return value (e.g. "Darwin", "Linux"). Defaults to runtime
+    detection.
     """
     if selection is None:
         selection = os.environ.get(_ENV_VAR, "")
@@ -232,17 +285,28 @@ def make_developer_sandbox(
     if selection in ("", "none"):
         return NullSandbox()
 
+    detected_system = system if system is not None else platform.system()
+
     if selection in ("sandbox-exec", "sandbox-exec-strict"):
         level = "strict" if selection == "sandbox-exec-strict" else "network"
-        mac = is_macos if is_macos is not None else platform.system() == "Darwin"
-        if not mac:
+        if detected_system != "Darwin":
             print(
                 f"⚠️ {_ENV_VAR}={selection} is macOS-only; "
-                f"falling back to NullSandbox on {platform.system()}",
+                f"falling back to NullSandbox on {detected_system}",
                 file=sys.stderr,
             )
             return NullSandbox()
         return SandboxExecBackend(level=level)
+
+    if selection == "unshare":
+        if detected_system != "Linux":
+            print(
+                f"⚠️ {_ENV_VAR}=unshare is Linux-only; "
+                f"falling back to NullSandbox on {detected_system}",
+                file=sys.stderr,
+            )
+            return NullSandbox()
+        return UnshareSandbox()
 
     print(
         f"⚠️ Unknown {_ENV_VAR} value {selection!r}; "
