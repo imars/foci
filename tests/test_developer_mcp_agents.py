@@ -16,7 +16,7 @@ the agents' own logic (covered by their own unit tests).
 from __future__ import annotations
 
 import asyncio
-from unittest.mock import MagicMock, Mock
+from unittest.mock import Mock
 
 import pytest
 
