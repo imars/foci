@@ -5,6 +5,7 @@ binaries to be installed or networked. Each fake_run captures the argv the
 agent built, which is what we actually want to assert on.
 """
 
+import json
 import subprocess
 import uuid
 from unittest.mock import Mock
@@ -269,3 +270,115 @@ def test_failed_send_does_not_advance_turn_count(monkeypatch):
     with pytest.raises(BackendCalledProcessError):
         agent.send(sid, "hi")
     assert agent.get_session(sid).turn_count == 0
+
+
+# ── disk persistence ────────────────────────────────────────────────────────
+
+
+def test_new_session_persists_under_task_slug(tmp_path, captured):
+    agent = DeveloperAgent(data_dir=tmp_path)
+    sid = agent.new_session(task_slug="rubiks-cube", system_prompt="be terse")
+
+    path = tmp_path / "rubiks-cube" / f"{sid}.json"
+    assert path.exists()
+    data = json.loads(path.read_text())
+    assert data["id"] == sid
+    assert data["task_slug"] == "rubiks-cube"
+    assert data["system_prompt"] == "be terse"
+    assert data["turn_count"] == 0
+    assert data["backend"] == "claude"
+
+
+def test_session_without_task_slug_persists_under_no_task(tmp_path, captured):
+    agent = DeveloperAgent(data_dir=tmp_path)
+    sid = agent.new_session()
+    assert (tmp_path / "_no_task" / f"{sid}.json").exists()
+
+
+def test_send_rewrites_persisted_session(tmp_path, captured):
+    agent = DeveloperAgent(data_dir=tmp_path)
+    sid = agent.new_session(task_slug="loki-site")
+    agent.send(sid, "first")
+    agent.send(sid, "second")
+
+    path = tmp_path / "loki-site" / f"{sid}.json"
+    data = json.loads(path.read_text())
+    assert data["turn_count"] == 2
+    assert data["_seq"] >= 2  # bumped by each send
+
+
+def test_close_session_archives_instead_of_deleting(tmp_path, captured):
+    agent = DeveloperAgent(data_dir=tmp_path)
+    sid = agent.new_session(task_slug="my-task")
+    active = tmp_path / "my-task" / f"{sid}.json"
+    archive = tmp_path / "my-task" / "_archive" / f"{sid}.json"
+    assert active.exists() and not archive.exists()
+
+    agent.close_session(sid)
+
+    assert not active.exists(), "active session file should be moved"
+    assert archive.exists(), "session should be archived, not deleted"
+
+
+def test_rehydrate_loads_active_sessions_on_construction(tmp_path, captured):
+    """A fresh DeveloperAgent reading a populated data_dir should pick up
+    active sessions (and skip archived ones)."""
+    seed = DeveloperAgent(data_dir=tmp_path)
+    a = seed.new_session(task_slug="alpha", metadata={"role": "fe"})
+    b = seed.new_session(task_slug="beta")
+    seed.send(a, "ping")
+    seed.close_session(b)  # archived
+
+    fresh = DeveloperAgent(data_dir=tmp_path)
+    ids = {s.id for s in fresh.list_sessions()}
+    assert a in ids
+    assert b not in ids, "archived sessions should not rehydrate"
+
+    sess = fresh.get_session(a)
+    assert sess.task_slug == "alpha"
+    assert sess.metadata == {"role": "fe"}
+    assert sess.turn_count == 1
+
+
+def test_rehydrate_advances_turn_seq_to_max_seen(tmp_path, captured):
+    """If we rehydrate sessions whose _seq=N, the agent's counter must
+    start above N — otherwise the next send() could collide."""
+    seed = DeveloperAgent(data_dir=tmp_path)
+    sid = seed.new_session(task_slug="alpha")
+    seed.send(sid, "1")
+    seed.send(sid, "2")
+    seq_after_seed = seed.get_session(sid)._seq
+
+    fresh = DeveloperAgent(data_dir=tmp_path)
+    fresh.send(sid, "3")
+    assert fresh.get_session(sid)._seq > seq_after_seed
+
+
+def test_rehydrate_skips_corrupt_files(tmp_path, captured, capsys):
+    (tmp_path / "alpha").mkdir()
+    (tmp_path / "alpha" / "broken.json").write_text("{not valid json")
+
+    # Should not raise.
+    agent = DeveloperAgent(data_dir=tmp_path)
+    assert agent.list_sessions() == []
+    out = capsys.readouterr().out
+    assert "skipping unreadable session" in out
+
+
+def test_data_dir_is_optional_and_default_keeps_in_memory_only(tmp_path, captured):
+    """No data_dir → no disk artifacts; back-compat with #422."""
+    agent = DeveloperAgent()  # no data_dir
+    agent.new_session(task_slug="x")
+    assert list(tmp_path.iterdir()) == [], "tmp_path should stay empty"
+
+
+def test_invoke_forwards_task_slug_to_new_session(tmp_path, captured):
+    agent = DeveloperAgent(data_dir=tmp_path)
+    agent.invoke("hello", task_slug="my-task")
+
+    # ephemeral session was archived under task_slug
+    archives = list((tmp_path / "my-task" / "_archive").glob("*.json"))
+    assert len(archives) == 1
+    data = json.loads(archives[0].read_text())
+    assert data["task_slug"] == "my-task"
+    assert data["turn_count"] == 1
