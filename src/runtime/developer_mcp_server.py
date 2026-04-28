@@ -7,12 +7,17 @@ Code spawns this script as a stdio MCP subprocess via `--mcp-config`;
 the JSON-RPC traffic flows through pipes between Claude and this
 process.
 
-v1 scope: `foci.coder.run`, three dedicated git tools (`git_status`,
-`git_diff`, `git_commit`), the generic `git_expert_process`, and
-four multi-backend tools (`developer_spawn`, `developer_send`,
-`developer_list`, `developer_close`) that let the Developer manage
-peer sessions across Claude / OpenClaude / OpenCode. Other Foci
-agents (tester, researcher, architect) come in follow-up PRs.
+Tool surface:
+- `coder_run` — Foci's Coder for focused file generation.
+- Three dedicated git tools (`git_status`, `git_diff`, `git_commit`)
+  plus the generic `git_expert_process` for the long tail.
+- Three Foci-agent dispatchers (`researcher_research`,
+  `architect_process`, `tester_validate`) for research, manifest
+  generation/validation, and artifact validation respectively.
+- Four multi-backend tools (`developer_spawn`, `developer_send`,
+  `developer_list`, `developer_close`) that let the Developer manage
+  peer sessions across Claude / OpenClaude / OpenCode, optionally
+  with nested MCP for fan-out orchestration.
 
 Tool routing strategy:
 - Read-only git ops (status, diff) call GitSkill functions directly.
@@ -459,6 +464,237 @@ def git_expert_process(
         msg = f"git_expert dispatch failed: {e}"
         _log_tool_error("git_expert_process", msg)
         return {"ok": False, "error": msg}
+
+
+# ---------------------------------------------------------------------------
+# Researcher / Architect / Tester
+# ---------------------------------------------------------------------------
+
+
+@mcp.tool()
+def researcher_research(
+    query: str,
+    task_slug: Optional[str] = None,
+    prior_research: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Run the Researcher agent against a query.
+
+    Use this when you (the Developer) need a structured research
+    report — live web search, internal vector-memory recall, and an
+    LLM synthesis pass over both. Good for: gathering context before
+    a design decision, surveying prior art, fact-checking a claim,
+    or pulling up domain-specific documentation that isn't already
+    in this conversation.
+
+    Not good for: code generation (use coder_run), code validation
+    (use tester_validate), or quick git inspection (use the git_*
+    tools). The Researcher is slower than those — expect 10-60s for
+    a real run, more if web fetches stall.
+
+    Args:
+        query: Natural-language question or topic. Be specific —
+            generic queries produce generic reports.
+        task_slug: Pass the parent task's slug so research reports
+            land under `out/<task_slug>/research_reports/`. Without
+            it, reports go to bare `out/research_reports/` and
+            collide across tasks.
+        prior_research: When iterating, pass the previous research
+            output here so the agent goes deeper rather than
+            repeating itself. Leave None on the first call.
+
+    Returns:
+        {"ok": bool, "report": dict|None, "error": str|None}
+
+        On success, `report` is the full dict from
+        ResearcherAgent.research() — keys typically include
+        `summary`, `key_findings`, `sources`, `evidence_chain`,
+        `recommendations`, `confidence`, `freshness_score`,
+        `timestamp`. Fallback runs (LLM error / rate limit) include
+        `_fallback: True` and `_fallback_error` so the model can
+        recognize partial results.
+    """
+    try:
+        rt = _get_runtime()
+    except Exception as e:  # noqa: BLE001
+        msg = f"failed to initialize Foci runtime: {e}"
+        _log_tool_error("researcher_research", msg)
+        return {"ok": False, "report": None, "error": msg}
+
+    try:
+        report = rt.researcher.research(
+            query=query,
+            task_slug=task_slug or "",
+            prior_research=prior_research,
+        )
+    except Exception as e:  # noqa: BLE001
+        msg = f"researcher dispatch failed: {e}"
+        _log_tool_error("researcher_research", msg)
+        return {"ok": False, "report": None, "error": msg}
+
+    return {"ok": True, "report": report, "error": None}
+
+
+@mcp.tool()
+def architect_process(
+    target_spec: str,
+    command: str = "upscale",
+    context: Optional[Dict[str, Any]] = None,
+    research_report: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Run the Architect agent on a target spec.
+
+    Use this when you want a focus manifest (Foci's per-target spec
+    format) generated, decomposed, refined, or validated. The
+    Architect turns a free-form description into a structured manifest
+    the rest of the pipeline can act on.
+
+    Not good for: writing actual code (use coder_run), running tests
+    (use tester_validate). The Architect produces *specs*, not
+    implementations.
+
+    Args:
+        target_spec: Free-form description of what should be built.
+            Be specific about goals, constraints, and the artifact
+            type — those flow into the generated manifest.
+        command: One of:
+            - `upscale` (default): expand a brief spec into a full
+              manifest with research-backed details.
+            - `generate`: same as upscale (alias kept for back-compat).
+            - `refine`: take an existing draft manifest in `context`
+              and tighten it up.
+            - `decompose`: break a large target into sub-targets,
+              returning a decomposition tree alongside manifests.
+            - `validate`: run validation only against an existing
+              manifest dict in `context["manifest"]`; no LLM call.
+        context: Recipe-specific inputs. Most useful for `refine` and
+            `validate` (pass the existing manifest under
+            `context["manifest"]`). None ⇒ empty.
+        research_report: Optional prior Researcher output (the
+            `report` dict from `researcher_research`) to seed the
+            manifest with grounded facts and citations.
+
+    Returns:
+        {"ok": bool, "report": dict|None, "error": str|None}
+
+        On success, `report` mirrors ArchitectAgent.process(): keys
+        include `generated_focuses` (list of YAML strings),
+        `decomposition_tree` (dict|None for non-decompose runs), and
+        `validation_summary` (mode, validator info, valid/total
+        counts).
+    """
+    try:
+        rt = _get_runtime()
+    except Exception as e:  # noqa: BLE001
+        msg = f"failed to initialize Foci runtime: {e}"
+        _log_tool_error("architect_process", msg)
+        return {"ok": False, "report": None, "error": msg}
+
+    try:
+        report = rt.architect.process(
+            target_spec=target_spec,
+            command=command,
+            context=context or {},
+            research_report=research_report,
+        )
+    except Exception as e:  # noqa: BLE001
+        msg = f"architect dispatch failed: {e}"
+        _log_tool_error("architect_process", msg)
+        return {"ok": False, "report": None, "error": msg}
+
+    return {"ok": True, "report": report, "error": None}
+
+
+@mcp.tool()
+def tester_validate(
+    target_filename: str,
+    user_query: str = "",
+    task_slug: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Validate a generated file against Foci's tester checks.
+
+    Use this after generating or modifying a file (typically via
+    coder_run) when you want a structured pass/fail check before
+    moving on. The tester runs structural checks, technology-match
+    checks against `user_query`, dependency checks, completeness
+    checks, domain-knowledge checks from `config/knowledge/`, and
+    (for HTML/Python) a runtime check.
+
+    Not good for: arbitrary code review (use git_expert_process or a
+    peer Developer), or running the project's own test suite (still
+    use Bash directly). This tool checks Foci-generated artifacts
+    under `out/<task_slug>/` against Foci's quality bar — it isn't a
+    general-purpose linter.
+
+    The file must already exist where the tester looks for it:
+    `out/<task_slug>/<target_filename>` (or `out/<target_filename>`
+    if no task_slug). If the file doesn't exist the tester reports
+    that as a failure rather than crashing.
+
+    Args:
+        target_filename: Filename to validate, relative to the
+            task's output dir. Same value you'd pass to coder_run's
+            `target_file`.
+        user_query: The original user request — informs technology-
+            match checks (e.g. \"output as PDF\" should produce a
+            PDF, not just an HTML file). Pass empty if you don't
+            have it.
+        task_slug: The parent task's slug. Without it, the tester
+            looks under bare `out/`.
+
+    Returns:
+        {"ok": bool, "passed": bool, "response": str,
+         "next_role": str, "error": str|None}
+
+        - `ok` is False only on dispatch failure (runtime missing,
+          tester errored, file unreadable). When `ok` is True, the
+          validation either passed (passed=True, response starts
+          with VALIDATION PASSED) or surfaced specific issues
+          (passed=False, response carries TESTER FEEDBACK).
+        - `next_role` echoes the tester's routing hint (\"END\" if
+          done, \"coder\" if more iteration needed) — useful if the
+          model wants to follow the same control-flow pattern the
+          LangGraph runtime uses.
+    """
+    try:
+        rt = _get_runtime()
+    except Exception as e:  # noqa: BLE001
+        msg = f"failed to initialize Foci runtime: {e}"
+        _log_tool_error("tester_validate", msg)
+        return {
+            "ok": False, "passed": False, "response": "",
+            "next_role": "", "error": msg,
+        }
+
+    # Build the minimum state TesterAgent.test() reads. Many fields
+    # on AgentState are nominally typed but the tester goes through
+    # `state.get(...)` so we can be permissive here. Mirrors what
+    # `coder_run` does.
+    state: Dict[str, Any] = {
+        "target_filename": target_filename,
+        "user_query": user_query,
+        "task_slug": task_slug or "",
+        "tester_attempts": 0,
+        "messages": [],
+    }
+
+    try:
+        response, next_role = rt.tester.test(state, focus_manifest={})
+    except Exception as e:  # noqa: BLE001
+        msg = f"tester dispatch failed: {e}"
+        _log_tool_error("tester_validate", msg)
+        return {
+            "ok": False, "passed": False, "response": "",
+            "next_role": "", "error": msg,
+        }
+
+    passed = next_role == "END" and "VALIDATION PASSED" in response
+    return {
+        "ok": True,
+        "passed": passed,
+        "response": response,
+        "next_role": next_role,
+        "error": None,
+    }
 
 
 # ---------------------------------------------------------------------------
