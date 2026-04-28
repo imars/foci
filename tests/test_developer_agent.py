@@ -526,15 +526,33 @@ def test_permission_mode_emitted_on_resume_too(captured):
         assert "dontAsk" in argv
 
 
-def test_allowed_tools_joined_into_single_arg(captured):
-    """`--allowedTools` takes a space-separated list; we pass it as one
-    arg to avoid argparse picking up the next positional."""
+def test_allowed_tools_emitted_as_variadic_args(captured):
+    """Each pattern goes as its own argv arg so patterns with internal
+    spaces (e.g. `Bash(grep -rn foo)`) survive intact. Claude Code's
+    `<tools...>` flag captures positionals until the next option."""
+    tools = ["Read", "Edit", "Bash(git:*)", "Bash(grep -rn foo)"]
     agent = DeveloperAgent()
-    sid = agent.new_session(allowed_tools=["Read", "Edit", "Bash(git:*)"])
+    sid = agent.new_session(allowed_tools=tools)
     agent.send(sid, "hi")
     argv = captured[0]["argv"]
     idx = argv.index("--allowedTools")
-    assert argv[idx + 1] == "Read Edit Bash(git:*)"
+    assert argv[idx + 1 : idx + 1 + len(tools)] == tools
+
+
+def test_allowed_tools_flag_is_last_to_protect_variadic(captured):
+    """The variadic flag must come last in argv so no subsequent flag
+    accidentally terminates it."""
+    agent = DeveloperAgent()
+    sid = agent.new_session(
+        system_prompt="be terse",
+        permission_mode="bypassPermissions",
+        allowed_tools=["Read", "Edit"],
+    )
+    agent.send(sid, "hi")
+    argv = captured[0]["argv"]
+    # Whatever else got emitted, --allowedTools followed by its patterns
+    # is the trailing block.
+    assert argv[-3:] == ["--allowedTools", "Read", "Edit"]
 
 
 def test_empty_allowed_tools_does_not_emit_flag(captured):
@@ -572,6 +590,14 @@ def test_find_or_new_warns_on_permission_mode_mismatch(captured, capsys):
     agent.find_or_new(task_slug="alpha", permission_mode="bypassPermissions")
     out = capsys.readouterr().out
     assert "ignoring requested permission_mode" in out
+
+
+def test_find_or_new_warns_on_allowed_tools_mismatch(captured, capsys):
+    agent = DeveloperAgent()
+    agent.find_or_new(task_slug="alpha", allowed_tools=["Read"])
+    agent.find_or_new(task_slug="alpha", allowed_tools=["Read", "Edit"])
+    out = capsys.readouterr().out
+    assert "ignoring requested allowed_tools" in out
 
 
 def test_opencode_backend_signature_accepts_new_kwargs():

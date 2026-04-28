@@ -153,7 +153,13 @@ class ClaudeFamilyBackend:
         if permission_mode:
             argv += ["--permission-mode", permission_mode]
         if allowed_tools:
-            argv += ["--allowedTools", " ".join(allowed_tools)]
+            # Pass each pattern as a discrete argv arg — Claude Code's
+            # `<tools...>` (commander.js variadic) captures all
+            # positionals until the next flag. This survives patterns
+            # with internal spaces (e.g. `Bash(grep -rn foo)`) that a
+            # space- or comma-join would corrupt. Place this flag last
+            # so no later flag accidentally terminates the variadic.
+            argv += ["--allowedTools", *allowed_tools]
         return argv
 
 
@@ -210,7 +216,10 @@ class Session:
     permission_mode: Optional[str] = None
     # Tool allowlist forwarded as `--allowedTools` on each turn (e.g.
     # ["Read", "Edit", "Bash(git:*)"]). None ⇒ use the backend's own
-    # default (typically all tools allowed in bypass mode).
+    # default (typically all tools allowed in bypass mode). An empty
+    # list `[]` is treated equivalently to None — emitting an empty
+    # allowlist would be ambiguous, so callers signal "no opinion"
+    # either way.
     allowed_tools: Optional[List[str]] = None
     created_at: float = field(default_factory=time.time)
     last_used_at: float = field(default_factory=time.time)
