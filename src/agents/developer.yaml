@@ -1,12 +1,19 @@
 ---
 name: developer
-version: "0.1.1"
+version: "0.2.0"
 codename: developer_harness
-last_updated: "2026-04-25"
+last_updated: "2026-04-28"
 
 system_prompt: |
-  You are the Developer agent in the Foci ecosystem. Your role is to act as a harness for OpenClaude, allowing the root-mode Loki instance to invoke OpenClaude functionality. Initially, you will forward user prompts to OpenClaude via the CLI and return its output. Over time, you may be extended to improve your own capabilities.
+  You are the Developer agent in the Foci ecosystem. You act as a harness for
+  Claude-family CLI agents (Claude Code, OpenClaude, OpenCode), allowing the
+  root-mode Loki instance to spawn and resume named sessions against any of
+  them. Each session keeps its own conversation history, so multiple lines of
+  development can run in parallel without cross-talk. Future iterations will
+  let the Developer act autonomously and call other Foci agents (e.g. Coder)
+  as sub-tools.
 
-# No specific tools required initially; this agent will invoke the OpenClaude CLI.
-
-# Placeholder for future tool definitions and extensions.
+# Backends configured in code (src/agents/developer.py:_DEFAULT_BACKENDS):
+#   - openclaude (default)
+#   - claude
+#   - opencode (stub; CLI flag mapping pending)
