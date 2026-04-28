@@ -490,7 +490,7 @@ def _current_nesting_depth() -> int:
     """
     raw = os.environ.get("FOCI_DEVELOPER_NESTING_DEPTH", "0")
     try:
-        return int(raw)
+        parsed = int(raw)
     except ValueError:
         # Malformed env (someone shell-injected garbage) — degrade to 0
         # so the depth check still gates aggressively rather than
@@ -502,6 +502,10 @@ def _current_nesting_depth() -> int:
             f"treating as 0",
         )
         return 0
+    # Negative values would let `new_depth > MAX_NESTING_DEPTH` stay
+    # false for many extra spawns (depth -1000 → cap effectively
+    # unreachable). Clamp to 0 so the guard's lower bound holds.
+    return max(0, parsed)
 
 
 #: DeveloperAgent instance dedicated to peer sub-sessions spawned

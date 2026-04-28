@@ -195,6 +195,15 @@ def test_current_nesting_depth_treats_garbage_as_zero(monkeypatch, capsys):
     assert "not-an-int" in err
 
 
+def test_current_nesting_depth_clamps_negative_to_zero(monkeypatch):
+    """Defense in depth: a parent that sets a large negative value
+    would otherwise extend the effective recursion ceiling by
+    `MAX_NESTING_DEPTH - parent_depth` (e.g. -1000 → cap unreachable).
+    Clamp so the lower bound is always 0."""
+    monkeypatch.setenv("FOCI_DEVELOPER_NESTING_DEPTH", "-1000")
+    assert developer_mcp_server._current_nesting_depth() == 0
+
+
 # ── developer_spawn: mcp_enabled flag ────────────────────────────────────
 
 
