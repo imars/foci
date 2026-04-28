@@ -4,13 +4,14 @@ We bypass the heavy PARuntime.__init__ (LLM provider, vector store, etc.)
 with PARuntime.__new__ and stub the bits the developer_node touches.
 """
 
-from unittest.mock import MagicMock
+import subprocess
+from unittest.mock import MagicMock, Mock
 
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.graph import END
 
-from src.agents.developer import BackendCalledProcessError
+from src.agents.developer import BackendCalledProcessError, DeveloperAgent
 from src.runtime.pa_runtime import PARuntime
 
 
@@ -167,3 +168,79 @@ def test_developer_node_increments_run_counter(runtime):
     state = {"messages": [HumanMessage(content="hi")], "developer_runs": 4}
     result = runtime.developer_node(state)
     assert result["developer_runs"] == 5
+
+
+# ── integration: sticky session accumulates across ticks ────────────────────
+
+
+def test_two_ticks_for_same_task_share_one_sticky_session(monkeypatch):
+    """The headline behavior of this PR: dispatching to developer_node
+    twice with the same task_slug should reuse one underlying session
+    (turn_count = 2), and the second CLI invocation must use --resume,
+    not --session-id."""
+    calls = []
+
+    def fake_run(cmd, *args, **kwargs):
+        calls.append(list(cmd))
+        result = Mock()
+        result.stdout = f"reply#{len(calls)}"
+        result.stderr = ""
+        result.returncode = 0
+        return result
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    rt = PARuntime.__new__(PARuntime)
+    rt.developer = DeveloperAgent()  # real agent, mocked subprocess
+    rt._update_llm_stats = MagicMock(return_value={"calls": 0})
+    rt.max_cycles = 6
+
+    rt.developer_node({
+        "messages": [HumanMessage(content="first instruction")],
+        "task_slug": "shared-task",
+    })
+    rt.developer_node({
+        "messages": [HumanMessage(content="second instruction")],
+        "task_slug": "shared-task",
+    })
+
+    sessions = rt.developer.list_sessions()
+    assert len(sessions) == 1, "two ticks should reuse one session"
+    assert sessions[0].task_slug == "shared-task"
+    assert sessions[0].turn_count == 2
+
+    # First call opens the session; second resumes it.
+    assert "--session-id" in calls[0] and "--resume" not in calls[0]
+    assert "--resume" in calls[1] and "--session-id" not in calls[1]
+
+
+def test_two_ticks_for_different_tasks_keep_separate_sessions(monkeypatch):
+    """Sanity: different task_slugs must not collide on one session."""
+    calls = []
+
+    def fake_run(cmd, *args, **kwargs):
+        calls.append(list(cmd))
+        result = Mock()
+        result.stdout = f"reply#{len(calls)}"
+        result.stderr = ""
+        result.returncode = 0
+        return result
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    rt = PARuntime.__new__(PARuntime)
+    rt.developer = DeveloperAgent()
+    rt._update_llm_stats = MagicMock(return_value={"calls": 0})
+    rt.max_cycles = 6
+
+    rt.developer_node({
+        "messages": [HumanMessage(content="A")], "task_slug": "alpha",
+    })
+    rt.developer_node({
+        "messages": [HumanMessage(content="B")], "task_slug": "beta",
+    })
+
+    sessions = {s.task_slug: s for s in rt.developer.list_sessions()}
+    assert set(sessions) == {"alpha", "beta"}
+    assert sessions["alpha"].turn_count == 1
+    assert sessions["beta"].turn_count == 1

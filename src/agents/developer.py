@@ -279,8 +279,10 @@ class DeveloperAgent:
         Sticky semantics: if any active session has the matching
         `task_slug`, its id is returned and `session_kwargs` are ignored
         (the existing session keeps its original system_prompt, cwd,
-        etc.). To force fresh settings, callers should `close_session`
-        first and then call this again.
+        etc.). When the caller explicitly passes a kwarg that differs
+        from the existing session's value, a warning is logged so a
+        silent dir/prompt mismatch doesn't masquerade as success. To
+        force fresh settings, `close_session` first.
 
         `task_slug=None` always creates a new session — there's no
         identity to match on, and we don't want unrelated dispatches to
@@ -289,8 +291,33 @@ class DeveloperAgent:
         if task_slug is not None:
             for sess in self._sessions.values():
                 if sess.task_slug == task_slug:
+                    self._warn_kwarg_mismatch(task_slug, sess, session_kwargs)
                     return sess.id
         return self.new_session(task_slug=task_slug, **session_kwargs)
+
+    @staticmethod
+    def _warn_kwarg_mismatch(
+        task_slug: str,
+        sess: Session,
+        requested: Dict[str, Any],
+    ) -> None:
+        """Log a warning when find_or_new reuses a session but the caller
+        passed kwargs that differ from the existing session. None on the
+        requested side counts as 'no opinion' — only flag explicit
+        differences."""
+        for key in ("cwd", "system_prompt", "backend"):
+            if key not in requested:
+                continue
+            new_value = requested[key]
+            if new_value is None:
+                continue
+            existing = getattr(sess, key)
+            if new_value != existing:
+                print(
+                    f"⚠️ DeveloperAgent: reusing session for task_slug="
+                    f"{task_slug!r} with {key}={existing!r}; ignoring "
+                    f"requested {key}={new_value!r}"
+                )
 
     def list_sessions(self) -> List[Session]:
         """Return sessions ordered by most-recently-used first.

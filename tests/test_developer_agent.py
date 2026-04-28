@@ -448,3 +448,43 @@ def test_find_or_new_rehydrated_session_is_picked_up(tmp_path, captured):
     again = fresh.find_or_new(task_slug="alpha")
     assert again == sid
     assert fresh.get_session(again).turn_count == 1
+
+
+def test_find_or_new_warns_on_cwd_mismatch(captured, capsys):
+    """Silent dir mismatches are a footgun for an autonomous Developer
+    making file-system decisions — find_or_new must surface them."""
+    agent = DeveloperAgent()
+    sid = agent.find_or_new(task_slug="alpha", cwd="/repo-A")
+    again = agent.find_or_new(task_slug="alpha", cwd="/repo-B")
+
+    assert again == sid
+    out = capsys.readouterr().out
+    assert "ignoring requested cwd" in out
+    assert "/repo-A" in out
+    assert "/repo-B" in out
+
+
+def test_find_or_new_warns_on_system_prompt_mismatch(captured, capsys):
+    agent = DeveloperAgent()
+    agent.find_or_new(task_slug="alpha", system_prompt="be terse")
+    agent.find_or_new(task_slug="alpha", system_prompt="be verbose")
+    out = capsys.readouterr().out
+    assert "ignoring requested system_prompt" in out
+
+
+def test_find_or_new_does_not_warn_when_kwarg_unspecified(captured, capsys):
+    """None on the requested side means 'no opinion' — must not warn."""
+    agent = DeveloperAgent()
+    agent.find_or_new(task_slug="alpha", cwd="/repo-A")
+    agent.find_or_new(task_slug="alpha")  # no cwd kwarg at all
+    agent.find_or_new(task_slug="alpha", cwd=None)  # explicit None
+    out = capsys.readouterr().out
+    assert "ignoring requested" not in out
+
+
+def test_find_or_new_does_not_warn_when_kwargs_match(captured, capsys):
+    agent = DeveloperAgent()
+    agent.find_or_new(task_slug="alpha", cwd="/repo-A")
+    agent.find_or_new(task_slug="alpha", cwd="/repo-A")  # same value
+    out = capsys.readouterr().out
+    assert "ignoring requested" not in out
