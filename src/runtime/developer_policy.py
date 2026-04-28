@@ -33,10 +33,17 @@ Tradeoffs and why this list is conservative:
 from typing import List
 
 #: Permission mode forwarded to Claude Code as `--permission-mode`.
-#: `bypassPermissions` is the only mode that doesn't hang in `-p` mode
-#: (other modes prompt the user, which has nowhere to go through a
-#: pipe). Sandboxing comes from `TOOLS` + `DISALLOWED_TOOLS`, not from
-#: this flag.
+#: We use `bypassPermissions` because it skips all tool prompts and
+#: lets the deny list do the actual gating. Note: contrary to a
+#: tempting myth, `dontAsk`, `acceptEdits`, and `bypassPermissions`
+#: ALL run cleanly through `-p` (only `default` hangs — it triggers
+#: a workspace-trust prompt). The choice of bypass over dontAsk is
+#: practical, not "the only one that works" — under bypass, denied
+#: patterns surface as clean tool errors and the model keeps going;
+#: dontAsk has similar denial behavior but tighter built-in defaults
+#: that aren't easy to predict across Claude Code versions.
+#: Sandboxing comes from `TOOLS` + `DISALLOWED_TOOLS`, not from this
+#: flag.
 PERMISSION_MODE: str = "bypassPermissions"
 
 #: Toolset Claude has access to. Anything outside this set isn't even
