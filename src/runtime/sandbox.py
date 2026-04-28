@@ -9,11 +9,6 @@ urllib...")`). The deny list is best-effort labeling; this module is
 the actual enforcement layer.
 
 Sandboxes wrap a subprocess argv with a real OS isolation primitive.
-Right now the highest-value protection is **network egress denial** —
-that's what this module ships in v1. Filesystem restriction (bind cwd,
-hide $HOME outside `~/.claude/projects/`) is a follow-up because
-authoring a profile that lets Claude Code actually do its job needs
-empirical iteration.
 
 Public surface:
     sb = make_developer_sandbox()       # respects FOCI_DEVELOPER_SANDBOX
@@ -24,10 +19,12 @@ Public surface:
 Env-var contract:
     FOCI_DEVELOPER_SANDBOX unset, "", or "none"   →  NullSandbox
     FOCI_DEVELOPER_SANDBOX = "sandbox-exec"        →  SandboxExecBackend
-                                                       (macOS only;
-                                                        falls back to
-                                                        Null + warning
-                                                        on other OSes)
+                                                       (level="network",
+                                                        macOS only; falls
+                                                        back to Null +
+                                                        warning elsewhere)
+    FOCI_DEVELOPER_SANDBOX = "sandbox-exec-strict" →  SandboxExecBackend
+                                                       (level="strict")
 """
 
 from __future__ import annotations
@@ -88,32 +85,113 @@ class NullSandbox:
 NETWORK_DENY_PROFILE: str = "(version 1) (allow default) (deny network*)"
 
 
+#: macOS sandbox-exec profile that denies network AND restricts
+#: filesystem writes to the substituted CWD (passed via
+#: `sandbox-exec -D CWD=<realpath>`). Reads stay permissive (`allow
+#: default`) so Claude Code's session store under
+#: `~/.claude/projects/`, dotfile config, and system libs remain
+#: accessible.
+#:
+#: Profile shape: `allow default` opens everything, then `deny
+#: file-write*` clamps writes, then `allow file-write* (subpath
+#: (param "CWD"))` re-opens writes under the resolved cwd. Order
+#: matters — sandbox-exec applies rules in declaration order.
+#:
+#: Verified empirically (see PR description): under this profile,
+#: writes inside cwd succeed; writes outside cwd return EPERM;
+#: `curl` exits 6; `claude --version` boots cleanly without hanging.
+#:
+#: The cwd value MUST be the resolved realpath, not the symlinked
+#: form — sandbox-exec treats `/tmp/foo` and `/private/tmp/foo` as
+#: distinct paths. SandboxExecBackend.wrap_argv handles the
+#: resolution.
+STRICT_PROFILE: str = (
+    '(version 1) '
+    '(allow default) '
+    '(deny file-write*) '
+    '(allow file-write* (subpath (param "CWD"))) '
+    '(deny network*)'
+)
+
+
+_LEVELS: dict = {
+    "network": NETWORK_DENY_PROFILE,
+    "strict": STRICT_PROFILE,
+}
+
+
 class SandboxExecBackend:
-    """Wraps argv with `sandbox-exec -p '<profile>' --` (macOS only).
+    """Wraps argv with `sandbox-exec [-D CWD=…] -p '<profile>' --`
+    (macOS only).
 
     sandbox-exec is built into macOS. Apple deprecated the public API
     a decade ago but the binary still ships and the profile language
     still works. If/when Apple actually removes it, we'll need to
     pivot — but that's a problem for future-us.
 
-    The default profile blocks **network egress only**. Filesystem
-    restriction is a future iteration; the goal here is to ship the
-    abstraction with the highest-value protection working, not to
-    block every conceivable attack at v1.
+    Two built-in levels:
+    - `network` (default): network egress denial only; everything else
+      permissive. Lowest-friction option for "I just want to make sure
+      this CLI can't curl out to the internet."
+    - `strict`: network egress denial + filesystem writes confined to
+      the resolved cwd. Reads stay permissive so Claude Code can read
+      its session store, dotfiles, and system libs. The strongest
+      default profile that doesn't break Claude Code at boot.
+
+    Callers can also pass a fully custom profile string via
+    `profile=`, in which case `level` is ignored. Used for tests and
+    for any future profile that doesn't fit the built-in shapes.
     """
 
     name: str = "sandbox-exec"
 
-    def __init__(self, profile: str = NETWORK_DENY_PROFILE) -> None:
-        self.profile = profile
+    def __init__(
+        self,
+        level: str = "network",
+        *,
+        profile: Optional[str] = None,
+    ) -> None:
+        if profile is not None:
+            # Custom-profile path — caller supplied the entire string.
+            # level is preserved for repr/debug but doesn't drive
+            # behavior, and we mark the backend as not requiring CWD
+            # injection (the caller is responsible for that).
+            self.profile = profile
+            self.level = level
+            self._needs_cwd_param = False
+            return
+
+        if level not in _LEVELS:
+            raise ValueError(
+                f"unknown sandbox level {level!r}; "
+                f"expected one of {sorted(_LEVELS)} or pass profile=..."
+            )
+        self.profile = _LEVELS[level]
+        self.level = level
+        # Only the strict profile uses `(param "CWD")`. Plumbing
+        # `-D CWD=…` even when the profile doesn't reference it is
+        # harmless but adds noise; gate it on the level.
+        self._needs_cwd_param = level == "strict"
 
     def wrap_argv(
         self, argv: List[str], cwd: Optional[str] = None
     ) -> List[str]:
-        return ["sandbox-exec", "-p", self.profile, *argv]
+        prefix: List[str] = ["sandbox-exec"]
+        if self._needs_cwd_param:
+            # Resolve the cwd to its realpath. macOS treats /tmp and
+            # /private/tmp as distinct paths inside the sandbox even
+            # though /tmp is a symlink — without realpath, writes
+            # under cwd get blocked by the deny rule.
+            resolved = os.path.realpath(cwd if cwd is not None else os.getcwd())
+            prefix.extend(["-D", f"CWD={resolved}"])
+        prefix.extend(["-p", self.profile])
+        return [*prefix, *argv]
 
     def __repr__(self) -> str:
-        return f"<SandboxExecBackend profile_len={len(self.profile)}>"
+        return (
+            f"<SandboxExecBackend level={self.level!r} "
+            f"profile_len={len(self.profile)}>"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -136,10 +214,14 @@ def make_developer_sandbox(
     2. `FOCI_DEVELOPER_SANDBOX` env var.
     3. Default → NullSandbox.
 
-    Recognized values: "none" / "" → NullSandbox; "sandbox-exec" →
-    SandboxExecBackend on macOS, falls back to NullSandbox elsewhere
-    with a warning. Unknown values fall back to NullSandbox with a
-    warning.
+    Recognized values:
+    - `""` / `"none"` → NullSandbox.
+    - `"sandbox-exec"` → SandboxExecBackend(level="network") on macOS,
+      else NullSandbox + warning.
+    - `"sandbox-exec-strict"` → SandboxExecBackend(level="strict") on
+      macOS, else NullSandbox + warning.
+
+    Unknown values fall back to NullSandbox with a warning.
 
     `is_macos` is injectable for tests; defaults to runtime detection.
     """
@@ -150,16 +232,17 @@ def make_developer_sandbox(
     if selection in ("", "none"):
         return NullSandbox()
 
-    if selection == "sandbox-exec":
+    if selection in ("sandbox-exec", "sandbox-exec-strict"):
+        level = "strict" if selection == "sandbox-exec-strict" else "network"
         mac = is_macos if is_macos is not None else platform.system() == "Darwin"
         if not mac:
             print(
-                f"⚠️ {_ENV_VAR}=sandbox-exec is macOS-only; "
+                f"⚠️ {_ENV_VAR}={selection} is macOS-only; "
                 f"falling back to NullSandbox on {platform.system()}",
                 file=sys.stderr,
             )
             return NullSandbox()
-        return SandboxExecBackend()
+        return SandboxExecBackend(level=level)
 
     print(
         f"⚠️ Unknown {_ENV_VAR} value {selection!r}; "

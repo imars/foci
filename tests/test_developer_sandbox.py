@@ -5,6 +5,7 @@ factory, and the DeveloperAgent integration that wraps argv before
 subprocess.run.
 """
 
+import os
 import platform
 import shutil
 import subprocess
@@ -15,6 +16,7 @@ import pytest
 from src.agents.developer import DeveloperAgent
 from src.runtime.sandbox import (
     NETWORK_DENY_PROFILE,
+    STRICT_PROFILE,
     NullSandbox,
     Sandbox,
     SandboxExecBackend,
@@ -248,3 +250,276 @@ def test_sandbox_exec_real_binary_actually_blocks_network():
     assert result.stdout.strip() == "000", (
         f"expected http_code=000 (no response); got {result.stdout!r}"
     )
+
+
+# ── Strict profile: argv shape + level selection (mocked) ──────────────────
+
+
+def test_strict_profile_constant_has_required_pieces():
+    """The strict profile string must contain the three load-bearing
+    fragments (deny default writes, allow CWD-param writes, deny
+    network). A careless edit that drops one of these silently
+    weakens the sandbox; pinning the substrings here makes that
+    edit fail loudly."""
+    assert "deny file-write*" in STRICT_PROFILE
+    assert '(allow file-write* (subpath (param "CWD")))' in STRICT_PROFILE
+    assert "deny network*" in STRICT_PROFILE
+
+
+def test_sandbox_exec_default_level_is_network():
+    """Backward compatibility: every existing call to
+    `SandboxExecBackend()` without args still gets the network-deny
+    profile. A future breaking refactor that flips the default to
+    strict would silently change the profile and break callers
+    that haven't opted in."""
+    sb = SandboxExecBackend()
+    assert sb.level == "network"
+    assert sb.profile == NETWORK_DENY_PROFILE
+
+
+def test_sandbox_exec_level_strict_uses_strict_profile():
+    sb = SandboxExecBackend(level="strict")
+    assert sb.level == "strict"
+    assert sb.profile == STRICT_PROFILE
+
+
+def test_sandbox_exec_unknown_level_raises():
+    """A typo'd level should fail loudly at construction, not silently
+    fall back to network — fail-loud > fail-quiet for security
+    primitives."""
+    with pytest.raises(ValueError, match="unknown sandbox level"):
+        SandboxExecBackend(level="paranoid")
+
+
+def test_sandbox_exec_custom_profile_overrides_level():
+    """Tests / advanced callers can pass their own profile string;
+    `level` is preserved for repr but the profile takes priority and
+    no CWD param injection happens."""
+    custom = "(version 1) (allow default)"
+    sb = SandboxExecBackend(level="strict", profile=custom)
+    out = sb.wrap_argv(["echo", "hi"])
+    # Custom profiles don't get the -D CWD=… prefix even when
+    # level="strict" was requested — the caller owns the entire profile.
+    assert "-D" not in out
+    assert out == ["sandbox-exec", "-p", custom, "echo", "hi"]
+
+
+def test_strict_argv_includes_cwd_param_using_realpath(tmp_path):
+    """The strict backend must inject `-D CWD=<realpath>` before
+    `-p`. realpath is critical: macOS's `/tmp` is a symlink to
+    `/private/tmp`, and sandbox-exec treats them as different paths
+    — without realpath, a cwd of `/tmp/foo` makes writes under that
+    cwd silently denied."""
+    sb = SandboxExecBackend(level="strict")
+    cwd = str(tmp_path)
+    argv = sb.wrap_argv(["claude", "-p"], cwd=cwd)
+
+    assert argv[0] == "sandbox-exec"
+    assert argv[1] == "-D"
+    assert argv[2] == f"CWD={os.path.realpath(cwd)}"
+    assert argv[3] == "-p"
+    assert argv[4] == STRICT_PROFILE
+    assert argv[5:] == ["claude", "-p"]
+
+
+def test_strict_argv_resolves_tmp_symlink_to_private_tmp():
+    """Symlink resolution check on the actual /tmp path, since macOS
+    /tmp is the most common symlink case."""
+    sb = SandboxExecBackend(level="strict")
+    argv = sb.wrap_argv(["echo"], cwd="/tmp")
+    cwd_arg = argv[2]
+    # On macOS /tmp resolves to /private/tmp; on other systems
+    # realpath may return /tmp unchanged. Either is fine — the point
+    # is realpath() ran, not the specific value.
+    if platform.system() == "Darwin":
+        assert cwd_arg == "CWD=/private/tmp"
+
+
+def test_strict_argv_falls_back_to_getcwd_when_cwd_omitted(monkeypatch, tmp_path):
+    """If wrap_argv is called without cwd (caller didn't bother),
+    use the process's own cwd — same default subprocess.run uses."""
+    monkeypatch.chdir(tmp_path)
+    sb = SandboxExecBackend(level="strict")
+    argv = sb.wrap_argv(["echo"])
+    assert argv[2] == f"CWD={os.path.realpath(str(tmp_path))}"
+
+
+def test_network_level_does_not_emit_cwd_param():
+    """The network-deny profile doesn't reference (param "CWD"), so
+    injecting it is just noise. Pinning that argv stays minimal so a
+    diff that accidentally adds CWD to network is caught."""
+    sb = SandboxExecBackend(level="network")
+    argv = sb.wrap_argv(["echo", "hi"], cwd="/tmp/whatever")
+    assert "-D" not in argv
+    assert argv == ["sandbox-exec", "-p", NETWORK_DENY_PROFILE, "echo", "hi"]
+
+
+def test_repr_includes_level():
+    sb = SandboxExecBackend(level="strict")
+    assert "level='strict'" in repr(sb)
+
+
+# ── Strict profile: factory routing ────────────────────────────────────────
+
+
+def test_factory_explicit_sandbox_exec_strict_on_macos():
+    sb = make_developer_sandbox("sandbox-exec-strict", is_macos=True)
+    assert isinstance(sb, SandboxExecBackend)
+    assert sb.level == "strict"
+
+
+def test_factory_sandbox_exec_strict_falls_back_on_non_macos(capsys):
+    sb = make_developer_sandbox("sandbox-exec-strict", is_macos=False)
+    assert isinstance(sb, NullSandbox)
+    err = capsys.readouterr().err
+    assert "sandbox-exec-strict" in err
+    assert "macOS-only" in err or "macos-only" in err.lower()
+
+
+def test_factory_env_var_sandbox_exec_strict(monkeypatch):
+    monkeypatch.setenv("FOCI_DEVELOPER_SANDBOX", "sandbox-exec-strict")
+    sb = make_developer_sandbox(is_macos=True)
+    assert isinstance(sb, SandboxExecBackend)
+    assert sb.level == "strict"
+
+
+def test_factory_case_insensitive_strict(monkeypatch):
+    monkeypatch.delenv("FOCI_DEVELOPER_SANDBOX", raising=False)
+    sb = make_developer_sandbox("SANDBOX-EXEC-STRICT", is_macos=True)
+    assert isinstance(sb, SandboxExecBackend)
+    assert sb.level == "strict"
+
+
+# ── Strict profile: real-binary integration ────────────────────────────────
+
+
+_MACOS_SANDBOX_AVAILABLE = (
+    platform.system() == "Darwin" and shutil.which("sandbox-exec") is not None
+)
+
+
+@pytest.mark.skipif(
+    not _MACOS_SANDBOX_AVAILABLE,
+    reason="real sandbox-exec is macOS-only",
+)
+def test_strict_real_binary_allows_writes_inside_cwd(tmp_path):
+    """End-to-end: under the strict profile, a write into a file
+    under cwd succeeds. This is the most basic operation Claude Code
+    does (creating files in the worktree) and must work."""
+    sb = SandboxExecBackend(level="strict")
+    target = tmp_path / "inside.txt"
+    argv = sb.wrap_argv(
+        ["/bin/sh", "-c", f"echo hi > {target}"],
+        cwd=str(tmp_path),
+    )
+    result = subprocess.run(argv, capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, (
+        f"write inside cwd should succeed; "
+        f"rc={result.returncode}, stderr={result.stderr!r}"
+    )
+    assert target.read_text().strip() == "hi"
+
+
+@pytest.mark.skipif(
+    not _MACOS_SANDBOX_AVAILABLE,
+    reason="real sandbox-exec is macOS-only",
+)
+def test_strict_real_binary_blocks_writes_outside_cwd(tmp_path):
+    """End-to-end: a write to a path outside cwd is refused. This is
+    the load-bearing FS guarantee of the strict profile — without
+    it, a misbehaving Claude could rm -rf $HOME from inside the
+    sandbox."""
+    sb = SandboxExecBackend(level="strict")
+    # Pick a parallel tmp dir that's outside `cwd` — sibling under the
+    # same parent works.
+    outside = tmp_path.parent / f"outside-{tmp_path.name}.txt"
+    if outside.exists():
+        outside.unlink()
+    argv = sb.wrap_argv(
+        ["/bin/sh", "-c", f"echo escaped > {outside}"],
+        cwd=str(tmp_path),
+    )
+    result = subprocess.run(argv, capture_output=True, text=True, timeout=10)
+    assert result.returncode != 0, (
+        f"write outside cwd should be refused; "
+        f"rc={result.returncode}, stderr={result.stderr!r}"
+    )
+    assert not outside.exists(), (
+        f"refused write should not have created the file; "
+        f"contents={outside.read_text()!r}"
+    )
+
+
+@pytest.mark.skipif(
+    not _MACOS_SANDBOX_AVAILABLE,
+    reason="real sandbox-exec is macOS-only",
+)
+def test_strict_real_binary_blocks_network(tmp_path):
+    """The strict profile must still deny network — the FS additions
+    don't drop the network rule."""
+    sb = SandboxExecBackend(level="strict")
+    argv = sb.wrap_argv(
+        [
+            "/usr/bin/curl",
+            "-s", "--max-time", "3",
+            "-o", "/dev/null",
+            "-w", "%{http_code}",
+            "https://example.com",
+        ],
+        cwd=str(tmp_path),
+    )
+    result = subprocess.run(argv, capture_output=True, text=True, timeout=10)
+    assert result.returncode != 0
+    assert result.stdout.strip() == "000"
+
+
+@pytest.mark.skipif(
+    not _MACOS_SANDBOX_AVAILABLE,
+    reason="real sandbox-exec is macOS-only",
+)
+def test_strict_real_binary_allows_system_reads(tmp_path):
+    """Reads are unrestricted — the strict profile keeps `allow
+    default` for non-write ops so system libs / dotfiles / Claude
+    Code's session store remain readable."""
+    sb = SandboxExecBackend(level="strict")
+    argv = sb.wrap_argv(
+        ["/bin/cat", "/usr/share/dict/words"],
+        cwd=str(tmp_path),
+    )
+    result = subprocess.run(argv, capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0
+    # /usr/share/dict/words starts with "A" then lowercase entries.
+    assert result.stdout.startswith("A\n")
+
+
+@pytest.mark.skipif(
+    not _MACOS_SANDBOX_AVAILABLE or shutil.which("claude") is None,
+    reason="needs real sandbox-exec + real claude on PATH",
+)
+def test_strict_real_binary_claude_version_does_not_hang(tmp_path):
+    """`claude --version` is a fast no-network introspection command —
+    the simplest probe that Claude Code's binary boots cleanly under
+    the strict profile. If the sandbox starves a path Claude needs at
+    init, this hangs or crashes; we cap with a short subprocess
+    timeout so a failure surfaces as a TimeoutExpired rather than
+    blocking the whole test run.
+
+    If a future Claude Code release reads paths the profile doesn't
+    allow at boot (e.g. an npm cache outside ~/.claude), this test
+    fails first and gives a clear signal to widen the read allowance.
+    """
+    sb = SandboxExecBackend(level="strict")
+    argv = sb.wrap_argv(
+        [shutil.which("claude"), "--version"],
+        cwd=str(tmp_path),
+    )
+    result = subprocess.run(
+        argv, capture_output=True, text=True, timeout=15,
+    )
+    assert result.returncode == 0, (
+        f"claude --version should boot under strict profile; "
+        f"rc={result.returncode}, stderr={result.stderr!r}"
+    )
+    # Output is "<version> (Claude Code)" — pin a substring rather
+    # than the version itself so this doesn't break on every release.
+    assert "Claude Code" in result.stdout or "claude" in result.stdout.lower()
