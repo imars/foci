@@ -53,21 +53,35 @@ def test_developer_node_passes_latest_message_to_invoke(runtime):
             HumanMessage(content="old"),
             HumanMessage(content="please add a route"),
         ],
+        "task_slug": "router-fix",
     }
     result = runtime.developer_node(state)
 
-    runtime.developer.invoke.assert_called_once_with("please add a route")
+    runtime.developer.invoke.assert_called_once_with(
+        "please add a route", task_slug="router-fix"
+    )
     assert result["next_role"] == "planner"
     assert isinstance(result["messages"][0], AIMessage)
     assert result["messages"][0].content == "developer reply"
     assert result["developer_runs"] == 1
 
 
+def test_developer_node_forwards_missing_task_slug_as_none(runtime):
+    """When state has no task_slug, invoke() is called with task_slug=None
+    so the persistence layer routes it to _no_task/."""
+    runtime.developer.invoke.return_value = "ok"
+    state = {"messages": [HumanMessage(content="hi")]}
+    runtime.developer_node(state)
+    runtime.developer.invoke.assert_called_once_with("hi", task_slug=None)
+
+
 def test_developer_node_falls_back_to_focus_manifest_when_no_messages(runtime):
     runtime.developer.invoke.return_value = "ok"
     state = {"messages": [], "focus_manifest": "build a thing"}
     runtime.developer_node(state)
-    runtime.developer.invoke.assert_called_once_with("build a thing")
+    runtime.developer.invoke.assert_called_once_with(
+        "build a thing", task_slug=None
+    )
 
 
 def test_developer_node_increments_run_counter(runtime):

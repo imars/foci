@@ -139,7 +139,7 @@ class PARuntime:
         self.researcher = ResearcherAgent({}, self.llm_provider, self.llm_provider.llm)
         self.architect = ArchitectAgent({}, self.llm_provider, self.llm_provider.llm, mode=self.mode)
         self.git_expert = GitExpertAgent({}, self.llm_provider, self.llm_provider.llm)
-        self.developer = DeveloperAgent()
+        self.developer = DeveloperAgent(data_dir=Path("data") / "developer")
         self.vector_memory = get_vector_memory()
         self.graph = self._build_graph()
         self.out_dir = Path("out").resolve()
@@ -1343,7 +1343,9 @@ class PARuntime:
         messages = state.get("messages", [])
         prompt = messages[-1].content if messages else str(state.get("focus_manifest", ""))
         try:
-            response = self.developer.invoke(prompt)
+            response = self.developer.invoke(
+                prompt, task_slug=state.get("task_slug")
+            )
         except DeveloperError as e:
             print(f"⚠️ Developer error: {e}")
             response = f"Developer agent failed: {e}"

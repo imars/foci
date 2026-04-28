@@ -1,6 +1,6 @@
 ---
 name: developer
-version: "0.2.0"
+version: "0.3.0"
 codename: developer_harness
 last_updated: "2026-04-28"
 
@@ -17,3 +17,8 @@ system_prompt: |
 #   - claude (default — Claude Code, Anthropic's official CLI)
 #   - openclaude (open-source compatible CLI; same flag shape)
 #   - opencode (stub; CLI flag mapping pending)
+#
+# Persistence: when PARuntime instantiates DeveloperAgent it passes
+# data_dir=data/developer. Sessions are persisted under
+# data/developer/<task_slug>/<session-id>.json. Closed sessions move to
+# data/developer/<task_slug>/_archive/ rather than being deleted.

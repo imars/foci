@@ -9,7 +9,8 @@ flags on each turn).
 
 Public surface:
     agent = DeveloperAgent()
-    sid = agent.new_session(system_prompt="...", cwd="/path/to/repo")
+    sid = agent.new_session(system_prompt="...", cwd="/path/to/repo",
+                            task_slug="rubiks-cube")
     agent.send(sid, "first user turn")
     agent.send(sid, "follow-up turn")
     agent.list_sessions()
@@ -18,19 +19,27 @@ Public surface:
 Backwards-compatible one-shot:
     agent.invoke("do a thing")  # ephemeral session; returns stdout, or a
                                 # stringified error message on failure.
+                                # **kwargs are forwarded to new_session().
 
 CLI failures from `send()` raise `DeveloperError` subclasses
 (`BackendCalledProcessError`, `BackendTimeoutError`) so an autonomous
 caller can route on the failure mode.
+
+Optional disk persistence: pass `data_dir=...` to persist sessions under
+`<data_dir>/<task_slug>/<session-id>.json`. Sessions without a task_slug
+land in `<data_dir>/_no_task/`. Closed sessions move to `_archive/`
+rather than being deleted (per Foci's session-retention rule).
 """
 
 from __future__ import annotations
 
+import json
 import subprocess
 import time
 import uuid
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Protocol
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Protocol, Union
 
 
 # ---------------------------------------------------------------------------
@@ -161,12 +170,17 @@ _DEFAULT_BACKENDS: Dict[str, Backend] = {
 # ---------------------------------------------------------------------------
 
 
+_NO_TASK_DIR = "_no_task"
+_ARCHIVE_DIR = "_archive"
+
+
 @dataclass
 class Session:
     id: str
     backend: str
     cwd: Optional[str] = None
     system_prompt: Optional[str] = None
+    task_slug: Optional[str] = None
     created_at: float = field(default_factory=time.time)
     last_used_at: float = field(default_factory=time.time)
     turn_count: int = 0
@@ -185,8 +199,16 @@ class DeveloperAgent:
     """Multi-session harness for Claude-family CLI agents.
 
     Sessions are kept in an in-process registry; the underlying CLI persists
-    the actual conversation state via its own session store. Pass a custom
-    `backends` mapping to inject mocks or alternative binaries in tests.
+    the actual conversation transcript via its own session store. Pass a
+    custom `backends` mapping to inject mocks or alternative binaries in
+    tests.
+
+    Disk persistence (optional): pass `data_dir=Path(...)` to persist
+    Foci-side session metadata under `<data_dir>/<task_slug>/<sid>.json`.
+    Sessions are rehydrated from disk on `__init__`, so a process restart
+    can pick up in-flight sessions (assuming the underlying CLI's session
+    store is intact). Closed sessions move to `_archive/` instead of being
+    deleted, matching Foci's session-retention rule.
     """
 
     def __init__(
@@ -194,6 +216,7 @@ class DeveloperAgent:
         backends: Optional[Dict[str, Backend]] = None,
         default_backend: str = "claude",
         timeout: Optional[float] = 300.0,
+        data_dir: Optional[Union[str, Path]] = None,
     ) -> None:
         self._backends: Dict[str, Backend] = dict(backends or _DEFAULT_BACKENDS)
         if default_backend not in self._backends:
@@ -206,6 +229,11 @@ class DeveloperAgent:
         self._sessions: Dict[str, Session] = {}
         self._turn_seq: int = 0
 
+        self._data_dir: Optional[Path] = Path(data_dir) if data_dir else None
+        if self._data_dir is not None:
+            self._data_dir.mkdir(parents=True, exist_ok=True)
+            self._rehydrate()
+
     # -- session lifecycle -------------------------------------------------
 
     def new_session(
@@ -214,19 +242,23 @@ class DeveloperAgent:
         cwd: Optional[str] = None,
         backend: Optional[str] = None,
         metadata: Optional[Dict[str, object]] = None,
+        task_slug: Optional[str] = None,
     ) -> str:
         """Allocate a new session and return its id."""
         backend_name = backend or self._default_backend
         if backend_name not in self._backends:
             raise ValueError(f"unknown backend: {backend_name}")
         sid = str(uuid.uuid4())
-        self._sessions[sid] = Session(
+        sess = Session(
             id=sid,
             backend=backend_name,
             cwd=cwd,
             system_prompt=system_prompt,
+            task_slug=task_slug,
             metadata=dict(metadata or {}),
         )
+        self._sessions[sid] = sess
+        self._persist(sess)
         return sid
 
     def get_session(self, session_id: str) -> Session:
@@ -251,10 +283,13 @@ class DeveloperAgent:
         )
 
     def close_session(self, session_id: str) -> None:
-        """Drop a session from the local registry. Backend state on disk is
-        left intact so the conversation can still be resumed manually if
-        needed."""
-        self._sessions.pop(session_id, None)
+        """Drop a session from the local registry. When `data_dir` is
+        configured, the session's JSON moves to the per-task `_archive/`
+        directory rather than being deleted, so postmortem trails stay
+        intact (Foci session-retention rule)."""
+        sess = self._sessions.pop(session_id, None)
+        if sess is not None:
+            self._archive(sess)
 
     # -- conversation ------------------------------------------------------
 
@@ -278,19 +313,89 @@ class DeveloperAgent:
         sess.last_used_at = time.time()
         self._turn_seq += 1
         sess._seq = self._turn_seq
+        self._persist(sess)
         return out
 
-    def invoke(self, prompt: str) -> str:
+    def invoke(self, prompt: str, **session_kwargs: Any) -> str:
         """One-shot convenience: spin up an ephemeral session, send one turn,
         and forget it. Catches CLI failures and returns them as a string so
-        callers that don't want to handle exceptions still work."""
-        sid = self.new_session()
+        callers that don't want to handle exceptions still work.
+
+        `session_kwargs` are forwarded to `new_session()` — pass
+        `task_slug=...`, `metadata=...`, etc. to scope the ephemeral
+        session.
+        """
+        sid = self.new_session(**session_kwargs)
         try:
             return self.send(sid, prompt)
         except DeveloperError as e:
             return f"[{type(e).__name__}] {e}"
         finally:
             self.close_session(sid)
+
+    # -- persistence -------------------------------------------------------
+
+    def _session_path(self, sess: Session) -> Path:
+        assert self._data_dir is not None
+        slug = sess.task_slug or _NO_TASK_DIR
+        return self._data_dir / slug / f"{sess.id}.json"
+
+    def _archive_path(self, sess: Session) -> Path:
+        assert self._data_dir is not None
+        slug = sess.task_slug or _NO_TASK_DIR
+        return self._data_dir / slug / _ARCHIVE_DIR / f"{sess.id}.json"
+
+    def _persist(self, sess: Session) -> None:
+        if self._data_dir is None:
+            return
+        try:
+            path = self._session_path(sess)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(_session_to_dict(sess), indent=2))
+        except OSError as e:
+            print(f"⚠️ DeveloperAgent: failed to persist session {sess.id}: {e}")
+
+    def _archive(self, sess: Session) -> None:
+        if self._data_dir is None:
+            return
+        try:
+            active = self._session_path(sess)
+            archive = self._archive_path(sess)
+            archive.parent.mkdir(parents=True, exist_ok=True)
+            if active.exists():
+                active.replace(archive)
+            else:
+                # close called before any persist landed (or persist failed) —
+                # write the archive copy directly so we don't lose the record.
+                archive.write_text(json.dumps(_session_to_dict(sess), indent=2))
+        except OSError as e:
+            print(f"⚠️ DeveloperAgent: failed to archive session {sess.id}: {e}")
+
+    def _rehydrate(self) -> None:
+        """Load active (non-archived) sessions from disk into the registry.
+
+        Files under `_archive/` are skipped. Malformed JSON is logged and
+        skipped — one corrupt file shouldn't block a process from
+        starting.
+        """
+        assert self._data_dir is not None
+        if not self._data_dir.exists():
+            return
+        for json_file in self._data_dir.glob("*/*.json"):
+            if _ARCHIVE_DIR in json_file.parts:
+                continue
+            try:
+                data = json.loads(json_file.read_text())
+                sess = _dict_to_session(data)
+            except (OSError, json.JSONDecodeError, KeyError, TypeError) as e:
+                print(
+                    f"⚠️ DeveloperAgent: skipping unreadable session "
+                    f"{json_file}: {e}"
+                )
+                continue
+            self._sessions[sess.id] = sess
+            if sess._seq > self._turn_seq:
+                self._turn_seq = sess._seq
 
     # -- internals ---------------------------------------------------------
 
@@ -328,8 +433,44 @@ class DeveloperAgent:
             ) from e
 
     def __repr__(self) -> str:
+        suffix = f" data_dir={self._data_dir}" if self._data_dir else ""
         return (
-            f"<DeveloperAgent version=0.2.0 "
+            f"<DeveloperAgent version=0.3.0 "
             f"backends={sorted(self._backends)} "
-            f"sessions={len(self._sessions)}>"
+            f"sessions={len(self._sessions)}{suffix}>"
         )
+
+
+# ---------------------------------------------------------------------------
+# (de)serialization helpers
+# ---------------------------------------------------------------------------
+
+
+def _session_to_dict(sess: Session) -> Dict[str, Any]:
+    return {
+        "id": sess.id,
+        "backend": sess.backend,
+        "cwd": sess.cwd,
+        "system_prompt": sess.system_prompt,
+        "task_slug": sess.task_slug,
+        "created_at": sess.created_at,
+        "last_used_at": sess.last_used_at,
+        "turn_count": sess.turn_count,
+        "metadata": sess.metadata,
+        "_seq": sess._seq,
+    }
+
+
+def _dict_to_session(data: Dict[str, Any]) -> Session:
+    return Session(
+        id=data["id"],
+        backend=data["backend"],
+        cwd=data.get("cwd"),
+        system_prompt=data.get("system_prompt"),
+        task_slug=data.get("task_slug"),
+        created_at=data.get("created_at", time.time()),
+        last_used_at=data.get("last_used_at", time.time()),
+        turn_count=data.get("turn_count", 0),
+        metadata=data.get("metadata") or {},
+        _seq=data.get("_seq", 0),
+    )
