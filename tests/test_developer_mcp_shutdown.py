@@ -21,7 +21,6 @@ import os
 import signal
 import subprocess
 import sys
-from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
@@ -499,7 +498,6 @@ def test_subprocess_archives_multiple_sessions_on_exit(tmp_path):
                 tmp_path / "data" / "developer-sub" / slug
                 / "_archive" / f"{sid}.json"
             )
-            stderr_text_snapshot = ""  # one-shot — read once below
             assert archive.exists(), (
                 f"session {sid} (slug={slug}) should be archived "
                 f"(rc={rc})"
