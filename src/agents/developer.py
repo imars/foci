@@ -1,6 +1,6 @@
 # src/agents/developer.py
-"""DeveloperAgent — harness for Claude-family CLI agents (Claude Code,
-OpenClaude, OpenCode, …) with multi-session support.
+"""DeveloperAgent — harness for Claude Code and other Claude-family CLI
+agents (OpenClaude, OpenCode, …) with multi-session support.
 
 The agent maintains a registry of named sessions, each backed by a
 CLI-managed conversation (the underlying tool persists conversation state
@@ -16,7 +16,12 @@ Public surface:
     agent.close_session(sid)
 
 Backwards-compatible one-shot:
-    agent.invoke("do a thing")  # ephemeral session, returns final stdout
+    agent.invoke("do a thing")  # ephemeral session; returns stdout, or a
+                                # stringified error message on failure.
+
+CLI failures from `send()` raise `DeveloperError` subclasses
+(`BackendCalledProcessError`, `BackendTimeoutError`) so an autonomous
+caller can route on the failure mode.
 """
 
 from __future__ import annotations
@@ -29,6 +34,48 @@ from typing import Dict, List, Optional, Protocol
 
 
 # ---------------------------------------------------------------------------
+# Exceptions
+# ---------------------------------------------------------------------------
+
+
+class DeveloperError(RuntimeError):
+    """Base class for DeveloperAgent failures."""
+
+
+class UnknownSessionError(DeveloperError, KeyError):
+    """Raised when a session_id isn't in the registry. Subclasses KeyError
+    so callers using `except KeyError` keep working."""
+
+
+@dataclass
+class BackendCalledProcessError(DeveloperError):
+    """The CLI exited non-zero. Carries enough context for the caller to
+    decide between retry, fallback, or escalation."""
+
+    binary: str
+    returncode: int
+    stderr: str
+    stdout: str
+    session_id: Optional[str] = None
+
+    def __str__(self) -> str:  # noqa: D401
+        tail = (self.stderr or self.stdout or "").strip()
+        return f"{self.binary} exited {self.returncode}: {tail}"
+
+
+@dataclass
+class BackendTimeoutError(DeveloperError):
+    """The CLI didn't return within the configured timeout."""
+
+    binary: str
+    timeout: float
+    session_id: Optional[str] = None
+
+    def __str__(self) -> str:  # noqa: D401
+        return f"{self.binary} timed out after {self.timeout}s"
+
+
+# ---------------------------------------------------------------------------
 # Backends
 # ---------------------------------------------------------------------------
 
@@ -36,9 +83,11 @@ from typing import Dict, List, Optional, Protocol
 class Backend(Protocol):
     """Protocol every CLI backend must satisfy.
 
-    A backend translates (session_id, prompt, is_first_turn) into a concrete
-    CLI invocation. Returning the argv lets DeveloperAgent own subprocess
-    execution, so backends stay easy to swap and to mock in tests.
+    A backend translates (session_id, is_first_turn, system_prompt) into a
+    concrete argv. DeveloperAgent owns subprocess execution, so backends
+    stay easy to swap and to mock. Note that `cwd` is currently routed
+    only to subprocess; if a backend ever needs to surface it as an argv
+    flag (e.g. `--workdir`), extend this signature.
     """
 
     name: str
@@ -52,16 +101,17 @@ class Backend(Protocol):
 
 
 @dataclass
-class OpenClaudeBackend:
-    """Backend for the `openclaude` / `claude` CLIs (Claude Code family).
+class ClaudeFamilyBackend:
+    """Backend for Claude Code and its compatible siblings (Claude Code,
+    OpenClaude, …) — anything that accepts `--session-id <uuid>` /
+    `--resume <uuid>` / `-p` with the same flag shape.
 
-    Both binaries accept the same flags: `--session-id <uuid>` to start a
-    new persisted session, `--resume <uuid>` to continue one, and `-p` for
-    non-interactive print mode.
+    Differs from sibling backends only by binary name; instantiate one
+    per binary instead of subclassing.
     """
 
-    name: str = "openclaude"
-    binary: str = "openclaude"
+    name: str
+    binary: str
 
     def build_argv(
         self,
@@ -80,16 +130,9 @@ class OpenClaudeBackend:
 
 
 @dataclass
-class ClaudeBackend(OpenClaudeBackend):
-    """Backend for upstream `claude` (Anthropic Claude Code). Same flags."""
-
-    name: str = "claude"
-    binary: str = "claude"
-
-
-@dataclass
 class OpenCodeBackend:
-    """Stub for the OpenCode CLI. Flag shape differs; flesh out when wired."""
+    """Stub for the OpenCode CLI. Flag shape differs from Claude-family;
+    flesh out when wired."""
 
     name: str = "opencode"
     binary: str = "opencode"
@@ -107,8 +150,8 @@ class OpenCodeBackend:
 
 
 _DEFAULT_BACKENDS: Dict[str, Backend] = {
-    "openclaude": OpenClaudeBackend(),
-    "claude": ClaudeBackend(),
+    "claude": ClaudeFamilyBackend(name="claude", binary="claude"),
+    "openclaude": ClaudeFamilyBackend(name="openclaude", binary="openclaude"),
     "opencode": OpenCodeBackend(),
 }
 
@@ -128,6 +171,9 @@ class Session:
     last_used_at: float = field(default_factory=time.time)
     turn_count: int = 0
     metadata: Dict[str, object] = field(default_factory=dict)
+    # Strictly increasing per-agent counter, set by DeveloperAgent on each
+    # turn. Used for ordering when wall-clock timestamps tie.
+    _seq: int = 0
 
 
 # ---------------------------------------------------------------------------
@@ -146,7 +192,7 @@ class DeveloperAgent:
     def __init__(
         self,
         backends: Optional[Dict[str, Backend]] = None,
-        default_backend: str = "openclaude",
+        default_backend: str = "claude",
         timeout: Optional[float] = 300.0,
     ) -> None:
         self._backends: Dict[str, Backend] = dict(backends or _DEFAULT_BACKENDS)
@@ -158,6 +204,7 @@ class DeveloperAgent:
         self._default_backend = default_backend
         self._timeout = timeout
         self._sessions: Dict[str, Session] = {}
+        self._turn_seq: int = 0
 
     # -- session lifecycle -------------------------------------------------
 
@@ -186,13 +233,20 @@ class DeveloperAgent:
         try:
             return self._sessions[session_id]
         except KeyError:
-            raise KeyError(f"unknown session_id: {session_id}") from None
+            raise UnknownSessionError(
+                f"unknown session_id: {session_id}"
+            ) from None
 
     def list_sessions(self) -> List[Session]:
-        """Return sessions ordered by most-recently-used first."""
+        """Return sessions ordered by most-recently-used first.
+
+        Ordering uses a strictly increasing per-agent counter (`_seq`) so
+        sessions touched in the same wall-clock tick still order
+        deterministically. Untouched sessions sort by creation order.
+        """
         return sorted(
             self._sessions.values(),
-            key=lambda s: s.last_used_at,
+            key=lambda s: (s._seq, s.created_at),
             reverse=True,
         )
 
@@ -205,7 +259,12 @@ class DeveloperAgent:
     # -- conversation ------------------------------------------------------
 
     def send(self, session_id: str, prompt: str) -> str:
-        """Send a turn to an existing session and return its stdout."""
+        """Send a turn to an existing session and return its stdout.
+
+        Raises `BackendCalledProcessError` on non-zero CLI exit, or
+        `BackendTimeoutError` if the CLI doesn't return within the
+        configured timeout.
+        """
         sess = self.get_session(session_id)
         backend = self._backends[sess.backend]
         is_first = sess.turn_count == 0
@@ -214,23 +273,34 @@ class DeveloperAgent:
             is_first_turn=is_first,
             system_prompt=sess.system_prompt,
         )
-        out = self._run(argv, prompt, cwd=sess.cwd)
+        out = self._run(argv, prompt, cwd=sess.cwd, session_id=sess.id)
         sess.turn_count += 1
         sess.last_used_at = time.time()
+        self._turn_seq += 1
+        sess._seq = self._turn_seq
         return out
 
     def invoke(self, prompt: str) -> str:
         """One-shot convenience: spin up an ephemeral session, send one turn,
-        and forget it. Preserves the original single-call semantics."""
+        and forget it. Catches CLI failures and returns them as a string so
+        callers that don't want to handle exceptions still work."""
         sid = self.new_session()
         try:
             return self.send(sid, prompt)
+        except DeveloperError as e:
+            return f"[{type(e).__name__}] {e}"
         finally:
             self.close_session(sid)
 
     # -- internals ---------------------------------------------------------
 
-    def _run(self, argv: List[str], stdin: str, cwd: Optional[str]) -> str:
+    def _run(
+        self,
+        argv: List[str],
+        stdin: str,
+        cwd: Optional[str],
+        session_id: Optional[str],
+    ) -> str:
         try:
             result = subprocess.run(
                 argv,
@@ -243,9 +313,19 @@ class DeveloperAgent:
             )
             return result.stdout
         except subprocess.CalledProcessError as e:
-            return f"[{argv[0]} error] {e.stderr or e.stdout}"
+            raise BackendCalledProcessError(
+                binary=argv[0],
+                returncode=e.returncode,
+                stderr=e.stderr or "",
+                stdout=e.stdout or "",
+                session_id=session_id,
+            ) from e
         except subprocess.TimeoutExpired as e:
-            return f"[{argv[0]} timeout after {e.timeout}s]"
+            raise BackendTimeoutError(
+                binary=argv[0],
+                timeout=float(e.timeout) if e.timeout is not None else 0.0,
+                session_id=session_id,
+            ) from e
 
     def __repr__(self) -> str:
         return (
