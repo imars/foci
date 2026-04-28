@@ -27,6 +27,7 @@ def _policy_kwargs(**overrides):
         "permission_mode": developer_policy.PERMISSION_MODE,
         "tools": developer_policy.TOOLS,
         "disallowed_tools": developer_policy.DISALLOWED_TOOLS,
+        "mcp_config": developer_policy.MCP_CONFIG,
     }
     kw.update(overrides)
     return kw
