@@ -33,11 +33,20 @@ from src.runtime import developer_mcp_server, developer_policy
 
 @pytest.fixture
 def captured(monkeypatch):
-    """Patch subprocess.run and record every invocation's argv."""
+    """Patch subprocess.run and record every invocation's argv + env.
+
+    `env` is captured because the nesting-depth contract (set by
+    `DeveloperAgent.send` for sub-sessions) is verified by inspecting
+    the env that reached subprocess.run, not the argv.
+    """
     calls = []
 
     def fake_run(cmd, *args, **kwargs):
-        calls.append({"argv": list(cmd), "stdin": kwargs.get("input")})
+        calls.append({
+            "argv": list(cmd),
+            "stdin": kwargs.get("input"),
+            "env": kwargs.get("env"),
+        })
         result = Mock()
         result.stdout = f"reply#{len(calls)}"
         result.stderr = ""

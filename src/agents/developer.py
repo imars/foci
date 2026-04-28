@@ -34,6 +34,7 @@ rather than being deleted (per Foci's session-retention rule).
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import time
 import uuid
@@ -302,6 +303,14 @@ class Session:
     created_at: float = field(default_factory=time.time)
     last_used_at: float = field(default_factory=time.time)
     turn_count: int = 0
+    # How many Developer-spawn levels deep this session sits. Top-level
+    # sessions started by PARuntime are 0; a peer spawned via the
+    # `developer_spawn` MCP tool from a depth-N parent gets depth N+1.
+    # Plumbed through to the CLI subprocess as
+    # `FOCI_DEVELOPER_NESTING_DEPTH=<depth>` so the MCP server inside
+    # that session can refuse further mcp-enabled spawns past the
+    # configured maximum.
+    nesting_depth: int = 0
     metadata: Dict[str, object] = field(default_factory=dict)
     # Strictly increasing per-agent counter, set by DeveloperAgent on each
     # turn. Used for ordering when wall-clock timestamps tie.
@@ -368,6 +377,7 @@ class DeveloperAgent:
         tools: Optional[List[str]] = None,
         disallowed_tools: Optional[List[str]] = None,
         mcp_config: Optional[Dict[str, Any]] = None,
+        nesting_depth: int = 0,
     ) -> str:
         """Allocate a new session and return its id."""
         backend_name = backend or self._default_backend
@@ -385,6 +395,7 @@ class DeveloperAgent:
             tools=list(tools) if tools else None,
             disallowed_tools=list(disallowed_tools) if disallowed_tools else None,
             mcp_config=dict(mcp_config) if mcp_config else None,
+            nesting_depth=nesting_depth,
             metadata=dict(metadata or {}),
         )
         self._sessions[sid] = sess
@@ -502,7 +513,17 @@ class DeveloperAgent:
             disallowed_tools=sess.disallowed_tools,
             mcp_config=sess.mcp_config,
         )
-        out = self._run(argv, prompt, cwd=sess.cwd, session_id=sess.id)
+        # Tell the spawned CLI's MCP server (if any) what depth its
+        # process sits at, so a `developer_spawn(mcp_enabled=True)`
+        # call inside that session can refuse further nesting past
+        # the configured maximum. Always set — the MCP server reads
+        # it as 0 by default, but being explicit avoids a stale env
+        # value leaking in from whatever started this Python process.
+        env_extra = {"FOCI_DEVELOPER_NESTING_DEPTH": str(sess.nesting_depth)}
+        out = self._run(
+            argv, prompt, cwd=sess.cwd,
+            session_id=sess.id, env_extra=env_extra,
+        )
         sess.turn_count += 1
         sess.last_used_at = time.time()
         self._turn_seq += 1
@@ -599,12 +620,22 @@ class DeveloperAgent:
         stdin: str,
         cwd: Optional[str],
         session_id: Optional[str],
+        env_extra: Optional[Dict[str, str]] = None,
     ) -> str:
         # Wrap with the sandbox runner. NullSandbox is identity; real
         # sandboxes prepend their runner (e.g. `sandbox-exec -p ...`).
         # `argv[0]` is preserved separately so error messages still
         # report the actual CLI binary, not the sandbox wrapper.
         wrapped = self._sandbox.wrap_argv(argv, cwd=cwd)
+        # Build env: inherit the parent process's env so PATH, HOME,
+        # PYTHONPATH, etc. flow through, then layer `env_extra` on top.
+        # Pass env=None when there's no extra to keep the existing
+        # default-inherit behavior bit-identical for callers that don't
+        # need any extras.
+        env: Optional[Dict[str, str]] = None
+        if env_extra:
+            env = dict(os.environ)
+            env.update(env_extra)
         try:
             result = subprocess.run(
                 wrapped,
@@ -614,6 +645,7 @@ class DeveloperAgent:
                 check=True,
                 cwd=cwd,
                 timeout=self._timeout,
+                env=env,
             )
             return result.stdout
         except subprocess.CalledProcessError as e:
@@ -663,6 +695,7 @@ def _session_to_dict(sess: Session) -> Dict[str, Any]:
         "created_at": sess.created_at,
         "last_used_at": sess.last_used_at,
         "turn_count": sess.turn_count,
+        "nesting_depth": sess.nesting_depth,
         "metadata": sess.metadata,
         "_seq": sess._seq,
     }
@@ -687,6 +720,7 @@ def _dict_to_session(data: Dict[str, Any]) -> Session:
         created_at=data.get("created_at", time.time()),
         last_used_at=data.get("last_used_at", time.time()),
         turn_count=data.get("turn_count", 0),
+        nesting_depth=data.get("nesting_depth", 0),
         metadata=data.get("metadata") or {},
         _seq=data.get("_seq", 0),
     )
