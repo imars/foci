@@ -93,15 +93,24 @@ class Backend(Protocol):
     """Protocol every CLI backend must satisfy.
 
     A backend translates (session_id, is_first_turn, system_prompt,
-    permission_mode, allowed_tools) into a concrete argv. DeveloperAgent
-    owns subprocess execution, so backends stay easy to swap and to
-    mock. Note that `cwd` is currently routed only to subprocess; if a
-    backend ever needs to surface it as an argv flag (e.g. `--workdir`),
-    extend this signature.
+    permission_mode, allowed_tools, tools, disallowed_tools) into a
+    concrete argv. DeveloperAgent owns subprocess execution, so backends
+    stay easy to swap and to mock. Note that `cwd` is currently routed
+    only to subprocess; if a backend ever needs to surface it as an
+    argv flag (e.g. `--workdir`), extend this signature.
 
-    `permission_mode` and `allowed_tools` are advisory — backends that
-    don't understand them should ignore them rather than raise. None on
-    either side means 'no opinion; use the backend's own default'.
+    `permission_mode`, `allowed_tools`, `tools`, and `disallowed_tools`
+    are advisory — backends that don't understand them should ignore
+    them rather than raise. None on the requested side means 'no
+    opinion; use the backend's own default'.
+
+    Distinction worth keeping straight (Claude Code's flag semantics):
+    - `tools`              → `--tools`              (toolset restriction:
+                              what the model can see at all)
+    - `disallowed_tools`   → `--disallowedTools`    (pattern-level deny;
+                              enforced even under bypassPermissions)
+    - `allowed_tools`      → `--allowedTools`       (auto-approval for
+                              prompts; only relevant in `default` mode)
     """
 
     name: str
@@ -113,6 +122,8 @@ class Backend(Protocol):
         system_prompt: Optional[str],
         permission_mode: Optional[str] = None,
         allowed_tools: Optional[List[str]] = None,
+        tools: Optional[List[str]] = None,
+        disallowed_tools: Optional[List[str]] = None,
     ) -> List[str]: ...
 
 
@@ -125,11 +136,26 @@ class ClaudeFamilyBackend:
     Differs from sibling backends only by binary name; instantiate one
     per binary instead of subclassing.
 
-    `permission_mode` (e.g. `"bypassPermissions"`, `"dontAsk"`,
-    `"acceptEdits"`) maps to `--permission-mode`. `allowed_tools` (e.g.
-    `["Read", "Edit", "Bash(git:*)"]`) maps to `--allowedTools`. Both
-    are emitted on every turn, including resumes — Claude Code's own
-    session store doesn't persist these flags between invocations.
+    Flag mappings:
+    - `permission_mode`    → `--permission-mode`
+    - `tools`              → `--tools`            (sandbox / toolset
+                              restriction; Claude reports only these
+                              tools as available)
+    - `disallowed_tools`   → `--disallowedTools`  (pattern-level deny;
+                              enforced even under `bypassPermissions`)
+    - `allowed_tools`      → `--allowedTools`    (auto-approval for
+                              `default` mode prompts; redundant under
+                              `bypassPermissions` but harmless)
+
+    All flags are emitted on every turn, including resumes — Claude
+    Code's own session store doesn't persist these between invocations.
+
+    Variadic flags (`--tools`, `--allowedTools`, `--disallowedTools`)
+    each capture positional args until the next `-flag`. They can
+    safely coexist; the only constraint is that one of them ends up
+    last in argv, where it has no terminator. We emit them in
+    consistent order so adding more flags later doesn't break older
+    sessions.
     """
 
     name: str
@@ -142,6 +168,8 @@ class ClaudeFamilyBackend:
         system_prompt: Optional[str],
         permission_mode: Optional[str] = None,
         allowed_tools: Optional[List[str]] = None,
+        tools: Optional[List[str]] = None,
+        disallowed_tools: Optional[List[str]] = None,
     ) -> List[str]:
         argv: List[str] = [self.binary, "-p"]
         if is_first_turn:
@@ -152,14 +180,17 @@ class ClaudeFamilyBackend:
             argv += ["--resume", session_id]
         if permission_mode:
             argv += ["--permission-mode", permission_mode]
+        # Variadic flags emit each pattern as a discrete argv arg so
+        # patterns with internal spaces (e.g. `Bash(grep -rn foo)`)
+        # survive. Each is terminated by the next flag in argv; the
+        # final one (--disallowedTools) has no terminator, which is
+        # fine because nothing follows it.
+        if tools:
+            argv += ["--tools", *tools]
         if allowed_tools:
-            # Pass each pattern as a discrete argv arg — Claude Code's
-            # `<tools...>` (commander.js variadic) captures all
-            # positionals until the next flag. This survives patterns
-            # with internal spaces (e.g. `Bash(grep -rn foo)`) that a
-            # space- or comma-join would corrupt. Place this flag last
-            # so no later flag accidentally terminates the variadic.
             argv += ["--allowedTools", *allowed_tools]
+        if disallowed_tools:
+            argv += ["--disallowedTools", *disallowed_tools]
         return argv
 
 
@@ -178,6 +209,8 @@ class OpenCodeBackend:
         system_prompt: Optional[str],
         permission_mode: Optional[str] = None,
         allowed_tools: Optional[List[str]] = None,
+        tools: Optional[List[str]] = None,
+        disallowed_tools: Optional[List[str]] = None,
     ) -> List[str]:
         raise NotImplementedError(
             "OpenCodeBackend.build_argv is not implemented yet — "
@@ -214,13 +247,23 @@ class Session:
     # which hangs in -p mode — so callers wanting an autonomous
     # Developer must set this explicitly).
     permission_mode: Optional[str] = None
-    # Tool allowlist forwarded as `--allowedTools` on each turn (e.g.
-    # ["Read", "Edit", "Bash(git:*)"]). None ⇒ use the backend's own
-    # default (typically all tools allowed in bypass mode). An empty
-    # list `[]` is treated equivalently to None — emitting an empty
-    # allowlist would be ambiguous, so callers signal "no opinion"
-    # either way.
+    # Auto-approval list forwarded as `--allowedTools` on each turn
+    # (e.g. ["Read", "Edit", "Bash(git:*)"]). Only relevant in
+    # `default` permission mode; redundant under `bypassPermissions`
+    # (but harmless). For sandboxing, use `tools` / `disallowed_tools`
+    # below instead. Empty list `[]` ≡ None.
     allowed_tools: Optional[List[str]] = None
+    # Toolset restriction forwarded as `--tools` (e.g.
+    # ["Read", "Edit", "Write", "Bash"]). Claude reports only these
+    # tools as available — anything outside this set isn't even
+    # offered to the model. Tool *names*, not patterns; pattern-level
+    # restriction lives in `disallowed_tools`. Empty list `[]` ≡ None.
+    tools: Optional[List[str]] = None
+    # Pattern-level deny list forwarded as `--disallowedTools` (e.g.
+    # ["Bash(curl:*)", "Bash(rm:*)"]). Enforced even under
+    # `bypassPermissions` — denials surface as clean tool errors and
+    # the session continues. Empty list `[]` ≡ None.
+    disallowed_tools: Optional[List[str]] = None
     created_at: float = field(default_factory=time.time)
     last_used_at: float = field(default_factory=time.time)
     turn_count: int = 0
@@ -285,6 +328,8 @@ class DeveloperAgent:
         task_slug: Optional[str] = None,
         permission_mode: Optional[str] = None,
         allowed_tools: Optional[List[str]] = None,
+        tools: Optional[List[str]] = None,
+        disallowed_tools: Optional[List[str]] = None,
     ) -> str:
         """Allocate a new session and return its id."""
         backend_name = backend or self._default_backend
@@ -299,6 +344,8 @@ class DeveloperAgent:
             task_slug=task_slug,
             permission_mode=permission_mode,
             allowed_tools=list(allowed_tools) if allowed_tools else None,
+            tools=list(tools) if tools else None,
+            disallowed_tools=list(disallowed_tools) if disallowed_tools else None,
             metadata=dict(metadata or {}),
         )
         self._sessions[sid] = sess
@@ -355,6 +402,8 @@ class DeveloperAgent:
             "backend",
             "permission_mode",
             "allowed_tools",
+            "tools",
+            "disallowed_tools",
         ):
             if key not in requested:
                 continue
@@ -409,6 +458,8 @@ class DeveloperAgent:
             system_prompt=sess.system_prompt,
             permission_mode=sess.permission_mode,
             allowed_tools=sess.allowed_tools,
+            tools=sess.tools,
+            disallowed_tools=sess.disallowed_tools,
         )
         out = self._run(argv, prompt, cwd=sess.cwd, session_id=sess.id)
         sess.turn_count += 1
@@ -557,6 +608,10 @@ def _session_to_dict(sess: Session) -> Dict[str, Any]:
         "task_slug": sess.task_slug,
         "permission_mode": sess.permission_mode,
         "allowed_tools": list(sess.allowed_tools) if sess.allowed_tools else None,
+        "tools": list(sess.tools) if sess.tools else None,
+        "disallowed_tools": (
+            list(sess.disallowed_tools) if sess.disallowed_tools else None
+        ),
         "created_at": sess.created_at,
         "last_used_at": sess.last_used_at,
         "turn_count": sess.turn_count,
@@ -567,6 +622,8 @@ def _session_to_dict(sess: Session) -> Dict[str, Any]:
 
 def _dict_to_session(data: Dict[str, Any]) -> Session:
     allowed = data.get("allowed_tools")
+    tools = data.get("tools")
+    disallowed = data.get("disallowed_tools")
     return Session(
         id=data["id"],
         backend=data["backend"],
@@ -575,6 +632,8 @@ def _dict_to_session(data: Dict[str, Any]) -> Session:
         task_slug=data.get("task_slug"),
         permission_mode=data.get("permission_mode"),
         allowed_tools=list(allowed) if allowed else None,
+        tools=list(tools) if tools else None,
+        disallowed_tools=list(disallowed) if disallowed else None,
         created_at=data.get("created_at", time.time()),
         last_used_at=data.get("last_used_at", time.time()),
         turn_count=data.get("turn_count", 0),

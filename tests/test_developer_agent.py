@@ -619,3 +619,181 @@ def test_claude_family_backend_returns_clean_argv_with_no_extras():
     argv = backend.build_argv("sid-1", is_first_turn=True, system_prompt=None)
     assert "--permission-mode" not in argv
     assert "--allowedTools" not in argv
+    assert "--tools" not in argv
+    assert "--disallowedTools" not in argv
+
+
+# ── tools + disallowed_tools (sandboxing) ───────────────────────────────────
+
+
+def test_no_tools_or_disallowed_means_no_flags_emitted(captured):
+    agent = DeveloperAgent()
+    sid = agent.new_session()
+    agent.send(sid, "hi")
+    assert "--tools" not in captured[0]["argv"]
+    assert "--disallowedTools" not in captured[0]["argv"]
+
+
+def test_tools_emitted_as_variadic_args(captured):
+    """Toolset restriction. Each tool name as its own argv arg."""
+    agent = DeveloperAgent()
+    sid = agent.new_session(tools=["Read", "Edit", "Write", "Bash"])
+    agent.send(sid, "hi")
+    argv = captured[0]["argv"]
+    idx = argv.index("--tools")
+    assert argv[idx + 1 : idx + 5] == ["Read", "Edit", "Write", "Bash"]
+
+
+def test_disallowed_tools_emitted_as_variadic_args(captured):
+    """Pattern-level deny list. Patterns may contain spaces and parens."""
+    agent = DeveloperAgent()
+    sid = agent.new_session(
+        disallowed_tools=["Bash(curl:*)", "Bash(rm -rf:*)", "Bash(sudo:*)"],
+    )
+    agent.send(sid, "hi")
+    argv = captured[0]["argv"]
+    idx = argv.index("--disallowedTools")
+    assert argv[idx + 1 : idx + 4] == [
+        "Bash(curl:*)",
+        "Bash(rm -rf:*)",
+        "Bash(sudo:*)",
+    ]
+
+
+def test_three_variadic_flags_coexist_in_consistent_order(captured):
+    """When tools + allowed_tools + disallowed_tools are all set, each
+    must terminate cleanly at the next flag. Order is fixed (tools →
+    allowedTools → disallowedTools) so the serialization is stable."""
+    agent = DeveloperAgent()
+    sid = agent.new_session(
+        permission_mode="bypassPermissions",
+        tools=["Read", "Bash"],
+        allowed_tools=["Bash(git:*)"],
+        disallowed_tools=["Bash(curl:*)", "Bash(rm:*)"],
+    )
+    agent.send(sid, "hi")
+    argv = captured[0]["argv"]
+    # All three variadics appear and are followed by their patterns
+    # then the next flag (or end of argv for the last).
+    tools_idx = argv.index("--tools")
+    allowed_idx = argv.index("--allowedTools")
+    disallowed_idx = argv.index("--disallowedTools")
+    # Order in argv: tools < allowedTools < disallowedTools
+    assert tools_idx < allowed_idx < disallowed_idx
+    # Each variadic is followed by its expected patterns
+    assert argv[tools_idx + 1 : tools_idx + 3] == ["Read", "Bash"]
+    assert argv[allowed_idx + 1 : allowed_idx + 2] == ["Bash(git:*)"]
+    assert argv[disallowed_idx + 1 : disallowed_idx + 3] == [
+        "Bash(curl:*)",
+        "Bash(rm:*)",
+    ]
+    # disallowedTools is last — no terminator needed
+    assert argv[disallowed_idx + 3 :] == []
+
+
+def test_empty_tools_list_does_not_emit_flag(captured):
+    agent = DeveloperAgent()
+    sid = agent.new_session(tools=[])
+    agent.send(sid, "hi")
+    assert "--tools" not in captured[0]["argv"]
+
+
+def test_empty_disallowed_tools_list_does_not_emit_flag(captured):
+    agent = DeveloperAgent()
+    sid = agent.new_session(disallowed_tools=[])
+    agent.send(sid, "hi")
+    assert "--disallowedTools" not in captured[0]["argv"]
+
+
+def test_tools_and_disallowed_emitted_on_resume_too(captured):
+    """Claude Code's session store doesn't persist these flags between
+    invocations — must re-emit on every resume turn."""
+    agent = DeveloperAgent()
+    sid = agent.new_session(
+        tools=["Read", "Bash"],
+        disallowed_tools=["Bash(curl:*)"],
+    )
+    agent.send(sid, "first")
+    agent.send(sid, "second")
+    for call in captured:
+        assert "--tools" in call["argv"]
+        assert "--disallowedTools" in call["argv"]
+
+
+def test_tools_persisted_and_rehydrated(tmp_path, captured):
+    seed = DeveloperAgent(data_dir=tmp_path)
+    sid = seed.find_or_new(
+        task_slug="alpha",
+        tools=["Read", "Edit", "Bash"],
+        disallowed_tools=["Bash(rm:*)"],
+    )
+
+    fresh = DeveloperAgent(data_dir=tmp_path)
+    sess = fresh.get_session(sid)
+    assert sess.tools == ["Read", "Edit", "Bash"]
+    assert sess.disallowed_tools == ["Bash(rm:*)"]
+
+    fresh.send(sid, "after-restart")
+    argv = captured[-1]["argv"]
+    assert "--tools" in argv
+    assert "--disallowedTools" in argv
+
+
+def test_old_persisted_session_without_new_fields_rehydrates(tmp_path, captured):
+    """A session JSON written before this PR (no `tools` or
+    `disallowed_tools` keys) must rehydrate cleanly with both fields
+    set to None."""
+    import json
+    sid = "fixed-id-deadbeef"
+    (tmp_path / "alpha").mkdir()
+    (tmp_path / "alpha" / f"{sid}.json").write_text(json.dumps({
+        "id": sid,
+        "backend": "claude",
+        "cwd": None,
+        "system_prompt": None,
+        "task_slug": "alpha",
+        "permission_mode": "bypassPermissions",
+        "allowed_tools": ["Read"],
+        "created_at": 1700000000.0,
+        "last_used_at": 1700000000.0,
+        "turn_count": 0,
+        "metadata": {},
+        "_seq": 0,
+    }))
+    fresh = DeveloperAgent(data_dir=tmp_path)
+    sess = fresh.get_session(sid)
+    assert sess.tools is None
+    assert sess.disallowed_tools is None
+    assert sess.permission_mode == "bypassPermissions"  # untouched
+
+
+def test_find_or_new_warns_on_tools_mismatch(captured, capsys):
+    agent = DeveloperAgent()
+    agent.find_or_new(task_slug="alpha", tools=["Read"])
+    agent.find_or_new(task_slug="alpha", tools=["Read", "Bash"])
+    out = capsys.readouterr().out
+    assert "ignoring requested tools" in out
+
+
+def test_find_or_new_warns_on_disallowed_tools_mismatch(captured, capsys):
+    agent = DeveloperAgent()
+    agent.find_or_new(task_slug="alpha", disallowed_tools=["Bash(rm:*)"])
+    agent.find_or_new(
+        task_slug="alpha", disallowed_tools=["Bash(rm:*)", "Bash(curl:*)"]
+    )
+    out = capsys.readouterr().out
+    assert "ignoring requested disallowed_tools" in out
+
+
+def test_opencode_backend_signature_accepts_all_new_kwargs():
+    """Protocol expansion: OpenCodeBackend.build_argv must accept the
+    new kwargs even though it just raises NotImplementedError."""
+    backend = OpenCodeBackend()
+    with pytest.raises(NotImplementedError):
+        backend.build_argv(
+            "sid", True, None,
+            permission_mode="bypassPermissions",
+            allowed_tools=["Read"],
+            tools=["Read", "Bash"],
+            disallowed_tools=["Bash(curl:*)"],
+        )
