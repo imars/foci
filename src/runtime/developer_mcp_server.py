@@ -466,6 +466,44 @@ def git_expert_process(
 # ---------------------------------------------------------------------------
 
 
+#: Maximum nesting depth allowed for `developer_spawn(mcp_enabled=True)`
+#: calls. A peer that spawns a peer that spawns a peer... eventually
+#: the model loses track. 3 picks a generous-but-bounded ceiling: a
+#: top-level Developer (depth 0) can spawn an mcp-enabled peer (depth
+#: 1) that itself can spawn another (depth 2) that can spawn one final
+#: leaf (depth 3). Spawn requests at depth+1 > MAX are refused with a
+#: clear error so the model can fall back to a non-mcp peer (which
+#: cannot recurse and is always allowed).
+MAX_NESTING_DEPTH: int = 3
+
+
+def _current_nesting_depth() -> int:
+    """Read this MCP subprocess's depth from the environment.
+
+    Set by the parent Developer's `DeveloperAgent.send` when invoking
+    its CLI subprocess; defaults to 0 when missing or malformed (which
+    means "this MCP server is hosting the top-level Developer's
+    session" — no recursion has happened yet).
+
+    Read fresh each call so tests can `monkeypatch.setenv(...)` to
+    simulate any depth without restarting the module.
+    """
+    raw = os.environ.get("FOCI_DEVELOPER_NESTING_DEPTH", "0")
+    try:
+        return int(raw)
+    except ValueError:
+        # Malformed env (someone shell-injected garbage) — degrade to 0
+        # so the depth check still gates aggressively rather than
+        # opening up unbounded recursion when the parse fails. Logged
+        # so an operator chasing odd behavior can see why.
+        _log_tool_error(
+            "developer_spawn",
+            f"FOCI_DEVELOPER_NESTING_DEPTH={raw!r} not an int; "
+            f"treating as 0",
+        )
+        return 0
+
+
 #: DeveloperAgent instance dedicated to peer sub-sessions spawned
 #: through the developer_* MCP tools. Lazy-init on first use; lives for
 #: the MCP subprocess's lifetime. Separate from the parent's
@@ -488,11 +526,11 @@ def _get_sub_developer():
     """Return the singleton sub-session DeveloperAgent for this
     subprocess.
 
-    Sub-sessions ship without `mcp_config`, `tools`, `disallowed_tools`,
-    or `permission_mode` set — they're text-only conversations between
-    backends. The parent (whoever's calling these tools) is the
-    orchestrator; we don't recursively wire each peer with the full
-    MCP toolkit. Nested orchestration is a follow-up.
+    Sub-sessions default to text-only conversations: spawned without
+    `tools`, `disallowed_tools`, or `permission_mode` set. Callers
+    can opt into nested MCP orchestration via
+    `developer_spawn(mcp_enabled=True)`, which wires the peer's CLI
+    with the same Foci MCP server (subject to `MAX_NESTING_DEPTH`).
     """
     global _sub_developer
     with _sub_developer_lock:
@@ -510,6 +548,7 @@ def developer_spawn(
     system_prompt: Optional[str] = None,
     cwd: Optional[str] = None,
     task_slug: Optional[str] = None,
+    mcp_enabled: bool = False,
 ) -> Dict[str, Any]:
     """Spawn a peer Developer session against another backend.
 
@@ -537,6 +576,21 @@ def developer_spawn(
         task_slug: Optional namespace for on-disk persistence.
             Sessions land in `data/developer-sub/<task_slug>/...`;
             None lands them in `data/developer-sub/_no_task/`.
+        mcp_enabled: When True, the peer's CLI is launched with this
+            same Foci MCP server wired in (`--mcp-config foci=...`),
+            so the peer itself can call `coder_run`, `git_*`, even
+            `developer_spawn` to fan out further. Use sparingly —
+            nested orchestration multiplies cost and obscures who
+            did what. Default False keeps peers as text-only
+            conversations.
+
+            Recursion contract: each mcp-enabled spawn increments the
+            depth tracked in `FOCI_DEVELOPER_NESTING_DEPTH`. Spawns
+            that would push past `MAX_NESTING_DEPTH` (default 3) are
+            refused with a clear error — the model can either stop
+            recursing or fall back to `mcp_enabled=False` for a
+            text-only leaf peer (which is always allowed regardless
+            of depth, since it can't recurse).
 
     Returns:
         {"ok": bool, "session_id": str|None, "error": str|None}
@@ -548,12 +602,38 @@ def developer_spawn(
         _log_tool_error("developer_spawn", msg)
         return {"ok": False, "session_id": None, "error": msg}
 
+    current_depth = _current_nesting_depth()
+    new_depth = current_depth + 1
+
+    # Depth guard only applies to mcp-enabled spawns. Non-mcp peers
+    # are leaves (no MCP server inside their session means they can't
+    # call developer_spawn themselves), so they don't contribute to
+    # runaway recursion. Recording the depth on a leaf is harmless;
+    # it just never gets used.
+    mcp_config: Optional[Dict[str, Any]] = None
+    if mcp_enabled:
+        if new_depth > MAX_NESTING_DEPTH:
+            msg = (
+                f"refusing mcp-enabled spawn at depth {new_depth}: "
+                f"MAX_NESTING_DEPTH={MAX_NESTING_DEPTH} (parent depth "
+                f"{current_depth}). Drop mcp_enabled to spawn a "
+                f"text-only leaf peer at this depth instead."
+            )
+            _log_tool_error("developer_spawn", msg)
+            return {"ok": False, "session_id": None, "error": msg}
+        # Lazy import keeps the test surface light and matches the
+        # pattern used by the rest of this module's tools.
+        from src.runtime import developer_policy
+        mcp_config = developer_policy.MCP_CONFIG
+
     try:
         sid = agent.new_session(
             backend=backend,
             system_prompt=system_prompt,
             cwd=cwd,
             task_slug=task_slug,
+            mcp_config=mcp_config,
+            nesting_depth=new_depth,
         )
     except ValueError as e:
         # Unknown backend — bubble up as a clean error.
