@@ -382,3 +382,109 @@ def test_invoke_forwards_task_slug_to_new_session(tmp_path, captured):
     data = json.loads(archives[0].read_text())
     assert data["task_slug"] == "my-task"
     assert data["turn_count"] == 1
+
+
+# ── find_or_new (sticky session lookup) ─────────────────────────────────────
+
+
+def test_find_or_new_creates_when_no_match(captured):
+    agent = DeveloperAgent()
+    sid = agent.find_or_new(task_slug="alpha", system_prompt="be terse")
+    sess = agent.get_session(sid)
+    assert sess.task_slug == "alpha"
+    assert sess.system_prompt == "be terse"
+
+
+def test_find_or_new_reuses_existing_for_same_task_slug(captured):
+    agent = DeveloperAgent()
+    a = agent.find_or_new(task_slug="alpha")
+    b = agent.find_or_new(task_slug="alpha")
+    assert a == b
+    assert len(agent.list_sessions()) == 1
+
+
+def test_find_or_new_different_slugs_get_different_sessions(captured):
+    agent = DeveloperAgent()
+    a = agent.find_or_new(task_slug="alpha")
+    b = agent.find_or_new(task_slug="beta")
+    assert a != b
+    assert len(agent.list_sessions()) == 2
+
+
+def test_find_or_new_with_none_always_creates_fresh(captured):
+    """task_slug=None has no identity to match on — every call creates a
+    new session, never sticky."""
+    agent = DeveloperAgent()
+    a = agent.find_or_new(task_slug=None)
+    b = agent.find_or_new(task_slug=None)
+    assert a != b
+    assert len(agent.list_sessions()) == 2
+
+
+def test_find_or_new_ignores_kwargs_when_reusing(captured):
+    """Once a session exists for a task_slug, find_or_new returns it
+    as-is — kwargs from the second call are ignored. Callers wanting a
+    fresh config must close_session first."""
+    agent = DeveloperAgent()
+    sid = agent.find_or_new(task_slug="alpha", system_prompt="original")
+    again = agent.find_or_new(task_slug="alpha", system_prompt="different")
+    assert sid == again
+    assert agent.get_session(sid).system_prompt == "original"
+
+
+def test_find_or_new_persists_when_data_dir_set(tmp_path, captured):
+    agent = DeveloperAgent(data_dir=tmp_path)
+    sid = agent.find_or_new(task_slug="alpha")
+    assert (tmp_path / "alpha" / f"{sid}.json").exists()
+
+
+def test_find_or_new_rehydrated_session_is_picked_up(tmp_path, captured):
+    """A session persisted by an earlier process is reused after rehydrate."""
+    seed = DeveloperAgent(data_dir=tmp_path)
+    sid = seed.find_or_new(task_slug="alpha")
+    seed.send(sid, "first")
+
+    fresh = DeveloperAgent(data_dir=tmp_path)
+    again = fresh.find_or_new(task_slug="alpha")
+    assert again == sid
+    assert fresh.get_session(again).turn_count == 1
+
+
+def test_find_or_new_warns_on_cwd_mismatch(captured, capsys):
+    """Silent dir mismatches are a footgun for an autonomous Developer
+    making file-system decisions — find_or_new must surface them."""
+    agent = DeveloperAgent()
+    sid = agent.find_or_new(task_slug="alpha", cwd="/repo-A")
+    again = agent.find_or_new(task_slug="alpha", cwd="/repo-B")
+
+    assert again == sid
+    out = capsys.readouterr().out
+    assert "ignoring requested cwd" in out
+    assert "/repo-A" in out
+    assert "/repo-B" in out
+
+
+def test_find_or_new_warns_on_system_prompt_mismatch(captured, capsys):
+    agent = DeveloperAgent()
+    agent.find_or_new(task_slug="alpha", system_prompt="be terse")
+    agent.find_or_new(task_slug="alpha", system_prompt="be verbose")
+    out = capsys.readouterr().out
+    assert "ignoring requested system_prompt" in out
+
+
+def test_find_or_new_does_not_warn_when_kwarg_unspecified(captured, capsys):
+    """None on the requested side means 'no opinion' — must not warn."""
+    agent = DeveloperAgent()
+    agent.find_or_new(task_slug="alpha", cwd="/repo-A")
+    agent.find_or_new(task_slug="alpha")  # no cwd kwarg at all
+    agent.find_or_new(task_slug="alpha", cwd=None)  # explicit None
+    out = capsys.readouterr().out
+    assert "ignoring requested" not in out
+
+
+def test_find_or_new_does_not_warn_when_kwargs_match(captured, capsys):
+    agent = DeveloperAgent()
+    agent.find_or_new(task_slug="alpha", cwd="/repo-A")
+    agent.find_or_new(task_slug="alpha", cwd="/repo-A")  # same value
+    out = capsys.readouterr().out
+    assert "ignoring requested" not in out
