@@ -97,23 +97,36 @@ DISALLOWED_TOOLS: List[str] = [
     "Bash(dd:*)",
 ]
 
+#: The set of transports `make_mcp_config` accepts. Kept as a tuple
+#: so callers can `transport in SUPPORTED_TRANSPORTS` check; matches
+#: the FastMCP `mcp.run(transport=...)` literal exactly.
+SUPPORTED_TRANSPORTS = ("stdio", "sse", "streamable-http")
+
+
 def make_mcp_config(
     transport: str = "stdio",
     url: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Build the `--mcp-config` payload for a given transport.
 
-    Two transports are supported:
+    Three transports are supported:
     - `stdio` (default): Claude Code spawns
       `src.runtime.developer_mcp_server` as a subprocess and talks to
       it over stdin/stdout pipes. Simple, no network, but the MCP
       subprocess inherits Claude's sandbox — under network-deny that
       breaks `coder_run` (LLM API calls need network).
     - `sse`: Claude Code connects to an HTTP/SSE endpoint where
-      PARuntime is hosting the FastMCP server in its own process
-      (NOT sandboxed). The MCP server keeps network access even when
-      the Developer's CLI is sandboxed. Caller must pass the
-      already-running URL via `url=`.
+      PARuntime hosts the FastMCP server in its own process (NOT
+      sandboxed). The MCP server keeps network access even when the
+      Developer's CLI is sandboxed. Established transport, broad
+      client compatibility. Caller must pass the running URL via
+      `url=`.
+    - `streamable-http`: same in-process model as SSE but uses MCP's
+      newer Streamable HTTP transport (single bidirectional endpoint,
+      simpler than SSE's stream-plus-POST-back pattern). Caller must
+      pass the running URL via `url=`. Some older Claude Code
+      versions may only support `sse`; pick whichever your client
+      negotiates cleanly.
 
     For stdio: we use `sys.executable` rather than `"python"` to
     ensure the MCP subprocess uses the same interpreter as
@@ -121,16 +134,25 @@ def make_mcp_config(
     (`foci-venv/bin/python`), since `python` on PATH may resolve to
     a different interpreter that doesn't have Foci's deps installed.
 
+    The `type` value in the returned dict matches Claude Code's
+    mcp-config schema: `"sse"` for the SSE transport, `"http"` for
+    streamable-http (the conventional Claude Code label for the
+    Streamable HTTP transport, despite FastMCP using
+    `"streamable-http"` for its own `mcp.run(transport=...)` arg).
+
     Args:
-        transport: One of "stdio" (default) or "sse".
-        url: Required when transport="sse". The full SSE endpoint URL
-            (typically `http://127.0.0.1:<port>/sse`) PARuntime
-            exposes via its in-process server.
+        transport: One of "stdio" (default), "sse", or
+            "streamable-http". See SUPPORTED_TRANSPORTS.
+        url: Required when transport is "sse" or "streamable-http".
+            The full endpoint URL (typically
+            `http://127.0.0.1:<port>/sse` or
+            `http://127.0.0.1:<port>/mcp`) PARuntime exposes via its
+            in-process server.
 
     Returns:
         The dict that goes under the `foci` key of Claude Code's
-        --mcp-config argument: stdio shape `{command, args}` or sse
-        shape `{type, url}`.
+        --mcp-config argument: stdio shape `{command, args}` or
+        network shape `{type, url}`.
     """
     if transport == "stdio":
         return {
@@ -139,24 +161,31 @@ def make_mcp_config(
                 "args": ["-m", "src.runtime.developer_mcp_server"],
             },
         }
-    if transport == "sse":
+    if transport in ("sse", "streamable-http"):
         if not url:
             raise ValueError(
-                "make_mcp_config(transport='sse') requires url=..."
+                f"make_mcp_config(transport={transport!r}) requires url=..."
             )
+        # Map FastMCP's transport identifier to Claude Code's
+        # mcp-config `type` value: SSE stays "sse", streamable-http
+        # becomes "http" (Claude Code's label for the Streamable
+        # HTTP transport).
+        type_value = "sse" if transport == "sse" else "http"
         return {
             "foci": {
-                "type": "sse",
+                "type": type_value,
                 "url": url,
             },
         }
     raise ValueError(
-        f"unknown transport {transport!r}; expected 'stdio' or 'sse'"
+        f"unknown transport {transport!r}; "
+        f"expected one of {list(SUPPORTED_TRANSPORTS)}"
     )
 
 
 #: Stdio MCP config — back-compat alias for the most common case.
-#: New code that needs the SSE shape should call `make_mcp_config(...)`
-#: directly. `developer_node` picks between transports at runtime
-#: based on whether PARuntime started its SSE server.
+#: New code that needs the SSE or streamable-http shape should call
+#: `make_mcp_config(...)` directly. `developer_node` picks between
+#: transports at runtime based on whether PARuntime started its
+#: in-process server.
 MCP_CONFIG: Dict[str, Any] = make_mcp_config(transport="stdio")

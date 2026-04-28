@@ -8,6 +8,7 @@ UPDATED: Added emergency loop-breaker in planner_node and _route_next (precautio
 Original line count: 382 → updated line count: 402.
 """
 import os
+import sys
 import json
 from pathlib import Path
 from typing import Dict, Any, TypedDict, Annotated, Literal, Tuple, Optional
@@ -145,14 +146,16 @@ class PARuntime:
             data_dir=Path("data") / "developer",
             sandbox=make_developer_sandbox(),
         )
-        # Optional in-process MCP server over SSE. Lets a sandboxed
-        # Developer CLI keep MCP-tool access (`coder_run`, `git_*`,
-        # etc.) even under network-deny, because the MCP server lives
-        # here in PARuntime (not sandboxed) and the Developer just
-        # opens an HTTP connection to 127.0.0.1.
-        # See `_start_developer_mcp_sse` for the lifecycle details.
+        # Optional in-process MCP server over SSE or streamable-http.
+        # Lets a sandboxed Developer CLI keep MCP-tool access
+        # (`coder_run`, `git_*`, etc.) even under network-deny,
+        # because the MCP server lives here in PARuntime (not
+        # sandboxed) and the Developer just opens an HTTP connection
+        # to 127.0.0.1.
+        # See `_start_developer_mcp_server` for the lifecycle details.
         self.developer_mcp_url: Optional[str] = None
-        self._start_developer_mcp_sse()
+        self.developer_mcp_transport: Optional[str] = None
+        self._start_developer_mcp_server()
         self.vector_memory = get_vector_memory()
         self.graph = self._build_graph()
         self.out_dir = Path("out").resolve()
@@ -1370,16 +1373,18 @@ class PARuntime:
         task_slug = state.get("task_slug")
         cwd = state.get("workspace_root") or state.get("self_modify_worktree")
 
-        # Pick stdio vs SSE based on whether PARuntime started its
-        # in-process MCP server. SSE is opt-in via env; without it,
+        # Pick the right MCP transport based on whether PARuntime
+        # started its in-process server. The in-process path (sse or
+        # streamable-http) is opt-in via env; without it,
         # `developer_mcp_url` is None and we use the existing stdio
-        # subprocess shape — bit-identical to pre-SSE behavior.
+        # subprocess shape — bit-identical to pre-#440 behavior.
         # `getattr` tolerates bare PARuntime instances built via
         # __new__ (test pattern shared with `_close_developer_for_task`).
-        sse_url = getattr(self, "developer_mcp_url", None)
-        if sse_url:
+        runtime_url = getattr(self, "developer_mcp_url", None)
+        runtime_transport = getattr(self, "developer_mcp_transport", None)
+        if runtime_url and runtime_transport:
             mcp_config = developer_policy.make_mcp_config(
-                transport="sse", url=sse_url,
+                transport=runtime_transport, url=runtime_url,
             )
         else:
             mcp_config = developer_policy.MCP_CONFIG
@@ -1726,13 +1731,14 @@ print("Python version:", sys.version)
         print(f"Success: {success}")
         return result
 
-    def _start_developer_mcp_sse(self) -> None:
-        """Start the Foci MCP server in-process over SSE if opted in.
+    def _start_developer_mcp_server(self) -> None:
+        """Start the Foci MCP server in-process if opted in.
 
-        Trigger: `FOCI_DEVELOPER_MCP_TRANSPORT=sse` in the env. Default
-        behavior is unchanged — every existing deployment keeps using
-        the stdio MCP subprocess that Claude Code spawns, which is
-        what `developer_policy.MCP_CONFIG` describes.
+        Trigger: `FOCI_DEVELOPER_MCP_TRANSPORT={sse,streamable-http}`
+        in the env. Default behavior is unchanged — every existing
+        deployment keeps using the stdio MCP subprocess that Claude
+        Code spawns, which is what `developer_policy.MCP_CONFIG`
+        describes.
 
         When opted in:
         - Pick an ephemeral port via `socket.bind(('127.0.0.1', 0))`,
@@ -1743,8 +1749,9 @@ print("Python version:", sys.version)
           127.0.0.1:<port>, then run it in a daemon thread (so the
           process can still exit cleanly without an explicit
           shutdown).
-        - Store `self.developer_mcp_url` so `developer_node` can
-          plumb the URL into the Developer's mcp_config.
+        - Store `self.developer_mcp_url` and
+          `self.developer_mcp_transport` so `developer_node` can
+          plumb the right config into the Developer's mcp_config.
 
         Why in-process and not a separate subprocess: the motivating
         problem (sandboxed Claude session can't make LLM API calls
@@ -1754,11 +1761,31 @@ print("Python version:", sys.version)
         provider already, no extra hops.
 
         Local-only by design: we bind 127.0.0.1, never 0.0.0.0. No
-        auth on the SSE endpoint because the trust boundary is
+        auth on the endpoint because the trust boundary is
         process-local — anything that can talk to 127.0.0.1 on this
         port already has the same privileges as PARuntime itself.
+
+        Transport choice:
+        - `sse`: established MCP transport, broader client
+          compatibility. URL ends in `/sse`.
+        - `streamable-http`: newer MCP transport (single
+          bidirectional endpoint instead of SSE's stream-plus-POST).
+          URL ends in `/mcp`. Some older Claude Code versions only
+          support sse; pick whichever your client negotiates cleanly.
+
+        Unknown values fall back to no-server-started + a warning,
+        same shape as the sandbox factory's unknown-value branch.
         """
-        if os.environ.get("FOCI_DEVELOPER_MCP_TRANSPORT", "stdio").lower() != "sse":
+        transport = os.environ.get("FOCI_DEVELOPER_MCP_TRANSPORT", "stdio").lower()
+        if transport in ("", "stdio"):
+            return
+        if transport not in ("sse", "streamable-http"):
+            print(
+                f"⚠️ Unknown FOCI_DEVELOPER_MCP_TRANSPORT={transport!r}; "
+                f"expected 'stdio', 'sse', or 'streamable-http'. "
+                f"Falling back to stdio (no in-process server).",
+                file=sys.stderr,
+            )
             return
 
         import socket as _socket
@@ -1779,21 +1806,29 @@ print("Python version:", sys.version)
         developer_mcp_server.mcp.settings.host = "127.0.0.1"
         developer_mcp_server.mcp.settings.port = port
 
+        # Pick the URL path matching the chosen transport. FastMCP
+        # uses different paths per transport (sse_path vs
+        # streamable_http_path) so the URL we hand the Developer's
+        # CLI must match.
+        path = (
+            developer_mcp_server.mcp.settings.sse_path
+            if transport == "sse"
+            else developer_mcp_server.mcp.settings.streamable_http_path
+        )
+
         thread = _threading.Thread(
             target=developer_mcp_server.mcp.run,
-            kwargs={"transport": "sse"},
-            name="foci-developer-mcp-sse",
+            kwargs={"transport": transport},
+            name=f"foci-developer-mcp-{transport}",
             daemon=True,
         )
         thread.start()
         self._developer_mcp_thread = thread
-        self.developer_mcp_url = (
-            f"http://127.0.0.1:{port}"
-            f"{developer_mcp_server.mcp.settings.sse_path}"
-        )
+        self.developer_mcp_url = f"http://127.0.0.1:{port}{path}"
+        self.developer_mcp_transport = transport
         print(
-            f"✅ [PARuntime] Developer MCP SSE server started → "
-            f"{self.developer_mcp_url}"
+            f"✅ [PARuntime] Developer MCP server started "
+            f"({transport}) → {self.developer_mcp_url}"
         )
 
     def _close_developer_for_task(self, task_slug: str) -> int:
