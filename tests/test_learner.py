@@ -396,3 +396,63 @@ class TestLearnerAgent:
         result = learner.learn(query="test", research_report=mock_research_report)
         assert result is not None
         assert result["name"] == "test-md"
+
+
+class TestDetectKnowledgeGaps:
+    """detect_knowledge_gaps is the domain-agnostic version of ARC failure analysis."""
+
+    def test_appends_new_rules_to_domain_yaml(self, tmp_knowledge_dir):
+        """Given an LLM analysis with new_rules, they're appended to <domain>.yaml."""
+        # Seed an existing domain with one rule; the new one should be added next to it.
+        seed = {"name": "test-task", "detect_keywords": ["test"],
+                "coder_rules": ["Existing rule."], "tester_checks": []}
+        (tmp_knowledge_dir / "test-task.yaml").write_text(yaml.dump(seed))
+
+        analysis = json.dumps({
+            "patterns": ["off-by-one indexing"],
+            "new_rules": ["Always use 0-based indexing.",
+                          "Existing rule."],  # duplicate, should not be re-added
+            "categories": {"indexing": ["case_a", "case_b"]},
+        })
+        from tests.conftest import DecompositionMockLLM
+        learner = LearnerAgent(llm=DecompositionMockLLM(analysis))
+
+        result = learner.detect_knowledge_gaps(
+            "Two cases failed with off-by-one errors.",
+            domain="test-task",
+        )
+
+        assert result is not None
+        assert "off-by-one indexing" in result["patterns"]
+
+        written = yaml.safe_load((tmp_knowledge_dir / "test-task.yaml").read_text())
+        assert written["coder_rules"] == [
+            "Existing rule.",
+            "Always use 0-based indexing.",
+        ]
+
+    def test_creates_yaml_if_missing(self, tmp_knowledge_dir):
+        """If the target domain YAML doesn't exist, it's created."""
+        analysis = json.dumps({
+            "patterns": [],
+            "new_rules": ["Validate inputs at boundaries."],
+            "categories": {},
+        })
+        from tests.conftest import DecompositionMockLLM
+        learner = LearnerAgent(llm=DecompositionMockLLM(analysis))
+
+        learner.detect_knowledge_gaps("a failure summary", domain="brand-new")
+
+        written = yaml.safe_load((tmp_knowledge_dir / "brand-new.yaml").read_text())
+        assert written["name"] == "brand-new"
+        assert written["coder_rules"] == ["Validate inputs at boundaries."]
+
+    def test_returns_none_on_unparseable_llm_response(self, tmp_knowledge_dir):
+        """Garbage from the LLM → returns None, no YAML written."""
+        from tests.conftest import DecompositionMockLLM
+        learner = LearnerAgent(llm=DecompositionMockLLM("not JSON"))
+
+        result = learner.detect_knowledge_gaps("a failure summary", domain="nope")
+
+        assert result is None
+        assert not (tmp_knowledge_dir / "nope.yaml").exists()
