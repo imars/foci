@@ -63,6 +63,9 @@ warning on the first call, that's why — it's not a hang.
 
 from __future__ import annotations
 
+import atexit
+import os
+import signal
 import sys
 import threading
 from pathlib import Path
@@ -701,14 +704,119 @@ def developer_close(session_id: str) -> Dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# Shutdown: archive sub-sessions before the subprocess exits
+# ---------------------------------------------------------------------------
+
+
+def _close_all_sub_sessions() -> int:
+    """Archive every active peer session before this MCP subprocess
+    exits.
+
+    Without this, sub-sessions accumulate forever in
+    `data/developer-sub/<task_slug>/` whenever the model forgets to
+    call `developer_close`. Walks the registry and applies the same
+    archive-on-close contract every other path uses (move to
+    `_archive/`, never delete — Foci's session-retention rule).
+
+    Per-session failures are logged but don't strand the rest: we
+    iterate over a snapshot of session ids, and a raise from one
+    `close_session` call is caught so subsequent ids still get a
+    chance. Returns the count of sessions successfully closed
+    (best effort).
+
+    Idempotent: a second call finds an empty registry and returns 0.
+    Tolerates `_sub_developer is None` (no tool ever fired in this
+    subprocess).
+    """
+    if _sub_developer is None:
+        return 0
+    closed = 0
+    with _sub_developer_lock:
+        # Snapshot ids first — close_session mutates the registry, and
+        # we don't want the iterator to skip entries.
+        sids = [s.id for s in _sub_developer.list_sessions()]
+        for sid in sids:
+            try:
+                _sub_developer.close_session(sid)
+                closed += 1
+            except Exception as e:  # noqa: BLE001 — best-effort cleanup
+                _log_tool_error(
+                    "shutdown_close",
+                    f"failed to archive {sid}: {e}",
+                )
+    return closed
+
+
+def _install_shutdown_hooks() -> None:
+    """Wire atexit + SIGTERM so sub-sessions are archived on shutdown.
+
+    Three exit paths matter:
+    - Clean exit (parent closes our stdin → mcp.run returns → main's
+      finally fires): both finally and atexit run; the second call is
+      a no-op since the registry is already empty.
+    - Unhandled exception inside mcp.run: main's finally fires, then
+      atexit fires during interpreter teardown.
+    - SIGTERM: the default handler kills the process without running
+      atexit. Our handler runs cleanup synchronously and calls
+      `os._exit` directly — see below for why.
+
+    SIGINT is already covered — Python raises KeyboardInterrupt, which
+    propagates out of mcp.run(); main's finally + atexit then fire.
+
+    SIGKILL and `os._exit` from elsewhere are fundamentally not
+    catchable. Sessions in those cases stay active on disk; rehydration
+    on the next boot will pick them up.
+
+    Why `os._exit` for SIGTERM (not `sys.exit`): FastMCP's stdio
+    transport uses anyio task groups under the asyncio loop. When a
+    Python signal handler raises SystemExit, anyio catches it inside
+    its TaskGroup machinery as a `BaseExceptionGroup('unhandled errors
+    in a TaskGroup', [SystemExit(...)])` and stalls the loop's
+    shutdown — the process stays alive past SIGTERM. Empirically
+    verified on Python 3.11 + anyio 4.x. Running cleanup directly in
+    the handler and calling `os._exit` sidesteps that mess.
+    """
+    atexit.register(_close_all_sub_sessions)
+
+    def _sigterm_handler(signum: int, frame: Any) -> None:
+        try:
+            _close_all_sub_sessions()
+        finally:
+            # 128 + signum is the conventional shell exit code for
+            # signal-terminated processes. os._exit because anyio's
+            # task group catches SystemExit and stalls — see the
+            # docstring above.
+            os._exit(128 + signum)
+
+    try:
+        signal.signal(signal.SIGTERM, _sigterm_handler)
+    except (ValueError, AttributeError, OSError):
+        # SIGTERM unavailable (Windows, restricted env, signal module
+        # called from a non-main thread). atexit still covers clean
+        # exits — that's better than nothing.
+        pass
+
+
+# ---------------------------------------------------------------------------
 # Entrypoint
 # ---------------------------------------------------------------------------
 
 
 def main() -> None:
     """Run the MCP server over stdio. Blocks until the parent (Claude
-    Code) closes the pipes."""
-    mcp.run(transport="stdio")
+    Code) closes the pipes.
+
+    Wraps mcp.run in try/finally so sub-sessions are archived even
+    when the server loop raises. atexit covers the same ground for
+    paths that bypass main's finally (early SystemExit before we get
+    here, or interpreter teardown after main returns) — both running
+    is fine; the second call is a no-op.
+    """
+    _install_shutdown_hooks()
+    try:
+        mcp.run(transport="stdio")
+    finally:
+        _close_all_sub_sessions()
 
 
 if __name__ == "__main__":
