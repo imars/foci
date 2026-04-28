@@ -488,3 +488,134 @@ def test_find_or_new_does_not_warn_when_kwargs_match(captured, capsys):
     agent.find_or_new(task_slug="alpha", cwd="/repo-A")  # same value
     out = capsys.readouterr().out
     assert "ignoring requested" not in out
+
+
+# ── permission_mode + allowed_tools ─────────────────────────────────────────
+
+
+def test_no_permission_mode_means_no_flag_emitted(captured):
+    """Default behaviour: when permission_mode is unset, build_argv must
+    not emit `--permission-mode`. Keeps back-compat for existing
+    callers."""
+    agent = DeveloperAgent()
+    sid = agent.new_session()
+    agent.send(sid, "hi")
+    assert "--permission-mode" not in captured[0]["argv"]
+    assert "--allowedTools" not in captured[0]["argv"]
+
+
+def test_permission_mode_emitted_on_first_turn(captured):
+    agent = DeveloperAgent()
+    sid = agent.new_session(permission_mode="bypassPermissions")
+    agent.send(sid, "hi")
+    argv = captured[0]["argv"]
+    assert "--permission-mode" in argv
+    assert "bypassPermissions" in argv
+
+
+def test_permission_mode_emitted_on_resume_too(captured):
+    """Claude Code's session store doesn't persist permission mode
+    between invocations — we must re-emit it on every resume turn."""
+    agent = DeveloperAgent()
+    sid = agent.new_session(permission_mode="dontAsk")
+    agent.send(sid, "first")
+    agent.send(sid, "second")
+    for call in captured:
+        argv = call["argv"]
+        assert "--permission-mode" in argv
+        assert "dontAsk" in argv
+
+
+def test_allowed_tools_emitted_as_variadic_args(captured):
+    """Each pattern goes as its own argv arg so patterns with internal
+    spaces (e.g. `Bash(grep -rn foo)`) survive intact. Claude Code's
+    `<tools...>` flag captures positionals until the next option."""
+    tools = ["Read", "Edit", "Bash(git:*)", "Bash(grep -rn foo)"]
+    agent = DeveloperAgent()
+    sid = agent.new_session(allowed_tools=tools)
+    agent.send(sid, "hi")
+    argv = captured[0]["argv"]
+    idx = argv.index("--allowedTools")
+    assert argv[idx + 1 : idx + 1 + len(tools)] == tools
+
+
+def test_allowed_tools_flag_is_last_to_protect_variadic(captured):
+    """The variadic flag must come last in argv so no subsequent flag
+    accidentally terminates it."""
+    agent = DeveloperAgent()
+    sid = agent.new_session(
+        system_prompt="be terse",
+        permission_mode="bypassPermissions",
+        allowed_tools=["Read", "Edit"],
+    )
+    agent.send(sid, "hi")
+    argv = captured[0]["argv"]
+    # Whatever else got emitted, --allowedTools followed by its patterns
+    # is the trailing block.
+    assert argv[-3:] == ["--allowedTools", "Read", "Edit"]
+
+
+def test_empty_allowed_tools_does_not_emit_flag(captured):
+    """Empty list ≠ 'no opinion' technically, but emitting an empty
+    --allowedTools would be ambiguous. Treat empty as unset."""
+    agent = DeveloperAgent()
+    sid = agent.new_session(allowed_tools=[])
+    agent.send(sid, "hi")
+    assert "--allowedTools" not in captured[0]["argv"]
+
+
+def test_permission_mode_persisted_and_rehydrated(tmp_path, captured):
+    seed = DeveloperAgent(data_dir=tmp_path)
+    sid = seed.find_or_new(
+        task_slug="alpha",
+        permission_mode="bypassPermissions",
+        allowed_tools=["Read", "Edit"],
+    )
+
+    fresh = DeveloperAgent(data_dir=tmp_path)
+    sess = fresh.get_session(sid)
+    assert sess.permission_mode == "bypassPermissions"
+    assert sess.allowed_tools == ["Read", "Edit"]
+
+    # And the flags fire on the next send() in the new agent.
+    fresh.send(sid, "after-restart")
+    argv = captured[-1]["argv"]
+    assert "--permission-mode" in argv and "bypassPermissions" in argv
+    assert "--allowedTools" in argv
+
+
+def test_find_or_new_warns_on_permission_mode_mismatch(captured, capsys):
+    agent = DeveloperAgent()
+    agent.find_or_new(task_slug="alpha", permission_mode="dontAsk")
+    agent.find_or_new(task_slug="alpha", permission_mode="bypassPermissions")
+    out = capsys.readouterr().out
+    assert "ignoring requested permission_mode" in out
+
+
+def test_find_or_new_warns_on_allowed_tools_mismatch(captured, capsys):
+    agent = DeveloperAgent()
+    agent.find_or_new(task_slug="alpha", allowed_tools=["Read"])
+    agent.find_or_new(task_slug="alpha", allowed_tools=["Read", "Edit"])
+    out = capsys.readouterr().out
+    assert "ignoring requested allowed_tools" in out
+
+
+def test_opencode_backend_signature_accepts_new_kwargs():
+    """The Protocol changed; OpenCodeBackend's build_argv must accept the
+    new kwargs even though it just raises NotImplementedError."""
+    backend = OpenCodeBackend()
+    with pytest.raises(NotImplementedError):
+        backend.build_argv(
+            "sid", True, None,
+            permission_mode="bypassPermissions",
+            allowed_tools=["Read"],
+        )
+
+
+def test_claude_family_backend_returns_clean_argv_with_no_extras():
+    """Default ClaudeFamilyBackend behaviour with no opinions should be
+    indistinguishable from the pre-#4-B argv."""
+    backend = ClaudeFamilyBackend(name="claude", binary="claude")
+    argv = backend.build_argv("sid-1", is_first_turn=True, system_prompt=None)
+    assert "--permission-mode" not in argv
+    assert "--allowedTools" not in argv

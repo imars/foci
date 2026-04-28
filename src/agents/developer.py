@@ -92,11 +92,16 @@ class BackendTimeoutError(DeveloperError):
 class Backend(Protocol):
     """Protocol every CLI backend must satisfy.
 
-    A backend translates (session_id, is_first_turn, system_prompt) into a
-    concrete argv. DeveloperAgent owns subprocess execution, so backends
-    stay easy to swap and to mock. Note that `cwd` is currently routed
-    only to subprocess; if a backend ever needs to surface it as an argv
-    flag (e.g. `--workdir`), extend this signature.
+    A backend translates (session_id, is_first_turn, system_prompt,
+    permission_mode, allowed_tools) into a concrete argv. DeveloperAgent
+    owns subprocess execution, so backends stay easy to swap and to
+    mock. Note that `cwd` is currently routed only to subprocess; if a
+    backend ever needs to surface it as an argv flag (e.g. `--workdir`),
+    extend this signature.
+
+    `permission_mode` and `allowed_tools` are advisory — backends that
+    don't understand them should ignore them rather than raise. None on
+    either side means 'no opinion; use the backend's own default'.
     """
 
     name: str
@@ -106,6 +111,8 @@ class Backend(Protocol):
         session_id: str,
         is_first_turn: bool,
         system_prompt: Optional[str],
+        permission_mode: Optional[str] = None,
+        allowed_tools: Optional[List[str]] = None,
     ) -> List[str]: ...
 
 
@@ -117,6 +124,12 @@ class ClaudeFamilyBackend:
 
     Differs from sibling backends only by binary name; instantiate one
     per binary instead of subclassing.
+
+    `permission_mode` (e.g. `"bypassPermissions"`, `"dontAsk"`,
+    `"acceptEdits"`) maps to `--permission-mode`. `allowed_tools` (e.g.
+    `["Read", "Edit", "Bash(git:*)"]`) maps to `--allowedTools`. Both
+    are emitted on every turn, including resumes — Claude Code's own
+    session store doesn't persist these flags between invocations.
     """
 
     name: str
@@ -127,6 +140,8 @@ class ClaudeFamilyBackend:
         session_id: str,
         is_first_turn: bool,
         system_prompt: Optional[str],
+        permission_mode: Optional[str] = None,
+        allowed_tools: Optional[List[str]] = None,
     ) -> List[str]:
         argv: List[str] = [self.binary, "-p"]
         if is_first_turn:
@@ -135,6 +150,16 @@ class ClaudeFamilyBackend:
                 argv += ["--system-prompt", system_prompt]
         else:
             argv += ["--resume", session_id]
+        if permission_mode:
+            argv += ["--permission-mode", permission_mode]
+        if allowed_tools:
+            # Pass each pattern as a discrete argv arg — Claude Code's
+            # `<tools...>` (commander.js variadic) captures all
+            # positionals until the next flag. This survives patterns
+            # with internal spaces (e.g. `Bash(grep -rn foo)`) that a
+            # space- or comma-join would corrupt. Place this flag last
+            # so no later flag accidentally terminates the variadic.
+            argv += ["--allowedTools", *allowed_tools]
         return argv
 
 
@@ -151,6 +176,8 @@ class OpenCodeBackend:
         session_id: str,
         is_first_turn: bool,
         system_prompt: Optional[str],
+        permission_mode: Optional[str] = None,
+        allowed_tools: Optional[List[str]] = None,
     ) -> List[str]:
         raise NotImplementedError(
             "OpenCodeBackend.build_argv is not implemented yet — "
@@ -181,6 +208,19 @@ class Session:
     cwd: Optional[str] = None
     system_prompt: Optional[str] = None
     task_slug: Optional[str] = None
+    # Permission mode forwarded to the backend each turn (e.g.
+    # "bypassPermissions", "dontAsk", "acceptEdits"). None ⇒ use the
+    # backend's own default (Claude Code prompts on every tool use,
+    # which hangs in -p mode — so callers wanting an autonomous
+    # Developer must set this explicitly).
+    permission_mode: Optional[str] = None
+    # Tool allowlist forwarded as `--allowedTools` on each turn (e.g.
+    # ["Read", "Edit", "Bash(git:*)"]). None ⇒ use the backend's own
+    # default (typically all tools allowed in bypass mode). An empty
+    # list `[]` is treated equivalently to None — emitting an empty
+    # allowlist would be ambiguous, so callers signal "no opinion"
+    # either way.
+    allowed_tools: Optional[List[str]] = None
     created_at: float = field(default_factory=time.time)
     last_used_at: float = field(default_factory=time.time)
     turn_count: int = 0
@@ -243,6 +283,8 @@ class DeveloperAgent:
         backend: Optional[str] = None,
         metadata: Optional[Dict[str, object]] = None,
         task_slug: Optional[str] = None,
+        permission_mode: Optional[str] = None,
+        allowed_tools: Optional[List[str]] = None,
     ) -> str:
         """Allocate a new session and return its id."""
         backend_name = backend or self._default_backend
@@ -255,6 +297,8 @@ class DeveloperAgent:
             cwd=cwd,
             system_prompt=system_prompt,
             task_slug=task_slug,
+            permission_mode=permission_mode,
+            allowed_tools=list(allowed_tools) if allowed_tools else None,
             metadata=dict(metadata or {}),
         )
         self._sessions[sid] = sess
@@ -305,7 +349,13 @@ class DeveloperAgent:
         passed kwargs that differ from the existing session. None on the
         requested side counts as 'no opinion' — only flag explicit
         differences."""
-        for key in ("cwd", "system_prompt", "backend"):
+        for key in (
+            "cwd",
+            "system_prompt",
+            "backend",
+            "permission_mode",
+            "allowed_tools",
+        ):
             if key not in requested:
                 continue
             new_value = requested[key]
@@ -357,6 +407,8 @@ class DeveloperAgent:
             session_id=sess.id,
             is_first_turn=is_first,
             system_prompt=sess.system_prompt,
+            permission_mode=sess.permission_mode,
+            allowed_tools=sess.allowed_tools,
         )
         out = self._run(argv, prompt, cwd=sess.cwd, session_id=sess.id)
         sess.turn_count += 1
@@ -503,6 +555,8 @@ def _session_to_dict(sess: Session) -> Dict[str, Any]:
         "cwd": sess.cwd,
         "system_prompt": sess.system_prompt,
         "task_slug": sess.task_slug,
+        "permission_mode": sess.permission_mode,
+        "allowed_tools": list(sess.allowed_tools) if sess.allowed_tools else None,
         "created_at": sess.created_at,
         "last_used_at": sess.last_used_at,
         "turn_count": sess.turn_count,
@@ -512,12 +566,15 @@ def _session_to_dict(sess: Session) -> Dict[str, Any]:
 
 
 def _dict_to_session(data: Dict[str, Any]) -> Session:
+    allowed = data.get("allowed_tools")
     return Session(
         id=data["id"],
         backend=data["backend"],
         cwd=data.get("cwd"),
         system_prompt=data.get("system_prompt"),
         task_slug=data.get("task_slug"),
+        permission_mode=data.get("permission_mode"),
+        allowed_tools=list(allowed) if allowed else None,
         created_at=data.get("created_at", time.time()),
         last_used_at=data.get("last_used_at", time.time()),
         turn_count=data.get("turn_count", 0),
