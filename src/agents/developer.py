@@ -95,16 +95,16 @@ class Backend(Protocol):
     """Protocol every CLI backend must satisfy.
 
     A backend translates (session_id, is_first_turn, system_prompt,
-    permission_mode, allowed_tools, tools, disallowed_tools) into a
-    concrete argv. DeveloperAgent owns subprocess execution, so backends
-    stay easy to swap and to mock. Note that `cwd` is currently routed
-    only to subprocess; if a backend ever needs to surface it as an
-    argv flag (e.g. `--workdir`), extend this signature.
+    permission_mode, allowed_tools, tools, disallowed_tools, mcp_config)
+    into a concrete argv. DeveloperAgent owns subprocess execution, so
+    backends stay easy to swap and to mock. Note that `cwd` is currently
+    routed only to subprocess; if a backend ever needs to surface it as
+    an argv flag (e.g. `--workdir`), extend this signature.
 
-    `permission_mode`, `allowed_tools`, `tools`, and `disallowed_tools`
-    are advisory — backends that don't understand them should ignore
-    them rather than raise. None on the requested side means 'no
-    opinion; use the backend's own default'.
+    `permission_mode`, `allowed_tools`, `tools`, `disallowed_tools`, and
+    `mcp_config` are advisory — backends that don't understand them
+    should ignore them rather than raise. None on the requested side
+    means 'no opinion; use the backend's own default'.
 
     Distinction worth keeping straight (Claude Code's flag semantics):
     - `tools`              → `--tools`              (toolset restriction:
@@ -113,6 +113,9 @@ class Backend(Protocol):
                               enforced even under bypassPermissions)
     - `allowed_tools`      → `--allowedTools`       (auto-approval for
                               prompts; only relevant in `default` mode)
+    - `mcp_config`         → `--mcp-config`         (registers MCP
+                              servers as additional tools; `dict` is
+                              JSON-serialized at the boundary)
     """
 
     name: str
@@ -126,6 +129,7 @@ class Backend(Protocol):
         allowed_tools: Optional[List[str]] = None,
         tools: Optional[List[str]] = None,
         disallowed_tools: Optional[List[str]] = None,
+        mcp_config: Optional[Dict[str, Any]] = None,
     ) -> List[str]: ...
 
 
@@ -148,6 +152,9 @@ class ClaudeFamilyBackend:
     - `allowed_tools`      → `--allowedTools`    (auto-approval for
                               `default` mode prompts; redundant under
                               `bypassPermissions` but harmless)
+    - `mcp_config`         → `--mcp-config <json>` (registers MCP
+                              servers; the dict is JSON-serialized
+                              into a single argv string)
 
     All flags are emitted on every turn, including resumes — Claude
     Code's own session store doesn't persist these between invocations.
@@ -163,7 +170,9 @@ class ClaudeFamilyBackend:
     this argv MUST come after `--disallowedTools`, becoming the new
     "last variadic". `--disallowedTools` then gains a terminator (the
     new flag), which is still safe — the constraint is just that
-    *some* variadic ends up last with nothing after it.
+    *some* variadic ends up last with nothing after it. Non-variadic
+    flags (like `--mcp-config <json>`) can go anywhere and don't
+    interact with variadic termination.
     """
 
     name: str
@@ -178,6 +187,7 @@ class ClaudeFamilyBackend:
         allowed_tools: Optional[List[str]] = None,
         tools: Optional[List[str]] = None,
         disallowed_tools: Optional[List[str]] = None,
+        mcp_config: Optional[Dict[str, Any]] = None,
     ) -> List[str]:
         argv: List[str] = [self.binary, "-p"]
         if is_first_turn:
@@ -188,6 +198,8 @@ class ClaudeFamilyBackend:
             argv += ["--resume", session_id]
         if permission_mode:
             argv += ["--permission-mode", permission_mode]
+        if mcp_config:
+            argv += ["--mcp-config", json.dumps(mcp_config)]
         # Variadic flags emit each pattern as a discrete argv arg so
         # patterns with internal spaces (e.g. `Bash(grep -rn foo)`)
         # survive. Each is terminated by the next flag in argv; the
@@ -219,6 +231,7 @@ class OpenCodeBackend:
         allowed_tools: Optional[List[str]] = None,
         tools: Optional[List[str]] = None,
         disallowed_tools: Optional[List[str]] = None,
+        mcp_config: Optional[Dict[str, Any]] = None,
     ) -> List[str]:
         raise NotImplementedError(
             "OpenCodeBackend.build_argv is not implemented yet — "
@@ -279,6 +292,13 @@ class Session:
     # `bypassPermissions` — denials surface as clean tool errors and
     # the session continues. Empty list `[]` ≡ None.
     disallowed_tools: Optional[List[str]] = None
+    # MCP server config forwarded as `--mcp-config <json>` on each
+    # turn. Shape mirrors Claude Code's expectation: a dict whose
+    # values are server-config dicts (e.g.
+    # {"foci": {"command": "python", "args": ["-m", "..."]}}).
+    # Persisted as a dict; serialized to JSON only at the argv
+    # boundary. None ⇒ no MCP servers registered.
+    mcp_config: Optional[Dict[str, Any]] = None
     created_at: float = field(default_factory=time.time)
     last_used_at: float = field(default_factory=time.time)
     turn_count: int = 0
@@ -347,6 +367,7 @@ class DeveloperAgent:
         allowed_tools: Optional[List[str]] = None,
         tools: Optional[List[str]] = None,
         disallowed_tools: Optional[List[str]] = None,
+        mcp_config: Optional[Dict[str, Any]] = None,
     ) -> str:
         """Allocate a new session and return its id."""
         backend_name = backend or self._default_backend
@@ -363,6 +384,7 @@ class DeveloperAgent:
             allowed_tools=list(allowed_tools) if allowed_tools else None,
             tools=list(tools) if tools else None,
             disallowed_tools=list(disallowed_tools) if disallowed_tools else None,
+            mcp_config=dict(mcp_config) if mcp_config else None,
             metadata=dict(metadata or {}),
         )
         self._sessions[sid] = sess
@@ -421,6 +443,7 @@ class DeveloperAgent:
             "allowed_tools",
             "tools",
             "disallowed_tools",
+            "mcp_config",
         ):
             if key not in requested:
                 continue
@@ -477,6 +500,7 @@ class DeveloperAgent:
             allowed_tools=sess.allowed_tools,
             tools=sess.tools,
             disallowed_tools=sess.disallowed_tools,
+            mcp_config=sess.mcp_config,
         )
         out = self._run(argv, prompt, cwd=sess.cwd, session_id=sess.id)
         sess.turn_count += 1
@@ -635,6 +659,7 @@ def _session_to_dict(sess: Session) -> Dict[str, Any]:
         "disallowed_tools": (
             list(sess.disallowed_tools) if sess.disallowed_tools else None
         ),
+        "mcp_config": dict(sess.mcp_config) if sess.mcp_config else None,
         "created_at": sess.created_at,
         "last_used_at": sess.last_used_at,
         "turn_count": sess.turn_count,
@@ -647,6 +672,7 @@ def _dict_to_session(data: Dict[str, Any]) -> Session:
     allowed = data.get("allowed_tools")
     tools = data.get("tools")
     disallowed = data.get("disallowed_tools")
+    mcp = data.get("mcp_config")
     return Session(
         id=data["id"],
         backend=data["backend"],
@@ -657,6 +683,7 @@ def _dict_to_session(data: Dict[str, Any]) -> Session:
         allowed_tools=list(allowed) if allowed else None,
         tools=list(tools) if tools else None,
         disallowed_tools=list(disallowed) if disallowed else None,
+        mcp_config=dict(mcp) if mcp else None,
         created_at=data.get("created_at", time.time()),
         last_used_at=data.get("last_used_at", time.time()),
         turn_count=data.get("turn_count", 0),

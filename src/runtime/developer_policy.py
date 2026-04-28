@@ -30,7 +30,8 @@ Tradeoffs and why this list is conservative:
   with installs running in a downstream pipeline step.
 """
 
-from typing import List
+import sys
+from typing import Any, Dict, List
 
 #: Permission mode forwarded to Claude Code as `--permission-mode`.
 #: We use `bypassPermissions` because it's the most explicit "no
@@ -95,3 +96,20 @@ DISALLOWED_TOOLS: List[str] = [
     "Bash(rmdir:*)",
     "Bash(dd:*)",
 ]
+
+#: MCP server config forwarded to Claude Code as `--mcp-config`. Wires
+#: `src.runtime.developer_mcp_server` into the Developer's session over
+#: stdio, exposing Foci agents (Coder, …) as MCP tools the model can
+#: call directly. See that module's docstring for the full surface.
+#:
+#: We use sys.executable rather than "python" to ensure the MCP
+#: subprocess uses the same interpreter as PARuntime — critical when
+#: Foci is run from a venv (`foci-venv/bin/python`), since "python" on
+#: PATH may resolve to a different interpreter that doesn't have
+#: Foci's deps installed.
+MCP_CONFIG: Dict[str, Any] = {
+    "foci": {
+        "command": sys.executable,
+        "args": ["-m", "src.runtime.developer_mcp_server"],
+    },
+}

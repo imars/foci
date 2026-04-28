@@ -1369,6 +1369,7 @@ class PARuntime:
                 permission_mode=developer_policy.PERMISSION_MODE,
                 tools=developer_policy.TOOLS,
                 disallowed_tools=developer_policy.DISALLOWED_TOOLS,
+                mcp_config=developer_policy.MCP_CONFIG,
             )
             try:
                 response = self.developer.send(sid, prompt)
@@ -1382,6 +1383,7 @@ class PARuntime:
                 permission_mode=developer_policy.PERMISSION_MODE,
                 tools=developer_policy.TOOLS,
                 disallowed_tools=developer_policy.DISALLOWED_TOOLS,
+                mcp_config=developer_policy.MCP_CONFIG,
             )
 
         state["developer_runs"] = state.get("developer_runs", 0) + 1
