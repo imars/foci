@@ -9,8 +9,7 @@ Two layers:
   check inside run(), so we don't need to spin up the full runtime.
 """
 
-from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
 

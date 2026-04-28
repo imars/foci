@@ -1679,14 +1679,18 @@ print("Python version:", sys.version)
             # Auto-close any sticky Developer session bound to this task.
             # Sessions move to data/developer/<slug>/_archive/ per the
             # session-retention rule; the next dispatch with the same
-            # slug starts fresh. Failed runs (where this branch isn't
-            # reached because run() raised) leave the session active so
-            # callers can inspect or retry.
+            # slug starts fresh. Runs that crash before reaching this
+            # branch (run() raised) leave the session active so callers
+            # can inspect or retry — note: this is the only such code
+            # path today, since the success block above always re-fires
+            # success=True via the file-fallback. If you ever move this
+            # success block out of run() (e.g. into a finalizer), move
+            # this hook with it.
             if task_slug:
                 closed = self._close_developer_for_task(task_slug)
                 if closed:
                     print(
-                        f"🔚 [PA] Auto-closed {closed} Developer "
+                        f"✅ [PA] Auto-closed {closed} Developer "
                         f"session(s) for task {task_slug!r}"
                     )
         # Don't persist pipeline messages globally — each run is self-contained.
@@ -1700,6 +1704,11 @@ print("Python version:", sys.version)
 
     def _close_developer_for_task(self, task_slug: str) -> int:
         """Close any active Developer sessions whose `task_slug` matches.
+
+        Called from `run()` after a task reaches the success branch, so
+        any session sticky-bound to that task is archived rather than
+        accumulating in the registry. Runs that crash before reaching
+        the success branch leave their sessions active for inspection.
 
         Returns the number of sessions closed. Idempotent — calling
         twice for the same slug closes the first time and returns 0
