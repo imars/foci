@@ -5,6 +5,8 @@ factory, and the DeveloperAgent integration that wraps argv before
 subprocess.run.
 """
 
+import platform
+import shutil
 import subprocess
 from unittest.mock import Mock
 
@@ -206,3 +208,43 @@ def test_null_sandbox_satisfies_protocol():
 def test_sandbox_exec_satisfies_protocol():
     sb: Sandbox = SandboxExecBackend()
     assert sb.wrap_argv(["x"])[0] == "sandbox-exec"
+
+
+# ── real-binary integration: actually blocks network ────────────────────────
+
+
+@pytest.mark.skipif(
+    platform.system() != "Darwin" or shutil.which("sandbox-exec") is None,
+    reason="real sandbox-exec is macOS-only",
+)
+def test_sandbox_exec_real_binary_actually_blocks_network():
+    """End-to-end against the real sandbox-exec binary: under the
+    default network-deny profile, curl must fail to reach example.com.
+
+    This is the regression-anchor for the empirical claim in the
+    PR description. If Apple changes the profile syntax, or if we
+    typo `network*` to `networks*`, or if the profile gets mangled
+    in argv, this test fails — the mocked tests would not.
+    """
+    sb = SandboxExecBackend()
+    argv = sb.wrap_argv([
+        "/usr/bin/curl",
+        "-s",
+        "--max-time", "3",
+        "-o", "/dev/null",
+        "-w", "%{http_code}",
+        "https://example.com",
+    ])
+    result = subprocess.run(
+        argv, capture_output=True, text=True, timeout=10
+    )
+    # Curl returns exit 6 ("Couldn't resolve host") under the deny —
+    # but accept any non-zero exit so we don't break on a curl-version
+    # quirk. The HTTP code field must be 000 (no response received).
+    assert result.returncode != 0, (
+        f"network should have been blocked; got rc={result.returncode}, "
+        f"stdout={result.stdout!r}"
+    )
+    assert result.stdout.strip() == "000", (
+        f"expected http_code=000 (no response); got {result.stdout!r}"
+    )
