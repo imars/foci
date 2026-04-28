@@ -306,6 +306,200 @@ def test_server_coder_run_logs_executor_failure_to_stderr(monkeypatch, capsys):
 # ── Real-binary integration: server actually starts and lists tools ────────
 
 
+# ── Git tools: registration + behavior ─────────────────────────────────────
+
+
+def test_server_registers_all_git_tools():
+    """The three git tools land alongside coder_run."""
+    tools_obj = developer_mcp_server.mcp._tool_manager.list_tools()
+    if asyncio.iscoroutine(tools_obj):
+        tools_obj = asyncio.get_event_loop().run_until_complete(tools_obj)
+    names = {t.name for t in tools_obj}
+    assert {"coder_run", "git_status", "git_diff", "git_commit"} <= names
+
+
+def test_git_status_returns_raw_and_classified(monkeypatch):
+    """Successful path: raw text + classified dict, both surfaced."""
+    import src.skills.git_skill as git_skill
+
+    monkeypatch.setattr(
+        git_skill, "git_status", lambda repo_path=None: "On branch main",
+    )
+    monkeypatch.setattr(
+        git_skill, "classify_status",
+        lambda repo_path=None: {"branch": "main", "dirty": False},
+    )
+    result = developer_mcp_server.git_status()
+    assert result["ok"] is True
+    assert result["raw"] == "On branch main"
+    assert result["classified"] == {"branch": "main", "dirty": False}
+    assert result["error"] is None
+
+
+def test_git_status_surfaces_failure_cleanly(monkeypatch, capsys):
+    import src.skills.git_skill as git_skill
+
+    def boom(repo_path=None):
+        raise RuntimeError("not a repo")
+
+    monkeypatch.setattr(git_skill, "git_status", boom)
+    result = developer_mcp_server.git_status()
+    assert result["ok"] is False
+    assert "not a repo" in result["error"]
+    assert "[foci-mcp] git_status" in capsys.readouterr().err
+
+
+def test_git_status_passes_repo_path_through(monkeypatch):
+    import src.skills.git_skill as git_skill
+    captured = {}
+
+    def fake_status(repo_path=None):
+        captured["status_repo"] = repo_path
+        return ""
+
+    def fake_classify(repo_path=None):
+        captured["classify_repo"] = repo_path
+        return {}
+
+    monkeypatch.setattr(git_skill, "git_status", fake_status)
+    monkeypatch.setattr(git_skill, "classify_status", fake_classify)
+    developer_mcp_server.git_status(repo_path="/some/repo")
+    assert captured == {"status_repo": "/some/repo", "classify_repo": "/some/repo"}
+
+
+def test_git_diff_passes_through_kwargs(monkeypatch):
+    import src.skills.git_skill as git_skill
+    captured = {}
+
+    def fake_diff(staged=False, paths=None, name_only=False, repo_path=None):
+        captured.update({
+            "staged": staged, "paths": paths,
+            "name_only": name_only, "repo_path": repo_path,
+        })
+        return "diff --git a/foo b/foo\n"
+
+    monkeypatch.setattr(git_skill, "git_diff", fake_diff)
+    result = developer_mcp_server.git_diff(
+        staged=True, paths=["a.py"], name_only=False, repo_path="/r",
+    )
+    assert result["ok"] is True
+    assert result["diff"].startswith("diff --git")
+    assert captured == {
+        "staged": True, "paths": ["a.py"],
+        "name_only": False, "repo_path": "/r",
+    }
+
+
+def test_git_diff_surfaces_failure_cleanly(monkeypatch, capsys):
+    import src.skills.git_skill as git_skill
+
+    def boom(**kwargs):
+        raise RuntimeError("repo gone")
+
+    monkeypatch.setattr(git_skill, "git_diff", boom)
+    result = developer_mcp_server.git_diff()
+    assert result["ok"] is False
+    assert "repo gone" in result["error"]
+    assert "[foci-mcp] git_diff" in capsys.readouterr().err
+
+
+def test_git_commit_routes_through_git_expert(monkeypatch):
+    """commit_flow guards (conventional message, secret scan, access
+    model) live in GitExpertAgent. The tool must dispatch there with
+    execute=True and propagate the structured commit_result back."""
+    fake_runtime = Mock()
+    fake_runtime.git_expert.process.return_value = {
+        "ok": True,
+        "intent": "commit_flow",
+        "commit_result": {
+            "ok": True,
+            "sha_short": "abc1234",
+            "secrets": [],
+            "output": "Committed: feat: add X\nCommit: abc1234",
+        },
+    }
+    monkeypatch.setattr(
+        developer_mcp_server, "_get_runtime", lambda: fake_runtime,
+    )
+
+    result = developer_mcp_server.git_commit(
+        message="feat: add foo",
+        paths=["foo.py"],
+        repo_path="/r",
+    )
+    assert result == {
+        "ok": True, "sha_short": "abc1234", "secrets": [], "error": None,
+    }
+
+    call = fake_runtime.git_expert.process.call_args
+    assert call.kwargs["execute"] is True
+    ctx = call.kwargs["context"]
+    assert ctx["message"] == "feat: add foo"
+    assert ctx["paths"] == ["foo.py"]
+    assert ctx["repo_path"] == "/r"
+    assert "commit" in call.kwargs["task"].lower()
+
+
+def test_git_commit_drops_none_kwargs_from_context(monkeypatch):
+    """The commit_flow recipe's `requires` validation checks for
+    truthy ctx values. Passing None-keys would shadow that, so we drop
+    them — missing args read as missing, not as explicit None."""
+    fake_runtime = Mock()
+    fake_runtime.git_expert.process.return_value = {
+        "ok": True,
+        "commit_result": {"ok": True, "sha_short": "x"},
+    }
+    monkeypatch.setattr(
+        developer_mcp_server, "_get_runtime", lambda: fake_runtime,
+    )
+
+    developer_mcp_server.git_commit(message="docs: y")
+    ctx = fake_runtime.git_expert.process.call_args.kwargs["context"]
+    assert "paths" not in ctx
+    assert "repo_path" not in ctx
+    # Booleans with their default False ARE retained — they're a real
+    # signal even when False.
+    assert ctx.get("skip_secret_scan") is False
+    assert ctx.get("allow_empty") is False
+
+
+def test_git_commit_surfaces_recipe_refusal_cleanly(monkeypatch, capsys):
+    """When commit_flow refuses (bad message, secret findings, etc.),
+    the recipe's commit_result has ok=False + error. The MCP tool
+    must surface that, log to stderr, and return ok=False."""
+    fake_runtime = Mock()
+    fake_runtime.git_expert.process.return_value = {
+        "ok": True,
+        "commit_result": {
+            "ok": False,
+            "error": "commit message must use conventional format",
+            "secrets": [],
+        },
+    }
+    monkeypatch.setattr(
+        developer_mcp_server, "_get_runtime", lambda: fake_runtime,
+    )
+
+    result = developer_mcp_server.git_commit(message="random words here")
+    assert result["ok"] is False
+    assert "conventional format" in result["error"]
+    assert "[foci-mcp] git_commit" in capsys.readouterr().err
+
+
+def test_git_commit_surfaces_runtime_init_failure(monkeypatch, capsys):
+    def boom():
+        raise RuntimeError("LLM provider missing")
+
+    monkeypatch.setattr(developer_mcp_server, "_get_runtime", boom)
+    result = developer_mcp_server.git_commit(message="feat: x")
+    assert result["ok"] is False
+    assert "LLM provider missing" in result["error"]
+    assert "[foci-mcp] git_commit" in capsys.readouterr().err
+
+
+# ── Real-binary integration: extended to git tools ─────────────────────────
+
+
 @pytest.mark.timeout(30)
 def test_mcp_server_subprocess_responds_to_tools_list():
     """Spawn the real MCP server as a subprocess and exchange the
@@ -359,8 +553,8 @@ def test_mcp_server_subprocess_responds_to_tools_list():
         tools_resp = recv()
         assert tools_resp is not None
         assert tools_resp.get("id") == 2
-        tool_names = [t["name"] for t in tools_resp["result"]["tools"]]
-        assert "coder_run" in tool_names
+        tool_names = {t["name"] for t in tools_resp["result"]["tools"]}
+        assert {"coder_run", "git_status", "git_diff", "git_commit"} <= tool_names
     finally:
         proc.stdin.close()
         try:

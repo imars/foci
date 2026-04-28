@@ -7,9 +7,20 @@ Code spawns this script as a stdio MCP subprocess via `--mcp-config`;
 the JSON-RPC traffic flows through pipes between Claude and this
 process.
 
-v1 scope: just `foci.coder.run`. Other Foci agents (git_expert, tester,
-researcher, architect) come in follow-up PRs that just register more
-tools against this same server.
+v1 scope: `foci.coder.run` plus three git tools (`git_status`,
+`git_diff`, `git_commit`) bound to GitSkill / GitExpertAgent. Other
+Foci agents (tester, researcher, architect) come in follow-up PRs
+that just register more tools against this same server.
+
+Tool routing strategy:
+- Read-only git ops (status, diff) call GitSkill functions directly.
+  Cheap — no PARuntime spin-up needed; the model gets fast turnaround.
+- `git_commit` routes through GitExpertAgent's `commit_flow` intent
+  so its guards (conventional-message validation, secret scan,
+  access-model check on protected branches) apply. Pays the
+  PARuntime spin-up cost on first call but the safety is worth it.
+- `coder_run` routes through PARuntime's executor for the same
+  reason — the agent owns the LLM provider + state shape.
 
 Usage as the entrypoint:
     python -m src.runtime.developer_mcp_server
@@ -37,7 +48,7 @@ warning on the first call, that's why — it's not a hang.
 from __future__ import annotations
 
 import sys
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from mcp.server.fastmcp import FastMCP
 
@@ -167,6 +178,178 @@ def coder_run(
         "output": str(response),
         "target_file": target_file,
         "error": None,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Git: status / diff (read-only, direct GitSkill call — no runtime spin-up)
+# ---------------------------------------------------------------------------
+
+
+@mcp.tool()
+def git_status(repo_path: Optional[str] = None) -> Dict[str, Any]:
+    """Inspect the git working tree.
+
+    Returns both the human-readable `git status` text and a structured
+    classification (branch, dirty flags, conflicts, detached-HEAD,
+    submodule drift, LFS pointers, shallow clone). Read-only.
+
+    Args:
+        repo_path: Path to the repo. Defaults to the MCP subprocess's
+            cwd, which inherits from how Claude Code spawned us — for
+            Foci dispatches that's the parent task's worktree.
+
+    Returns:
+        {"ok": bool, "raw": str, "classified": dict, "error": str|None}
+    """
+    try:
+        from src.skills.git_skill import (
+            classify_status,
+            git_status as _git_status,
+        )
+    except Exception as e:  # noqa: BLE001
+        msg = f"failed to import git_skill: {e}"
+        _log_tool_error("git_status", msg)
+        return {"ok": False, "raw": "", "classified": {}, "error": msg}
+
+    try:
+        return {
+            "ok": True,
+            "raw": _git_status(repo_path=repo_path),
+            "classified": classify_status(repo_path=repo_path),
+            "error": None,
+        }
+    except Exception as e:  # noqa: BLE001
+        msg = f"git status failed: {e}"
+        _log_tool_error("git_status", msg)
+        return {"ok": False, "raw": "", "classified": {}, "error": msg}
+
+
+@mcp.tool()
+def git_diff(
+    staged: bool = False,
+    paths: Optional[List[str]] = None,
+    name_only: bool = False,
+    repo_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Read the working-tree (or staged) diff.
+
+    Args:
+        staged: If True, show the staged-vs-HEAD diff (`git diff --cached`).
+            Default False shows unstaged-vs-index.
+        paths: Limit the diff to these paths.
+        name_only: Return only file paths (no patch text).
+        repo_path: Path to the repo. Defaults to subprocess cwd.
+
+    Returns:
+        {"ok": bool, "diff": str, "error": str|None}
+    """
+    try:
+        from src.skills.git_skill import git_diff as _git_diff
+    except Exception as e:  # noqa: BLE001
+        msg = f"failed to import git_skill: {e}"
+        _log_tool_error("git_diff", msg)
+        return {"ok": False, "diff": "", "error": msg}
+
+    try:
+        diff_text = _git_diff(
+            staged=staged,
+            paths=paths,
+            name_only=name_only,
+            repo_path=repo_path,
+        )
+        return {"ok": True, "diff": diff_text, "error": None}
+    except Exception as e:  # noqa: BLE001
+        msg = f"git diff failed: {e}"
+        _log_tool_error("git_diff", msg)
+        return {"ok": False, "diff": "", "error": msg}
+
+
+# ---------------------------------------------------------------------------
+# Git: commit (routes through GitExpertAgent for guards)
+# ---------------------------------------------------------------------------
+
+
+@mcp.tool()
+def git_commit(
+    message: str,
+    paths: Optional[List[str]] = None,
+    repo_path: Optional[str] = None,
+    skip_secret_scan: bool = False,
+    allow_empty: bool = False,
+) -> Dict[str, Any]:
+    """Stage and commit via GitExpertAgent's commit_flow.
+
+    The agent enforces conventional-commit format on the message,
+    runs a pre-commit secret scan over the staged diff (refusing on
+    findings unless `skip_secret_scan=True`), and applies the
+    access-model gate on protected branches. Use this rather than
+    Bash(git:commit ...) so the guards apply automatically.
+
+    Args:
+        message: Commit message. Must follow conventional-commit format
+            (e.g. "feat: add X", "fix(scope): Y", "docs: Z").
+        paths: Optional list of paths to stage+commit. If omitted,
+            commits whatever's already staged.
+        repo_path: Path to the repo. Defaults to subprocess cwd.
+        skip_secret_scan: Bypass the secret-scan refusal (findings
+            still reported but not blocking). Use sparingly.
+        allow_empty: Allow empty commits (passes through to git commit
+            --allow-empty).
+
+    Returns:
+        {"ok": bool, "sha_short": str|None, "secrets": list, "error": str|None}
+    """
+    try:
+        rt = _get_runtime()
+    except Exception as e:  # noqa: BLE001
+        msg = f"failed to initialize Foci runtime: {e}"
+        _log_tool_error("git_commit", msg)
+        return {
+            "ok": False,
+            "sha_short": None,
+            "secrets": [],
+            "error": msg,
+        }
+
+    ctx: Dict[str, Any] = {
+        "message": message,
+        "paths": paths,
+        "repo_path": repo_path,
+        "skip_secret_scan": skip_secret_scan,
+        "allow_empty": allow_empty,
+    }
+    # Drop Nones so the recipe's `requires` validation (which checks
+    # truthy ctx values) sees missing keys as missing, not as None.
+    ctx = {k: v for k, v in ctx.items() if v is not None}
+
+    try:
+        report = rt.git_expert.process(
+            task=f"commit: {message}",
+            context=ctx,
+            execute=True,
+        )
+    except Exception as e:  # noqa: BLE001
+        msg = f"git_expert failed: {e}"
+        _log_tool_error("git_commit", msg)
+        return {
+            "ok": False,
+            "sha_short": None,
+            "secrets": [],
+            "error": msg,
+        }
+
+    commit_result = report.get("commit_result") or {}
+    ok = bool(commit_result.get("ok")) if commit_result else bool(report.get("ok"))
+    error = commit_result.get("error") or report.get("error")
+    if error and not ok:
+        _log_tool_error("git_commit", error)
+
+    return {
+        "ok": ok,
+        "sha_short": commit_result.get("sha_short"),
+        "secrets": commit_result.get("secrets") or [],
+        "error": error,
     }
 
 
