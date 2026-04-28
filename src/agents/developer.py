@@ -14,13 +14,14 @@ from typing import Any
 def run_openclaude(prompt: str) -> str:
     """Invoke the OpenClaude CLI with the supplied prompt.
 
-    The CLI is expected to be available in the PATH as `claude`. The function
-    runs the command synchronously and returns its stdout as a string.
+    The CLI is expected to be available in the PATH as `openclaude`. The
+    function runs the command synchronously and returns its stdout as a
+    string.
     """
     try:
         # Using `-` to read prompt from stdin (if the CLI supports it).
         result = subprocess.run(
-            ["claude", "-"],
+            ["openclaude", "-"],
             input=prompt,
             text=True,
             capture_output=True,
@@ -49,4 +50,4 @@ class DeveloperAgent:
     # Placeholder for future methods (e.g., self‑improvement, tool loading).
 
     def __repr__(self) -> str:
-        return f"<DeveloperAgent version=0.1.0>"
+        return "<DeveloperAgent version=0.1.1>"
