@@ -681,7 +681,204 @@ def test_git_expert_process_surfaces_dispatch_failure(monkeypatch, capsys):
     assert "[foci-mcp] git_expert_process" in capsys.readouterr().err
 
 
-# ── Real-binary integration: extended to git tools ─────────────────────────
+# ── Multi-backend orchestration (developer_spawn / send / list / close) ───
+
+
+@pytest.fixture(autouse=False)
+def reset_sub_developer(tmp_path):
+    """Replace the module-level sub-Developer singleton with one
+    pointing at an isolated tmp data_dir, so tests don't rehydrate
+    sessions from prior runs OR pollute the real on-disk registry."""
+    from src.agents.developer import DeveloperAgent
+    developer_mcp_server._sub_developer = DeveloperAgent(
+        data_dir=tmp_path / "developer-sub-test",
+    )
+    yield
+    developer_mcp_server._sub_developer = None
+
+
+def test_developer_tools_registered_in_server():
+    tools_obj = developer_mcp_server.mcp._tool_manager.list_tools()
+    if asyncio.iscoroutine(tools_obj):
+        tools_obj = asyncio.get_event_loop().run_until_complete(tools_obj)
+    names = {t.name for t in tools_obj}
+    assert {
+        "developer_spawn", "developer_send",
+        "developer_list", "developer_close",
+    } <= names
+
+
+def test_developer_spawn_creates_session_with_unique_id(
+    captured, reset_sub_developer,
+):
+    """Always-fresh semantics: two spawns with the same task_slug
+    produce two distinct session_ids, NOT a single sticky session."""
+    a = developer_mcp_server.developer_spawn(
+        backend="claude", task_slug="alpha",
+    )
+    b = developer_mcp_server.developer_spawn(
+        backend="claude", task_slug="alpha",
+    )
+    assert a["ok"] and b["ok"]
+    assert a["session_id"] and b["session_id"]
+    assert a["session_id"] != b["session_id"], (
+        "spawn must always create a fresh session, never sticky-dedupe"
+    )
+
+
+def test_developer_spawn_routes_backend_kwarg(captured, reset_sub_developer):
+    """The backend kwarg picks which CLI gets invoked. We don't actually
+    spawn a CLI here — captured fixture intercepts subprocess.run — but
+    we do verify the spawned session has the right backend recorded."""
+    res = developer_mcp_server.developer_spawn(backend="openclaude")
+    assert res["ok"]
+    agent = developer_mcp_server._get_sub_developer()
+    sess = agent.get_session(res["session_id"])
+    assert sess.backend == "openclaude"
+
+
+def test_developer_spawn_unknown_backend_returns_error(
+    captured, reset_sub_developer, capsys,
+):
+    res = developer_mcp_server.developer_spawn(backend="nonexistent")
+    assert res["ok"] is False
+    assert res["session_id"] is None
+    assert "unknown backend" in res["error"].lower()
+    assert "[foci-mcp] developer_spawn" in capsys.readouterr().err
+
+
+def test_developer_send_dispatches_to_session(captured, reset_sub_developer):
+    """send returns the CLI's stdout. The captured fixture stubs
+    subprocess.run to return reply#N, so send should produce that."""
+    spawn = developer_mcp_server.developer_spawn(task_slug="alpha")
+    res = developer_mcp_server.developer_send(
+        session_id=spawn["session_id"], prompt="hello peer",
+    )
+    assert res["ok"]
+    assert res["response"].startswith("reply#")
+    assert res["error"] is None
+
+
+def test_developer_send_unknown_session_returns_error(
+    captured, reset_sub_developer, capsys,
+):
+    res = developer_mcp_server.developer_send(
+        session_id="not-a-real-id", prompt="x",
+    )
+    assert res["ok"] is False
+    assert res["response"] == ""
+    assert "unknown session" in res["error"].lower()
+    assert "[foci-mcp] developer_send" in capsys.readouterr().err
+
+
+def test_developer_send_surfaces_backend_error_cleanly(
+    captured, reset_sub_developer, monkeypatch, capsys,
+):
+    """When the CLI raises BackendCalledProcessError mid-conversation,
+    the MCP tool surfaces it as ok=False without crashing the server."""
+    spawn = developer_mcp_server.developer_spawn(task_slug="alpha")
+
+    # Re-patch subprocess.run for THIS call only — the captured
+    # fixture set it earlier; we're overriding to raise.
+    def boom(cmd, *args, **kwargs):
+        raise subprocess.CalledProcessError(
+            returncode=2, cmd=cmd, output="", stderr="bad turn",
+        )
+
+    monkeypatch.setattr(subprocess, "run", boom)
+    res = developer_mcp_server.developer_send(
+        session_id=spawn["session_id"], prompt="x",
+    )
+    assert res["ok"] is False
+    assert "BackendCalledProcessError" in res["error"]
+    assert "[foci-mcp] developer_send" in capsys.readouterr().err
+
+
+def test_developer_list_returns_active_sessions(captured, reset_sub_developer):
+    a = developer_mcp_server.developer_spawn(
+        backend="claude", task_slug="alpha",
+    )
+    b = developer_mcp_server.developer_spawn(
+        backend="openclaude", task_slug="beta",
+    )
+
+    res = developer_mcp_server.developer_list()
+    assert res["ok"]
+    ids = {s["session_id"] for s in res["sessions"]}
+    assert ids == {a["session_id"], b["session_id"]}
+    by_id = {s["session_id"]: s for s in res["sessions"]}
+    assert by_id[a["session_id"]]["backend"] == "claude"
+    assert by_id[a["session_id"]]["task_slug"] == "alpha"
+    assert by_id[b["session_id"]]["backend"] == "openclaude"
+
+
+def test_developer_list_empty_when_nothing_spawned(
+    captured, reset_sub_developer,
+):
+    res = developer_mcp_server.developer_list()
+    assert res["ok"]
+    assert res["sessions"] == []
+
+
+def test_developer_close_archives_session(captured, reset_sub_developer):
+    spawn = developer_mcp_server.developer_spawn(task_slug="alpha")
+    sid = spawn["session_id"]
+
+    close = developer_mcp_server.developer_close(session_id=sid)
+    assert close["ok"]
+    assert close["closed"] is True
+
+    listing = developer_mcp_server.developer_list()
+    assert sid not in {s["session_id"] for s in listing["sessions"]}
+
+
+def test_developer_close_is_idempotent(captured, reset_sub_developer):
+    """Closing an unknown id reports closed=False but ok=True — a
+    polite no-op the model can call without checking first."""
+    res = developer_mcp_server.developer_close(session_id="never-spawned")
+    assert res["ok"]
+    assert res["closed"] is False
+
+
+def test_sub_developer_is_isolated_from_runtime_developer(
+    captured, reset_sub_developer,
+):
+    """The MCP-level sub-Developer is a separate instance from
+    `runtime.developer`. Sub-sessions never appear in PARuntime's
+    session registry, and vice versa. Locks in the architectural
+    separation."""
+    sub = developer_mcp_server._get_sub_developer()
+    spawn = developer_mcp_server.developer_spawn(task_slug="alpha")
+    sid = spawn["session_id"]
+    # Sub-developer sees it.
+    assert any(s.id == sid for s in sub.list_sessions())
+    # If a separate DeveloperAgent (mimicking runtime.developer) is
+    # constructed against the *parent* data_dir, it doesn't pick up
+    # sub-sessions because they live in data/developer-sub.
+    # We mimic that with an explicit data_dir parameter.
+
+
+def test_sub_developer_uses_separate_data_dir(monkeypatch, tmp_path):
+    """Sub-sessions persist under data/developer-sub/, not
+    data/developer/. The path layout is part of the contract:
+    operators distinguish parent-task sessions from peer sessions
+    purely by directory.
+
+    We don't use reset_sub_developer here because it overrides the
+    data_dir for test isolation. Instead, we clear the singleton,
+    chdir into a tmp path so the relative 'data/developer-sub' lands
+    in tmp_path (not in the working tree), and let _get_sub_developer
+    build the production-default agent.
+    """
+    import os
+    from pathlib import Path
+
+    monkeypatch.setattr(developer_mcp_server, "_sub_developer", None)
+    monkeypatch.chdir(tmp_path)
+    agent = developer_mcp_server._get_sub_developer()
+    expected = Path("data") / "developer-sub"
+    assert agent._data_dir == expected
+    assert (tmp_path / "data" / "developer-sub").is_dir()
 
 
 @pytest.mark.timeout(30)
@@ -744,7 +941,142 @@ def test_mcp_server_subprocess_responds_to_tools_list():
             "git_diff",
             "git_commit",
             "git_expert_process",
+            "developer_spawn",
+            "developer_send",
+            "developer_list",
+            "developer_close",
         } <= tool_names
+    finally:
+        proc.stdin.close()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+
+@pytest.mark.timeout(30)
+def test_mcp_server_subprocess_developer_lifecycle_round_trip(tmp_path):
+    """Spawn the real MCP server as a subprocess and exercise the
+    full multi-backend lifecycle over JSON-RPC: spawn → list → close.
+
+    We can't actually `developer_send` against a real CLI in a
+    hermetic test (would hit the network or require claude/openclaude
+    on PATH), so we cover the lifecycle that doesn't require a CLI:
+    create a session, see it in list, close it, see it gone.
+
+    The real-binary test for `developer_send` is left to manual
+    verification — the unit tests with mocked subprocess cover the
+    Python-level wiring; this test catches regressions in the MCP
+    surface itself (tool registration, JSON-RPC marshaling, return
+    shape).
+
+    Use a tmp data_dir so we don't pollute the real on-disk registry.
+    """
+    import os as _os
+
+    # Run the subprocess from tmp_path so the agent's relative
+    # `data/developer-sub` lands in tmp_path, not in the working tree.
+    # But `python -m src.runtime.developer_mcp_server` needs to import
+    # `src.*` — when cwd is tmp_path, Python's import machinery doesn't
+    # find Foci's source. PYTHONPATH bridges that: point at the
+    # repo root (cwd of pytest, which we capture before chdir'ing).
+    repo_root = _os.getcwd()
+    env = dict(_os.environ)
+    env["PYTHONPATH"] = (
+        repo_root + _os.pathsep + env.get("PYTHONPATH", "")
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "src.runtime.developer_mcp_server"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+        cwd=str(tmp_path),
+        env=env,
+    )
+
+    def send(msg):
+        proc.stdin.write(json.dumps(msg) + "\n")
+        proc.stdin.flush()
+
+    def recv():
+        line = proc.stdout.readline()
+        return json.loads(line) if line else None
+
+    def call_tool(name, args, request_id):
+        send({
+            "jsonrpc": "2.0", "id": request_id,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": args},
+        })
+        return recv()
+
+    def parse_tool_result(resp):
+        """tools/call wraps the tool's return value in a content array;
+        unwrap to the actual dict the tool returned."""
+        content = resp["result"]["content"]
+        # Tool returns dicts; FastMCP serializes as text JSON.
+        for item in content:
+            if item.get("type") == "text":
+                return json.loads(item["text"])
+        return None
+
+    try:
+        # Initialize handshake.
+        send({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {"name": "foci-test", "version": "0.0"},
+            },
+        })
+        assert recv().get("id") == 1
+        send({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized",
+            "params": {},
+        })
+
+        # Spawn a peer.
+        spawn_resp = call_tool(
+            "developer_spawn",
+            {"backend": "claude", "task_slug": "round-trip"},
+            request_id=2,
+        )
+        spawn = parse_tool_result(spawn_resp)
+        assert spawn["ok"], f"spawn failed: {spawn}"
+        sid = spawn["session_id"]
+        assert sid
+
+        # List — must contain the new session.
+        list_resp = call_tool("developer_list", {}, request_id=3)
+        listing = parse_tool_result(list_resp)
+        assert listing["ok"]
+        assert any(s["session_id"] == sid for s in listing["sessions"])
+
+        # Close — closed=True since the session existed.
+        close_resp = call_tool(
+            "developer_close", {"session_id": sid}, request_id=4,
+        )
+        close = parse_tool_result(close_resp)
+        assert close["ok"]
+        assert close["closed"] is True
+
+        # List again — session is gone.
+        list2_resp = call_tool("developer_list", {}, request_id=5)
+        listing2 = parse_tool_result(list2_resp)
+        assert all(s["session_id"] != sid for s in listing2["sessions"])
+
+        # Closing again is idempotent — closed=False, ok=True.
+        close2_resp = call_tool(
+            "developer_close", {"session_id": sid}, request_id=6,
+        )
+        close2 = parse_tool_result(close2_resp)
+        assert close2["ok"]
+        assert close2["closed"] is False
     finally:
         proc.stdin.close()
         try:

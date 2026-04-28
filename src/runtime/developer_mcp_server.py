@@ -8,11 +8,11 @@ the JSON-RPC traffic flows through pipes between Claude and this
 process.
 
 v1 scope: `foci.coder.run`, three dedicated git tools (`git_status`,
-`git_diff`, `git_commit`), and a generic `git_expert_process` that
-exposes the full GitExpertAgent intent surface (inspect, pr_inspect,
-ci_inspect, merge_readiness, review_flow, pr_merge, sync_flow,
-recover_flow, stale_cleanup, worktree_cleanup). Other Foci agents
-(tester, researcher, architect) come in follow-up PRs.
+`git_diff`, `git_commit`), the generic `git_expert_process`, and
+four multi-backend tools (`developer_spawn`, `developer_send`,
+`developer_list`, `developer_close`) that let the Developer manage
+peer sessions across Claude / OpenClaude / OpenCode. Other Foci
+agents (tester, researcher, architect) come in follow-up PRs.
 
 Tool routing strategy:
 - Read-only git ops (status, diff) call GitSkill functions directly.
@@ -20,12 +20,18 @@ Tool routing strategy:
 - `git_commit` routes through GitExpertAgent's `commit_flow` intent
   so its guards (conventional-message validation, secret scan,
   access-model check on protected branches) apply.
-- `git_expert_process` is the catch-all for everything else — PR
-  inspection, merge-readiness classification, review drafts, rebase
-  driver, lost-commit recovery, etc. Generic dispatch into the full
-  agent surface.
+- `git_expert_process` is the catch-all dispatch for the rest of
+  the agent's intent surface (PR inspection, merge readiness,
+  review draft, rebase driver, etc.).
 - `coder_run` routes through PARuntime's executor for the same
   reason — the agent owns the LLM provider + state shape.
+- `developer_*` tools use a *separate* DeveloperAgent instance
+  living in this MCP subprocess (NOT the parent's
+  `runtime.developer`) so peer sub-sessions are cleanly isolated
+  from parent-task sessions. They persist under
+  `data/developer-sub/<task_slug>/` (sibling to the parent's
+  `data/developer/<task_slug>/`) so operators can tell at a glance
+  which sessions came from where.
 
 The dedicated git_* tools (status / diff / commit) and the generic
 git_expert_process overlap intentionally: the dedicated tools have
@@ -448,6 +454,229 @@ def git_expert_process(
         msg = f"git_expert dispatch failed: {e}"
         _log_tool_error("git_expert_process", msg)
         return {"ok": False, "error": msg}
+
+
+# ---------------------------------------------------------------------------
+# Multi-backend orchestration (peer Developer sessions)
+# ---------------------------------------------------------------------------
+
+
+#: DeveloperAgent instance dedicated to peer sub-sessions spawned
+#: through the developer_* MCP tools. Lazy-init on first use; lives for
+#: the MCP subprocess's lifetime. Separate from the parent's
+#: `runtime.developer` (which manages PARuntime-dispatched task sessions)
+#: AND uses a separate data_dir so the two never collide on `find_or_new`
+#: and the on-disk separation is obvious.
+_sub_developer = None
+
+
+def _get_sub_developer():
+    """Return the singleton sub-session DeveloperAgent for this
+    subprocess.
+
+    Sub-sessions ship without `mcp_config`, `tools`, `disallowed_tools`,
+    or `permission_mode` set — they're text-only conversations between
+    backends. The parent (whoever's calling these tools) is the
+    orchestrator; we don't recursively wire each peer with the full
+    MCP toolkit. Nested orchestration is a follow-up.
+    """
+    global _sub_developer
+    if _sub_developer is None:
+        from pathlib import Path
+
+        from src.agents.developer import DeveloperAgent
+        _sub_developer = DeveloperAgent(
+            data_dir=Path("data") / "developer-sub",
+        )
+    return _sub_developer
+
+
+@mcp.tool()
+def developer_spawn(
+    backend: str = "claude",
+    system_prompt: Optional[str] = None,
+    cwd: Optional[str] = None,
+    task_slug: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Spawn a peer Developer session against another backend.
+
+    Use this when you (the Developer) want a second-opinion model, a
+    backend-specific specialist, or a parallel exploration on a
+    different LLM. The peer is a fresh Claude-family CLI session
+    you'll drive yourself via developer_send.
+
+    Each call creates a NEW session (always-fresh semantics) — even
+    with the same task_slug, two spawn calls produce two distinct
+    session_ids. Track the returned id and reuse it via developer_send
+    for sticky multi-turn conversations. Call developer_close when
+    you're done so the session moves to _archive/ and stops being
+    listed by developer_list.
+
+    Args:
+        backend: One of the registered backends — "claude" (default),
+            "openclaude", or "opencode" (stub). Unknown backends are
+            rejected.
+        system_prompt: Optional system prompt for the peer. Sent on
+            the first turn only; the CLI's session store carries it
+            from there.
+        cwd: Working directory for the peer's CLI invocations. None
+            means inherit this MCP subprocess's cwd.
+        task_slug: Optional namespace for on-disk persistence.
+            Sessions land in `data/developer-sub/<task_slug>/...`;
+            None lands them in `data/developer-sub/_no_task/`.
+
+    Returns:
+        {"ok": bool, "session_id": str|None, "error": str|None}
+    """
+    try:
+        agent = _get_sub_developer()
+    except Exception as e:  # noqa: BLE001
+        msg = f"failed to initialize sub-Developer: {e}"
+        _log_tool_error("developer_spawn", msg)
+        return {"ok": False, "session_id": None, "error": msg}
+
+    try:
+        sid = agent.new_session(
+            backend=backend,
+            system_prompt=system_prompt,
+            cwd=cwd,
+            task_slug=task_slug,
+        )
+    except ValueError as e:
+        # Unknown backend — bubble up as a clean error.
+        msg = str(e)
+        _log_tool_error("developer_spawn", msg)
+        return {"ok": False, "session_id": None, "error": msg}
+    except Exception as e:  # noqa: BLE001
+        msg = f"new_session failed: {e}"
+        _log_tool_error("developer_spawn", msg)
+        return {"ok": False, "session_id": None, "error": msg}
+
+    return {"ok": True, "session_id": sid, "error": None}
+
+
+@mcp.tool()
+def developer_send(session_id: str, prompt: str) -> Dict[str, Any]:
+    """Send a turn to a peer session you previously spawned.
+
+    Use this after developer_spawn to actually drive the conversation.
+    First call after spawn opens the underlying CLI session; subsequent
+    calls resume it. The peer's reply comes back as `response`.
+
+    Args:
+        session_id: The id returned by developer_spawn. Unknown ids
+            return ok=False.
+        prompt: The turn you want the peer to respond to.
+
+    Returns:
+        {"ok": bool, "response": str, "error": str|None}
+    """
+    try:
+        agent = _get_sub_developer()
+    except Exception as e:  # noqa: BLE001
+        msg = f"failed to initialize sub-Developer: {e}"
+        _log_tool_error("developer_send", msg)
+        return {"ok": False, "response": "", "error": msg}
+
+    from src.agents.developer import DeveloperError, UnknownSessionError
+
+    try:
+        response = agent.send(session_id, prompt)
+    except UnknownSessionError as e:
+        msg = str(e)
+        _log_tool_error("developer_send", msg)
+        return {"ok": False, "response": "", "error": msg}
+    except DeveloperError as e:
+        msg = f"{type(e).__name__}: {e}"
+        _log_tool_error("developer_send", msg)
+        return {"ok": False, "response": "", "error": msg}
+    except Exception as e:  # noqa: BLE001
+        msg = f"send failed: {e}"
+        _log_tool_error("developer_send", msg)
+        return {"ok": False, "response": "", "error": msg}
+
+    return {"ok": True, "response": response, "error": None}
+
+
+@mcp.tool()
+def developer_list() -> Dict[str, Any]:
+    """List active peer sessions in this MCP subprocess.
+
+    Returns metadata about every sub-session you (or any model in this
+    subprocess's lifetime) have spawned and not yet closed. Sessions
+    are returned most-recently-used first.
+
+    Returns:
+        {"ok": bool, "sessions": [
+            {session_id, backend, task_slug, turn_count,
+             created_at, last_used_at}, ...
+        ], "error": str|None}
+    """
+    try:
+        agent = _get_sub_developer()
+    except Exception as e:  # noqa: BLE001
+        msg = f"failed to initialize sub-Developer: {e}"
+        _log_tool_error("developer_list", msg)
+        return {"ok": False, "sessions": [], "error": msg}
+
+    try:
+        sessions = [
+            {
+                "session_id": s.id,
+                "backend": s.backend,
+                "task_slug": s.task_slug,
+                "turn_count": s.turn_count,
+                "created_at": s.created_at,
+                "last_used_at": s.last_used_at,
+            }
+            for s in agent.list_sessions()
+        ]
+    except Exception as e:  # noqa: BLE001
+        msg = f"list_sessions failed: {e}"
+        _log_tool_error("developer_list", msg)
+        return {"ok": False, "sessions": [], "error": msg}
+
+    return {"ok": True, "sessions": sessions, "error": None}
+
+
+@mcp.tool()
+def developer_close(session_id: str) -> Dict[str, Any]:
+    """Close a peer session.
+
+    Idempotent — closing an already-closed (or never-existed) session
+    returns ok=True with closed=False. Closed sessions move to
+    `data/developer-sub/<task_slug>/_archive/` per Foci's session-
+    retention rule (never hard-delete; archive for postmortems).
+
+    Always call this when you're done with a peer so the registry
+    doesn't accumulate orphan sessions.
+
+    Args:
+        session_id: The id returned by developer_spawn.
+
+    Returns:
+        {"ok": bool, "closed": bool, "error": str|None}
+    """
+    try:
+        agent = _get_sub_developer()
+    except Exception as e:  # noqa: BLE001
+        msg = f"failed to initialize sub-Developer: {e}"
+        _log_tool_error("developer_close", msg)
+        return {"ok": False, "closed": False, "error": msg}
+
+    # close_session is idempotent (pop with default), but we want to
+    # report whether anything actually happened.
+    try:
+        existed = any(
+            s.id == session_id for s in agent.list_sessions()
+        )
+        agent.close_session(session_id)
+    except Exception as e:  # noqa: BLE001
+        msg = f"close_session failed: {e}"
+        _log_tool_error("developer_close", msg)
+        return {"ok": False, "closed": False, "error": msg}
+
+    return {"ok": True, "closed": existed, "error": None}
 
 
 # ---------------------------------------------------------------------------
