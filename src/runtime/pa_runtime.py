@@ -1676,6 +1676,19 @@ print("Python version:", sys.version)
         result["output_file"] = str(target_file)
         if success:
             print(f"✅ File ready at: {target_file}")
+            # Auto-close any sticky Developer session bound to this task.
+            # Sessions move to data/developer/<slug>/_archive/ per the
+            # session-retention rule; the next dispatch with the same
+            # slug starts fresh. Failed runs (where this branch isn't
+            # reached because run() raised) leave the session active so
+            # callers can inspect or retry.
+            if task_slug:
+                closed = self._close_developer_for_task(task_slug)
+                if closed:
+                    print(
+                        f"🔚 [PA] Auto-closed {closed} Developer "
+                        f"session(s) for task {task_slug!r}"
+                    )
         # Don't persist pipeline messages globally — each run is self-contained.
         # Loki's per-session history (loki_history:{session_id}) handles context.
         final_stats = result.get("llm_stats", {})
@@ -1684,6 +1697,27 @@ print("Python version:", sys.version)
         print(f"✅ [PA] Full memory saved → {self.memory.path}")
         print(f"Success: {success}")
         return result
+
+    def _close_developer_for_task(self, task_slug: str) -> int:
+        """Close any active Developer sessions whose `task_slug` matches.
+
+        Returns the number of sessions closed. Idempotent — calling
+        twice for the same slug closes the first time and returns 0
+        the second. Tolerant of bare PARuntime instances (constructed
+        via __new__) that may not have `self.developer` set yet —
+        useful for tests.
+        """
+        developer = getattr(self, "developer", None)
+        if developer is None:
+            return 0
+        closed = 0
+        # Materialize the list before iterating since close_session
+        # mutates the underlying registry.
+        for sess in list(developer.list_sessions()):
+            if sess.task_slug == task_slug:
+                developer.close_session(sess.id)
+                closed += 1
+        return closed
 
     def _get_target_filename(self, focus_manifest: Any, user_query: str = "") -> str:
         return self._derive_filename(focus_manifest or {}, user_query or self.default_filename)
