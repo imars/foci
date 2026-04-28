@@ -324,8 +324,14 @@ def git_commit(
     ctx = {k: v for k, v in ctx.items() if v is not None}
 
     try:
+        # The "make a commit" prefix is load-bearing: it's one of the
+        # keywords registered for the `commit_flow` intent in
+        # git_expert.yaml. The bare prefix "commit:" doesn't match any
+        # commit_flow keyword and silently routes to `inspect` instead.
+        # See test_git_commit_smoke_classifies_as_commit_flow for the
+        # regression pin.
         report = rt.git_expert.process(
-            task=f"commit: {message}",
+            task=f"make a commit: {message}",
             context=ctx,
             execute=True,
         )

@@ -437,7 +437,10 @@ def test_git_commit_routes_through_git_expert(monkeypatch):
     assert ctx["message"] == "feat: add foo"
     assert ctx["paths"] == ["foo.py"]
     assert ctx["repo_path"] == "/r"
-    assert "commit" in call.kwargs["task"].lower()
+    # The task prefix must contain a live commit_flow keyword from
+    # git_expert.yaml; test_git_commit_smoke_classifies_as_commit_flow
+    # locks that contract against the real agent.
+    assert "make a commit" in call.kwargs["task"].lower()
 
 
 def test_git_commit_drops_none_kwargs_from_context(monkeypatch):
@@ -495,6 +498,96 @@ def test_git_commit_surfaces_runtime_init_failure(monkeypatch, capsys):
     assert result["ok"] is False
     assert "LLM provider missing" in result["error"]
     assert "[foci-mcp] git_commit" in capsys.readouterr().err
+
+
+# ── Smoke tests against the REAL GitExpertAgent (no mocking) ───────────────
+
+
+def test_git_commit_smoke_classifies_as_commit_flow():
+    """Lock-in for the load-bearing task prefix.
+
+    The MCP tool builds task=f"make a commit: {message}". That prefix
+    must contain a keyword registered for `commit_flow` in
+    git_expert.yaml — otherwise the keyword classifier silently falls
+    through to `inspect` and the commit_flow recipe never runs.
+
+    This test instantiates a real GitExpertAgent (no LLM, so keyword
+    fallback wins) and asserts that the prefix the tool uses actually
+    classifies the way we expect. A future yaml refactor that drops
+    the matching keyword fails this test loudly.
+    """
+    from src.agents.git_expert import GitExpertAgent
+
+    agent = GitExpertAgent(llm=None, llm_provider=None)  # keyword classifier only
+    # Mirror the exact prefix the MCP tool builds.
+    task = "make a commit: feat: add hello"
+    assert agent.classify_intent(task) == "commit_flow"
+
+
+def test_git_commit_smoke_produces_commit_result_key(tmp_path):
+    """Lock-in for the report shape the MCP tool reads.
+
+    git_commit reads `report["commit_result"]` to extract sha_short,
+    secrets, and the recipe's ok/error. That key is set by
+    GitExpertAgent._commit and attached via the `post_process: commit`
+    recipe directive. A refactor that renames the key would silently
+    break the MCP tool's extraction (it'd fall through to the
+    recipe-level `ok`, which is True even on commit refusal).
+
+    This test runs an actual commit_flow against a temp git repo with
+    no LLM and asserts the report has the expected structure.
+    """
+    import subprocess as _sp
+
+    from src.agents.git_expert import GitExpertAgent
+
+    repo = tmp_path / "smoke-repo"
+    repo.mkdir()
+    # Configure git just enough to make a commit. --local keeps it
+    # scoped to this repo so the test doesn't leak into the user's
+    # global config.
+    _sp.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True)
+    _sp.run(
+        ["git", "config", "--local", "user.email", "smoke@foci.test"],
+        cwd=repo, check=True,
+    )
+    _sp.run(
+        ["git", "config", "--local", "user.name", "Smoke Test"],
+        cwd=repo, check=True,
+    )
+    # Establish the main ref with an initial commit so classify_status
+    # (one of the commit_flow recipe's steps) doesn't trip on a missing
+    # branch reference. The MCP tool's real-world callers will be
+    # operating on an existing repo, so this matches reality.
+    (repo / ".gitkeep").write_text("")
+    _sp.run(["git", "add", ".gitkeep"], cwd=repo, check=True)
+    _sp.run(
+        ["git", "commit", "-q", "-m", "initial: bootstrap"],
+        cwd=repo, check=True,
+    )
+    (repo / "hello.txt").write_text("hello\n")
+
+    agent = GitExpertAgent(llm=None, llm_provider=None)
+    report = agent.process(
+        task="make a commit: feat: smoke test",
+        context={
+            "message": "feat: smoke test",
+            "paths": ["hello.txt"],
+            "repo_path": str(repo),
+        },
+        execute=True,
+    )
+
+    # The contracts the MCP tool depends on:
+    assert report["intent"] == "commit_flow"
+    assert "commit_result" in report, (
+        "GitExpertAgent must populate report['commit_result'] for the "
+        "MCP git_commit tool to extract sha_short / secrets / error"
+    )
+    cr = report["commit_result"]
+    assert cr.get("ok") is True
+    assert cr.get("sha_short")  # non-empty short sha
+    assert "secrets" in cr  # always present (empty list when none found)
 
 
 # ── Real-binary integration: extended to git tools ─────────────────────────
