@@ -1,26 +1,37 @@
-"""Integration test for the DeveloperAgent harness.
-Ensures that the agent can invoke the OpenClaude CLI and returns output.
+"""Unit test for the DeveloperAgent harness.
+Ensures the agent invokes the openclaude CLI with the expected argv and
+returns its stdout unchanged.
 """
 
-import pytest
 import subprocess
 from unittest.mock import Mock
 
+import pytest
+
 from src.agents.developer import DeveloperAgent
 
-@pytest.fixture
-def mock_subprocess_run(monkeypatch):
-    def fake_run(cmd, input=None, text=None, capture_output=None, check=None):
-        # Simulate a successful CLI call returning a simple message.
-        mock = Mock()
-        mock.stdout = "Hello from OpenClaude"
-        mock.returncode = 0
-        return mock
-    monkeypatch.setattr(subprocess, "run", fake_run)
 
-@pytest.mark.integration
-def test_developer_agent_simple_prompt(mock_subprocess_run):
+@pytest.fixture
+def captured_argv(monkeypatch):
+    """Patch subprocess.run so it never spawns a real process; record argv."""
+    seen = []
+
+    def fake_run(cmd, *args, **kwargs):
+        seen.append(list(cmd))
+        result = Mock()
+        result.stdout = "Hello from OpenClaude"
+        result.stderr = ""
+        result.returncode = 0
+        return result
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    return seen
+
+
+def test_developer_agent_invokes_openclaude_binary(captured_argv):
     agent = DeveloperAgent()
     response = agent.invoke("Say hello in one sentence.")
-    assert response
+
     assert "hello" in response.lower()
+    assert captured_argv, "subprocess.run was never called"
+    assert captured_argv[0][0] == "openclaude"
