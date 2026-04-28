@@ -31,7 +31,7 @@ Tradeoffs and why this list is conservative:
 """
 
 import sys
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 #: Permission mode forwarded to Claude Code as `--permission-mode`.
 #: We use `bypassPermissions` because it's the most explicit "no
@@ -97,19 +97,66 @@ DISALLOWED_TOOLS: List[str] = [
     "Bash(dd:*)",
 ]
 
-#: MCP server config forwarded to Claude Code as `--mcp-config`. Wires
-#: `src.runtime.developer_mcp_server` into the Developer's session over
-#: stdio, exposing Foci agents (Coder, …) as MCP tools the model can
-#: call directly. See that module's docstring for the full surface.
-#:
-#: We use sys.executable rather than "python" to ensure the MCP
-#: subprocess uses the same interpreter as PARuntime — critical when
-#: Foci is run from a venv (`foci-venv/bin/python`), since "python" on
-#: PATH may resolve to a different interpreter that doesn't have
-#: Foci's deps installed.
-MCP_CONFIG: Dict[str, Any] = {
-    "foci": {
-        "command": sys.executable,
-        "args": ["-m", "src.runtime.developer_mcp_server"],
-    },
-}
+def make_mcp_config(
+    transport: str = "stdio",
+    url: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Build the `--mcp-config` payload for a given transport.
+
+    Two transports are supported:
+    - `stdio` (default): Claude Code spawns
+      `src.runtime.developer_mcp_server` as a subprocess and talks to
+      it over stdin/stdout pipes. Simple, no network, but the MCP
+      subprocess inherits Claude's sandbox — under network-deny that
+      breaks `coder_run` (LLM API calls need network).
+    - `sse`: Claude Code connects to an HTTP/SSE endpoint where
+      PARuntime is hosting the FastMCP server in its own process
+      (NOT sandboxed). The MCP server keeps network access even when
+      the Developer's CLI is sandboxed. Caller must pass the
+      already-running URL via `url=`.
+
+    For stdio: we use `sys.executable` rather than `"python"` to
+    ensure the MCP subprocess uses the same interpreter as
+    PARuntime — critical when Foci is run from a venv
+    (`foci-venv/bin/python`), since `python` on PATH may resolve to
+    a different interpreter that doesn't have Foci's deps installed.
+
+    Args:
+        transport: One of "stdio" (default) or "sse".
+        url: Required when transport="sse". The full SSE endpoint URL
+            (typically `http://127.0.0.1:<port>/sse`) PARuntime
+            exposes via its in-process server.
+
+    Returns:
+        The dict that goes under the `foci` key of Claude Code's
+        --mcp-config argument: stdio shape `{command, args}` or sse
+        shape `{type, url}`.
+    """
+    if transport == "stdio":
+        return {
+            "foci": {
+                "command": sys.executable,
+                "args": ["-m", "src.runtime.developer_mcp_server"],
+            },
+        }
+    if transport == "sse":
+        if not url:
+            raise ValueError(
+                "make_mcp_config(transport='sse') requires url=..."
+            )
+        return {
+            "foci": {
+                "type": "sse",
+                "url": url,
+            },
+        }
+    raise ValueError(
+        f"unknown transport {transport!r}; expected 'stdio' or 'sse'"
+    )
+
+
+#: Stdio MCP config — back-compat alias for the most common case.
+#: New code that needs the SSE shape should call `make_mcp_config(...)`
+#: directly. `developer_node` picks between transports at runtime
+#: based on whether PARuntime started its SSE server.
+MCP_CONFIG: Dict[str, Any] = make_mcp_config(transport="stdio")
