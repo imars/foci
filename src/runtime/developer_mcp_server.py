@@ -64,6 +64,8 @@ warning on the first call, that's why — it's not a hang.
 from __future__ import annotations
 
 import sys
+import threading
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from mcp.server.fastmcp import FastMCP
@@ -469,6 +471,15 @@ def git_expert_process(
 #: and the on-disk separation is obvious.
 _sub_developer = None
 
+#: Guards `_sub_developer` lazy-init AND the existed-then-close two-step
+#: in `developer_close`. FastMCP's tool dispatcher uses a thread pool, so
+#: two simultaneous tool calls can race. Without the lock the failure
+#: modes are: (a) double-construction of the singleton (wasted work,
+#: brief inconsistent state) and (b) inconsistent `closed` reports
+#: across racing close calls on the same session. Cheap to fix; cheaper
+#: than debugging the resulting flaky tests.
+_sub_developer_lock = threading.Lock()
+
 
 def _get_sub_developer():
     """Return the singleton sub-session DeveloperAgent for this
@@ -481,14 +492,13 @@ def _get_sub_developer():
     MCP toolkit. Nested orchestration is a follow-up.
     """
     global _sub_developer
-    if _sub_developer is None:
-        from pathlib import Path
-
-        from src.agents.developer import DeveloperAgent
-        _sub_developer = DeveloperAgent(
-            data_dir=Path("data") / "developer-sub",
-        )
-    return _sub_developer
+    with _sub_developer_lock:
+        if _sub_developer is None:
+            from src.agents.developer import DeveloperAgent
+            _sub_developer = DeveloperAgent(
+                data_dir=Path("data") / "developer-sub",
+            )
+        return _sub_developer
 
 
 @mcp.tool()
@@ -562,6 +572,12 @@ def developer_send(session_id: str, prompt: str) -> Dict[str, Any]:
     Use this after developer_spawn to actually drive the conversation.
     First call after spawn opens the underlying CLI session; subsequent
     calls resume it. The peer's reply comes back as `response`.
+
+    Each call spawns the backend's CLI as a subprocess for that turn
+    (the CLI exits when the turn finishes; its session store on disk
+    is what makes the next call a "resume"). Expect typical CLI
+    startup latency on every turn — for Claude Code, ~1-3 seconds plus
+    the model's own response time.
 
     Args:
         session_id: The id returned by developer_spawn. Unknown ids
@@ -665,12 +681,17 @@ def developer_close(session_id: str) -> Dict[str, Any]:
         return {"ok": False, "closed": False, "error": msg}
 
     # close_session is idempotent (pop with default), but we want to
-    # report whether anything actually happened.
+    # report whether anything actually happened. The lock makes the
+    # existed-then-close pair atomic — without it, two parallel close
+    # calls on the same id can both observe `existed=True` (or both
+    # observe `existed=False` after a third call closed it), producing
+    # inconsistent `closed` values across the racing responses.
     try:
-        existed = any(
-            s.id == session_id for s in agent.list_sessions()
-        )
-        agent.close_session(session_id)
+        with _sub_developer_lock:
+            existed = any(
+                s.id == session_id for s in agent.list_sessions()
+            )
+            agent.close_session(session_id)
     except Exception as e:  # noqa: BLE001
         msg = f"close_session failed: {e}"
         _log_tool_error("developer_close", msg)

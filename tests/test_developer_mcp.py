@@ -794,6 +794,26 @@ def test_developer_send_surfaces_backend_error_cleanly(
     assert "[foci-mcp] developer_send" in capsys.readouterr().err
 
 
+def test_developer_send_surfaces_backend_timeout_cleanly(
+    captured, reset_sub_developer, monkeypatch, capsys,
+):
+    """Timeout is the other DeveloperError subclass send() can raise.
+    Symmetric coverage with the CalledProcessError path above — both
+    must surface as ok=False without crashing the server."""
+    spawn = developer_mcp_server.developer_spawn(task_slug="alpha")
+
+    def slow(cmd, *args, **kwargs):
+        raise subprocess.TimeoutExpired(cmd=cmd, timeout=1.0)
+
+    monkeypatch.setattr(subprocess, "run", slow)
+    res = developer_mcp_server.developer_send(
+        session_id=spawn["session_id"], prompt="x",
+    )
+    assert res["ok"] is False
+    assert "BackendTimeoutError" in res["error"]
+    assert "[foci-mcp] developer_send" in capsys.readouterr().err
+
+
 def test_developer_list_returns_active_sessions(captured, reset_sub_developer):
     a = developer_mcp_server.developer_spawn(
         backend="claude", task_slug="alpha",
@@ -841,21 +861,31 @@ def test_developer_close_is_idempotent(captured, reset_sub_developer):
 
 
 def test_sub_developer_is_isolated_from_runtime_developer(
-    captured, reset_sub_developer,
+    captured, reset_sub_developer, tmp_path,
 ):
     """The MCP-level sub-Developer is a separate instance from
     `runtime.developer`. Sub-sessions never appear in PARuntime's
     session registry, and vice versa. Locks in the architectural
-    separation."""
+    separation — if a future refactor accidentally collapses the two
+    data_dirs (e.g. drops the '-sub' suffix), this test fails."""
+    from src.agents.developer import DeveloperAgent
+
     sub = developer_mcp_server._get_sub_developer()
     spawn = developer_mcp_server.developer_spawn(task_slug="alpha")
     sid = spawn["session_id"]
     # Sub-developer sees it.
     assert any(s.id == sid for s in sub.list_sessions())
-    # If a separate DeveloperAgent (mimicking runtime.developer) is
-    # constructed against the *parent* data_dir, it doesn't pick up
-    # sub-sessions because they live in data/developer-sub.
-    # We mimic that with an explicit data_dir parameter.
+
+    # And a separate runtime-style DeveloperAgent against a *different*
+    # data_dir does NOT see the sub-session — proving the on-disk
+    # separation is real and rehydration won't bleed across the boundary.
+    runtime_style = DeveloperAgent(
+        data_dir=tmp_path / "developer-runtime-mock",
+    )
+    assert all(s.id != sid for s in runtime_style.list_sessions()), (
+        "sub-sessions must NOT appear in a runtime-style DeveloperAgent "
+        "with a different data_dir"
+    )
 
 
 def test_sub_developer_uses_separate_data_dir(monkeypatch, tmp_path):
