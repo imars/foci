@@ -28,6 +28,7 @@ from src.agents.researcher import ResearcherAgent
 from src.agents.architect import ArchitectAgent
 from src.agents.git_expert import GitExpertAgent
 from src.agents.developer import DeveloperAgent, DeveloperError
+from src.runtime import developer_policy
 from src.types.agent_state import AgentState
 from src.observation import EventType, Layer, call_context, record as _obs_record
 
@@ -1345,8 +1346,11 @@ class PARuntime:
         operates in the task's actual checkout instead of Foci's source
         tree.
 
-        Permission mode (e.g. `acceptEdits` so Claude Code can use its
-        built-in tools without prompting) is deferred to a follow-up.
+        Permission policy: applies the defaults from
+        `src.runtime.developer_policy` — `bypassPermissions` so the CLI
+        doesn't hang on tool prompts, plus a curated `tools` /
+        `disallowed_tools` pair that constitutes the actual sandbox.
+        See that module's docstring for the threat model.
         """
         print("[PA] 👷 DEVELOPER invoked")
         messages = state.get("messages", [])
@@ -1355,14 +1359,26 @@ class PARuntime:
         cwd = state.get("workspace_root") or state.get("self_modify_worktree")
 
         if task_slug:
-            sid = self.developer.find_or_new(task_slug=task_slug, cwd=cwd)
+            sid = self.developer.find_or_new(
+                task_slug=task_slug,
+                cwd=cwd,
+                permission_mode=developer_policy.PERMISSION_MODE,
+                tools=developer_policy.TOOLS,
+                disallowed_tools=developer_policy.DISALLOWED_TOOLS,
+            )
             try:
                 response = self.developer.send(sid, prompt)
             except DeveloperError as e:
                 print(f"⚠️ Developer error: {e}")
                 response = f"Developer agent failed: {e}"
         else:
-            response = self.developer.invoke(prompt, cwd=cwd)
+            response = self.developer.invoke(
+                prompt,
+                cwd=cwd,
+                permission_mode=developer_policy.PERMISSION_MODE,
+                tools=developer_policy.TOOLS,
+                disallowed_tools=developer_policy.DISALLOWED_TOOLS,
+            )
 
         state["developer_runs"] = state.get("developer_runs", 0) + 1
         updated_stats = self._update_llm_stats(state)

@@ -12,7 +12,24 @@ from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.graph import END
 
 from src.agents.developer import BackendCalledProcessError, DeveloperAgent
+from src.runtime import developer_policy
 from src.runtime.pa_runtime import PARuntime
+
+
+def _policy_kwargs(**overrides):
+    """The policy kwargs developer_node forwards on every dispatch.
+
+    Tests use this so they don't have to repeat the policy on every
+    assertion AND so any policy change forces a single update here
+    rather than fanning out across the file.
+    """
+    kw = {
+        "permission_mode": developer_policy.PERMISSION_MODE,
+        "tools": developer_policy.TOOLS,
+        "disallowed_tools": developer_policy.DISALLOWED_TOOLS,
+    }
+    kw.update(overrides)
+    return kw
 
 
 @pytest.fixture
@@ -57,7 +74,7 @@ def test_developer_node_uses_sticky_session_when_task_slug_present(runtime):
     result = runtime.developer_node(state)
 
     runtime.developer.find_or_new.assert_called_once_with(
-        task_slug="router-fix", cwd=None
+        task_slug="router-fix", cwd=None, **_policy_kwargs()
     )
     runtime.developer.send.assert_called_once_with("sid-123", "please add a route")
     runtime.developer.invoke.assert_not_called()
@@ -93,7 +110,7 @@ def test_sticky_path_forwards_workspace_root_as_cwd(runtime):
     }
     runtime.developer_node(state)
     runtime.developer.find_or_new.assert_called_once_with(
-        task_slug="alpha", cwd="/repos/widget-co"
+        task_slug="alpha", cwd="/repos/widget-co", **_policy_kwargs()
     )
 
 
@@ -109,7 +126,7 @@ def test_sticky_path_falls_back_to_self_modify_worktree(runtime):
     }
     runtime.developer_node(state)
     runtime.developer.find_or_new.assert_called_once_with(
-        task_slug="alpha", cwd="/wt/abc123"
+        task_slug="alpha", cwd="/wt/abc123", **_policy_kwargs()
     )
 
 
@@ -124,7 +141,7 @@ def test_sticky_path_workspace_root_wins_over_self_modify_worktree(runtime):
     }
     runtime.developer_node(state)
     runtime.developer.find_or_new.assert_called_once_with(
-        task_slug="alpha", cwd="/repos/primary"
+        task_slug="alpha", cwd="/repos/primary", **_policy_kwargs()
     )
 
 
@@ -136,7 +153,9 @@ def test_developer_node_falls_back_to_invoke_when_no_task_slug(runtime):
     state = {"messages": [HumanMessage(content="quick check")]}
     result = runtime.developer_node(state)
 
-    runtime.developer.invoke.assert_called_once_with("quick check", cwd=None)
+    runtime.developer.invoke.assert_called_once_with(
+        "quick check", cwd=None, **_policy_kwargs()
+    )
     runtime.developer.find_or_new.assert_not_called()
     runtime.developer.send.assert_not_called()
     assert result["messages"][0].content == "one-shot reply"
@@ -147,7 +166,9 @@ def test_ephemeral_path_uses_focus_manifest_when_no_messages(runtime):
     runtime.developer.invoke.return_value = "ok"
     state = {"messages": [], "focus_manifest": "build a thing"}
     runtime.developer_node(state)
-    runtime.developer.invoke.assert_called_once_with("build a thing", cwd=None)
+    runtime.developer.invoke.assert_called_once_with(
+        "build a thing", cwd=None, **_policy_kwargs()
+    )
 
 
 def test_ephemeral_path_forwards_workspace_root(runtime):
@@ -157,7 +178,9 @@ def test_ephemeral_path_forwards_workspace_root(runtime):
         "workspace_root": "/repos/x",
     }
     runtime.developer_node(state)
-    runtime.developer.invoke.assert_called_once_with("hi", cwd="/repos/x")
+    runtime.developer.invoke.assert_called_once_with(
+        "hi", cwd="/repos/x", **_policy_kwargs()
+    )
 
 
 # ── shared behavior ─────────────────────────────────────────────────────────
@@ -244,3 +267,115 @@ def test_two_ticks_for_different_tasks_keep_separate_sessions(monkeypatch):
     assert set(sessions) == {"alpha", "beta"}
     assert sessions["alpha"].turn_count == 1
     assert sessions["beta"].turn_count == 1
+
+
+# ── default policy: actually reaches the CLI argv ───────────────────────────
+
+
+def test_default_policy_lands_in_cli_argv(monkeypatch):
+    """End-to-end: a real DeveloperAgent dispatched via developer_node
+    must produce an argv that includes --permission-mode bypassPermissions,
+    --tools, and --disallowedTools — proving the policy actually fires
+    against the binary, not just at the Python boundary."""
+    calls = []
+
+    def fake_run(cmd, *args, **kwargs):
+        calls.append(list(cmd))
+        result = Mock()
+        result.stdout = "ok"
+        result.stderr = ""
+        result.returncode = 0
+        return result
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    rt = PARuntime.__new__(PARuntime)
+    rt.developer = DeveloperAgent()
+    rt._update_llm_stats = MagicMock(return_value={"calls": 0})
+    rt.max_cycles = 6
+
+    rt.developer_node({
+        "messages": [HumanMessage(content="hi")],
+        "task_slug": "alpha",
+    })
+    argv = calls[0]
+
+    # permission_mode
+    assert "--permission-mode" in argv
+    pm_idx = argv.index("--permission-mode")
+    assert argv[pm_idx + 1] == developer_policy.PERMISSION_MODE
+
+    # tools — variadic, contents match policy
+    assert "--tools" in argv
+    t_idx = argv.index("--tools")
+    assert argv[t_idx + 1 : t_idx + 1 + len(developer_policy.TOOLS)] == \
+        developer_policy.TOOLS
+
+    # disallowed_tools — variadic, contents match policy
+    assert "--disallowedTools" in argv
+    d_idx = argv.index("--disallowedTools")
+    assert argv[d_idx + 1 : d_idx + 1 + len(developer_policy.DISALLOWED_TOOLS)] == \
+        developer_policy.DISALLOWED_TOOLS
+
+
+def test_default_policy_applies_to_ephemeral_path_too(monkeypatch):
+    """No task_slug → invoke() path → policy must still apply."""
+    calls = []
+
+    def fake_run(cmd, *args, **kwargs):
+        calls.append(list(cmd))
+        result = Mock()
+        result.stdout = "ok"
+        result.stderr = ""
+        result.returncode = 0
+        return result
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    rt = PARuntime.__new__(PARuntime)
+    rt.developer = DeveloperAgent()
+    rt._update_llm_stats = MagicMock(return_value={"calls": 0})
+    rt.max_cycles = 6
+
+    rt.developer_node({"messages": [HumanMessage(content="hi")]})  # no task_slug
+    argv = calls[0]
+    assert "--permission-mode" in argv
+    assert "--tools" in argv
+    assert "--disallowedTools" in argv
+
+
+# ── policy module sanity ────────────────────────────────────────────────────
+
+
+def test_developer_policy_blocks_obvious_dangers():
+    """The default deny list must cover the categories we explicitly
+    chose to block. Adding/removing a category here forces a deliberate
+    update of this test, which is the point."""
+    deny = developer_policy.DISALLOWED_TOOLS
+    # Network egress
+    assert any(p.startswith("Bash(curl") for p in deny)
+    assert any(p.startswith("Bash(ssh") for p in deny)
+    # Privilege escalation
+    assert "Bash(sudo:*)" in deny
+    # Package install
+    assert any("pip install" in p for p in deny)
+    assert any("npm install" in p for p in deny)
+    # Filesystem destruction
+    assert any(p.startswith("Bash(rm") for p in deny)
+
+
+def test_developer_policy_permission_mode_avoids_hang():
+    """Whatever mode we choose, it must not be `default` — that prompts
+    on every tool use and hangs in -p mode."""
+    assert developer_policy.PERMISSION_MODE != "default"
+    assert developer_policy.PERMISSION_MODE in {
+        "bypassPermissions", "dontAsk", "acceptEdits", "auto", "plan",
+    }
+
+
+def test_developer_policy_tools_are_a_proper_subset_of_built_ins():
+    """`--tools` accepts tool *names*, not patterns. Policy mistakes
+    here would silently turn into runtime errors."""
+    for tool in developer_policy.TOOLS:
+        assert "(" not in tool, f"{tool!r} looks like a pattern, not a name"
+        assert ":" not in tool, f"{tool!r} looks like a pattern, not a name"
