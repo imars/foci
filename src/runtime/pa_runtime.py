@@ -27,6 +27,7 @@ from src.agents.tester import TesterAgent
 from src.agents.researcher import ResearcherAgent
 from src.agents.architect import ArchitectAgent
 from src.agents.git_expert import GitExpertAgent
+from src.agents.developer import DeveloperAgent, DeveloperError
 from src.types.agent_state import AgentState
 from src.observation import EventType, Layer, call_context, record as _obs_record
 
@@ -138,6 +139,7 @@ class PARuntime:
         self.researcher = ResearcherAgent({}, self.llm_provider, self.llm_provider.llm)
         self.architect = ArchitectAgent({}, self.llm_provider, self.llm_provider.llm, mode=self.mode)
         self.git_expert = GitExpertAgent({}, self.llm_provider, self.llm_provider.llm)
+        self.developer = DeveloperAgent()
         self.vector_memory = get_vector_memory()
         self.graph = self._build_graph()
         self.out_dir = Path("out").resolve()
@@ -398,8 +400,9 @@ class PARuntime:
         workflow.add_node("tester", self.tester_node)
         workflow.add_node("executor", self.executor_node)
         workflow.add_node("loki_intervention", self.loki_intervention_node)
+        workflow.add_node("developer", self.developer_node)
         workflow.set_entry_point("planner")
-        workflow.add_conditional_edges("planner", self._route_next, {"planner": "planner", "researcher": "researcher", "architect": "architect", "analyst": "analyst", "coder": "coder", "tester": "tester", "executor": "executor", END: END})
+        workflow.add_conditional_edges("planner", self._route_next, {"planner": "planner", "researcher": "researcher", "architect": "architect", "analyst": "analyst", "coder": "coder", "tester": "tester", "executor": "executor", "developer": "developer", END: END})
         workflow.add_conditional_edges("researcher", self._route_next, {"planner": "planner", "researcher": "researcher", "architect": "architect", "analyst": "analyst", "coder": "coder", END: END})
         workflow.add_conditional_edges("architect", self._route_next, {"planner": "planner", "coder": "coder", END: END})
         workflow.add_conditional_edges("analyst", self._route_next, {"planner": "planner", "coder": "coder", END: END})
@@ -407,15 +410,16 @@ class PARuntime:
         workflow.add_conditional_edges("tester", self._route_next, {"planner": "planner", "coder": "coder", "tester": "tester", "loki_intervention": "loki_intervention", "executor": "executor", END: END})
         workflow.add_conditional_edges("loki_intervention", self._route_next, {"coder": "coder", "tester": "tester", END: END})
         workflow.add_conditional_edges("executor", self._route_next, {"planner": "planner", "coder": "coder", "tester": "tester", "executor": "executor", END: END})
+        workflow.add_conditional_edges("developer", self._route_next, {"planner": "planner", END: END})
         return workflow.compile()
 
-    def _route_next(self, state: AgentState) -> Literal["planner", "researcher", "architect", "analyst", "coder", "tester", "executor", "loki_intervention", END]:
+    def _route_next(self, state: AgentState) -> Literal["planner", "researcher", "architect", "analyst", "coder", "tester", "executor", "loki_intervention", "developer", END]:
         cycles = state.get("cycles", 0)
         if cycles >= self.max_cycles:
             print(f"[PA] MAX CYCLES REACHED ({cycles}) — forcing END")
             return END
         next_role = (state.get("next_role") or "").strip().lower()
-        if next_role in ("planner", "researcher", "architect", "analyst", "coder", "tester", "executor", "loki_intervention"):
+        if next_role in ("planner", "researcher", "architect", "analyst", "coder", "tester", "executor", "loki_intervention", "developer"):
             print(f"[PA] → Routing to {next_role.upper()} (cycle {cycles})")
             return next_role
         print("[PA] → No valid next_role, ending task")
@@ -1321,6 +1325,36 @@ class PARuntime:
             "loki_interventions": state["loki_interventions"],
             "intervention_strategy": "accept_best_effort",
         })
+
+    # ── Developer ───────────────────────────────────────────────────
+
+    def developer_node(self, state: AgentState) -> Dict[str, Any]:
+        """Dispatch a turn to the DeveloperAgent (Claude Code / OpenClaude
+        / OpenCode CLI harness).
+
+        MVP: takes the latest message as the prompt, runs it through an
+        ephemeral one-shot session, hands the response back to the
+        planner. Sticky multi-turn sessions and autonomous next_role
+        parsing are deferred — the multi-session API exists in
+        DeveloperAgent already; wiring a per-task session_id mapping is
+        a separate PR.
+        """
+        print("[PA] 👷 DEVELOPER invoked")
+        messages = state.get("messages", [])
+        prompt = messages[-1].content if messages else str(state.get("focus_manifest", ""))
+        try:
+            response = self.developer.invoke(prompt)
+        except DeveloperError as e:
+            print(f"⚠️ Developer error: {e}")
+            response = f"Developer agent failed: {e}"
+        state["developer_runs"] = state.get("developer_runs", 0) + 1
+        updated_stats = self._update_llm_stats(state)
+        return {
+            "messages": [AIMessage(content=response)],
+            "next_role": "planner",
+            "llm_stats": updated_stats,
+            "developer_runs": state["developer_runs"],
+        }
 
     # ── Tester ──────────────────────────────────────────────────────
 
