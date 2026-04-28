@@ -7,20 +7,30 @@ Code spawns this script as a stdio MCP subprocess via `--mcp-config`;
 the JSON-RPC traffic flows through pipes between Claude and this
 process.
 
-v1 scope: `foci.coder.run` plus three git tools (`git_status`,
-`git_diff`, `git_commit`) bound to GitSkill / GitExpertAgent. Other
-Foci agents (tester, researcher, architect) come in follow-up PRs
-that just register more tools against this same server.
+v1 scope: `foci.coder.run`, three dedicated git tools (`git_status`,
+`git_diff`, `git_commit`), and a generic `git_expert_process` that
+exposes the full GitExpertAgent intent surface (inspect, pr_inspect,
+ci_inspect, merge_readiness, review_flow, pr_merge, sync_flow,
+recover_flow, stale_cleanup, worktree_cleanup). Other Foci agents
+(tester, researcher, architect) come in follow-up PRs.
 
 Tool routing strategy:
 - Read-only git ops (status, diff) call GitSkill functions directly.
   Cheap — no PARuntime spin-up needed; the model gets fast turnaround.
 - `git_commit` routes through GitExpertAgent's `commit_flow` intent
   so its guards (conventional-message validation, secret scan,
-  access-model check on protected branches) apply. Pays the
-  PARuntime spin-up cost on first call but the safety is worth it.
+  access-model check on protected branches) apply.
+- `git_expert_process` is the catch-all for everything else — PR
+  inspection, merge-readiness classification, review drafts, rebase
+  driver, lost-commit recovery, etc. Generic dispatch into the full
+  agent surface.
 - `coder_run` routes through PARuntime's executor for the same
   reason — the agent owns the LLM provider + state shape.
+
+The dedicated git_* tools (status / diff / commit) and the generic
+git_expert_process overlap intentionally: the dedicated tools have
+typed arguments and clearer schemas the model can lean on for the
+most common cases, and the generic dispatch fills in the long tail.
 
 Usage as the entrypoint:
     python -m src.runtime.developer_mcp_server
@@ -357,6 +367,87 @@ def git_commit(
         "secrets": commit_result.get("secrets") or [],
         "error": error,
     }
+
+
+# ---------------------------------------------------------------------------
+# Git expert: generic dispatch into the full agent surface
+# ---------------------------------------------------------------------------
+
+
+@mcp.tool()
+def git_expert_process(
+    task: str,
+    context: Optional[Dict[str, Any]] = None,
+    execute: bool = False,
+) -> Dict[str, Any]:
+    """Dispatch into the full GitExpertAgent intent surface.
+
+    Use this when none of the dedicated git_* tools fits. The agent
+    classifies `task` into one of these intents and runs the
+    matching recipe:
+
+    - inspect            — working-tree state (branch, dirty, conflicts,
+                           detached HEAD, submodules, LFS, shallow clone)
+    - pr_inspect         — PR title/body/base/head, mergeability detail
+    - ci_inspect         — PR check runs, failing/stuck classification
+    - merge_readiness    — structured blocker list for a PR
+    - review_flow        — diff scan + LLM review draft (and optional
+                           submit when ctx['submit'] is set)
+    - pr_merge           — gated merge to main (refuses on any blocker)
+    - sync_flow          — rebase driver (start/continue/abort/skip)
+    - recover_flow       — lost-commit search + optional restore
+    - stale_cleanup      — list (and optionally delete) stale branches
+    - worktree_cleanup   — list (and optionally prune) git worktrees
+    - commit_flow        — same as the dedicated git_commit tool
+
+    Args:
+        task: Natural-language description of the operation. Drives
+            intent classification — be explicit ("inspect PR #42",
+            "check merge readiness for PR 42", "rebase onto main").
+        context: Recipe-specific inputs. Common keys:
+            - pr_number (int): for PR-related intents
+            - repo_path (str): override the subprocess's cwd
+            - submit (str): "approve" / "request_changes" / "comment"
+              for review_flow (only acts when the recipe ran cleanly)
+            - delete_branches (list[str]): for stale_cleanup actions
+            - prune (bool): for worktree_cleanup actions
+            - action (str): "start"/"continue"/"abort"/"skip" for
+              sync_flow
+            - restore (dict): {"sha": ..., "branch": ...} for
+              recover_flow
+            - merge_method (str): "squash"/"merge"/"rebase" for
+              pr_merge
+            - user / email (str): identity for the access-model gate
+              when targeting main
+        execute: When False (the default), destructive intents return
+            a dry-run plan without mutating anything. Set True only
+            when you've confirmed the plan and intend to apply it.
+            Read-only intents ignore this flag.
+
+    Returns:
+        The full report dict from GitExpertAgent.process(). Shape
+        varies by intent but always includes `ok` (bool), `intent`
+        (str), and either `dry_run`+`plan` or `steps`+`next_actions`.
+        Errors during dispatch surface as
+        {"ok": False, "error": "..."} instead.
+    """
+    try:
+        rt = _get_runtime()
+    except Exception as e:  # noqa: BLE001
+        msg = f"failed to initialize Foci runtime: {e}"
+        _log_tool_error("git_expert_process", msg)
+        return {"ok": False, "error": msg}
+
+    try:
+        return rt.git_expert.process(
+            task=task,
+            context=context or {},
+            execute=execute,
+        )
+    except Exception as e:  # noqa: BLE001
+        msg = f"git_expert dispatch failed: {e}"
+        _log_tool_error("git_expert_process", msg)
+        return {"ok": False, "error": msg}
 
 
 # ---------------------------------------------------------------------------

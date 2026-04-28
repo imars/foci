@@ -310,12 +310,19 @@ def test_server_coder_run_logs_executor_failure_to_stderr(monkeypatch, capsys):
 
 
 def test_server_registers_all_git_tools():
-    """The three git tools land alongside coder_run."""
+    """The dedicated git tools + the generic dispatch all land
+    alongside coder_run."""
     tools_obj = developer_mcp_server.mcp._tool_manager.list_tools()
     if asyncio.iscoroutine(tools_obj):
         tools_obj = asyncio.get_event_loop().run_until_complete(tools_obj)
     names = {t.name for t in tools_obj}
-    assert {"coder_run", "git_status", "git_diff", "git_commit"} <= names
+    assert {
+        "coder_run",
+        "git_status",
+        "git_diff",
+        "git_commit",
+        "git_expert_process",
+    } <= names
 
 
 def test_git_status_returns_raw_and_classified(monkeypatch):
@@ -590,6 +597,90 @@ def test_git_commit_smoke_produces_commit_result_key(tmp_path):
     assert "secrets" in cr  # always present (empty list when none found)
 
 
+# ── git_expert_process: generic dispatch ───────────────────────────────────
+
+
+def test_git_expert_process_routes_through_agent(monkeypatch):
+    """The tool is a thin pass-through to git_expert.process — same
+    args land on the agent, the agent's report is returned verbatim."""
+    fake_runtime = Mock()
+    sentinel_report = {
+        "ok": True,
+        "intent": "merge_readiness",
+        "blockers": [],
+        "next_actions": ["no blockers — PR is ready to merge"],
+    }
+    fake_runtime.git_expert.process.return_value = sentinel_report
+    monkeypatch.setattr(
+        developer_mcp_server, "_get_runtime", lambda: fake_runtime,
+    )
+
+    result = developer_mcp_server.git_expert_process(
+        task="check merge readiness for PR 42",
+        context={"pr_number": 42},
+        execute=False,
+    )
+    assert result is sentinel_report
+
+    call = fake_runtime.git_expert.process.call_args
+    assert call.kwargs["task"] == "check merge readiness for PR 42"
+    assert call.kwargs["context"] == {"pr_number": 42}
+    assert call.kwargs["execute"] is False
+
+
+def test_git_expert_process_defaults_execute_to_false(monkeypatch):
+    """Destructive intents (pr_merge, commit_flow) only act when
+    execute=True. The default must be safe — dry-run."""
+    fake_runtime = Mock()
+    fake_runtime.git_expert.process.return_value = {"ok": True, "dry_run": True}
+    monkeypatch.setattr(
+        developer_mcp_server, "_get_runtime", lambda: fake_runtime,
+    )
+
+    developer_mcp_server.git_expert_process(task="anything")
+    assert fake_runtime.git_expert.process.call_args.kwargs["execute"] is False
+
+
+def test_git_expert_process_passes_empty_context_when_none(monkeypatch):
+    """None context becomes {} so the agent's recipe-arg resolution
+    sees a real dict."""
+    fake_runtime = Mock()
+    fake_runtime.git_expert.process.return_value = {"ok": True}
+    monkeypatch.setattr(
+        developer_mcp_server, "_get_runtime", lambda: fake_runtime,
+    )
+
+    developer_mcp_server.git_expert_process(task="inspect")
+    assert fake_runtime.git_expert.process.call_args.kwargs["context"] == {}
+
+
+def test_git_expert_process_surfaces_runtime_init_failure(monkeypatch, capsys):
+    def boom():
+        raise RuntimeError("runtime broken")
+
+    monkeypatch.setattr(developer_mcp_server, "_get_runtime", boom)
+    result = developer_mcp_server.git_expert_process(task="inspect")
+    assert result["ok"] is False
+    assert "runtime broken" in result["error"]
+    assert "[foci-mcp] git_expert_process" in capsys.readouterr().err
+
+
+def test_git_expert_process_surfaces_dispatch_failure(monkeypatch, capsys):
+    """Exception inside agent.process() must not crash the tool —
+    return ok=False, log to stderr."""
+    fake_runtime = Mock()
+    fake_runtime.git_expert.process.side_effect = RuntimeError("yaml broken")
+    monkeypatch.setattr(
+        developer_mcp_server, "_get_runtime", lambda: fake_runtime,
+    )
+
+    result = developer_mcp_server.git_expert_process(task="inspect")
+    assert result["ok"] is False
+    assert "git_expert dispatch failed" in result["error"]
+    assert "yaml broken" in result["error"]
+    assert "[foci-mcp] git_expert_process" in capsys.readouterr().err
+
+
 # ── Real-binary integration: extended to git tools ─────────────────────────
 
 
@@ -647,7 +738,13 @@ def test_mcp_server_subprocess_responds_to_tools_list():
         assert tools_resp is not None
         assert tools_resp.get("id") == 2
         tool_names = {t["name"] for t in tools_resp["result"]["tools"]}
-        assert {"coder_run", "git_status", "git_diff", "git_commit"} <= tool_names
+        assert {
+            "coder_run",
+            "git_status",
+            "git_diff",
+            "git_commit",
+            "git_expert_process",
+        } <= tool_names
     finally:
         proc.stdin.close()
         try:
