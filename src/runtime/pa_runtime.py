@@ -1332,23 +1332,38 @@ class PARuntime:
         """Dispatch a turn to the DeveloperAgent (Claude Code / OpenClaude
         / OpenCode CLI harness).
 
-        MVP: takes the latest message as the prompt, runs it through an
-        ephemeral one-shot session, hands the response back to the
-        planner. Sticky multi-turn sessions and autonomous next_role
-        parsing are deferred — the multi-session API exists in
-        DeveloperAgent already; wiring a per-task session_id mapping is
-        a separate PR.
+        Routing:
+        - When `state["task_slug"]` is set, use a sticky session keyed by
+          that slug — `developer.find_or_new()` resumes the existing
+          conversation across pipeline ticks (or starts a new one if
+          this is the first dispatch for the task).
+        - When `task_slug` is missing, fall back to ephemeral one-shot
+          via `invoke()` — no task identity to scope a sticky session to.
+
+        Working directory: passes `state["workspace_root"]` when set, or
+        `state["self_modify_worktree"]` as fallback, so the Developer
+        operates in the task's actual checkout instead of Foci's source
+        tree.
+
+        Permission mode (e.g. `acceptEdits` so Claude Code can use its
+        built-in tools without prompting) is deferred to a follow-up.
         """
         print("[PA] 👷 DEVELOPER invoked")
         messages = state.get("messages", [])
         prompt = messages[-1].content if messages else str(state.get("focus_manifest", ""))
-        try:
-            response = self.developer.invoke(
-                prompt, task_slug=state.get("task_slug")
-            )
-        except DeveloperError as e:
-            print(f"⚠️ Developer error: {e}")
-            response = f"Developer agent failed: {e}"
+        task_slug = state.get("task_slug")
+        cwd = state.get("workspace_root") or state.get("self_modify_worktree")
+
+        if task_slug:
+            sid = self.developer.find_or_new(task_slug=task_slug, cwd=cwd)
+            try:
+                response = self.developer.send(sid, prompt)
+            except DeveloperError as e:
+                print(f"⚠️ Developer error: {e}")
+                response = f"Developer agent failed: {e}"
+        else:
+            response = self.developer.invoke(prompt, cwd=cwd)
+
         state["developer_runs"] = state.get("developer_runs", 0) + 1
         updated_stats = self._update_llm_stats(state)
         return {

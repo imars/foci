@@ -269,6 +269,29 @@ class DeveloperAgent:
                 f"unknown session_id: {session_id}"
             ) from None
 
+    def find_or_new(
+        self,
+        task_slug: Optional[str],
+        **session_kwargs: Any,
+    ) -> str:
+        """Return an existing session id for `task_slug`, or create one.
+
+        Sticky semantics: if any active session has the matching
+        `task_slug`, its id is returned and `session_kwargs` are ignored
+        (the existing session keeps its original system_prompt, cwd,
+        etc.). To force fresh settings, callers should `close_session`
+        first and then call this again.
+
+        `task_slug=None` always creates a new session — there's no
+        identity to match on, and we don't want unrelated dispatches to
+        share a session.
+        """
+        if task_slug is not None:
+            for sess in self._sessions.values():
+                if sess.task_slug == task_slug:
+                    return sess.id
+        return self.new_session(task_slug=task_slug, **session_kwargs)
+
     def list_sessions(self) -> List[Session]:
         """Return sessions ordered by most-recently-used first.
 

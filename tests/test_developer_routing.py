@@ -43,45 +43,123 @@ def test_route_next_max_cycles_overrides_developer(runtime):
     assert runtime._route_next({"next_role": "developer", "cycles": 6}) == END
 
 
-# ── developer_node behavior ─────────────────────────────────────────────────
+# ── developer_node: sticky path (task_slug present) ─────────────────────────
 
 
-def test_developer_node_passes_latest_message_to_invoke(runtime):
-    runtime.developer.invoke.return_value = "developer reply"
+def test_developer_node_uses_sticky_session_when_task_slug_present(runtime):
+    runtime.developer.find_or_new.return_value = "sid-123"
+    runtime.developer.send.return_value = "developer reply"
     state = {
-        "messages": [
-            HumanMessage(content="old"),
-            HumanMessage(content="please add a route"),
-        ],
+        "messages": [HumanMessage(content="please add a route")],
         "task_slug": "router-fix",
     }
     result = runtime.developer_node(state)
 
-    runtime.developer.invoke.assert_called_once_with(
-        "please add a route", task_slug="router-fix"
+    runtime.developer.find_or_new.assert_called_once_with(
+        task_slug="router-fix", cwd=None
     )
+    runtime.developer.send.assert_called_once_with("sid-123", "please add a route")
+    runtime.developer.invoke.assert_not_called()
+
     assert result["next_role"] == "planner"
     assert isinstance(result["messages"][0], AIMessage)
     assert result["messages"][0].content == "developer reply"
     assert result["developer_runs"] == 1
 
 
-def test_developer_node_forwards_missing_task_slug_as_none(runtime):
-    """When state has no task_slug, invoke() is called with task_slug=None
-    so the persistence layer routes it to _no_task/."""
-    runtime.developer.invoke.return_value = "ok"
-    state = {"messages": [HumanMessage(content="hi")]}
+def test_sticky_path_catches_developer_error(runtime):
+    """A failed send() inside the sticky path is surfaced as a readable
+    message and the node still routes cleanly to planner."""
+    runtime.developer.find_or_new.return_value = "sid-1"
+    runtime.developer.send.side_effect = BackendCalledProcessError(
+        binary="claude", returncode=2, stderr="bad flag", stdout=""
+    )
+    state = {"messages": [HumanMessage(content="hi")], "task_slug": "alpha"}
+    result = runtime.developer_node(state)
+
+    assert result["next_role"] == "planner"
+    assert "Developer agent failed" in result["messages"][0].content
+    assert "bad flag" in result["messages"][0].content
+
+
+def test_sticky_path_forwards_workspace_root_as_cwd(runtime):
+    runtime.developer.find_or_new.return_value = "sid-1"
+    runtime.developer.send.return_value = "ok"
+    state = {
+        "messages": [HumanMessage(content="hi")],
+        "task_slug": "alpha",
+        "workspace_root": "/repos/widget-co",
+    }
     runtime.developer_node(state)
-    runtime.developer.invoke.assert_called_once_with("hi", task_slug=None)
+    runtime.developer.find_or_new.assert_called_once_with(
+        task_slug="alpha", cwd="/repos/widget-co"
+    )
 
 
-def test_developer_node_falls_back_to_focus_manifest_when_no_messages(runtime):
+def test_sticky_path_falls_back_to_self_modify_worktree(runtime):
+    """When workspace_root is unset, self_modify_worktree is the next-best
+    cwd hint (root-mode self-modify pipelines populate it)."""
+    runtime.developer.find_or_new.return_value = "sid-1"
+    runtime.developer.send.return_value = "ok"
+    state = {
+        "messages": [HumanMessage(content="hi")],
+        "task_slug": "alpha",
+        "self_modify_worktree": "/wt/abc123",
+    }
+    runtime.developer_node(state)
+    runtime.developer.find_or_new.assert_called_once_with(
+        task_slug="alpha", cwd="/wt/abc123"
+    )
+
+
+def test_sticky_path_workspace_root_wins_over_self_modify_worktree(runtime):
+    runtime.developer.find_or_new.return_value = "sid-1"
+    runtime.developer.send.return_value = "ok"
+    state = {
+        "messages": [HumanMessage(content="hi")],
+        "task_slug": "alpha",
+        "workspace_root": "/repos/primary",
+        "self_modify_worktree": "/wt/abc123",
+    }
+    runtime.developer_node(state)
+    runtime.developer.find_or_new.assert_called_once_with(
+        task_slug="alpha", cwd="/repos/primary"
+    )
+
+
+# ── developer_node: ephemeral path (no task_slug) ───────────────────────────
+
+
+def test_developer_node_falls_back_to_invoke_when_no_task_slug(runtime):
+    runtime.developer.invoke.return_value = "one-shot reply"
+    state = {"messages": [HumanMessage(content="quick check")]}
+    result = runtime.developer_node(state)
+
+    runtime.developer.invoke.assert_called_once_with("quick check", cwd=None)
+    runtime.developer.find_or_new.assert_not_called()
+    runtime.developer.send.assert_not_called()
+    assert result["messages"][0].content == "one-shot reply"
+    assert result["next_role"] == "planner"
+
+
+def test_ephemeral_path_uses_focus_manifest_when_no_messages(runtime):
     runtime.developer.invoke.return_value = "ok"
     state = {"messages": [], "focus_manifest": "build a thing"}
     runtime.developer_node(state)
-    runtime.developer.invoke.assert_called_once_with(
-        "build a thing", task_slug=None
-    )
+    runtime.developer.invoke.assert_called_once_with("build a thing", cwd=None)
+
+
+def test_ephemeral_path_forwards_workspace_root(runtime):
+    runtime.developer.invoke.return_value = "ok"
+    state = {
+        "messages": [HumanMessage(content="hi")],
+        "workspace_root": "/repos/x",
+    }
+    runtime.developer_node(state)
+    runtime.developer.invoke.assert_called_once_with("hi", cwd="/repos/x")
+
+
+# ── shared behavior ─────────────────────────────────────────────────────────
 
 
 def test_developer_node_increments_run_counter(runtime):
@@ -89,29 +167,3 @@ def test_developer_node_increments_run_counter(runtime):
     state = {"messages": [HumanMessage(content="hi")], "developer_runs": 4}
     result = runtime.developer_node(state)
     assert result["developer_runs"] == 5
-
-
-def test_developer_node_catches_developer_error(runtime):
-    runtime.developer.invoke.side_effect = BackendCalledProcessError(
-        binary="claude",
-        returncode=2,
-        stderr="bad flag",
-        stdout="",
-    )
-    state = {"messages": [HumanMessage(content="hi")]}
-    result = runtime.developer_node(state)
-
-    # Doesn't crash; returns a readable message and routes back to planner.
-    assert result["next_role"] == "planner"
-    assert "Developer agent failed" in result["messages"][0].content
-    assert "bad flag" in result["messages"][0].content
-
-
-def test_developer_node_routes_back_to_planner(runtime):
-    """Even on success, MVP routing always hands back to planner so the
-    planner can decide what's next. (Autonomous next_role parsing is a
-    later iteration.)"""
-    runtime.developer.invoke.return_value = "done"
-    state = {"messages": [HumanMessage(content="hi")]}
-    result = runtime.developer_node(state)
-    assert result["next_role"] == "planner"
