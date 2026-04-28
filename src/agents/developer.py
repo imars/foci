@@ -41,6 +41,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Protocol, Union
 
+from src.runtime.sandbox import NullSandbox, Sandbox
+
 
 # ---------------------------------------------------------------------------
 # Exceptions
@@ -313,6 +315,7 @@ class DeveloperAgent:
         default_backend: str = "claude",
         timeout: Optional[float] = 300.0,
         data_dir: Optional[Union[str, Path]] = None,
+        sandbox: Optional[Sandbox] = None,
     ) -> None:
         self._backends: Dict[str, Backend] = dict(backends or _DEFAULT_BACKENDS)
         if default_backend not in self._backends:
@@ -324,6 +327,7 @@ class DeveloperAgent:
         self._timeout = timeout
         self._sessions: Dict[str, Session] = {}
         self._turn_seq: int = 0
+        self._sandbox: Sandbox = sandbox if sandbox is not None else NullSandbox()
 
         self._data_dir: Optional[Path] = Path(data_dir) if data_dir else None
         if self._data_dir is not None:
@@ -572,9 +576,14 @@ class DeveloperAgent:
         cwd: Optional[str],
         session_id: Optional[str],
     ) -> str:
+        # Wrap with the sandbox runner. NullSandbox is identity; real
+        # sandboxes prepend their runner (e.g. `sandbox-exec -p ...`).
+        # `argv[0]` is preserved separately so error messages still
+        # report the actual CLI binary, not the sandbox wrapper.
+        wrapped = self._sandbox.wrap_argv(argv, cwd=cwd)
         try:
             result = subprocess.run(
-                argv,
+                wrapped,
                 input=stdin,
                 text=True,
                 capture_output=True,
@@ -601,8 +610,9 @@ class DeveloperAgent:
     def __repr__(self) -> str:
         suffix = f" data_dir={self._data_dir}" if self._data_dir else ""
         return (
-            f"<DeveloperAgent version=0.4.0 "
+            f"<DeveloperAgent version=0.5.0 "
             f"backends={sorted(self._backends)} "
+            f"sandbox={self._sandbox.name} "
             f"sessions={len(self._sessions)}{suffix}>"
         )
 

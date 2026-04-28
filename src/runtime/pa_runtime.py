@@ -29,6 +29,7 @@ from src.agents.architect import ArchitectAgent
 from src.agents.git_expert import GitExpertAgent
 from src.agents.developer import DeveloperAgent, DeveloperError
 from src.runtime import developer_policy
+from src.runtime.sandbox import make_developer_sandbox
 from src.types.agent_state import AgentState
 from src.observation import EventType, Layer, call_context, record as _obs_record
 
@@ -140,7 +141,10 @@ class PARuntime:
         self.researcher = ResearcherAgent({}, self.llm_provider, self.llm_provider.llm)
         self.architect = ArchitectAgent({}, self.llm_provider, self.llm_provider.llm, mode=self.mode)
         self.git_expert = GitExpertAgent({}, self.llm_provider, self.llm_provider.llm)
-        self.developer = DeveloperAgent(data_dir=Path("data") / "developer")
+        self.developer = DeveloperAgent(
+            data_dir=Path("data") / "developer",
+            sandbox=make_developer_sandbox(),
+        )
         self.vector_memory = get_vector_memory()
         self.graph = self._build_graph()
         self.out_dir = Path("out").resolve()
