@@ -156,6 +156,12 @@ class ClaudeFamilyBackend:
     last in argv, where it has no terminator. We emit them in
     consistent order so adding more flags later doesn't break older
     sessions.
+
+    Invariant for future maintainers: any new variadic flag added to
+    this argv MUST come after `--disallowedTools`, becoming the new
+    "last variadic". `--disallowedTools` then gains a terminator (the
+    new flag), which is still safe — the constraint is just that
+    *some* variadic ends up last with nothing after it.
     """
 
     name: str
@@ -243,9 +249,12 @@ class Session:
     task_slug: Optional[str] = None
     # Permission mode forwarded to the backend each turn (e.g.
     # "bypassPermissions", "dontAsk", "acceptEdits"). None ⇒ use the
-    # backend's own default (Claude Code prompts on every tool use,
-    # which hangs in -p mode — so callers wanting an autonomous
-    # Developer must set this explicitly).
+    # backend's own default. Note: Claude Code's `default` mode
+    # triggers a workspace-trust prompt that has nowhere to go in
+    # `-p`; `dontAsk`, `acceptEdits`, and `bypassPermissions` all run
+    # cleanly through pipes (they differ in whether/which tool uses
+    # are auto-approved or denied). Probed empirically — see #427's
+    # PR description for the receipts.
     permission_mode: Optional[str] = None
     # Auto-approval list forwarded as `--allowedTools` on each turn
     # (e.g. ["Read", "Edit", "Bash(git:*)"]). Only relevant in
@@ -258,6 +267,10 @@ class Session:
     # tools as available — anything outside this set isn't even
     # offered to the model. Tool *names*, not patterns; pattern-level
     # restriction lives in `disallowed_tools`. Empty list `[]` ≡ None.
+    # (Limitation: Claude Code's CLI accepts `--tools ""` as the
+    # "disable all tools" sentinel; the current API can't express
+    # that — `tools=[]` becomes "no opinion → unrestricted". Add a
+    # separate knob if/when a text-only Developer is needed.)
     tools: Optional[List[str]] = None
     # Pattern-level deny list forwarded as `--disallowedTools` (e.g.
     # ["Bash(curl:*)", "Bash(rm:*)"]). Enforced even under
@@ -588,7 +601,7 @@ class DeveloperAgent:
     def __repr__(self) -> str:
         suffix = f" data_dir={self._data_dir}" if self._data_dir else ""
         return (
-            f"<DeveloperAgent version=0.3.0 "
+            f"<DeveloperAgent version=0.4.0 "
             f"backends={sorted(self._backends)} "
             f"sessions={len(self._sessions)}{suffix}>"
         )

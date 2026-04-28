@@ -645,7 +645,12 @@ def test_tools_emitted_as_variadic_args(captured):
 
 
 def test_disallowed_tools_emitted_as_variadic_args(captured):
-    """Pattern-level deny list. Patterns may contain spaces and parens."""
+    """Pattern-level deny list. Patterns may contain spaces and parens.
+
+    `Bash(rm -rf:*)` is used here purely as an opaque test string to
+    exercise space-handling in the variadic flag — it's not asserting
+    that this exact pattern syntax is meaningful to Claude Code.
+    """
     agent = DeveloperAgent()
     sid = agent.new_session(
         disallowed_tools=["Bash(curl:*)", "Bash(rm -rf:*)", "Bash(sudo:*)"],
