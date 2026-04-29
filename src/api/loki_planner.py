@@ -52,6 +52,15 @@ class LokiActionPlan:
     # for a plan during chat (audits, investigations, multi-step
     # remediations). Lighter than a Focus, visible, easy to amend.
     todos: List[Dict[str, str]] = field(default_factory=list)
+    # Plan-review gate: True when the planner has detected the user is
+    # signalling approval ("let's go", "build it", "yes") of a previously-
+    # emitted chat plan (loki-owned todos exist in this session) AND the
+    # gate has not yet been answered. The runtime treats this as
+    # authoritative: skips the build-keyword override, forces
+    # run_pipeline=False and actions=[], and persists a session marker so
+    # the user's NEXT affirmation drives the actual dispatch. See
+    # PLAN_CONFIRMATION_GUIDANCE for the LLM-side instructions.
+    plan_review_pending: bool = False
 
 
 # Cap on how many lookup rounds the planner can chain before being forced
@@ -335,6 +344,73 @@ Workflow:
 Do NOT set run_pipeline=true. Do NOT dispatch architect for a remediation manifest unless the user explicitly asks. The todos ARE the plan; the user can accept, amend, or escalate them in the next turn."""
 
 
+PLAN_CONFIRMATION_GUIDANCE = """[PLAN-REVIEW GATE — the user is approving a previously-emitted chat plan]
+Earlier in this session you emitted in-conversation todos (listed below). The user's current message looks like a build approval ("build from the plan", "let's go", "engage", "make it so", "yes", "go"), but you have NOT yet shown them the plan side-by-side and asked them to confirm. Default in Gold mode (proactivity 1) is REVIEW BEFORE DISPATCH.
+
+Existing loki-owned todos (already persisted to the TodoPanel, do NOT duplicate):
+{todos_block}
+
+Required output for this turn:
+- Set "run_pipeline" to false.
+- Set "actions" to [].
+- Set "todos" to [] (the existing todos remain authoritative; emitting new ones replaces them).
+- In "reply": render the existing todos as a numbered list with their status, then ask ONE short question — something like "Run this plan as-is, amend it, or cancel?". Keep it tight; this is a confirmation prompt, not a recap.
+
+DO NOT dispatch agents. DO NOT add new todos. DO NOT set run_pipeline=true. The user's NEXT message will drive the actual dispatch — if they confirm, the runtime launches the pipeline with the todos as the brief; if they amend, you'll re-plan."""
+
+
+def _format_loki_todos_block(loki_todos: List[Dict[str, Any]]) -> str:
+    """Render a numbered list of todos for inclusion in the gate prompt."""
+    lines = []
+    for i, t in enumerate(loki_todos, start=1):
+        content = (t or {}).get("content") or (t or {}).get("text") or ""
+        status = (t or {}).get("status") or "pending"
+        lines.append(f"  {i}. [{status}] {content}")
+    return "\n".join(lines) if lines else "  (none)"
+
+
+def _active_loki_todos(loki_todos: Optional[List[Dict[str, Any]]]
+                       ) -> List[Dict[str, Any]]:
+    """Return loki-owned todos that are still pending or in_progress.
+
+    Done todos don't count toward gating: a previous plan that completed
+    should not block a new build affirmation. Owner is filtered upstream
+    (the runtime passes only loki-owned items), but we re-check defensively.
+    """
+    if not loki_todos:
+        return []
+    active = []
+    for t in loki_todos:
+        if not isinstance(t, dict):
+            continue
+        owner = t.get("owner")
+        if owner and owner != "loki":
+            continue
+        status = (t.get("status") or "pending").lower()
+        if status in ("pending", "in_progress"):
+            active.append(t)
+    return active
+
+
+def _wants_plan_confirmation(user_prompt: str,
+                              loki_todos: Optional[List[Dict[str, Any]]],
+                              plan_review_active: bool) -> bool:
+    """Detect plan-review gate trigger.
+
+    Fires when (1) the session has ≥1 active (pending / in_progress)
+    loki-owned todo, (2) the user's current prompt is a build/affirmation,
+    and (3) the gate is not already active — i.e. we have NOT already
+    asked for confirmation in a prior turn. The third condition is what
+    lets a follow-up "yes" actually dispatch instead of re-triggering
+    the gate forever.
+    """
+    if plan_review_active:
+        return False
+    if not _active_loki_todos(loki_todos):
+        return False
+    return _wants_build(user_prompt)
+
+
 def _wants_audit(user_prompt: str) -> bool:
     """Detect audit/investigation intent (inspecting past on-disk output).
 
@@ -387,7 +463,7 @@ _BUILD_RE = re.compile(
     r"\b(build|create|make|produce|generate|implement|construct|develop|"
     r"script|app|application|tool|simulation|pdf|spreadsheet|dashboard|"
     r"prototype|run the pipeline|do it|go ahead|proceed|begin|start|"
-    r"continue|let'?s (?:go|do|build|build it)|yes\s+(?:please|go)?|"
+    r"continue|engage|let'?s (?:go|do|build|build it)|yes\s+(?:please|go)?|"
     r"make it so|you decide|your choice|whatever you (?:think|prefer))\b",
     re.IGNORECASE,
 )
@@ -477,12 +553,20 @@ def _has_packages_listed(context: str) -> bool:
     return "Available Python packages" in (context or "")
 
 
-def _compose_prompt(user_prompt: str, context: str, proactivity: int) -> str:
+def _compose_prompt(user_prompt: str, context: str, proactivity: int,
+                    loki_todos: Optional[List[Dict[str, Any]]] = None,
+                    plan_review_active: bool = False) -> str:
     """Assemble the system prompt from the core + situation-specific sections.
 
     Sections are appended in a stable order so the LLM sees a predictable
-    structure across turns.
+    structure across turns. When the plan-review gate is firing
+    (``loki_todos`` non-empty + user prompt is a build affirmation +
+    ``plan_review_active`` is False), PLAN_CONFIRMATION_GUIDANCE is
+    appended in place of BUILD_GUIDANCE — the user is approving an
+    existing plan, not asking for a fresh build.
     """
+    gate_firing = _wants_plan_confirmation(
+        user_prompt, loki_todos, plan_review_active)
     parts = [CORE_PROMPT.format(
         proactivity=proactivity,
         proactivity_label=PROACTIVITY_LABELS.get(proactivity, str(proactivity)),
@@ -493,7 +577,15 @@ def _compose_prompt(user_prompt: str, context: str, proactivity: int) -> str:
     )]
     if _wants_writer(user_prompt):
         parts.append(WRITER_GUIDANCE)
-    if _wants_build(user_prompt):
+    if gate_firing:
+        # Explicitly takes priority over BUILD_GUIDANCE: the user's
+        # affirmation is approving the existing plan, not requesting a
+        # fresh build.
+        active = _active_loki_todos(loki_todos)
+        parts.append(PLAN_CONFIRMATION_GUIDANCE.format(
+            todos_block=_format_loki_todos_block(active),
+        ))
+    elif _wants_build(user_prompt):
         parts.append(BUILD_GUIDANCE)
         if _has_packages_listed(context):
             parts.append(PACKAGES_HINT)
@@ -857,7 +949,9 @@ def plan(user_prompt: str, conversation_history: List[Dict],
          stream_fn=None,
          on_lookup_round=None,
          build_outcomes: Optional[Dict[str, Any]] = None,
-         voice: Optional[str] = None) -> LokiActionPlan:
+         voice: Optional[str] = None,
+         loki_todos: Optional[List[Dict[str, Any]]] = None,
+         plan_review_active: bool = False) -> LokiActionPlan:
     """Generate a Loki action plan for the given user prompt.
 
     Runs a lookup loop: the planner may emit read-only `lookups` instead
@@ -874,6 +968,15 @@ def plan(user_prompt: str, conversation_history: List[Dict],
     Production callers that render the plan's `reply` to a human pass
     `voice="loki"` so the conversational reply carries the trickster
     register. Voice load failures are non-fatal.
+
+    `loki_todos`: in-conversation todos already persisted to this
+    session's TodoPanel (caller filters to ``owner == "loki"``). When
+    non-empty AND the current user prompt is a build affirmation AND
+    ``plan_review_active`` is False, the plan-review gate fires:
+    PLAN_CONFIRMATION_GUIDANCE replaces BUILD_GUIDANCE, the planner
+    output is forced to a chat shape (run_pipeline=False, actions=[]),
+    and ``plan_review_pending`` is set on the returned plan so the
+    runtime knows to persist a session marker before the next turn.
     """
     # Run reflection analysis (heuristic, no LLM, fast). The formatted
     # text is only injected into context when relevant — high-impact
@@ -1013,6 +1116,12 @@ def plan(user_prompt: str, conversation_history: List[Dict],
             print(f"⚠️ [Loki] preference classifier failed: {exc}")
         return plan_obj
 
+    # Plan-review gate: detect once at the top of the call. If active,
+    # the loop forces a chat-shape output regardless of the LLM's
+    # choice (defense in depth around the prompt-side instruction).
+    _plan_review_gate = _wants_plan_confirmation(
+        user_prompt, loki_todos, plan_review_active)
+
     # Audit turns sample ≥3 reports side-by-side; the default 4k cap
     # chops samples mid-paragraph and hides the very pattern we're
     # looking for. Bump the cap only when the prompt is audit-shaped.
@@ -1039,7 +1148,11 @@ def plan(user_prompt: str, conversation_history: List[Dict],
                 build_outcomes=build_outcomes,
                 tool_results_cap=_tool_results_cap,
             )
-            system = _compose_prompt(user_prompt, context, proactivity)
+            system = _compose_prompt(
+                user_prompt, context, proactivity,
+                loki_todos=loki_todos,
+                plan_review_active=plan_review_active,
+            )
             if is_final_round:
                 system += (
                     "\n\nFINAL ROUND: do not request more lookups. "
@@ -1099,6 +1212,31 @@ def plan(user_prompt: str, conversation_history: List[Dict],
                     and hasattr(llm, "stream"):
                 _streamed = True
             last_plan = _parse_plan(text)
+
+            # Plan-review gate (defense in depth): if the gate is
+            # firing, force the parsed plan to chat-shape regardless of
+            # what the LLM emitted. The runtime trusts plan_review_pending
+            # as the authoritative signal. If the LLM's reply is empty
+            # or didn't list the todos, fall back to a deterministic
+            # re-render so the user always sees the plan + question.
+            if _plan_review_gate:
+                last_plan.run_pipeline = False
+                last_plan.actions = []
+                last_plan.lookups = []
+                last_plan.todos = []
+                last_plan.plan_review_pending = True
+                if not (last_plan.reply or "").strip():
+                    active = _active_loki_todos(loki_todos)
+                    rendered = _format_loki_todos_block(active)
+                    last_plan.reply = (
+                        "Here's the plan you set up earlier:\n"
+                        f"{rendered}\n\n"
+                        "Run this as-is, amend it, or cancel?"
+                    )
+                try:
+                    return _maybe_apply_preference(_stamp(last_plan))
+                finally:
+                    _emit_timing()
 
             # Early-exit signals: forced final, no more lookups, OR the
             # LLM has produced a substantive plan (todos present AFTER
