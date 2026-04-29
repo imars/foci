@@ -4108,7 +4108,7 @@ class EventEmittingRuntime(PARuntime):
             # point.
             _analyst_keywords = ("analy", "health", "diagnos",
                                  "monitor", "metric", "observ",
-                                 "cpu utili", "memory utili", "metrics")
+                                 "cpu utili", "memory utili")
             _wants_analyst = any(kw in _lower for kw in _analyst_keywords)
             _has_analyst = any(a.get("agent") == "analyst" for a in action_plan.actions)
             if (_wants_analyst and not _has_analyst

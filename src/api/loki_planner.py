@@ -729,8 +729,6 @@ def _parse_plan(text: str) -> LokiActionPlan:
                 lookups.append(a)
             else:
                 kept_actions.append(a)
-        data = dict(data)
-        data["actions"] = kept_actions
         raw_todos = data.get("todos") or []
         todos: List[Dict[str, str]] = []
         for t in raw_todos:
@@ -750,7 +748,7 @@ def _parse_plan(text: str) -> LokiActionPlan:
             })
         return LokiActionPlan(
             reply=str(data.get("reply", "")),
-            actions=[a for a in data.get("actions", []) if isinstance(a, dict)],
+            actions=kept_actions,
             notes=[str(n) for n in data.get("notes", []) if n],
             defer=[d for d in data.get("defer", []) if isinstance(d, dict)],
             run_pipeline=bool(data.get("run_pipeline", False)),
@@ -1090,13 +1088,18 @@ def plan(user_prompt: str, conversation_history: List[Dict],
             last_plan = _parse_plan(text)
 
             # Early-exit signals: forced final, no more lookups, OR the
-            # LLM has produced a substantive plan (todos present). The
-            # todos branch matters for audit turns where the L1 LLM
-            # often emits {good reply + todos + one more lookup} as a
-            # "let me also check this" — running that extra round
-            # routinely overwrites the plan with a worse one. Once
-            # todos exist, treat it as terminal.
-            _has_plan_payload = bool(last_plan.todos)
+            # LLM has produced a substantive plan (todos present AFTER
+            # at least one round of lookups has actually executed).
+            # The todos branch matters for audit turns where the L1
+            # LLM often emits {good reply + todos + one more lookup}
+            # as a "let me also check this" — running that extra
+            # round routinely overwrites the plan with a worse one.
+            # The `tool_results` gate ensures todos must be backed by
+            # file evidence: if the LLM emits todos alongside its
+            # FIRST glob in round 0 (no tool_results yet), we still
+            # execute the glob instead of persisting hallucinated
+            # remediations.
+            _has_plan_payload = bool(last_plan.todos) and bool(tool_results)
             if is_final_round or not last_plan.lookups or _has_plan_payload:
                 # Drop any straggler lookups that won't be executed.
                 if last_plan.lookups and (is_final_round or _has_plan_payload):
