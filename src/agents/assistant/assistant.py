@@ -267,9 +267,7 @@ class Assistant:
                     llm=get_hybrid_router().provider.get_llm()
                 )
                 report = analyst.analyze(query=stripped, scope="full")
-                reply = f"### 📊 System Analysis Report
-
-{report}"
+                reply = f"### 📊 System Analysis Report\n\n{report}"
             except Exception as e:
                 print(f"❌ [Analyst] Error generating report: {e}")
                 reply = f"❌ Failed to generate system report: {str(e)}"
