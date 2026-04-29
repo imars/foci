@@ -39,20 +39,33 @@ from src.api.loki_planner import (
 
 class TestAuditDetection:
     @pytest.mark.parametrize("msg", [
+        # Audit verbs (explicit)
+        "audit the writer drafts",
+        "scan recent reports for drift",
+        # Hallucination/drift/stale keywords
+        "are these reports hallucinated",
+        "is this report stale",
+        # Phrase patterns — these trigger even though the verb alone
+        # ("look at", "review", "inspect") was dropped from the regex
         "Can you look at recent research reports and see if anything looks hallucinated?",
         "We need to look at our researcher's reports, in recent sessions.",
-        "audit the writer drafts",
         "review the past research",
-        "are these reports hallucinated",
-        "what did the researcher produce last time",
         "inspect prior reports",
-        "scan recent reports for drift",
-        "is this report stale",
+        "what did the researcher produce last time",
     ])
     def test_audit_intent_detected(self, msg):
         assert _wants_audit(msg), f"should detect audit intent in: {msg!r}"
 
     @pytest.mark.parametrize("msg", [
+        # Bare-verb prompts that used to over-fire — these are
+        # file-read or generic chat, NOT audits.
+        "Please take a look at docs/design/valhalla.md and form a plan to complete it.",
+        "please review this PR",
+        "check the README",
+        "examine src/api/loki_planner.py",
+        "inspect the bug",
+        "look at the diff",
+        # Standard chat / build / prose
         "Hello, Loki.",
         "Build a hello world app",
         "draft an op-ed about Loki",

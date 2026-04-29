@@ -211,6 +211,7 @@ Current proactivity: {proactivity_label} ({proactivity}).
 
 Lookups (read-only project inspection — PREFER over agents for local files):
 - For ANY question about specific project files (path, contents, line count, "what's in X", "look at Y", "show me Z", "does file X define Y") → emit a lookup. The researcher CANNOT see local files. The coder pipeline is for writing code, not reading. Lookups are the ONLY way to get real file content into your reply.
+- READ-BEFORE-PLAN: when the user names a specific file path AND asks you to "form a plan", "complete", "finish", "extend", "build from", "implement from", or otherwise ACT on that file's content — emit a read_file lookup FIRST, in round 0. Do NOT dispatch agents, do NOT set run_pipeline=true, do NOT propose todos until you've actually read the file. Planning a build from a filename alone hallucinates the brief and the downstream agents waste a full pipeline cycle on a fictional spec.
 - Inspecting PAST AGENT OUTPUT — research reports (`out/**/research_reports/*.yaml`), built artefacts (`out/<slug>/v*/`), prior writer drafts, manifests, transcripts — is a lookup task, NOT an agent dispatch. Use glob to enumerate (`{{"tool":"glob","args":{{"pattern":"out/**/research_reports/*.yaml"}}}}`), then read_file the most recent ones. Auditing the researcher's quality by dispatching the researcher is a circular trap that hides the very hallucinations you're trying to find.
 - read_file ALWAYS returns total_lines in the result, so for line-count questions you do NOT need to read the whole file — `max_lines: 5` is enough. Do not re-read a file you've already seen this turn; trust total_lines.
 - Tools:
@@ -321,7 +322,8 @@ AUDIT_GUIDANCE = """[AUDIT GUIDANCE — the user is auditing past output / inves
 The user wants to look at existing on-disk artefacts (research reports, builds, drafts, transcripts, prior agent output) and judge whether they're correct, hallucinated, drifted, or stale. This is INSPECTION + JUDGEMENT, not new generation. Do NOT dispatch the agent that produced the output to investigate itself — that's a circular trap.
 
 Workflow:
-1. Round 0: emit a glob lookup to enumerate the candidate files (e.g. `out/**/research_reports/*.yaml`, `out/<slug>/v*/*`, `loki-site/articles/**/*.md`). Sort newest-first if you can; otherwise just take the first N entries.
+0. SPECIFIC PATH SHORTCUT: if the user named a specific file path (e.g. `docs/design/valhalla.md`, `out/loki/research_reports/2026-04-12.yaml`, anything matching `<dir>/<file>.<ext>`) — skip the glob entirely and emit ONE read_file lookup against THAT path. Do NOT substitute the example patterns below; they are fallbacks for when the user named a category ("recent reports", "past drafts") not a file.
+1. Round 0 (no specific path named): emit a glob lookup to enumerate the candidate files (e.g. `out/**/research_reports/*.yaml`, `out/<slug>/v*/*`, `loki-site/articles/**/*.md`). Sort newest-first if you can; otherwise just take the first N entries.
 2. Round 1: emit ≥3 read_file lookups IN PARALLEL (a single round can carry multiple lookups in the `lookups` array — use this). Reading one file is anecdote; reading three is pattern.
 3. Final round: in `reply`, give 2-4 BULLET findings — what you actually saw, with file paths and short quotes. Flag specifically:
    - Off-topic content (report claims to cover X but body is about Y)
@@ -345,7 +347,18 @@ def _wants_audit(user_prompt: str) -> bool:
 
 
 _AUDIT_RE = re.compile(
-    r"\b(audit|inspect|review|examine|look\s+at|check|scan|"
+    # Tightened 2026-04-29 after the valhalla.md regression: dropped
+    # `look at`, `check`, `examine`, `review`, `inspect` because they
+    # fired on file-read + plan prompts ("Please take a look at
+    # docs/design/valhalla.md and form a plan to complete it") and
+    # biased the LLM toward AUDIT_GUIDANCE's example patterns
+    # (out/**/research_reports/*.yaml) instead of the file the user
+    # actually named. Audit triggers should be EXPLICIT: an audit verb
+    # ("audit", "scan") OR an audit-shape phrase ("recent reports",
+    # "researcher's reports", "past output", "are X hallucinated").
+    # File-read prompts continue to flow through the standard Lookups
+    # section in CORE_PROMPT.
+    r"\b(audit|scan|"
     r"hallucinat|hallucination|hallucinated|drift|drifted|stale|"
     r"is\s+(?:this|that|it)\s+(?:correct|right|accurate|true)|"
     r"are\s+(?:the|these|those)\s+\w+\s+(?:hallucinated|wrong|right|"
