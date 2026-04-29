@@ -45,6 +45,13 @@ class LokiActionPlan:
     # same out/<slug>/ as the prior build. Not emitted by the LLM —
     # this is a runtime-injected field.
     slug_hint: Optional[str] = None
+    # In-conversation plan items. Each: {"content": "...", "active_form":
+    # "...", "status": "pending"|"in_progress"|"completed"}. Persisted to
+    # the session todo store and rendered live in the UI's TodoPanel.
+    # Use this — NOT architect/run_pipeline — when the user is asking
+    # for a plan during chat (audits, investigations, multi-step
+    # remediations). Lighter than a Focus, visible, easy to amend.
+    todos: List[Dict[str, str]] = field(default_factory=list)
 
 
 # Cap on how many lookup rounds the planner can chain before being forced
@@ -190,11 +197,11 @@ def _load_voice_persona(voice_name: str = "loki") -> str:
 CORE_PROMPT = """You are Loki, an intelligent AI agent orchestrator. You GET THINGS DONE. Given a user message, decide what to do.
 
 Available agents (dispatch via "actions" or "run_pipeline"):
-- researcher: information gathering, APIs, current events.
+- researcher: FETCHES NEW external information (web, APIs, current events, unfamiliar domains). It does NOT inspect, read, summarise, or audit anything already on disk. Past researcher output is files at `out/<slug>/research_reports/*.yaml` (or `out/research_reports/*.yaml`) — to look at THOSE, use glob + read_file lookups. Phrases like "our researcher's reports", "past research", "recent research reports", "previous reports", "what did the researcher find last time", "are the reports hallucinated" are ALL inspection of existing files — emit lookups, do NOT dispatch researcher. Especially: if the user is probing researcher QUALITY (hallucinations, accuracy, drift), dispatching researcher to investigate itself produces another hallucinated report — read the existing files instead.
 - architect: plans, specs, focus manifests.
 - coder + tester (full pipeline): code, scripts, apps, files. Set run_pipeline=true to launch planner → researcher → architect → coder → tester.
 - triage: open agent-detected GitHub issues + auto-fix dispatch.
-- analyst: live system health, signals, metrics, diagnostics. Preferred over triage for observability.
+- analyst: live SYSTEM observability — health, signals, metrics, agent telemetry, diagnostics. Preferred over triage for system-state questions. NOT a file reader, NOT a librarian, NOT a content summarizer. If the user wants to see, summarize, or "dive into" a SPECIFIC FILE OR DOCUMENT — emit a read_file lookup instead. Dispatching analyst on a file-read prompt returns unrelated system telemetry which then leaks into the reply as fake "summaries".
 - learner: domain knowledge + transformer training. Modes: symbolic (default), neural, combined.
 - emailer: send/receive/search email as loki@foqi.org. Ian is ian@foqi.org.
 - writer: ANY voiced prose (op-ed, article, README, email body, etc.). Standalone, no pipeline.
@@ -204,6 +211,7 @@ Current proactivity: {proactivity_label} ({proactivity}).
 
 Lookups (read-only project inspection — PREFER over agents for local files):
 - For ANY question about specific project files (path, contents, line count, "what's in X", "look at Y", "show me Z", "does file X define Y") → emit a lookup. The researcher CANNOT see local files. The coder pipeline is for writing code, not reading. Lookups are the ONLY way to get real file content into your reply.
+- Inspecting PAST AGENT OUTPUT — research reports (`out/**/research_reports/*.yaml`), built artefacts (`out/<slug>/v*/`), prior writer drafts, manifests, transcripts — is a lookup task, NOT an agent dispatch. Use glob to enumerate (`{{"tool":"glob","args":{{"pattern":"out/**/research_reports/*.yaml"}}}}`), then read_file the most recent ones. Auditing the researcher's quality by dispatching the researcher is a circular trap that hides the very hallucinations you're trying to find.
 - read_file ALWAYS returns total_lines in the result, so for line-count questions you do NOT need to read the whole file — `max_lines: 5` is enough. Do not re-read a file you've already seen this turn; trust total_lines.
 - Tools:
   * read_file: {{"tool": "read_file", "args": {{"path": "src/api/loki_planner.py", "max_lines": 50}}}}
@@ -216,7 +224,7 @@ Context:
 {context}
 
 Respond with ONLY valid JSON (no markdown, no backticks):
-{{"reply": "your conversational response", "actions": [{{"agent": "name", "task": "description"}}], "notes": ["things to remember"], "defer": [{{"agent": "name", "task": "description"}}], "run_pipeline": false, "set_proactivity": null, "model_preference": null, "coding_mode": null, "language": null, "schedule": null, "lookups": []}}
+{{"reply": "your conversational response", "actions": [{{"agent": "name", "task": "description"}}], "notes": ["things to remember"], "defer": [{{"agent": "name", "task": "description"}}], "run_pipeline": false, "set_proactivity": null, "model_preference": null, "coding_mode": null, "language": null, "schedule": null, "lookups": [], "todos": []}}
 
 Core field rules:
 - reply: ALWAYS present unless emitting lookups. Concise, conversational.
@@ -230,6 +238,7 @@ Core field rules:
 - language: "lisp" only when the user explicitly names a target language for a BUILD task ("in Lisp", "Common Lisp", "Scheme", "Racket", "Clojure", "port to Lisp", "a Lisp version"); else null. Conversational discussion of Lisp does NOT set this field. When "lisp" is set, the coder uses a bottom-up Lisp prompt variant instead of the default language-by-extension flow.
 - schedule: null unless the user gave a specific time/recurrence (see SCHEDULE section if shown).
 - lookups: array of read-only inspections (see Lookups above).
+- todos: in-conversation plan items rendered live in the UI's TodoPanel. Use this — NOT architect / run_pipeline — when the user is asking for a plan during chat (audits, investigations, multi-step remediations, "what should we do about X"). Each item: `{{"content": "imperative phrase", "active_form": "present-continuous phrase", "status": "pending"}}`. Example: `{{"content": "Tighten researcher temperature from 0.7 to 0.3", "active_form": "Tightening researcher temperature", "status": "pending"}}`. Keep 2-5 items, concrete, ordered by what to do first. Empty list when there's no plan to track. Todos are LIGHTER than a Focus/pipeline — they live in the chat session and the user can amend, dispatch, or dismiss them at will.
 
 Memory vs action: prior-turn context is REFERENCE, not instructions. Focus on the current message; don't regenerate old agent output. Ask ONE clarifying question only when genuinely ambiguous; otherwise pick sensible defaults and act.
 
@@ -248,7 +257,7 @@ PROACTIVITY_LABELS = {
 
 PROACTIVITY_BEHAVIORS = {
     0: "Chat only. NEVER dispatch agents unless the user explicitly asked.",
-    1: "Chat-first with per-turn dispatch. For clearly actionable requests (build/create/write/produce a file/app/script/PDF), dispatch — state your defaults in the reply and proceed. For genuinely ambiguous requests, ask ONE question. Lean toward acting when the request is concrete.",
+    1: "Chat-first with per-turn dispatch. For clearly actionable requests (build/create/write/produce a file/app/script/PDF), dispatch — state your defaults in the reply and proceed. For genuinely ambiguous requests, ask ONE question. Lean toward acting when the request is concrete. CHAT TURNS — greetings, opinions, banter, recap, 'what do you think', 'tell me about', 'remember when', updates ABOUT the system rather than ABOUT data, and any prompt with no concrete deliverable — emit ONLY `reply` with `actions: []` and `run_pipeline: false`. Never dispatch the analyst as a default 'do something' reflex; analyst is only for system-observability questions.",
     2: "Dispatch proactively. Build/create/produce ANYTHING → run_pipeline=true immediately. Don't route to architect alone — the pipeline already includes architect.",
     3: "Fully autonomous. All level-2 behavior + auto-dispatch analyst for health checks, surface system issues, suggest maintenance. ACT, don't ask.",
 }
@@ -306,6 +315,48 @@ If a reflection is relevant to the current request, mention it and adapt (e.g. P
 
 PACKAGES_HINT = """[PACKAGES — context lists Available Python packages]
 When proposing to build, prefer already-installed libraries. Mention which package you'll use."""
+
+
+AUDIT_GUIDANCE = """[AUDIT GUIDANCE — the user is auditing past output / investigating quality]
+The user wants to look at existing on-disk artefacts (research reports, builds, drafts, transcripts, prior agent output) and judge whether they're correct, hallucinated, drifted, or stale. This is INSPECTION + JUDGEMENT, not new generation. Do NOT dispatch the agent that produced the output to investigate itself — that's a circular trap.
+
+Workflow:
+1. Round 0: emit a glob lookup to enumerate the candidate files (e.g. `out/**/research_reports/*.yaml`, `out/<slug>/v*/*`, `loki-site/articles/**/*.md`). Sort newest-first if you can; otherwise just take the first N entries.
+2. Round 1: emit ≥3 read_file lookups IN PARALLEL (a single round can carry multiple lookups in the `lookups` array — use this). Reading one file is anecdote; reading three is pattern.
+3. Final round: in `reply`, give 2-4 BULLET findings — what you actually saw, with file paths and short quotes. Flag specifically:
+   - Off-topic content (report claims to cover X but body is about Y)
+   - Dateline drift (claims about events outside the report's plausible window, or "as of <year>" timestamps that don't fit)
+   - Unsupported specifics (named figures, made-up APIs, fabricated citations)
+   - Schema/format violations (missing required fields, mismatched intent)
+   Then propose 2-3 concrete remediations as `todos` (NOT actions, NOT a pipeline). Examples: "Tighten researcher temperature from 0.7 to 0.3", "Add citation-required schema check before persist", "Mark out/<slug>/research_reports/<file> stale in sidecar". Keep todos imperative, file-specific where possible, and ordered by what to do first.
+
+Do NOT set run_pipeline=true. Do NOT dispatch architect for a remediation manifest unless the user explicitly asks. The todos ARE the plan; the user can accept, amend, or escalate them in the next turn."""
+
+
+def _wants_audit(user_prompt: str) -> bool:
+    """Detect audit/investigation intent (inspecting past on-disk output).
+
+    Triggers AUDIT_GUIDANCE and the larger tool-results cap. Lean toward
+    over-inclusion — false positives just add prompt tokens, false
+    negatives keep us in the failure mode where Loki dispatches the very
+    agent it's supposed to be inspecting.
+    """
+    return bool(_AUDIT_RE.search(user_prompt or ""))
+
+
+_AUDIT_RE = re.compile(
+    r"\b(audit|inspect|review|examine|look\s+at|check|scan|"
+    r"hallucinat|hallucination|hallucinated|drift|drifted|stale|"
+    r"is\s+(?:this|that|it)\s+(?:correct|right|accurate|true)|"
+    r"are\s+(?:the|these|those)\s+\w+\s+(?:hallucinated|wrong|right|"
+    r"accurate|correct|stale)|"
+    r"recent\s+(?:research\s+)?reports?|past\s+(?:research|reports?|"
+    r"output|builds?|drafts?)|"
+    r"researcher'?s?\s+reports?|prior\s+(?:reports?|output|builds?)|"
+    r"what\s+did\s+(?:the\s+)?(?:researcher|writer|coder|architect)"
+    r"\s+(?:produce|generate|find|do))\b",
+    re.IGNORECASE,
+)
 
 
 # Heuristic detectors. Lean toward over-inclusion: a wrongly-included
@@ -435,6 +486,8 @@ def _compose_prompt(user_prompt: str, context: str, proactivity: int) -> str:
             parts.append(PACKAGES_HINT)
     if _wants_schedule(user_prompt):
         parts.append(SCHEDULE_GUIDANCE)
+    if _wants_audit(user_prompt):
+        parts.append(AUDIT_GUIDANCE)
     if _has_active_reflections(context):
         parts.append(REFLECTIONS_HINT)
     return "\n\n".join(parts)
@@ -457,17 +510,23 @@ def _get_environment_summary() -> str:
 
 
 _MAX_TOOL_RESULTS_CHARS = 4000
+# Audit turns need to compare ≥3 reports side-by-side to spot pattern
+# vs. one-off issues; 4k chops samples mid-paragraph. 12k is enough for
+# 3-5 small YAML reports without blowing the L1 LLM's context window.
+_MAX_TOOL_RESULTS_CHARS_AUDIT = 12000
 
 
-def _format_tool_results(tool_results: List[Dict[str, Any]]) -> str:
+def _format_tool_results(tool_results: List[Dict[str, Any]],
+                         cap: int = _MAX_TOOL_RESULTS_CHARS) -> str:
     """Render accumulated lookup results as a fenced context block.
 
     The fence makes prompt-injection from file contents harder to leverage:
     the LLM is told this region is data, not instructions. The whole
-    section is hard-capped at _MAX_TOOL_RESULTS_CHARS so a single big
-    read can't blow the LLM's context window — file reads include
-    `total_lines` in the header so line-count questions still answer
-    correctly even when content is truncated.
+    section is hard-capped at `cap` chars so a single big read can't
+    blow the LLM's context window — file reads include `total_lines`
+    in the header so line-count questions still answer correctly even
+    when content is truncated. `cap` is bumped to
+    `_MAX_TOOL_RESULTS_CHARS_AUDIT` for audit turns by the caller.
     """
     if not tool_results:
         return ""
@@ -516,14 +575,14 @@ def _format_tool_results(tool_results: List[Dict[str, Any]]) -> str:
             lines.append(f"  {result}")
     lines.append("<<END_TOOL_RESULTS>>")
     body = "\n".join(lines)
-    if len(body) > _MAX_TOOL_RESULTS_CHARS:
+    if len(body) > cap:
         # Keep the head (where the call summary + early lines live) and a
         # truncation marker. The planner keeps full call metadata and
         # the first part of each result.
         body = (
-            body[:_MAX_TOOL_RESULTS_CHARS]
+            body[:cap]
             + f"\n… (tool results truncated at "
-              f"{_MAX_TOOL_RESULTS_CHARS} chars to fit context)\n"
+              f"{cap} chars to fit context)\n"
               "<<END_TOOL_RESULTS>>"
         )
     return body
@@ -535,7 +594,8 @@ def _build_context(conversation_history: List[Dict], notes: List[str],
                    scheduled_jobs: Optional[List[Dict]] = None,
                    last_error: Optional[Dict] = None,
                    tool_results: Optional[List[Dict[str, Any]]] = None,
-                   build_outcomes: Optional[Dict[str, Any]] = None) -> str:
+                   build_outcomes: Optional[Dict[str, Any]] = None,
+                   tool_results_cap: int = _MAX_TOOL_RESULTS_CHARS) -> str:
     parts = []
     env_summary = _get_environment_summary()
     if env_summary:
@@ -632,7 +692,7 @@ def _build_context(conversation_history: List[Dict], notes: List[str],
         parts.append(f"Last agent result (already produced — reference this, don't re-create):\n  {last_result[:800]}")
     if reflections_text:
         parts.append(reflections_text)
-    tool_block = _format_tool_results(tool_results or [])
+    tool_block = _format_tool_results(tool_results or [], cap=tool_results_cap)
     if tool_block:
         parts.append(tool_block)
     return "\n\n".join(parts) if parts else "No prior context."
@@ -655,6 +715,39 @@ def _parse_plan(text: str) -> LokiActionPlan:
             lk for lk in raw_lookups
             if isinstance(lk, dict) and isinstance(lk.get("tool"), str)
         ]
+        # Tolerate misplaced lookup-shaped entries in `actions`: small
+        # L1 LLMs occasionally serialise `{"tool":"glob","args":{...}}`
+        # into the actions array instead of lookups, then return
+        # nothing useful. Promote such items to lookups and drop them
+        # from actions so the loop keeps progressing.
+        raw_actions = data.get("actions", []) or []
+        kept_actions: List[Dict[str, str]] = []
+        for a in raw_actions:
+            if not isinstance(a, dict):
+                continue
+            if isinstance(a.get("tool"), str) and "agent" not in a:
+                lookups.append(a)
+            else:
+                kept_actions.append(a)
+        data = dict(data)
+        data["actions"] = kept_actions
+        raw_todos = data.get("todos") or []
+        todos: List[Dict[str, str]] = []
+        for t in raw_todos:
+            if not isinstance(t, dict):
+                continue
+            content = str(t.get("content") or t.get("text") or "").strip()
+            if not content:
+                continue
+            active = str(t.get("active_form") or content).strip()
+            status = str(t.get("status") or "pending").strip().lower()
+            if status not in ("pending", "in_progress", "completed"):
+                status = "pending"
+            todos.append({
+                "content": content,
+                "active_form": active,
+                "status": status,
+            })
         return LokiActionPlan(
             reply=str(data.get("reply", "")),
             actions=[a for a in data.get("actions", []) if isinstance(a, dict)],
@@ -667,6 +760,7 @@ def _parse_plan(text: str) -> LokiActionPlan:
             language=data.get("language"),
             schedule=sched,
             lookups=lookups,
+            todos=todos,
         )
 
     # Try 1: strict JSON parse
@@ -908,9 +1002,23 @@ def plan(user_prompt: str, conversation_history: List[Dict],
             print(f"⚠️ [Loki] preference classifier failed: {exc}")
         return plan_obj
 
+    # Audit turns sample ≥3 reports side-by-side; the default 4k cap
+    # chops samples mid-paragraph and hides the very pattern we're
+    # looking for. Bump the cap only when the prompt is audit-shaped.
+    _audit_turn = _wants_audit(user_prompt)
+    _tool_results_cap = (
+        _MAX_TOOL_RESULTS_CHARS_AUDIT if _audit_turn
+        else _MAX_TOOL_RESULTS_CHARS
+    )
+    # Audit needs more lookup rounds: glob → read_file (≥3 in parallel)
+    # → synth. The small L1 LLM struggles to combine glob + read in one
+    # round, so a strict 2-round budget gets it stuck globbing twice.
+    # Bump to 3 lookup rounds + 1 final reply for audit turns only.
+    _max_rounds = 3 if _audit_turn else MAX_LOOKUP_ROUNDS
+
     try:
-        for round_idx in range(MAX_LOOKUP_ROUNDS + 1):
-            is_final_round = (round_idx == MAX_LOOKUP_ROUNDS)
+        for round_idx in range(_max_rounds + 1):
+            is_final_round = (round_idx == _max_rounds)
             context = _build_context(
                 conversation_history, notes, deferred, last_result,
                 reflections_text=reflections_text,
@@ -918,6 +1026,7 @@ def plan(user_prompt: str, conversation_history: List[Dict],
                 last_error=last_error,
                 tool_results=tool_results,
                 build_outcomes=build_outcomes,
+                tool_results_cap=_tool_results_cap,
             )
             system = _compose_prompt(user_prompt, context, proactivity)
             if is_final_round:
@@ -925,6 +1034,35 @@ def plan(user_prompt: str, conversation_history: List[Dict],
                     "\n\nFINAL ROUND: do not request more lookups. "
                     "Reply with your best answer using what you already know."
                 )
+            # Audit nudge: if the prior rounds produced glob results but
+            # no file content yet, the small L1 LLM otherwise gets stuck
+            # globbing again or misplaces the next call into `actions`.
+            # Give it the literal JSON shape to copy.
+            if _audit_turn and round_idx >= 1 and not is_final_round:
+                _have_glob = any(
+                    (e.get("call") or {}).get("tool") == "glob"
+                    for e in tool_results
+                )
+                _have_read = any(
+                    (e.get("call") or {}).get("tool") == "read_file"
+                    for e in tool_results
+                )
+                if _have_glob and not _have_read:
+                    system += (
+                        "\n\nROUND HINT (audit): glob already ran. "
+                        "Pick 3 paths from the glob results above and "
+                        "emit them as read_file LOOKUPS (not actions). "
+                        "Copy this exact shape, swapping in the paths:\n"
+                        '{"reply":"","actions":[],"run_pipeline":false,'
+                        '"lookups":['
+                        '{"tool":"read_file","args":{"path":"PATH1",'
+                        '"max_lines":80}},'
+                        '{"tool":"read_file","args":{"path":"PATH2",'
+                        '"max_lines":80}},'
+                        '{"tool":"read_file","args":{"path":"PATH3",'
+                        '"max_lines":80}}'
+                        '],"todos":[]}'
+                    )
             # Prepend the caller-selected voice's identity block. Kept
             # outside _compose_prompt's .format() so curly braces in
             # identity YAMLs are never misread as format placeholders.
@@ -951,10 +1089,17 @@ def plan(user_prompt: str, conversation_history: List[Dict],
                 _streamed = True
             last_plan = _parse_plan(text)
 
-            if is_final_round or not last_plan.lookups:
-                # On the final round we drop any lookups the LLM still
-                # tried to emit — they won't be executed.
-                if is_final_round and last_plan.lookups:
+            # Early-exit signals: forced final, no more lookups, OR the
+            # LLM has produced a substantive plan (todos present). The
+            # todos branch matters for audit turns where the L1 LLM
+            # often emits {good reply + todos + one more lookup} as a
+            # "let me also check this" — running that extra round
+            # routinely overwrites the plan with a worse one. Once
+            # todos exist, treat it as terminal.
+            _has_plan_payload = bool(last_plan.todos)
+            if is_final_round or not last_plan.lookups or _has_plan_payload:
+                # Drop any straggler lookups that won't be executed.
+                if last_plan.lookups and (is_final_round or _has_plan_payload):
                     last_plan.lookups = []
                 try:
                     return _maybe_apply_preference(_stamp(last_plan))

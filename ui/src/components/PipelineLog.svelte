@@ -277,6 +277,15 @@
     const outputGroups = {};
     let currentLokiTurn = null;
     let currentAgentGroup = null;
+    // Track whether any non-chat agent activity has occurred since the
+    // last user message. Used to suppress trailing chat-only
+    // task_complete events (defensive — the runtime stopped emitting
+    // these as of 2026-04-28, but legacy sessions and any future
+    // emit paths fall through this filter).
+    let turnHadAgentActivity = false;
+    const NONCHAT_AGENTS = new Set(['planner', 'researcher', 'architect',
+      'coder', 'tester', 'executor', 'analyst', 'triage', 'writer',
+      'emailer', 'learner']);
 
     for (let i = 0; i < eventList.length; i++) {
       const event = eventList[i];
@@ -284,12 +293,28 @@
       // User messages
       if (event.agent === 'user') {
         currentAgentGroup = null;
+        turnHadAgentActivity = false;
         items.push({
           type: 'user_turn',
           message: event.content,
           timestamp: event.timestamp,
           key: `user-${i}`,
         });
+        continue;
+      }
+      if (NONCHAT_AGENTS.has(event.agent)) {
+        turnHadAgentActivity = true;
+      } else if (event.event_type === 'output_written'
+                 || event.event_type === 'file_edit') {
+        turnHadAgentActivity = true;
+      }
+      // Suppress task_complete from chat-only turns (no task was
+      // attempted — Loki's reply is the whole turn). Pipeline-emitted
+      // task_complete carries metadata.task_slug; chat-emitted ones
+      // don't, so that's the additional safeguard.
+      if (event.event_type === 'task_complete'
+          && !turnHadAgentActivity
+          && !event.metadata?.task_slug) {
         continue;
       }
 

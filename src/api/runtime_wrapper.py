@@ -3679,6 +3679,31 @@ class EventEmittingRuntime(PARuntime):
             # Emit Loki's reply IMMEDIATELY — user sees this right away
             self._emit_to_ctx(ctx, "agent_message", agent="loki", content=action_plan.reply)
 
+            # Loki proposed in-conversation todos — persist them as the
+            # session's plan and emit a todo_state_change event so the
+            # UI's TodoPanel renders them live. Lighter than a Focus /
+            # pipeline; the user can amend, dispatch, or dismiss them
+            # in the next turn. Tolerant of missing session_id (CLI
+            # mode, tests) — write_todos() no-ops without one.
+            if getattr(action_plan, "todos", None) and ctx.session_id:
+                try:
+                    from src.api.todo_events import write_todos
+                    todos_payload = [
+                        {**t, "owner": "loki"}
+                        for t in action_plan.todos
+                    ]
+                    write_todos(
+                        ctx.session_id, todos_payload, owner="loki",
+                        emit=lambda sid, b, a, o:
+                            self._emit_todo_change(ctx, sid, b, a, o),
+                    )
+                    print(
+                        f"📋 [Loki] persisted {len(todos_payload)} todo(s) "
+                        f"from chat plan"
+                    )
+                except Exception as exc:
+                    print(f"⚠️ [Loki] todo persistence failed: {exc}")
+
             # Scheduler intent: Loki flagged a temporal request → create the
             # job via SchedulerSkill. We emit a structured schedule_created
             # event so the frontend can render a card inline, AND a plain
@@ -4070,14 +4095,24 @@ class EventEmittingRuntime(PARuntime):
 
             # Analyst fallback: if the query looks like an analysis request
             # but Loki didn't dispatch the analyst, inject it.
-            _analyst_keywords = ("analy", "health", "status", "diagnos",
+            #
+            # Tightened 2026-04-28: dropped over-broad terms ("task",
+            # "tasks", "system", "report", "load", "resource",
+            # "resources") that fired on casual chat ("we have a
+            # powerful git agent", "show me the upgrade documents")
+            # and pulled the analyst into Gold-mode turns where the
+            # user wasn't asking for observability. Skip the fallback
+            # entirely at proactivity 1 (Gold/chat) so the planner LLM
+            # stays in charge — the keyword scan still runs in
+            # Active/Root modes where proactive observability is the
+            # point.
+            _analyst_keywords = ("analy", "health", "diagnos",
                                  "monitor", "metric", "observ",
-                                 "report", "cpu", "memory", "usage",
-                                 "task", "tasks", "load", "system",
-                                 "resource", "resources", "metrics")
+                                 "cpu utili", "memory utili", "metrics")
             _wants_analyst = any(kw in _lower for kw in _analyst_keywords)
             _has_analyst = any(a.get("agent") == "analyst" for a in action_plan.actions)
-            if _wants_analyst and not _has_analyst:
+            if (_wants_analyst and not _has_analyst
+                    and self._proactivity >= 2):
                 action_plan.actions.append({"agent": "analyst", "task": stripped})
                 print(f"🔍 [Loki] Analyst fallback: injected analyst for query: {stripped[:60]}")
 
@@ -4147,20 +4182,34 @@ class EventEmittingRuntime(PARuntime):
             # (including a researcher fallback surfaced as RuntimeError),
             # report task_complete with success=False and attach the first
             # error so the UI can render it.
-            task_succeeded = not action_failures
-            complete_content = action_plan.reply
-            if not task_succeeded:
-                first = action_failures[0]
-                complete_content = (
-                    f"{action_plan.reply}\n\n"
-                    f"⚠️ {first['agent']} failed: {first['error']}"
-                )
-            self._emit_to_ctx(ctx, "task_complete", agent="system",
-                              content=complete_content,
-                              success=task_succeeded, task_id=task_id)
-            self._record_task(task_id, stripped,
-                              "complete" if task_succeeded else "failed",
-                              " → ".join(agents_used), task_start)
+            #
+            # Chat-only turns — no actions dispatched, no pipeline, no
+            # failures — emit nothing. Loki's reply already landed at
+            # line 3680; rendering a "✓ Task Complete" divider under
+            # casual chat ("Hello, Loki.") was confusing in Gold mode
+            # because it implies a task was attempted when none was.
+            chat_only = (
+                not agents_used
+                and not action_failures
+            )
+            if chat_only:
+                self._record_task(task_id, stripped, "chat",
+                                  "", task_start)
+            else:
+                task_succeeded = not action_failures
+                complete_content = action_plan.reply
+                if not task_succeeded:
+                    first = action_failures[0]
+                    complete_content = (
+                        f"{action_plan.reply}\n\n"
+                        f"⚠️ {first['agent']} failed: {first['error']}"
+                    )
+                self._emit_to_ctx(ctx, "task_complete", agent="system",
+                                  content=complete_content,
+                                  success=task_succeeded, task_id=task_id)
+                self._record_task(task_id, stripped,
+                                  "complete" if task_succeeded else "failed",
+                                  " → ".join(agents_used), task_start)
         except Exception as e:
             self._emit_to_ctx(ctx, "error", agent="system", content=str(e))
             self._record_task(task_id, stripped, "failed",
