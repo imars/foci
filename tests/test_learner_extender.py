@@ -12,6 +12,8 @@ from src.agents.learner_extender import (
     _code_safety_violations,
     _extract_json,
     _evaluate_code,
+    _format_pair_diff,
+    _format_per_pair_feedback,
     _parse_op_name,
     apply_proposal,
     apply_detector,
@@ -1115,3 +1117,91 @@ def test_max_retries_zero_means_no_retry():
     assert not result.solves_training
     assert result.n_attempts == 1
     assert llm.invoke.call_count == 1
+
+
+
+# ---------- Cell-level diff feedback (retry-tuning) ----------
+
+
+def test_format_pair_diff_no_diffs_returns_marker():
+    expected = [[1, 2], [3, 4]]
+    got = [[1, 2], [3, 4]]
+    out = _format_pair_diff(expected, got)
+    assert "no cell-level diff" in out
+
+
+def test_format_pair_diff_lists_mismatches():
+    expected = [[1, 2], [3, 4]]
+    got = [[1, 9, ], [3, 4]]
+    out = _format_pair_diff(expected, got)
+    # Header + one diff line; format `(r, c): ev → gv`
+    assert "got != expected" in out
+    assert "(0, 1): 2 → 9" in out
+
+
+def test_format_pair_diff_caps_at_max_diffs_with_summary():
+    # 5x5 entirely-different output; cap to 3 visible diffs
+    expected = [[0] * 5 for _ in range(5)]
+    got = [[1] * 5 for _ in range(5)]
+    out = _format_pair_diff(expected, got, max_diffs=3)
+    # First 3 listed
+    assert "(0, 0): 0 → 1" in out
+    assert "(0, 1): 0 → 1" in out
+    assert "(0, 2): 0 → 1" in out
+    # Truncation summary mentions the remaining count (25 total - 3 = 22)
+    assert "and 22 more" in out
+
+
+def test_format_pair_diff_handles_shape_mismatch():
+    expected = [[1, 2], [3, 4]]
+    got = [[1, 2, 3]]
+    out = _format_pair_diff(expected, got)
+    assert "shape mismatch" in out
+    assert "2×2" in out and "1×3" in out
+
+
+def test_format_pair_diff_handles_none_got():
+    out = _format_pair_diff([[1, 2]], None)
+    assert "no output" in out
+
+
+def test_format_per_pair_feedback_includes_diff_for_missed_pair_only():
+    # Pair 1 matched, pair 2 missed
+    train_pairs = [
+        {"input": [[0]], "output": [[1]]},
+        {"input": [[0]], "output": [[2]]},
+    ]
+    per_pair = [
+        {"matched": True, "output": [[1]]},
+        {"matched": False, "output": [[5]]},
+    ]
+    fb = _format_per_pair_feedback(train_pairs, per_pair)
+    # Pair 1 (matched) should NOT have a Diff section
+    assert "MATCHED" in fb and "MISSED" in fb
+    pair1, pair2 = fb.split("Pair 2 [MISSED]")
+    assert "Diff" not in pair1
+    # Pair 2 (missed) gets the diff
+    assert "Diff (cells where got != expected):" in pair2
+    assert "(0, 0): 2 → 5" in pair2
+
+
+def test_format_per_pair_feedback_handles_runtime_error_pair():
+    # Pair raised at runtime — no `output`, just `error`. Should include
+    # the error line and skip the diff (no got to diff against).
+    train_pairs = [{"input": [[0]], "output": [[1]]}]
+    per_pair = [{"matched": False, "error": "ValueError: boom"}]
+    fb = _format_per_pair_feedback(train_pairs, per_pair)
+    assert "Error:    ValueError: boom" in fb
+    assert "Diff" not in fb
+
+
+# ---------- max_retries default is 4 (was 2 pre-tuning) ----------
+
+
+def test_propose_primitive_default_max_retries_is_four():
+    """Pin the new default budget — 5 total attempts (1 initial + 4
+    retries). The 2026-04-30 verification batch had partial-match
+    proposals that stagnated at the previous max_retries=2 cap."""
+    import inspect
+    sig = inspect.signature(LearnerExtender.propose_primitive)
+    assert sig.parameters["max_retries"].default == 4
