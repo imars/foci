@@ -22,6 +22,7 @@ from src.api.loki_planner import (
     plan as loki_plan,
     LokiActionPlan,
     _wants_build as _planner_wants_build,
+    AFFIRMATION_PHRASES as _PLANNER_AFFIRMATION_PHRASES,
 )
 from src.scheduler.engine import SchedulerEngine
 from src.scheduler.store import JobStore
@@ -347,12 +348,11 @@ def _augment_brief_with_todos(base_query: str, todos: list) -> str:
     todo_lines = [f"{i}. {c}" for i, c in enumerate(contents, start=1)]
     base_clean = (base_query or "").strip()
     # Skip the trailing context entirely when base_query is empty or just
-    # an affirmation — adding "(Original prompt: 'yes')" is noise.
+    # an affirmation — adding "(Original prompt: 'yes')" is noise. The
+    # canonical affirmation list lives in loki_planner so the regex
+    # detector and this exact-match check stay in sync.
     suffix = ""
-    if base_clean and base_clean.lower() not in {
-        "yes", "yep", "yeah", "ok", "okay", "sure", "go", "do it",
-        "let's go", "lets go", "make it so", "proceed", "continue",
-    }:
+    if base_clean and base_clean.lower() not in _PLANNER_AFFIRMATION_PHRASES:
         suffix = (
             f"\n\n(Original chat prompt that approved this plan: "
             f"{base_clean!r})"
@@ -4078,6 +4078,13 @@ class EventEmittingRuntime(PARuntime):
             # session because it has no prior build to anchor them to —
             # but the gate already provides that anchor (the loki-owned
             # todos), so the affirmation IS substantive in this context.
+            # `_existing_loki_todos` deliberately gates the post-confirm
+            # dispatch: if the user manually deleted their plan via the
+            # API between turn N (gate fired) and turn N+1 (this turn),
+            # an affirmation here doesn't auto-launch the pipeline —
+            # there's no plan to honor. The flag still gets cleared
+            # below, so the next turn flows normally and the LLM can
+            # decide whether to dispatch on its own merits.
             _post_gate_confirm = (
                 _plan_review_active_before
                 and not getattr(action_plan, "plan_review_pending", False)

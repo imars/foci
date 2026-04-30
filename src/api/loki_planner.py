@@ -482,6 +482,16 @@ _TEMPORAL_RE = re.compile(
 # Short affirmations like "yes", "go", "do it" — typically confirm a
 # build the user proposed earlier. Include BUILD_GUIDANCE for these even
 # when no build verb appears.
+#
+# AFFIRMATION_PHRASES: canonical set used both by the regex below (for
+# free-form prompt detection) and by the runtime's brief-augmentation
+# helper (which tests for exact-match bare-affirmation noise to skip
+# echoing back as trailing context). Keep both in sync via this set.
+AFFIRMATION_PHRASES = frozenset({
+    "yes", "yep", "yeah", "ok", "okay", "sure", "go", "do it",
+    "sounds good", "let's go", "lets go", "proceed", "continue",
+    "make it so",
+})
 _AFFIRMATION_RE = re.compile(
     r"^\s*(yes|yep|yeah|ok|okay|sure|go|do it|sounds good|let'?s go|"
     r"proceed|continue|make it so)\s*[.!]*\s*$",
@@ -1117,10 +1127,35 @@ def plan(user_prompt: str, conversation_history: List[Dict],
         return plan_obj
 
     # Plan-review gate: detect once at the top of the call. If active,
-    # the loop forces a chat-shape output regardless of the LLM's
-    # choice (defense in depth around the prompt-side instruction).
+    # we short-circuit the entire lookup loop — the gate reply is fully
+    # deterministic (numbered todos + confirmation question), so the LLM
+    # call would only produce text we discard. Skipping it saves
+    # ~100ms-5s per gate turn (cloud / local) plus tokens. The
+    # short-circuit returns BEFORE the lookup loop, keeping the loop's
+    # in-loop force-stamp as a defense-in-depth path that should now
+    # be unreachable in production but still guards anyone who later
+    # reaches into the loop without re-checking the gate.
     _plan_review_gate = _wants_plan_confirmation(
         user_prompt, loki_todos, plan_review_active)
+    if _plan_review_gate:
+        active = _active_loki_todos(loki_todos)
+        rendered = _format_loki_todos_block(active)
+        gate_plan = LokiActionPlan(
+            reply=(
+                "Here's the plan you set up earlier:\n"
+                f"{rendered}\n\n"
+                "Run this plan as-is, amend it, or cancel?"
+            ),
+            run_pipeline=False,
+            actions=[],
+            lookups=[],
+            todos=[],
+            plan_review_pending=True,
+        )
+        try:
+            return _maybe_apply_preference(_stamp(gate_plan))
+        finally:
+            _emit_timing()
 
     # Audit turns sample ≥3 reports side-by-side; the default 4k cap
     # chops samples mid-paragraph and hides the very pattern we're
@@ -1213,21 +1248,12 @@ def plan(user_prompt: str, conversation_history: List[Dict],
                 _streamed = True
             last_plan = _parse_plan(text)
 
-            # Plan-review gate (defense in depth): if the gate is
-            # firing, force the parsed plan to chat-shape regardless of
-            # what the LLM emitted. The runtime trusts plan_review_pending
-            # as the authoritative signal.
-            #
-            # The reply is ALWAYS the deterministic render — small L1
-            # LLMs frequently produce a substantive but non-canonical
-            # reply ("You've outlined a plan to tighten temperature and
-            # add a citation check. Here's what we have so far:") that
-            # omits the numbered list and the confirmation question.
-            # Reliability over voice for this UX moment: the user has
-            # to pick as-is / amend / cancel and needs to see the plan
-            # spelled out plainly. Loki's persona shines elsewhere; the
-            # gate is about clarity.
-            if _plan_review_gate:
+            # Plan-review gate (defense in depth): the top-of-function
+            # short-circuit should have already returned, so this branch
+            # is unreachable in production. Kept as a safety net for any
+            # future refactor that reaches the loop without re-checking
+            # the gate.
+            if _plan_review_gate:  # pragma: no cover
                 last_plan.run_pipeline = False
                 last_plan.actions = []
                 last_plan.lookups = []

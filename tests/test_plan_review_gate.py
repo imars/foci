@@ -166,21 +166,18 @@ def _no_reflections(monkeypatch):
         "src.reflection.engine.format_reflections", lambda _r: "", raising=False)
 
 
-def test_gate_forces_chat_shape_regardless_of_llm(monkeypatch):
-    """Even if the LLM ignores the guidance and returns run_pipeline=true
-    with architect actions, the runtime relies on plan_review_pending —
-    so plan() must force chat-shape before returning."""
+def test_gate_short_circuits_before_llm_call(monkeypatch):
+    """The gate is fully deterministic (numbered todos + canonical
+    confirmation question), so plan() must NOT call the LLM on a
+    gate-firing turn. The fluffy/rogue LLM responses below are never
+    reached because the short-circuit returns first."""
     _no_reflections(monkeypatch)
 
     todos = [_todo("Tighten researcher temperature")]
-    # LLM goes rogue: tries to dispatch architect.
-    rogue = (
-        '{"reply": "On it.",'
-        ' "actions": [{"agent": "architect", "task": "build it"}],'
-        ' "notes": [], "defer": [], "run_pipeline": true,'
-        ' "lookups": [], "todos": []}'
-    )
-    llm = _ScriptedLLM([rogue])
+    # LLM is scripted with a rogue response, but the short-circuit
+    # should return before it's invoked. Empty list = AssertionError
+    # raised inside _ScriptedLLM.invoke if it gets called.
+    llm = _ScriptedLLM([])
 
     plan = loki_planner.plan(
         user_prompt="build from the plan",
@@ -188,43 +185,40 @@ def test_gate_forces_chat_shape_regardless_of_llm(monkeypatch):
         proactivity=1, llm=llm,
         loki_todos=todos, plan_review_active=False,
     )
-    # Force-stamp wins. The runtime trusts plan_review_pending.
+    # Plan shape is force-stamped by the short-circuit constructor.
     assert plan.plan_review_pending is True
     assert plan.run_pipeline is False
     assert plan.actions == []
     assert plan.todos == []
     assert plan.lookups == []
-    # The LLM's reply is OVERWRITTEN with the deterministic render —
-    # reliability over voice for the gate UX. (Pre-fix the LLM's "On
-    # it." would have leaked through; small models then frequently
-    # omit the todo list or the confirmation question.)
+    # Deterministic reply: numbered todos + canonical question.
     assert "Tighten researcher temperature" in plan.reply
     assert "Run this plan as-is, amend it, or cancel?" in plan.reply
-    # Single LLM call: the gate short-circuits the lookup loop.
-    assert len(llm.calls) == 1
+    # ZERO LLM calls — the short-circuit fires before the loop.
+    assert len(llm.calls) == 0, (
+        "gate-firing turn should skip the LLM entirely; the reply is "
+        "deterministic and the LLM call would only produce text we "
+        "discard"
+    )
 
 
 def test_gate_reply_always_deterministic(monkeypatch):
-    """Even when the LLM returns a substantive but non-canonical reply
-    (the actual failure mode observed in the e2e smoke), plan() rewrites
-    it to the canonical numbered list + confirmation question. Reliability
-    over voice for the gate UX."""
+    """The gate reply is fully deterministic (numbered todos + canonical
+    confirmation question). The LLM is never invoked on a gate-firing
+    turn; the reply is constructed in-process from the persisted todos.
+
+    Pre-fix this used to test 'LLM returns a substantive but non-canonical
+    reply, plan() rewrites it' — that path still exists as a defense-in-
+    depth force-stamp inside the loop, but in production we short-circuit
+    before the LLM call. See test_gate_short_circuits_before_llm_call."""
     _no_reflections(monkeypatch)
 
     todos = [
         _todo("Tighten researcher temperature"),
         _todo("Add citation schema check"),
     ]
-    # Substantive LLM reply that nonetheless omits the numbered list
-    # and the confirmation question. This is the regression case from
-    # the live e2e (small L1 model on cerebras/mistral routing).
-    fluffy = (
-        '{"reply": "You\'ve outlined a plan to tighten temperature and '
-        'add a schema check. Here\'s what we have so far:",'
-        ' "actions": [], "notes": [], "defer": [],'
-        ' "run_pipeline": false, "lookups": [], "todos": []}'
-    )
-    llm = _ScriptedLLM([fluffy])
+    # Empty LLM script — invoke would raise AssertionError if called.
+    llm = _ScriptedLLM([])
 
     plan = loki_planner.plan(
         user_prompt="let's go",
@@ -237,22 +231,10 @@ def test_gate_reply_always_deterministic(monkeypatch):
     assert "Tighten researcher temperature" in plan.reply
     assert "Add citation schema check" in plan.reply
     assert "Run this plan as-is, amend it, or cancel?" in plan.reply
-    # The LLM's fluffy lead-in does NOT leak through.
-    assert "Here's what we have so far" not in plan.reply
-
-    # Empty-reply path also lands on the canonical render.
-    empty_llm = _ScriptedLLM([
-        '{"reply": "", "actions": [], "notes": [], "defer": [],'
-        ' "run_pipeline": false, "lookups": [], "todos": []}'
-    ])
-    plan2 = loki_planner.plan(
-        user_prompt="yes",
-        conversation_history=[], notes=[], deferred=[],
-        proactivity=1, llm=empty_llm,
-        loki_todos=todos, plan_review_active=False,
-    )
-    assert "Tighten researcher temperature" in plan2.reply
-    assert "Run this plan as-is, amend it, or cancel?" in plan2.reply
+    # Status indicators are visible.
+    assert "[pending]" in plan.reply
+    # No LLM was consulted.
+    assert len(llm.calls) == 0
 
 
 def test_gate_inactive_when_already_answered(monkeypatch):
