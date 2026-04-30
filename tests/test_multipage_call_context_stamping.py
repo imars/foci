@@ -17,7 +17,7 @@ orchestrator is entering the expected context on each dispatch.
 """
 from __future__ import annotations
 
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -92,7 +92,7 @@ def _make_harness(tmp_path, monkeypatch):
 
     rt._record_task = MagicMock()
     rt._append_build_outcome = MagicMock()
-    rt._save_pipeline_result = MagicMock()
+    rt._save_pipeline_result = AsyncMock()
     rt._teardown_bus = MagicMock()
 
     return rt, ctx, captured_contexts

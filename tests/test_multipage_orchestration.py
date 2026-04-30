@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -214,7 +214,7 @@ class TestMultiPageFanOut:
         # save_pipeline_result / teardown_bus).
         rt._record_task = MagicMock()
         rt._append_build_outcome = MagicMock()
-        rt._save_pipeline_result = MagicMock()
+        rt._save_pipeline_result = AsyncMock()
         rt._teardown_bus = MagicMock()
 
         return rt, ctx, call_log, store, session_id

@@ -5031,7 +5031,7 @@ class EventEmittingRuntime(PARuntime):
                     f"session:{ctx.session_id}" if ctx.session_id else None
                 ),
             )
-            self._save_pipeline_result(result, session_id=ctx.session_id)
+            await self._save_pipeline_result(result, session_id=ctx.session_id)
             # Write reflection journal entry (post-completion, non-blocking)
             try:
                 from src.reflection.journal import append_entry
@@ -5365,7 +5365,7 @@ class EventEmittingRuntime(PARuntime):
             # Persist session memory from the composition run so a
             # follow-up conversational turn can iterate on the site.
             if per_run:
-                self._save_pipeline_result(
+                await self._save_pipeline_result(
                     per_run[-1], session_id=ctx.session_id)
         except BaseException as e:
             status = "failed"
@@ -5465,34 +5465,45 @@ class EventEmittingRuntime(PARuntime):
 
         return task_id
 
-    def _save_pipeline_result(self, result: Dict[str, Any],
-                              session_id: Optional[str] = None) -> None:
-        mem = self._get_memory()
-        output_file = result.get("output_file", "")
-        task_slug = result.get("task_slug", "")
-        target_filename = result.get("target_filename", "")
+    async def _save_pipeline_result(self, result: Dict[str, Any],
+                                    session_id: Optional[str] = None) -> None:
+        # Per-session lock makes the seven loki_last_* writes atomic
+        # relative to other pipeline completions for the same session.
+        # Without it, two pipelines finishing concurrently can interleave
+        # writes and leave session memory in a half-N, half-N+1 state
+        # (e.g. loki_last_output_path from one run, loki_last_source from
+        # another). The same lock guards run_task's planner+dispatch, so
+        # _load_context in the next turn also sees a consistent snapshot.
+        # Callers (_run_pipeline_background, _run_multipage_pipeline) run
+        # in their own asyncio.create_task and never hold this lock at
+        # call time, so there's no self-deadlock.
+        async with self._session_lock(session_id):
+            mem = self._get_memory()
+            output_file = result.get("output_file", "")
+            task_slug = result.get("task_slug", "")
+            target_filename = result.get("target_filename", "")
 
-        # Read actual source code from the output file for iterative context
-        source_code = result.get("source_code") or ""
-        if not source_code and output_file:
-            try:
-                from pathlib import Path
-                p = Path(output_file)
-                if p.exists() and p.stat().st_size < 50_000:
-                    source_code = p.read_text(encoding="utf-8", errors="replace")
-            except Exception:
-                pass
+            # Read actual source code from the output file for iterative context
+            source_code = result.get("source_code") or ""
+            if not source_code and output_file:
+                try:
+                    from pathlib import Path
+                    p = Path(output_file)
+                    if p.exists() and p.stat().st_size < 50_000:
+                        source_code = p.read_text(encoding="utf-8", errors="replace")
+                except Exception:
+                    pass
 
-        # Save rich context so follow-up builds can iterate on prior output
-        mem.set(self._ctx_key("loki_last_result", session_id),
-                f"Pipeline completed: {output_file}, success={result.get('success', False)}")
-        mem.set(self._ctx_key("loki_last_source", session_id), source_code[:8000] if source_code else "")
-        mem.set(self._ctx_key("loki_last_slug", session_id), task_slug)
-        mem.set(self._ctx_key("loki_last_filename", session_id), target_filename)
-        mem.set(self._ctx_key("loki_last_output_path", session_id), output_file)
-        mem.set(self._ctx_key("loki_last_version", session_id), result.get("output_version", 0))
-        # Sub-project carry (routing audit §5.2): persist so the next
-        # turn's iterative-mode block can restore it when the prompt
-        # doesn't re-name the nested path.
-        mem.set(self._ctx_key("loki_last_sub_project", session_id),
-                result.get("sub_project") or "")
+            # Save rich context so follow-up builds can iterate on prior output
+            mem.set(self._ctx_key("loki_last_result", session_id),
+                    f"Pipeline completed: {output_file}, success={result.get('success', False)}")
+            mem.set(self._ctx_key("loki_last_source", session_id), source_code[:8000] if source_code else "")
+            mem.set(self._ctx_key("loki_last_slug", session_id), task_slug)
+            mem.set(self._ctx_key("loki_last_filename", session_id), target_filename)
+            mem.set(self._ctx_key("loki_last_output_path", session_id), output_file)
+            mem.set(self._ctx_key("loki_last_version", session_id), result.get("output_version", 0))
+            # Sub-project carry (routing audit §5.2): persist so the next
+            # turn's iterative-mode block can restore it when the prompt
+            # doesn't re-name the nested path.
+            mem.set(self._ctx_key("loki_last_sub_project", session_id),
+                    result.get("sub_project") or "")
