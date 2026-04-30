@@ -1126,3 +1126,204 @@ def test_mcp_server_subprocess_developer_lifecycle_round_trip(tmp_path):
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait()
+
+
+# ── developer_spawn(backend="a2a"): SSRF guard ──────────────────────────────
+
+
+def test_a2a_spawn_rejects_loopback_url(reset_sub_developer, capsys):
+    """An attacker-steered prompt that drives the Developer to call
+    developer_spawn(backend='a2a', a2a_url='http://127.0.0.1:9999/')
+    must be refused. Without the SSRF guard, the A2A backend would
+    happily fetch /.well-known/agent-card.json from whatever's listening
+    on that port (internal services, dev tools, …) and feed the response
+    back as agent text."""
+    res = developer_mcp_server.developer_spawn(
+        backend="a2a", a2a_url="http://127.0.0.1:9999/",
+    )
+    assert res["ok"] is False
+    assert res["session_id"] is None
+    assert "private/loopback/link-local" in res["error"]
+    assert "[foci-mcp] developer_spawn" in capsys.readouterr().err
+
+
+def test_a2a_spawn_rejects_aws_metadata_url(reset_sub_developer):
+    """The classic SSRF target: AWS IMDS at 169.254.169.254 (link-local
+    range, 169.254.0.0/16). Reaching it from an EC2-hosted Foci instance
+    leaks IAM role credentials."""
+    res = developer_mcp_server.developer_spawn(
+        backend="a2a", a2a_url="http://169.254.169.254/latest/meta-data/",
+    )
+    assert res["ok"] is False
+    assert "169.254.169.254" in res["error"]
+
+
+def test_a2a_spawn_rejects_rfc1918_url(reset_sub_developer):
+    """Rejects RFC1918 ranges — 10/8, 172.16/12, 192.168/16."""
+    res = developer_mcp_server.developer_spawn(
+        backend="a2a", a2a_url="http://10.0.0.1/",
+    )
+    assert res["ok"] is False
+    assert "10.0.0.1" in res["error"]
+
+    res = developer_mcp_server.developer_spawn(
+        backend="a2a", a2a_url="http://192.168.1.1/",
+    )
+    assert res["ok"] is False
+    assert "192.168.1.1" in res["error"]
+
+    res = developer_mcp_server.developer_spawn(
+        backend="a2a", a2a_url="http://172.16.0.1/",
+    )
+    assert res["ok"] is False
+    assert "172.16.0.1" in res["error"]
+
+
+def test_a2a_spawn_rejects_ipv6_loopback(reset_sub_developer):
+    """IPv6 ::1 is the loopback equivalent and must be refused."""
+    res = developer_mcp_server.developer_spawn(
+        backend="a2a", a2a_url="http://[::1]:9999/",
+    )
+    assert res["ok"] is False
+    assert "::1" in res["error"]
+
+
+def test_a2a_spawn_rejects_non_http_scheme(reset_sub_developer):
+    """`file://`, `gopher://`, `ftp://` etc. are SSRF-adjacent vectors
+    even when the host looks public. Refuse on scheme alone."""
+    res = developer_mcp_server.developer_spawn(
+        backend="a2a", a2a_url="file:///etc/passwd",
+    )
+    assert res["ok"] is False
+    assert "scheme" in res["error"].lower()
+
+
+def test_a2a_spawn_rejects_localhost_hostname(reset_sub_developer):
+    """`localhost` resolves to 127.0.0.1 / ::1 — must be refused even
+    by name, not just by IP literal."""
+    res = developer_mcp_server.developer_spawn(
+        backend="a2a", a2a_url="http://localhost:8080/",
+    )
+    assert res["ok"] is False
+    assert "private/loopback/link-local" in res["error"]
+
+
+def test_a2a_spawn_allow_local_permits_loopback(
+    reset_sub_developer, monkeypatch,
+):
+    """`allow_local=True` is the explicit-intent escape hatch. Tests
+    + local dev workflows can opt back into 127.0.0.1 without weakening
+    the default policy."""
+    # Stub A2ABackend so we don't actually hit the network — we just
+    # want to verify the guard didn't refuse before construction.
+    from src.agents import a2a_backend as a2a_module
+
+    constructed = []
+
+    class StubA2A:
+        def __init__(self, name, base_url, auth_header=None, **_kwargs):
+            self.name = name
+            self.base_url = base_url
+            self.auth_header = auth_header
+            constructed.append(self)
+
+        def send(self, session, prompt, run_argv):
+            return "stub"
+
+    monkeypatch.setattr(a2a_module, "A2ABackend", StubA2A)
+
+    res = developer_mcp_server.developer_spawn(
+        backend="a2a",
+        a2a_url="http://127.0.0.1:9999/",
+        allow_local=True,
+    )
+    assert res["ok"] is True
+    assert res["session_id"] is not None
+    assert len(constructed) == 1
+    assert constructed[0].base_url == "http://127.0.0.1:9999/"
+
+
+def test_a2a_spawn_public_hostname_passes_guard(
+    reset_sub_developer, monkeypatch,
+):
+    """Public hostnames pass the guard. We patch socket.getaddrinfo to
+    return a deterministic public IP so the test doesn't depend on
+    actually resolving DNS at test time, and stub A2ABackend so we
+    don't hit the network. The guard's job is to allow the construction
+    to proceed; what happens after is the backend's concern."""
+    import socket as _socket
+    from src.agents import a2a_backend as a2a_module
+    from src.runtime import developer_mcp_server as srv
+
+    def fake_getaddrinfo(host, port, *args, **kwargs):
+        # Pretend the host resolves to 93.184.216.34 (example.com's
+        # canonical public IP, way out in non-private space).
+        return [(
+            _socket.AF_INET, _socket.SOCK_STREAM, 0, "",
+            ("93.184.216.34", 0),
+        )]
+
+    # Patch in the *server* module's namespace, where `socket` was
+    # imported.
+    monkeypatch.setattr(srv.socket, "getaddrinfo", fake_getaddrinfo)
+
+    constructed = []
+
+    class StubA2A:
+        def __init__(self, name, base_url, auth_header=None, **_kwargs):
+            self.name = name
+            self.base_url = base_url
+            constructed.append(self)
+
+        def send(self, session, prompt, run_argv):
+            return "stub"
+
+    monkeypatch.setattr(a2a_module, "A2ABackend", StubA2A)
+
+    res = developer_mcp_server.developer_spawn(
+        backend="a2a", a2a_url="https://peer.example.com/",
+    )
+    assert res["ok"] is True
+    assert res["session_id"] is not None
+    assert len(constructed) == 1
+
+
+def test_a2a_spawn_unresolvable_host_is_refused(reset_sub_developer):
+    """If a hostname doesn't resolve at all, refuse it — an attacker
+    might rely on resolution failing in our env but succeeding behind
+    the firewall (DNS-rebinding / split-horizon attack surface).
+    `allow_local=True` is the escape hatch for deliberate cases."""
+    # Use a deliberately-bogus TLD that won't exist anywhere.
+    res = developer_mcp_server.developer_spawn(
+        backend="a2a",
+        a2a_url="http://this-host-cannot-resolve.invalid/",
+    )
+    assert res["ok"] is False
+    assert "did not resolve" in res["error"]
+
+
+def test_ssrf_check_helper_categorizes_each_user_named_range():
+    """Direct unit test against the helper for each of the user-stated
+    ranges. Useful as a tight pin if anyone refactors the SSRF guard
+    without touching the integration tests."""
+    helper = developer_mcp_server._ssrf_check_a2a_url
+    # All these should be refused with allow_local=False:
+    refusal_cases = [
+        "http://127.0.0.1/",         # loopback
+        "http://10.5.5.5/",           # 10/8
+        "http://172.16.0.5/",         # 172.16/12
+        "http://192.168.10.10/",      # 192.168/16
+        "http://169.254.169.254/",    # link-local
+        "http://[::1]/",              # IPv6 loopback
+        "http://[fe80::1]/",          # IPv6 link-local
+        "http://[fc00::1]/",          # IPv6 ULA
+    ]
+    for url in refusal_cases:
+        err = helper(url, allow_local=False)
+        assert err is not None, f"{url} should be refused but wasn't"
+
+    # And every one of them should pass when allow_local=True.
+    for url in refusal_cases:
+        assert helper(url, allow_local=True) is None, (
+            f"{url} should be permitted under allow_local=True"
+        )
