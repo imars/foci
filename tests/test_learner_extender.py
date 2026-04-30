@@ -177,6 +177,170 @@ def test_safety_handles_unparseable_input_gracefully():
     assert isinstance(v, list)
 
 
+# ---------- scipy.ndimage allowlist ----------
+# 2026-04-30 verification batch had a viable mirror_components_axis
+# proposal banned because it used `from scipy.ndimage import label`.
+# scipy.ndimage is now allowlisted (it's pure-array numerics — no
+# file-I/O or C-ext surface like scipy.io / scipy.linalg).
+
+
+def test_safety_allows_scipy_ndimage_import():
+    v = _code_safety_violations(
+        "import scipy.ndimage\n"
+        "def _op_f(g, p):\n"
+        "    labeled, n = scipy.ndimage.label(g != 0)\n"
+        "    return g")
+    assert not v, f"`import scipy.ndimage` must not ban: {v}"
+
+
+def test_safety_allows_from_scipy_ndimage_import():
+    v = _code_safety_violations(
+        "from scipy.ndimage import label\n"
+        "def _op_f(g, p):\n"
+        "    return g")
+    assert not v, f"`from scipy.ndimage import label` must not ban: {v}"
+
+
+def test_safety_allows_scipy_ndimage_aliased():
+    v = _code_safety_violations(
+        "import scipy.ndimage as ndi\n"
+        "def _op_f(g, p):\n"
+        "    return g")
+    assert not v
+
+
+def test_safety_still_bans_broad_scipy_import():
+    """`import scipy` (without .ndimage) is still banned — that exposes
+    scipy.io, scipy.linalg, etc. via attribute access once submodules
+    happen to be loaded."""
+    v = _code_safety_violations("import scipy")
+    assert v
+
+
+def test_safety_still_bans_other_scipy_submodules():
+    for line in (
+            "import scipy.io",
+            "import scipy.linalg",
+            "import scipy.fft",
+            "from scipy.io import loadmat",
+            "from scipy.linalg import inv",
+    ):
+        v = _code_safety_violations(line)
+        assert v, f"`{line}` should still ban"
+
+
+def test_evaluate_code_runs_with_scipy_ndimage():
+    """End-to-end: a proposal that uses scipy.ndimage.label to find
+    connected components should execute cleanly under the new
+    namespace."""
+    code = (
+        "def _op_count_components(grid, params):\n"
+        "    mask = (grid != 0).astype(int)\n"
+        "    _, n = scipy.ndimage.label(mask)\n"
+        "    out = grid.copy()\n"
+        "    out[0, 0] = n\n"
+        "    return out\n"
+    )
+    train = [_pair(
+        [[1, 0, 1], [0, 0, 0], [1, 1, 0]],
+        # 2 connected components, but cell (0,0)=1 stays 1 because
+        # we're testing the path runs, not the semantics
+        [[1, 0, 1], [0, 0, 0], [1, 1, 0]],
+    )]
+    status, err, matches, total, name, _pp = _evaluate_code(
+        code, {}, train)
+    # We don't care if it matches the (intentionally-bogus) expected
+    # output; we care that the exec runs without exec_error.
+    assert status == "evaluated", f"unexpected: status={status} err={err}"
+    assert name == "_op_count_components"
+
+
+def test_evaluate_code_blocks_scipy_io_at_runtime():
+    """If somehow scipy.io reached the namespace, calling it must
+    AttributeError off the stub. Defense-in-depth — the regex should
+    have caught the import already, but if a future regex bug let
+    `import scipy.io` through, the namespace still wouldn't expose
+    the attribute."""
+    # The regex blocks `import scipy.io` outright. We test the stub's
+    # AttributeError shape directly so future regex changes don't
+    # silently widen the surface.
+    from src.agents.learner_extender import _build_proposal_namespace
+    ns = _build_proposal_namespace()
+    scipy = ns.get("scipy")
+    if scipy is None:
+        pytest.skip("scipy not installed in test env")
+    assert hasattr(scipy, "ndimage")
+    assert not hasattr(scipy, "io")
+    assert not hasattr(scipy, "linalg")
+
+
+def test_safety_allows_from_scipy_import_ndimage():
+    """`from scipy import ndimage` is semantically equivalent to
+    `import scipy.ndimage` and must pass. Caught by AST checker —
+    pure regex can't reliably distinguish this from `from scipy
+    import io`."""
+    v = _code_safety_violations(
+        "from scipy import ndimage\n"
+        "def _op_f(g, p):\n"
+        "    labeled, n = ndimage.label(g != 0)\n"
+        "    return g")
+    assert not v, f"`from scipy import ndimage` must not ban: {v}"
+
+
+def test_safety_bans_from_scipy_import_other():
+    """`from scipy import io` (and other submodules) must still ban —
+    only ndimage is allowlisted under the scipy umbrella."""
+    for line in (
+            "from scipy import io",
+            "from scipy import linalg",
+            "from scipy import fft",
+    ):
+        v = _code_safety_violations(line)
+        assert v, f"`{line}` must ban"
+
+
+def test_safety_bans_from_scipy_multi_import_with_io():
+    """`from scipy import ndimage, io` is the regex-bypass case the
+    AST checker exists to catch — even though `ndimage` is
+    allowlisted, `io` in the same statement must trigger a violation."""
+    v = _code_safety_violations("from scipy import ndimage, io")
+    assert v
+    assert any("io" in h for h in v), (
+        "violation should call out the `io` part: " + str(v))
+
+
+def test_safety_allows_aliased_from_scipy_import():
+    """`from scipy import ndimage as ndi` keeps allowlist semantics."""
+    v = _code_safety_violations(
+        "from scipy import ndimage as ndi\n"
+        "def _op_f(g, p):\n"
+        "    return g")
+    assert not v
+
+
+def test_historical_4938f0c2_proposal_now_passes_scan():
+    """PR #449 verification batch had this exact proposal banned. The
+    point of the scipy.ndimage allowlist is that it now passes the scan."""
+    code = (
+        "def _op_mirror_components_axis(grid, params):\n"
+        "    import numpy as np\n"
+        "    return grid\n"
+        "\n"
+        "def find_bbox(mask):\n"
+        "    rows = np.any(mask, axis=1)\n"
+        "    return rows\n"
+        "\n"
+        "def label(mask):\n"
+        "    from scipy.ndimage import label as scipy_label\n"
+        "    labeled, num_features = scipy_label(mask)\n"
+        "    return labeled, num_features\n"
+    )
+    v = _code_safety_violations(code)
+    assert not v, (
+        "the actual #449 batch's banned proposal must now pass: "
+        f"{v}")
+
+
 # ---------- code evaluation ----------
 
 

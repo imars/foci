@@ -33,6 +33,11 @@ swarm @ git+https://github.com/openai/swarm.git
 pandas
 plotly
 numpy
+# scipy.ndimage is allowlisted for the LearnerExtender's proposal
+# sandbox (connected components, morphology). No other scipy submodule
+# is reachable — the regex banlist + namespace stub keep the surface
+# tight. See _ALLOWED_IMPORT_PATTERN in src/agents/learner_extender.py.
+scipy
 
 # CLI formatting
 rich

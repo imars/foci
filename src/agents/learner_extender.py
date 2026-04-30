@@ -48,11 +48,83 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 
+# Allowlist of import targets the proposer is permitted to use. Anything
+# else — including other scipy submodules — stays blocked.
+#   - numpy / np: the bedrock; the namespace pre-binds `np` so most
+#     proposals don't even need an import line.
+#   - scipy.ndimage: connected-component / morphological / measurement
+#     operations the LLM keeps reaching for (label, center_of_mass,
+#     binary_dilation, etc.). The 2026-04-30 verification batch had a
+#     viable mirror_components_axis proposal banned because it used
+#     scipy.ndimage.label; widening the allowlist to *just* this
+#     submodule unlocks that shape of primitive without exposing
+#     scipy.io / scipy.linalg / etc. (which carry file-I/O and C-ext
+#     surface respectively). scipy.ndimage is pure-array numerics.
+
+class _ScipyStub:
+    """Restricted scipy namespace exposing only ndimage.
+
+    Pre-bound in the proposal exec namespace so primitives can call
+    `scipy.ndimage.label(mask)` without an explicit import line.
+    Anything outside scipy.ndimage (scipy.io, scipy.linalg, etc.)
+    is unreachable through this stub. The regex banlist also blocks
+    `import scipy.io` etc., so the only way to access another scipy
+    submodule would be a regex bypass — treat it as defense in depth.
+    """
+    __slots__ = ("ndimage",)
+
+    def __init__(self, ndimage_module: Any) -> None:
+        self.ndimage = ndimage_module
+
+
+def _build_proposal_namespace() -> Dict[str, Any]:
+    """Construct the locked-down namespace for exec'ing proposal code.
+
+    Pre-binds:
+      - `np` and `numpy` → real numpy
+      - `scipy` → _ScipyStub exposing only .ndimage
+      - `__builtins__` → real builtins (loop, range, etc. all needed)
+
+    Falls back gracefully if scipy isn't installed (returns the
+    pre-scipy namespace shape; `import scipy.ndimage` in the proposal
+    will then ModuleNotFoundError → exec_error, surfacing a clear
+    signal rather than mysteriously matching the regex but failing
+    at runtime).
+    """
+    import numpy as np
+    ns: Dict[str, Any] = {
+        "np": np,
+        "numpy": np,
+        "__builtins__": __builtins__,
+    }
+    try:
+        from scipy import ndimage as _ndi
+        ns["scipy"] = _ScipyStub(_ndi)
+    except ImportError:
+        pass
+    return ns
+
+
+# Imports are validated structurally via AST in _check_imports_ast;
+# regex can't reliably distinguish `from scipy import ndimage` (allowed
+# — it imports the same submodule as `import scipy.ndimage`) from
+# `from scipy import io` (banned), or catch the multi-target
+# `from scipy import ndimage, io` escape.
+_ALLOWED_IMPORT_MODULES = {"numpy", "np", "scipy.ndimage"}
+# For `from <pkg> import <names>`: when <pkg> is in this dict, only
+# names listed here are allowed. <pkg>=None means everything from it
+# is fair game (e.g. `from numpy import ndarray` — numpy itself is
+# allowed, so any submember is too).
+_ALLOWED_FROM_NAMES = {
+    "numpy": None,
+    "np": None,                       # near-impossible in practice
+    "scipy.ndimage": None,            # `from scipy.ndimage import label`
+    "scipy": {"ndimage"},             # `from scipy import ndimage` only
+}
+
 # Patterns we refuse to exec. Not exhaustive — a motivated prompt
 # injection could evade these. Treat as speed-bump, not fortress.
 _BANNED_CODE_PATTERNS = [
-    re.compile(r"\bimport\s+(?!numpy\b|np\b)", re.MULTILINE),
-    re.compile(r"\bfrom\s+(?!numpy\b)"),
     re.compile(r"__\w+__"),          # dunder access
     re.compile(r"\bopen\s*\("),
     re.compile(r"\bexec\s*\("),
@@ -118,7 +190,16 @@ function that transforms each input grid into the exact expected output.
 
 CONTRACT:
 - Write `def _op_<name>(grid: np.ndarray, params: dict) -> np.ndarray`
-- numpy ONLY. No other imports. No file I/O, no subprocess, no os/sys.
+- numpy and scipy.ndimage are available — use scipy.ndimage.label,
+  .center_of_mass, .binary_dilation, .find_objects etc. for
+  connected-component / morphological / measurement operations
+  rather than reimplementing a flood-fill by hand.
+- No other imports. No other scipy submodules (not scipy.io, not
+  scipy.linalg). No file I/O, no subprocess, no os/sys.
+- `np` and `scipy` are pre-bound in the namespace; you can use them
+  directly (e.g. `scipy.ndimage.label(mask)`) without an import line,
+  but explicit `import numpy as np` / `import scipy.ndimage` are
+  also accepted.
 - For these example pairs the output has the SAME SHAPE as the input.
 - Return a numpy int64 array (use `.astype(np.int64)` if needed).
 - The function must be pure: no side effects, no global state.
@@ -368,13 +449,62 @@ def _strip_comments_and_strings(code: str) -> str:
     return "\n".join("".join(cs) for cs in line_chars)
 
 
+def _check_imports_ast(code: str) -> List[str]:
+    """Validate every Import / ImportFrom statement against the allowlist.
+
+    Walks the AST so we correctly handle multi-target forms like
+    `from scipy import ndimage, io` (the io part bans the line) and
+    distinguish `from scipy import ndimage` (allowed — same submodule
+    as `import scipy.ndimage`) from `from scipy import io` (banned).
+
+    On a parse failure (rare; the extender's exec path catches syntax
+    errors as exec_error anyway), returns no violations — let exec
+    surface the syntax issue rather than double-reporting.
+    """
+    import ast
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return []
+    violations: List[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name not in _ALLOWED_IMPORT_MODULES:
+                    violations.append(
+                        f"banned import: `import {alias.name}`")
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            allowed_names = _ALLOWED_FROM_NAMES.get(mod)
+            if mod not in _ALLOWED_FROM_NAMES:
+                violations.append(
+                    f"banned import: `from {mod} import ...`")
+                continue
+            if allowed_names is None:
+                continue   # any name from this module is fine
+            for alias in node.names:
+                if alias.name not in allowed_names:
+                    violations.append(
+                        f"banned import: "
+                        f"`from {mod} import {alias.name}`")
+    return violations
+
+
 def _code_safety_violations(code: str) -> List[str]:
     """Return a list of banned pattern descriptions found in the code.
 
-    Strips comments and string literals first so the scan runs only
-    against executable tokens — historically the regex matched English
-    words like "from" in a comment, falsely rejecting otherwise-clean
-    proposals (PR #449 batch: spiral_maze, periodic_row_fill).
+    Two passes:
+      1. Token-pattern regex against comment/string-stripped code (catches
+         dunder access, exec/eval/open calls, os/sys references, etc.).
+      2. AST-based import validation (catches non-allowlisted import
+         targets, including multi-target `from scipy import ndimage, io`
+         escapes that pure regex can't reliably flag).
+
+    Strips comments and string literals before the regex pass so words
+    like "from" in a comment or `"open"` in a docstring don't trip the
+    scan (PR #450 fix). The AST pass operates on the original source so
+    it can distinguish `from scipy import ndimage` (allowed) from
+    `from scipy import io` (banned).
     """
     scrubbed = _strip_comments_and_strings(code)
     hits: List[str] = []
@@ -382,6 +512,7 @@ def _code_safety_violations(code: str) -> List[str]:
         m = pat.search(scrubbed)
         if m:
             hits.append(f"{pat.pattern} (matched {m.group(0)!r})")
+    hits.extend(_check_imports_ast(code))
     return hits
 
 
@@ -435,9 +566,9 @@ def _evaluate_code(code: str,
     if violations:
         return ("banned_code", "; ".join(violations), 0, 0, "", [])
 
-    # Restricted namespace — only numpy + builtins
-    namespace: Dict[str, Any] = {"np": np, "numpy": np,
-                                   "__builtins__": __builtins__}
+    # Restricted namespace — numpy + scipy.ndimage stub + builtins.
+    # See _build_proposal_namespace for the contract.
+    namespace = _build_proposal_namespace()
     try:
         compiled = compile(code, "<proposed_primitive>", "exec")
         exec(compiled, namespace)
@@ -501,8 +632,7 @@ def _run_on_test(code: str, params: dict,
     """Run the proposed code on the held-out test input if we have
     expected output. Returns True/False or None if evaluation failed."""
     import numpy as np
-    namespace: Dict[str, Any] = {"np": np, "numpy": np,
-                                   "__builtins__": __builtins__}
+    namespace = _build_proposal_namespace()
     try:
         exec(compile(code, "<proposed_primitive>", "exec"), namespace)
     except Exception:
