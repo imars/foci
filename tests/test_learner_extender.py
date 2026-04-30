@@ -89,6 +89,92 @@ def test_safety_allows_numpy_usage_without_import():
     assert not v
 
 
+# ---------- comments + strings should not trip the safety scan ----------
+# Regression: PR #449 verification batch had two proposals (spiral_maze,
+# periodic_row_fill) banned because "# Start from the top-left corner"
+# tripped the `from` regex. Comments/strings are non-code and must not
+# expose words to the regex.
+
+
+def test_safety_ignores_from_in_comment():
+    v = _code_safety_violations(
+        "def _op_f(g, p):\n"
+        "    # Start from the top-left corner\n"
+        "    return g.copy()")
+    assert not v, f"comment-only 'from' should not ban: {v}"
+
+
+def test_safety_ignores_import_in_comment():
+    v = _code_safety_violations(
+        "def _op_f(g, p):\n"
+        "    # important note: do not import os\n"
+        "    return g.copy()")
+    assert not v, f"comment-only 'import' should not ban: {v}"
+
+
+def test_safety_ignores_open_in_docstring():
+    v = _code_safety_violations(
+        'def _op_f(g, p):\n'
+        '    """Open the grid and flip it."""\n'
+        '    return g.copy()')
+    assert not v, f"docstring-only 'open' should not ban: {v}"
+
+
+def test_safety_ignores_dunder_in_string_literal():
+    v = _code_safety_violations(
+        'def _op_f(g, p):\n'
+        '    msg = "use __init__ for setup"\n'
+        '    return g.copy()')
+    assert not v, f"string-only dunder should not ban: {v}"
+
+
+def test_safety_ignores_os_path_in_string():
+    v = _code_safety_violations(
+        'def _op_f(g, p):\n'
+        '    label = "uses os.path internally"\n'
+        '    return g.copy()')
+    assert not v, f"string-only os.path mention should not ban: {v}"
+
+
+def test_safety_still_catches_real_import_with_decoy_comment():
+    # Comment shouldn't shield real code on the next line.
+    v = _code_safety_violations(
+        "# from numpy is fine, anything else is not\n"
+        "from os import system\n"
+        "def _op_f(g, p):\n"
+        "    return g")
+    assert v, "real `from os import system` must still ban"
+
+
+def test_safety_still_catches_open_call_after_comment():
+    v = _code_safety_violations(
+        "def _op_f(g, p):\n"
+        "    # Just opening a file briefly\n"
+        "    f = open('/etc/passwd')\n"
+        "    return g")
+    assert v, "real open() call must still ban"
+
+
+def test_safety_catches_dunder_inside_fstring_expression():
+    # f-string literal text is stripped, but the {expr} parts are real
+    # code and must still be scanned. __import__ in an interpolation is
+    # the canonical sandbox-escape pattern.
+    v = _code_safety_violations(
+        'def _op_f(g, p):\n'
+        '    s = f"{__import__(\'os\')}"\n'
+        '    return g')
+    assert v, "f-string expression with dunder must still ban"
+
+
+def test_safety_handles_unparseable_input_gracefully():
+    # Tokenize failures fall back to scanning raw source. We accept
+    # the historical false-positive risk in this rare case rather than
+    # silently passing all unparseable input.
+    v = _code_safety_violations("def _op_f(:\n    return")
+    # Should not raise; result content is incidental.
+    assert isinstance(v, list)
+
+
 # ---------- code evaluation ----------
 
 

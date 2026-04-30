@@ -251,11 +251,70 @@ def _format_training_pairs(train_pairs: List[dict], max_pairs: int = 4) -> str:
     return "\n\n".join(out)
 
 
+def _strip_comments_and_strings(code: str) -> str:
+    """Replace the body of every comment and string literal with spaces,
+    preserving offsets so error messages stay sensible. Lets the safety
+    regex run only against actual *code* tokens — words like "from" in
+    a comment or `"open"` in a docstring don't trip the scan.
+
+    On a tokenize failure (rare; the proposal already compiled in the
+    extender's earlier exec step, so syntax errors are uncommon), fall
+    back to the unsanitized source. The downstream regex then accepts
+    the historical false-positive risk rather than letting a tokenize
+    bug short-circuit the scan entirely.
+    """
+    import io
+    import tokenize
+
+    try:
+        tokens = list(tokenize.generate_tokens(io.StringIO(code).readline))
+    except (tokenize.TokenError, IndentationError, SyntaxError):
+        return code
+
+    # Token types whose .string content is non-code and should not be
+    # exposed to the banned-pattern regex. STRING covers regular and
+    # triple-quoted strings, including b"..." and r"...". COMMENT covers
+    # # comments. FSTRING_* tokens (Python 3.12+) carry the literal
+    # parts of f-strings; the {expr} parts come back as separate tokens
+    # and are NOT skipped, so a real `f"{__import__('os')}"` still gets
+    # scanned via its inner expression tokens.
+    SKIP = {tokenize.COMMENT, tokenize.STRING}
+    for name in ("FSTRING_START", "FSTRING_MIDDLE", "FSTRING_END"):
+        t = getattr(tokenize, name, None)
+        if t is not None:
+            SKIP.add(t)
+
+    lines = code.split("\n")
+    # Mutable per-line lists so we can blank out specific column ranges.
+    line_chars = [list(line) for line in lines]
+    for tok in tokens:
+        if tok.type not in SKIP:
+            continue
+        (sr, sc), (er, ec) = tok.start, tok.end
+        # tokenize uses 1-based row, 0-based col
+        for row in range(sr - 1, er):
+            if row < 0 or row >= len(line_chars):
+                continue
+            cols = line_chars[row]
+            lo = sc if row == sr - 1 else 0
+            hi = ec if row == er - 1 else len(cols)
+            for c in range(lo, min(hi, len(cols))):
+                cols[c] = " "
+    return "\n".join("".join(cs) for cs in line_chars)
+
+
 def _code_safety_violations(code: str) -> List[str]:
-    """Return a list of banned pattern descriptions found in the code."""
+    """Return a list of banned pattern descriptions found in the code.
+
+    Strips comments and string literals first so the scan runs only
+    against executable tokens — historically the regex matched English
+    words like "from" in a comment, falsely rejecting otherwise-clean
+    proposals (PR #449 batch: spiral_maze, periodic_row_fill).
+    """
+    scrubbed = _strip_comments_and_strings(code)
     hits: List[str] = []
     for pat in _BANNED_CODE_PATTERNS:
-        m = pat.search(code)
+        m = pat.search(scrubbed)
         if m:
             hits.append(f"{pat.pattern} (matched {m.group(0)!r})")
     return hits
