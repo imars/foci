@@ -864,6 +864,32 @@ class ARCLearner(LearnerAgent):
                     result["elapsed_s"] = round(time.time() - start, 1)
                     return result
 
+            # Auto-applied primitives from LearnerExtender. Each call
+            # enumerates a small param search space and short-circuits
+            # on first training_match=True. Cheap (≤9 entries × O(train
+            # _pairs) checks each); kept above composition so a
+            # standalone match doesn't get wrapped into a bogus 2-op.
+            for _det in (self._solve_fill_zero_row_col_puzzle,
+                         self._solve_inner_border_fill_puzzle):
+                _cand = _det(test_input, train_examples)
+                if _cand is not None and _cand.get("_training_match"):
+                    src = _cand.get("_source", _det.__name__)
+                    print(f"  🎯 [RuleExecutor] {src} training_match=True "
+                          f"— short-circuiting")
+                    pred = _cand["predicted_output"]
+                    result["predicted"] = pred
+                    result["rule_description"] = _cand["rule"]
+                    result["best_score"] = 1.0
+                    result["best_iteration"] = -1
+                    result["iterations"] = []
+                    result["model_used"] = src
+                    if expected and self._grids_equal(pred, expected):
+                        result["status"] = "correct"
+                    else:
+                        result["status"] = "wrong"
+                    result["elapsed_s"] = round(time.time() - start, 1)
+                    return result
+
             # Composition search: 2-op DSL programs built by reusing
             # the single-op detectors on transformed training pairs.
             # Runs only if no single-op match has short-circuited above,
@@ -2604,6 +2630,144 @@ class ARCLearner(LearnerAgent):
 
         return None
 
+    # Auto-generated Phase-0 detector for the fill_zero_row_col op,
+    # applied by LearnerExtender for puzzle c1d99e64.
+    # Changed from finding only the first zero row/column to finding ALL zero rows and columns. The original implementation missed filling multiple zero columns in pairs 2 and 3. Now it iterates through all
+    _FILL_ZERO_ROW_COL_SEARCH = [
+            {
+                    "color": 1
+            },
+            {
+                    "color": 2
+            },
+            {
+                    "color": 3
+            },
+            {
+                    "color": 4
+            },
+            {
+                    "color": 5
+            },
+            {
+                    "color": 6
+            },
+            {
+                    "color": 7
+            },
+            {
+                    "color": 8
+            },
+            {
+                    "color": 9
+            }
+    ]
+
+    def _solve_fill_zero_row_col_puzzle(self,
+                                 test_input: List[List[int]],
+                                 train_examples: List[dict]
+                                 ) -> Optional[Dict[str, Any]]:
+        """Auto-generated detector for the fill_zero_row_col primitive.
+
+        Enumerates a small search space of plausible params
+        proposed by the LearnerExtender and delegates to
+        _candidate_from_program for training_match validation.
+        """
+        if not train_examples or not test_input or not test_input[0]:
+            return None
+        # Same-shape contract: bail out on shape change.
+        for ex in train_examples:
+            if (len(ex["input"]) != len(ex["output"])
+                    or len(ex["input"][0])
+                    != len(ex["output"][0])):
+                return None
+        for params in self._FILL_ZERO_ROW_COL_SEARCH:
+            program = [{
+                "op": "fill_zero_row_col",
+                "params": params,
+            }]
+            cand = self._candidate_from_program(
+                program, test_input, train_examples,
+                source="fill_zero_row_col_rule_executor",
+                extras={"_params": params},
+            )
+            if cand and cand.get("_training_match"):
+                return cand
+        return None
+
+    # Auto-generated Phase-0 detector for the inner_border_fill op,
+    # applied by LearnerExtender for puzzle 50cb2852.
+    # This primitive adds a border of a specified color inside rectangular regions that meet minimum size criteria, creating a frame effect by replacing interior pixels while preserving the outer boundary.
+    _INNER_BORDER_FILL_SEARCH = [
+            {
+                    "min_width": 2,
+                    "min_height": 2,
+                    "border_color": 8
+            },
+            {
+                    "min_width": 3,
+                    "min_height": 3,
+                    "border_color": 8
+            },
+            {
+                    "min_width": 4,
+                    "min_height": 4,
+                    "border_color": 8
+            },
+            {
+                    "min_width": 3,
+                    "min_height": 3,
+                    "border_color": 4
+            },
+            {
+                    "min_width": 3,
+                    "min_height": 3,
+                    "border_color": 5
+            },
+            {
+                    "min_width": 2,
+                    "min_height": 3,
+                    "border_color": 8
+            },
+            {
+                    "min_width": 3,
+                    "min_height": 2,
+                    "border_color": 8
+            }
+    ]
+
+    def _solve_inner_border_fill_puzzle(self,
+                                 test_input: List[List[int]],
+                                 train_examples: List[dict]
+                                 ) -> Optional[Dict[str, Any]]:
+        """Auto-generated detector for the inner_border_fill primitive.
+
+        Enumerates a small search space of plausible params
+        proposed by the LearnerExtender and delegates to
+        _candidate_from_program for training_match validation.
+        """
+        if not train_examples or not test_input or not test_input[0]:
+            return None
+        # Same-shape contract: bail out on shape change.
+        for ex in train_examples:
+            if (len(ex["input"]) != len(ex["output"])
+                    or len(ex["input"][0])
+                    != len(ex["output"][0])):
+                return None
+        for params in self._INNER_BORDER_FILL_SEARCH:
+            program = [{
+                "op": "inner_border_fill",
+                "params": params,
+            }]
+            cand = self._candidate_from_program(
+                program, test_input, train_examples,
+                source="inner_border_fill_rule_executor",
+                extras={"_params": params},
+            )
+            if cand and cand.get("_training_match"):
+                return cand
+        return None
+
     def _solve_composition_puzzle(self,
                                    test_input: List[List[int]],
                                    train_examples: List[dict]
@@ -2682,6 +2846,8 @@ class ARCLearner(LearnerAgent):
             self._solve_split_merge_puzzle,
             self._solve_periodic_fill_puzzle,
             self._solve_seed_ray_fill_puzzle,
+            self._solve_inner_border_fill_puzzle,
+            self._solve_fill_zero_row_col_puzzle,
             self._solve_tiling_puzzle,
         ]
 
