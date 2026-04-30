@@ -41,9 +41,18 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Protocol, Union
+from typing import Any, Callable, Dict, List, Optional, Protocol, Union
 
 from src.runtime.sandbox import NullSandbox, Sandbox
+
+
+# Closure handed to a backend's `send()` so it can run an argv against
+# the agent's sandbox/timeout/env without depending on DeveloperAgent
+# directly. Signature: (argv, stdin) -> stdout. Sandbox wrapping, cwd,
+# env_extra (FOCI_DEVELOPER_NESTING_DEPTH), and timeout are all baked
+# into the closure by `DeveloperAgent.send` per turn. Backends that
+# don't run subprocesses (e.g. A2ABackend) simply ignore this argument.
+RunArgvFn = Callable[[List[str], str], str]
 
 
 # ---------------------------------------------------------------------------
@@ -94,19 +103,25 @@ class BackendTimeoutError(DeveloperError):
 
 
 class Backend(Protocol):
-    """Protocol every CLI backend must satisfy.
+    """Protocol every Developer backend must satisfy.
 
-    A backend translates (session_id, is_first_turn, system_prompt,
-    permission_mode, allowed_tools, tools, disallowed_tools, mcp_config)
-    into a concrete argv. DeveloperAgent owns subprocess execution, so
-    backends stay easy to swap and to mock. Note that `cwd` is currently
-    routed only to subprocess; if a backend ever needs to surface it as
-    an argv flag (e.g. `--workdir`), extend this signature.
+    The canonical contract is `send(session, prompt, run_argv) -> str`:
+    the backend takes a per-turn snapshot of session state plus the
+    user prompt, does whatever it needs to do (spawn a CLI, hit an
+    HTTP endpoint, …), and returns the response text.
 
-    `permission_mode`, `allowed_tools`, `tools`, `disallowed_tools`, and
-    `mcp_config` are advisory — backends that don't understand them
-    should ignore them rather than raise. None on the requested side
-    means 'no opinion; use the backend's own default'.
+    `run_argv` is a closure provided by `DeveloperAgent.send` that
+    encapsulates *its* concerns: sandbox wrapping, cwd, the
+    `FOCI_DEVELOPER_NESTING_DEPTH` env var, and the configured
+    timeout. CLI-shaped backends call it; backends that don't run
+    subprocesses (e.g. `A2ABackend`) ignore it.
+
+    `build_argv` is an *optional* helper carried on CLI-shaped
+    backends. It's still public so callers (and tests) can
+    introspect what argv the backend would emit, but it's no
+    longer the agent-facing contract — `send()` is. New backends
+    that don't model their work as an argv (HTTP RPC, gRPC, …)
+    don't need to implement it at all.
 
     Distinction worth keeping straight (Claude Code's flag semantics):
     - `tools`              → `--tools`              (toolset restriction:
@@ -122,17 +137,12 @@ class Backend(Protocol):
 
     name: str
 
-    def build_argv(
+    def send(
         self,
-        session_id: str,
-        is_first_turn: bool,
-        system_prompt: Optional[str],
-        permission_mode: Optional[str] = None,
-        allowed_tools: Optional[List[str]] = None,
-        tools: Optional[List[str]] = None,
-        disallowed_tools: Optional[List[str]] = None,
-        mcp_config: Optional[Dict[str, Any]] = None,
-    ) -> List[str]: ...
+        session: "Session",
+        prompt: str,
+        run_argv: RunArgvFn,
+    ) -> str: ...
 
 
 @dataclass
@@ -215,6 +225,29 @@ class ClaudeFamilyBackend:
             argv += ["--disallowedTools", *disallowed_tools]
         return argv
 
+    def send(
+        self,
+        session: "Session",
+        prompt: str,
+        run_argv: RunArgvFn,
+    ) -> str:
+        """Build the CLI argv from session state and hand it to the
+        agent-supplied runner. `is_first_turn` is derived from
+        `turn_count == 0`; that matches the historical contract
+        (DeveloperAgent.send used to compute it the same way before
+        the refactor)."""
+        argv = self.build_argv(
+            session_id=session.id,
+            is_first_turn=session.turn_count == 0,
+            system_prompt=session.system_prompt,
+            permission_mode=session.permission_mode,
+            allowed_tools=session.allowed_tools,
+            tools=session.tools,
+            disallowed_tools=session.disallowed_tools,
+            mcp_config=session.mcp_config,
+        )
+        return run_argv(argv, prompt)
+
 
 @dataclass
 class OpenCodeBackend:
@@ -239,6 +272,28 @@ class OpenCodeBackend:
             "OpenCodeBackend.build_argv is not implemented yet — "
             "add CLI flag mapping when integrating."
         )
+
+    def send(
+        self,
+        session: "Session",
+        prompt: str,
+        run_argv: RunArgvFn,
+    ) -> str:
+        # Delegates to build_argv so the not-implemented signal
+        # surfaces through both the protocol method and the legacy
+        # one. Callers that hit `send()` get the same NotImplementedError
+        # they used to get from `build_argv()` directly.
+        argv = self.build_argv(
+            session_id=session.id,
+            is_first_turn=session.turn_count == 0,
+            system_prompt=session.system_prompt,
+            permission_mode=session.permission_mode,
+            allowed_tools=session.allowed_tools,
+            tools=session.tools,
+            disallowed_tools=session.disallowed_tools,
+            mcp_config=session.mcp_config,
+        )
+        return run_argv(argv, prompt)
 
 
 _DEFAULT_BACKENDS: Dict[str, Backend] = {
@@ -538,53 +593,76 @@ class DeveloperAgent:
             return lock
 
     def send(self, session_id: str, prompt: str) -> str:
-        """Send a turn to an existing session and return its stdout.
+        """Send a turn to an existing session and return its response.
+
+        For CLI backends this is the CLI's stdout; for HTTP backends
+        (e.g. A2ABackend) it's whatever the backend extracts from the
+        wire response.
 
         Raises `BackendCalledProcessError` on non-zero CLI exit, or
         `BackendTimeoutError` if the CLI doesn't return within the
-        configured timeout.
+        configured timeout. Non-CLI backends raise their own subclasses
+        of `DeveloperError`.
 
         Thread-safety: holds a per-Session lock for the duration of
-        the CLI call + bookkeeping. Two concurrent calls with the
+        the backend call + bookkeeping. Two concurrent calls with the
         same `session_id` serialise; concurrent calls with different
-        ids run in parallel. Required because the underlying CLI
-        (Claude Code) keeps a single-writer JSONL session log keyed
-        by `session.id`; interleaved writes from two `--resume <UUID>`
-        invocations would corrupt the transcript. Surfaces under the
-        A2A server, which dispatches via `asyncio.to_thread` so two
-        clients sharing a `context_id` would otherwise race here.
+        ids run in parallel. Required because CLI backends spawn a
+        single-writer subprocess against a session-store JSONL keyed
+        by `session.id` (Claude Code) — interleaved `--resume <UUID>`
+        invocations from two threads would corrupt the transcript.
+        HTTP backends (A2ABackend) don't share that constraint but
+        the lock still serialises bookkeeping and the per-session
+        context_id cache, which is the right behaviour. Surfaces
+        under the A2A server, which dispatches via
+        `asyncio.to_thread` so two clients sharing a `context_id`
+        would otherwise race here.
         """
         sess = self.get_session(session_id)
         with self._lock_for(sess.id):
             backend = self._backends[sess.backend]
-            is_first = sess.turn_count == 0
-            argv = backend.build_argv(
-                session_id=sess.id,
-                is_first_turn=is_first,
-                system_prompt=sess.system_prompt,
-                permission_mode=sess.permission_mode,
-                allowed_tools=sess.allowed_tools,
-                tools=sess.tools,
-                disallowed_tools=sess.disallowed_tools,
-                mcp_config=sess.mcp_config,
-            )
-            # Tell the spawned CLI's MCP server (if any) what depth its
-            # process sits at, so a `developer_spawn(mcp_enabled=True)`
-            # call inside that session can refuse further nesting past
-            # the configured maximum. Always set — the MCP server reads
-            # it as 0 by default, but being explicit avoids a stale env
-            # value leaking in from whatever started this Python process.
-            env_extra = {"FOCI_DEVELOPER_NESTING_DEPTH": str(sess.nesting_depth)}
-            out = self._run(
-                argv, prompt, cwd=sess.cwd,
-                session_id=sess.id, env_extra=env_extra,
-            )
+            # Build a per-turn runner closure that captures the
+            # session's cwd and the agent's sandbox/timeout. Backends
+            # call it with whatever argv they want to execute; backends
+            # that don't run subprocesses ignore it. Tell the spawned
+            # CLI's MCP server (if any) what depth its process sits at
+            # via FOCI_DEVELOPER_NESTING_DEPTH, so a
+            # `developer_spawn(mcp_enabled=True)` call inside that
+            # session can refuse further nesting past the configured
+            # maximum. Always set — the MCP server reads it as 0 by
+            # default, but being explicit avoids a stale env value
+            # leaking in from whatever started this Python process.
+            env_extra = {
+                "FOCI_DEVELOPER_NESTING_DEPTH": str(sess.nesting_depth),
+            }
+
+            def _run_argv(argv: List[str], stdin: str) -> str:
+                return self._run(
+                    argv, stdin, cwd=sess.cwd,
+                    session_id=sess.id, env_extra=env_extra,
+                )
+
+            out = backend.send(sess, prompt, _run_argv)
             sess.turn_count += 1
             sess.last_used_at = time.time()
             self._turn_seq += 1
             sess._seq = self._turn_seq
             self._persist(sess)
             return out
+
+    def register_backend(self, backend: Backend) -> None:
+        """Add a backend to this agent's registry.
+
+        Used to register A2A peer endpoints dynamically — when a
+        Developer calls `developer_spawn(backend='a2a', url=...)`, the
+        MCP tool builds an `A2ABackend` for that URL and registers it
+        here under a `name` it can pass to `new_session(backend=...)`.
+
+        Re-registering the same name is allowed (last writer wins).
+        That keeps spawn ergonomics simple — the same URL maps to the
+        same backend.name — without needing the caller to dedupe.
+        """
+        self._backends[backend.name] = backend
 
     def invoke(self, prompt: str, **session_kwargs: Any) -> str:
         """One-shot convenience: spin up an ephemeral session, send one turn,

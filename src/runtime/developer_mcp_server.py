@@ -789,6 +789,8 @@ def developer_spawn(
     cwd: Optional[str] = None,
     task_slug: Optional[str] = None,
     mcp_enabled: bool = False,
+    a2a_url: Optional[str] = None,
+    a2a_auth_header: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Spawn a peer Developer session against another backend.
 
@@ -806,23 +808,30 @@ def developer_spawn(
 
     Args:
         backend: One of the registered backends — "claude" (default),
-            "openclaude", or "opencode" (stub). Unknown backends are
+            "openclaude", "opencode" (stub), or "a2a" for an
+            A2A-protocol peer at `a2a_url`. Unknown backends are
             rejected.
         system_prompt: Optional system prompt for the peer. Sent on
             the first turn only; the CLI's session store carries it
-            from there.
+            from there. Ignored when `backend="a2a"` (A2A peers
+            advertise their own behaviour via their agent card).
         cwd: Working directory for the peer's CLI invocations. None
-            means inherit this MCP subprocess's cwd.
+            means inherit this MCP subprocess's cwd. Ignored when
+            `backend="a2a"` (the remote peer has its own cwd).
         task_slug: Optional namespace for on-disk persistence.
             Sessions land in `data/developer-sub/<task_slug>/...`;
-            None lands them in `data/developer-sub/_no_task/`.
+            None lands them in `data/developer-sub/_no_task/`. For
+            A2A peers, also forwarded as the A2A `context_id` so
+            related turns group on the remote.
         mcp_enabled: When True, the peer's CLI is launched with this
             same Foci MCP server wired in (`--mcp-config foci=...`),
             so the peer itself can call `coder_run`, `git_*`, even
             `developer_spawn` to fan out further. Use sparingly —
             nested orchestration multiplies cost and obscures who
             did what. Default False keeps peers as text-only
-            conversations.
+            conversations. Ignored when `backend="a2a"` — A2A peers
+            run remotely; nesting through them is the remote's
+            decision, not ours.
 
             Recursion contract: each mcp-enabled spawn increments the
             depth tracked in `FOCI_DEVELOPER_NESTING_DEPTH`. Spawns
@@ -831,6 +840,15 @@ def developer_spawn(
             recursing or fall back to `mcp_enabled=False` for a
             text-only leaf peer (which is always allowed regardless
             of depth, since it can't recurse).
+
+        a2a_url: Required when `backend="a2a"`. The base URL of the
+            remote A2A server (the resolver appends
+            `/.well-known/agent-card.json`). Ignored otherwise.
+        a2a_auth_header: Full `Authorization` header value forwarded
+            verbatim on every A2A call (e.g. `"Bearer xyz"`,
+            `"Basic dXNlcjpwYXNz"`). Pass the *whole* header value
+            including any scheme prefix. None ⇒ no auth header.
+            Ignored when `backend != "a2a"`.
 
     Returns:
         {"ok": bool, "session_id": str|None, "error": str|None}
@@ -844,6 +862,32 @@ def developer_spawn(
 
     current_depth = _current_nesting_depth()
     new_depth = current_depth + 1
+
+    # A2A backends: dynamically register a per-URL backend on the
+    # sub-Developer so the regular `new_session(backend=…)` flow picks
+    # it up. Re-spawns against the same URL re-register the same name
+    # (last writer wins) — that's the cheapest dedup.
+    if backend == "a2a":
+        if not a2a_url:
+            msg = "developer_spawn(backend='a2a') requires a2a_url=…"
+            _log_tool_error("developer_spawn", msg)
+            return {"ok": False, "session_id": None, "error": msg}
+        try:
+            from src.agents.a2a_backend import A2ABackend
+        except ImportError as e:
+            msg = (
+                f"a2a-sdk not available: {e}. Install "
+                f"`a2a-sdk[http-server]>=1.0.0` to use backend='a2a'."
+            )
+            _log_tool_error("developer_spawn", msg)
+            return {"ok": False, "session_id": None, "error": msg}
+        peer = A2ABackend(
+            name=f"a2a:{a2a_url}",
+            base_url=a2a_url,
+            auth_header=a2a_auth_header,
+        )
+        agent.register_backend(peer)
+        backend = peer.name
 
     # Depth guard only applies to mcp-enabled spawns. Non-mcp peers
     # are leaves (no MCP server inside their session means they can't
