@@ -191,7 +191,10 @@ FIELD MEANINGS:
 
 _RETRY_PROMPT_TEMPLATE = """Your previous proposal for puzzle {puzzle_id}
 matched {matches}/{total} training pairs. Below are the results per
-pair — use them to correct the function.
+pair — use them to correct the function. For each MISSED pair the
+"Diff" block lists the specific cells where your output disagreed
+with the expected output — focus your fix on those cells, not on the
+matched pairs.
 
 PREVIOUS CODE:
 ```python
@@ -218,9 +221,68 @@ the same JSON shape as before:
 """
 
 
+def _format_pair_diff(expected, got, max_diffs: int = 30) -> str:
+    """List the cells where `got` disagrees with `expected`.
+
+    Returns lines like `(r, c): 3 → 0` that the LLM can scan to see
+    exactly where its output went wrong. Caps at `max_diffs` entries
+    so a 30×30 grid with ~half-mismatch doesn't blow out the prompt.
+
+    Special cases:
+      - If shapes differ: returns a single shape-mismatch line.
+      - If `got` is None or unparseable as a 2-D list: returns
+        an explanatory line, never raises.
+      - If no diffs (shouldn't happen for MISSED pairs but defensive):
+        returns "(no cell-level diff — shapes equal but output marked
+        miss; check exact-match logic)".
+    """
+    if got is None:
+        return "  Diff: (no output — code crashed before producing one)"
+    try:
+        h_e, w_e = len(expected), len(expected[0]) if expected else 0
+        h_g = len(got)
+        w_g = len(got[0]) if got else 0
+    except (TypeError, IndexError):
+        return "  Diff: (output not a 2-D grid — cannot diff)"
+    if (h_e, w_e) != (h_g, w_g):
+        return (f"  Diff: shape mismatch — expected {h_e}×{w_e}, "
+                f"got {h_g}×{w_g}")
+
+    diffs: List[str] = []
+    for r in range(h_e):
+        for c in range(w_e):
+            ev = expected[r][c]
+            gv = got[r][c]
+            if ev != gv:
+                diffs.append(f"({r}, {c}): {ev} → {gv}")
+                if len(diffs) >= max_diffs:
+                    break
+        if len(diffs) >= max_diffs:
+            break
+
+    if not diffs:
+        return ("  Diff: (no cell-level diff — shapes equal but output "
+                "marked miss; check exact-match logic)")
+    # Count remaining over-cap separately for an accurate "and N more"
+    total = sum(
+        1 for r in range(h_e) for c in range(w_e)
+        if expected[r][c] != got[r][c])
+    suffix = ""
+    if total > len(diffs):
+        suffix = f"\n  Diff: ...and {total - len(diffs)} more cells differ"
+    return "  Diff (cells where got != expected):\n    " + "\n    ".join(
+        diffs) + suffix
+
+
 def _format_per_pair_feedback(train_pairs: List[dict],
                                 per_pair: List[dict]) -> str:
-    """Build the per-pair feedback block for the retry prompt."""
+    """Build the per-pair feedback block for the retry prompt.
+
+    For MISSED pairs we include both the full grids AND a cell-by-cell
+    diff. The diff is the load-bearing signal — eyeballing two grids
+    of similar shape is hard for an LLM, but `(r, c): expected → got`
+    is unambiguous.
+    """
     lines: List[str] = []
     for i, (pair, result) in enumerate(zip(train_pairs, per_pair)):
         tag = "MATCHED" if result.get("matched") else "MISSED"
@@ -231,8 +293,11 @@ def _format_per_pair_feedback(train_pairs: List[dict],
             continue
         if result.get("error"):
             lines.append(f"  Error:    {result['error']}")
-        elif result.get("output") is not None:
-            lines.append(f"  Got:      {_format_grid(result['output'])}")
+            continue
+        got = result.get("output")
+        if got is not None:
+            lines.append(f"  Got:      {_format_grid(got)}")
+        lines.append(_format_pair_diff(pair["output"], got))
     return "\n".join(lines)
 
 
@@ -487,7 +552,7 @@ class LearnerExtender:
 
     def propose_primitive(self,
                             puzzle_entry: dict,
-                            max_retries: int = 2,
+                            max_retries: int = 4,
                             verbose: bool = False) -> PrimitiveProposal:
         """Prompt the LLM for one primitive proposal + validate it,
         with a retry-with-feedback loop.
@@ -504,6 +569,11 @@ class LearnerExtender:
 
         Returns the BEST attempt by (solves_training, train_matches,
         status != 'exec_error').
+
+        Default budget is max_retries=4 (5 total attempts). The 2026-04-30
+        verification batch had 2 puzzles whose proposals reached
+        partial-match (1/N) and stagnated at the previous max_retries=2
+        cap; widening the budget gives the LLM more chances to converge.
         """
         pid = puzzle_entry.get("puzzle_id", "?")
         train_pairs = puzzle_entry.get("train_pairs", [])
@@ -662,7 +732,7 @@ class LearnerExtender:
     def run_over_gap_report(self,
                              gap_report_path: str,
                              limit: Optional[int] = None,
-                             max_retries: int = 2,
+                             max_retries: int = 4,
                              verbose: bool = True
                              ) -> Dict[str, Any]:
         """Propose primitives for every primitive_gap entry in the
