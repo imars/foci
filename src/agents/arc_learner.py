@@ -210,6 +210,37 @@ Rules:
 
 
 # ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+def _mechanical_features(train_pairs: List[dict]) -> Dict[str, Any]:
+    """Structural fingerprint of (input, output) pairs.
+
+    Mirrors scripts/mine_gaps.py's mechanical_features so the extender
+    receives the same shape whether driven offline by a gap report or
+    online via solve_arc_iterative's failure hook.
+    """
+    any_shape_change = False
+    ratios: List[float] = []
+    new_colors_max = 0
+    for p in train_pairs:
+        inp = np.array(p["input"], dtype=np.int64)
+        out = np.array(p["output"], dtype=np.int64)
+        if inp.shape != out.shape:
+            any_shape_change = True
+        ratios.append(out.size / max(inp.size, 1))
+        in_colors = {int(v) for v in np.unique(inp)}
+        out_colors = {int(v) for v in np.unique(out)}
+        new_colors_max = max(new_colors_max, len(out_colors - in_colors))
+    return {
+        "any_shape_change": any_shape_change,
+        "avg_size_ratio": round(sum(ratios) / max(len(ratios), 1), 2),
+        "max_new_colors": new_colors_max,
+    }
+
+
+# ---------------------------------------------------------------------------
 # ARCLearner
 # ---------------------------------------------------------------------------
 
@@ -418,7 +449,8 @@ class ARCLearner(LearnerAgent):
                             llm_override=None,
                             use_seq2seq_hint: bool = True,
                             test_tool_budget: int = 6,
-                            eval_mode: bool = False) -> Dict[str, Any]:
+                            eval_mode: bool = False,
+                            extend_on_failure: bool = False) -> Dict[str, Any]:
         """Solve an ARC puzzle via an LLM↔transformer conversation loop.
 
         The LLM proposes candidate rules + output grids. The transformer scores
@@ -433,6 +465,13 @@ class ARCLearner(LearnerAgent):
             test_tool_budget: max ```test blocks the LLM may execute per
                 iteration. After exhaustion the LLM is forced to commit
                 candidates. 0 disables the TEST protocol entirely.
+            extend_on_failure: when Phase 1 (LLM-in-the-loop) finishes
+                with status in {"wrong", "parse_error"}, invoke
+                LearnerExtender.propose_primitive on the puzzle and
+                attach the resulting PrimitiveProposal as result["extender"].
+                Off by default — this spends an additional LLM call. The
+                extender only PROPOSES; it does not write to dsl.py.
+                Phase-0 short-circuits return before this hook fires.
         """
         import numpy as np
         from src.runtime.arc_data_store import get_store
@@ -454,6 +493,7 @@ class ARCLearner(LearnerAgent):
             "elapsed_s": 0.0,
             "model_used": getattr(llm, "model", "?"),
             "error": None,
+            "extender": None,
         }
 
         PAD_SIZE = 30
@@ -1263,6 +1303,20 @@ class ARCLearner(LearnerAgent):
 
         result["elapsed_s"] = round(time.time() - start, 1)
 
+        # LearnerExtender hook — only fires on Phase-1 misses where we
+        # have train pairs and a (best-effort) rule_description to feed
+        # the proposer. "error" is excluded because the inputs may be
+        # malformed; "correct" needs no proposal; Phase-0 short-circuits
+        # already returned above and never reach here.
+        if extend_on_failure and result["status"] in ("wrong", "parse_error"):
+            self._run_extender_hook(
+                result=result,
+                puzzle_id=puzzle_id,
+                train_examples=train_examples,
+                test_cases=test_cases,
+                llm=llm,
+            )
+
         # eval_mode disables in-place feedback writes so a batch run is
         # reproducible — the concept dataset and per-puzzle-type validator
         # weights shift results on subsequent runs otherwise.
@@ -1302,6 +1356,42 @@ class ARCLearner(LearnerAgent):
             self._emit_arc_signal(result)
 
         return result
+
+    def _run_extender_hook(self, *,
+                           result: Dict[str, Any],
+                           puzzle_id: str,
+                           train_examples: List[dict],
+                           test_cases: List[dict],
+                           llm: Any) -> None:
+        """Build a puzzle_entry from the iterative solver's local state
+        and ask LearnerExtender to propose a new DSL primitive.
+
+        Mutates result["extender"] in place. Never raises — extender
+        failures are recorded but do not change the solver's verdict.
+        """
+        try:
+            from src.agents.learner_extender import LearnerExtender
+            mech = _mechanical_features(train_examples)
+            test_pair = test_cases[0] if test_cases else None
+            entry = {
+                "puzzle_id": puzzle_id,
+                "train_pairs": train_examples,
+                "test_pair": test_pair,
+                "rule_description": result.get("rule_description") or "",
+                "mechanical": mech,
+            }
+            extender = LearnerExtender(llm, signal_bus=self.signal_bus)
+            proposal = extender.propose_primitive(entry, verbose=False)
+            result["extender"] = proposal.to_dict()
+            mark = "✅" if proposal.solves_training else "❌"
+            print(f"  🧬 [Extender] {mark} {proposal.name or '<no-name>'} "
+                  f"({proposal.train_matches}/{proposal.train_total}, "
+                  f"status={proposal.status}, "
+                  f"attempts={proposal.n_attempts}, "
+                  f"{proposal.elapsed_s}s)")
+        except Exception as e:
+            result["extender"] = {"status": "hook_error", "error": str(e)}
+            print(f"  ⚠️ [Extender] hook failed: {e}")
 
     def _build_iterative_prompt(self,
                                  train_examples: List[dict],

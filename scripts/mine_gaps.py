@@ -42,6 +42,8 @@ import time
 from collections import Counter
 from pathlib import Path
 
+from src.agents.arc_learner import _mechanical_features as mechanical_features
+
 
 # ---- detectors we enumerate for depth-1 check ----------------------
 # All share the (test_input, train_examples) -> Optional[candidate] shape.
@@ -71,28 +73,6 @@ def load_puzzle(store_path: Path, puzzle_id: str) -> dict | None:
     if not row:
         return None
     return json.loads(row[0])
-
-
-def mechanical_features(train_pairs: list) -> dict:
-    """Structural fingerprint of (input, output) pairs."""
-    import numpy as np
-    any_shape_change = False
-    ratios = []
-    new_colors_max = 0
-    for p in train_pairs:
-        inp = np.array(p["input"], dtype=np.int64)
-        out = np.array(p["output"], dtype=np.int64)
-        if inp.shape != out.shape:
-            any_shape_change = True
-        ratios.append(out.size / max(inp.size, 1))
-        in_colors = set(int(v) for v in np.unique(inp))
-        out_colors = set(int(v) for v in np.unique(out))
-        new_colors_max = max(new_colors_max, len(out_colors - in_colors))
-    return {
-        "any_shape_change": any_shape_change,
-        "avg_size_ratio": round(sum(ratios) / max(len(ratios), 1), 2),
-        "max_new_colors": new_colors_max,
-    }
 
 
 def try_depth1(learner, puzzle: dict) -> dict | None:
