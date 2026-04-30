@@ -5,22 +5,33 @@ PR #445 added per-session ``run_task`` serialization but explicitly left
 intentional async fan-out for parallel pipelines. The completion writes
 inside ``_save_pipeline_result`` still race: when pipelines N and N+1
 run concurrently for the same session, their seven ``loki_last_*`` writes
-can interleave. Even one out-of-order completion can leave session
-memory in a half-N, half-N+1 state where, e.g., ``loki_last_output_path``
-points to the new file but ``loki_last_source`` is the old snippet.
+can interleave, and a slower N completing AFTER a faster N+1 will
+overwrite N+1's results with stale data.
 
-The fix wraps ``_save_pipeline_result`` in the same per-session
-``asyncio.Lock`` used by ``run_task``. This file exercises:
+The fix has two layers:
 
-  * Concurrent same-session saves serialize — the seven fields land as
-    one atomic group reflecting whichever save the lock ordered last.
+  * Approach A — wrap ``_save_pipeline_result`` in the same per-session
+    ``asyncio.Lock`` used by ``run_task``, so the seven writes land as
+    one atomic group.
+  * Approach B — allocate a monotonic ``pipeline_generation`` per
+    dispatch, check it inside the lock, and skip writes whose
+    generation is lower than the recorded ``loki_last_completed_gen``.
+    This is what makes "the user-visible bug" (next turn returns the
+    older file's name) actually go away, not just become deterministic.
+
+This file exercises:
+
+  * Concurrent same-session saves serialize and land atomically.
   * Cross-session saves do not block each other.
-  * A held session lock blocks a save until released (the lock is the
-    actual serialization mechanism, not a coincidence of asyncio
-    cooperative scheduling).
+  * A held session lock blocks a save until released.
   * Existing same-session ``run_task`` serialization properties from
-    PR #445 still hold; the planner+dispatch lock and the save lock
-    interact without deadlock.
+    PR #445 still hold; planner+dispatch and save locks don't deadlock.
+  * Stale completions are skipped: when generation N completes after
+    N+1, N's writes are dropped.
+  * In-order completions still both land (last writer wins).
+  * Generation counter is per-session (no cross-session collisions).
+  * Sessionless / generation-less callers bypass the check (back-compat).
+  * Stale-skip never moves ``last_completed_gen`` backwards.
 """
 
 import asyncio
@@ -370,3 +381,170 @@ def test_save_concurrent_with_next_run_task_serializes(fresh_runtime, monkeypatc
     assert seen_loki_last_slug == ["first"], (
         f"Expected next-turn planner to observe the save's writes "
         f"({seen_loki_last_slug!r})")
+
+
+# ─── Stale-completion skipping (Approach B: generation stamps) ─────────────
+
+
+def test_stale_completion_is_skipped(fresh_runtime):
+    """Pipeline N dispatched first, N+1 dispatched second. N+1 finishes
+    FIRST and writes; then N finishes and tries to overwrite. Without
+    the generation check, N's stale completion would clobber N+1's
+    result — user-visible as "which file did you just write?" returning
+    the older file. With the generation check, N's save is a no-op."""
+    runtime = fresh_runtime
+    sid = _make_session("stale-skip")
+
+    # Allocate two generations in dispatch order: gen_n first, gen_np1 second.
+    gen_n = runtime._allocate_pipeline_generation(sid)
+    gen_np1 = runtime._allocate_pipeline_generation(sid)
+    assert gen_np1 > gen_n, "Generations must be strictly increasing"
+
+    async def driver():
+        # N+1 finishes first.
+        await runtime._save_pipeline_result(
+            _result_for("newer"), session_id=sid,
+            pipeline_generation=gen_np1)
+        # Now N finishes (stale) — must be a no-op.
+        await runtime._save_pipeline_result(
+            _result_for("older"), session_id=sid,
+            pipeline_generation=gen_n)
+
+    asyncio.run(driver())
+
+    snapshot = _read_seven(runtime, sid)
+    assert _all_match_tag(snapshot, "newer"), (
+        f"Stale completion (gen={gen_n}) overwrote fresh result "
+        f"(gen={gen_np1}). Snapshot: {snapshot!r}")
+
+
+def test_in_order_completions_both_land(fresh_runtime):
+    """Pipeline N completes first, N+1 completes second. Both should
+    land — the later (higher) generation wins, as expected. This is
+    the happy path; stale-skip must not block it."""
+    runtime = fresh_runtime
+    sid = _make_session("in-order")
+
+    gen_n = runtime._allocate_pipeline_generation(sid)
+    gen_np1 = runtime._allocate_pipeline_generation(sid)
+
+    async def driver():
+        await runtime._save_pipeline_result(
+            _result_for("first"), session_id=sid,
+            pipeline_generation=gen_n)
+        # First save's writes are visible at this point.
+        snap_after_first = _read_seven(runtime, sid)
+        assert _all_match_tag(snap_after_first, "first"), (
+            f"First save did not land: {snap_after_first!r}")
+        # Then N+1 completes, overwrites cleanly.
+        await runtime._save_pipeline_result(
+            _result_for("second"), session_id=sid,
+            pipeline_generation=gen_np1)
+
+    asyncio.run(driver())
+
+    snapshot = _read_seven(runtime, sid)
+    assert _all_match_tag(snapshot, "second"), (
+        f"In-order N+1 save did not win as expected: {snapshot!r}")
+
+
+def test_generation_counter_is_per_session(fresh_runtime):
+    """Two sessions allocate generations independently. Each session's
+    counter starts at 1; cross-session generation collisions are not a
+    thing because the stale-skip key is also per-session."""
+    runtime = fresh_runtime
+    sid_a = _make_session("A")
+    sid_b = _make_session("B")
+
+    gen_a1 = runtime._allocate_pipeline_generation(sid_a)
+    gen_b1 = runtime._allocate_pipeline_generation(sid_b)
+    gen_a2 = runtime._allocate_pipeline_generation(sid_a)
+
+    assert gen_a1 == 1 and gen_b1 == 1, (
+        f"Each session's counter must start at 1: "
+        f"a1={gen_a1}, b1={gen_b1}")
+    assert gen_a2 == 2, f"A's counter must increment: a2={gen_a2}"
+
+
+def test_sessionless_save_skips_generation_check(fresh_runtime):
+    """Sessionless calls bypass the generation check entirely — there's
+    no shared completion state to protect. Two saves with different
+    generations both land in order (last-writer-wins, no skipping)."""
+    runtime = fresh_runtime
+
+    # Sessionless allocate returns None; saves with generation=None or
+    # session_id=None must both bypass the check.
+    assert runtime._allocate_pipeline_generation(None) is None
+
+    async def driver():
+        await runtime._save_pipeline_result(
+            _result_for("first"), session_id=None,
+            pipeline_generation=None)
+        await runtime._save_pipeline_result(
+            _result_for("second"), session_id=None,
+            pipeline_generation=None)
+
+    asyncio.run(driver())
+
+    # Sessionless writes go to the un-namespaced keys.
+    snapshot = _read_seven(runtime, None)
+    assert _all_match_tag(snapshot, "second"), (
+        f"Sessionless saves did not land in order: {snapshot!r}")
+
+
+def test_save_without_generation_param_still_writes(fresh_runtime):
+    """Backward compat: legacy / test callers that don't pass
+    pipeline_generation must still land their writes. The skip logic
+    only activates when both session_id and pipeline_generation are
+    set."""
+    runtime = fresh_runtime
+    sid = _make_session("legacy")
+
+    # Pre-set last_completed_gen to a high value to make sure a
+    # generation-less save still writes (doesn't trip the comparison).
+    mem = runtime._get_memory()
+    mem.set(runtime._ctx_key("loki_last_completed_gen", sid), 999)
+
+    async def driver():
+        await runtime._save_pipeline_result(
+            _result_for("legacy"), session_id=sid,
+            pipeline_generation=None)
+
+    asyncio.run(driver())
+
+    snapshot = _read_seven(runtime, sid)
+    assert _all_match_tag(snapshot, "legacy"), (
+        f"Save without pipeline_generation should bypass the skip: "
+        f"{snapshot!r}")
+
+
+def test_stale_skip_does_not_advance_last_completed(fresh_runtime):
+    """When a stale completion is skipped, last_completed_gen must NOT
+    move backwards. Pipeline N (stale) finishing after N+1 should leave
+    last_completed at N+1, not at N. Otherwise a third pipeline N+2
+    finishing after wouldn't see N+1's stamp."""
+    runtime = fresh_runtime
+    sid = _make_session("no-regression")
+
+    gen_n = runtime._allocate_pipeline_generation(sid)
+    gen_np1 = runtime._allocate_pipeline_generation(sid)
+
+    mem = runtime._get_memory()
+    last_key = runtime._ctx_key("loki_last_completed_gen", sid)
+
+    async def driver():
+        await runtime._save_pipeline_result(
+            _result_for("newer"), session_id=sid,
+            pipeline_generation=gen_np1)
+        assert mem.get(last_key) == gen_np1, (
+            f"After N+1 save, last_completed should be {gen_np1}, "
+            f"got {mem.get(last_key)}")
+        # Stale N completion — must not move last_completed backwards.
+        await runtime._save_pipeline_result(
+            _result_for("older"), session_id=sid,
+            pipeline_generation=gen_n)
+        assert mem.get(last_key) == gen_np1, (
+            f"Stale completion regressed last_completed to "
+            f"{mem.get(last_key)}, expected {gen_np1}")
+
+    asyncio.run(driver())
