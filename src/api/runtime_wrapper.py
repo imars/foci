@@ -18,7 +18,12 @@ import re as _re
 
 from src.runtime.pa_runtime import PARuntime
 from src.api.events import PipelineEvent, TaskEventBus, create_bus, remove_bus, _buses
-from src.api.loki_planner import plan as loki_plan, LokiActionPlan
+from src.api.loki_planner import (
+    plan as loki_plan,
+    LokiActionPlan,
+    _wants_build as _planner_wants_build,
+    AFFIRMATION_PHRASES as _PLANNER_AFFIRMATION_PHRASES,
+)
 from src.scheduler.engine import SchedulerEngine
 from src.scheduler.store import JobStore
 from src.skills.scheduler_skill import SchedulerSkill
@@ -300,6 +305,65 @@ def _is_discussion_question(text: str) -> bool:
             return True
 
     return False
+
+
+# ── Plan-review gate brief augmentation ─────────────────────────────────────
+# When the user confirms an existing chat plan ("yes" / "build it" after the
+# gate fired in a prior turn), the runtime appends the loki-owned todos to
+# the pipeline_query so the architect sees the actually-discussed remediations
+# instead of just the bare confirmation phrase. Extracted from the run_task
+# orchestration path so it can be unit-tested without spinning up a runtime.
+
+def _augment_brief_with_todos(base_query: str, todos: list) -> str:
+    """Build a pipeline brief that leads with the approved plan.
+
+    Returns ``base_query`` unchanged when ``todos`` has no usable content
+    items. Otherwise the plan is the primary brief — the architect/coder
+    sees the numbered remediations FIRST, with ``base_query`` demoted to
+    a trailing one-line context note. Without this ordering, an
+    ambiguous lead like "build from the plan" routed via
+    ``_resolve_pipeline_query`` overwhelms the todo list and small local
+    models latch onto the literal phrase (observed: a 3.2B coder built
+    a "house construction plan visualizer" instead of touching the
+    researcher temperature). The gate's job is to make the todos
+    authoritative; the brief shape has to match.
+
+    Skips entries with empty / whitespace-only content. Each todo's
+    ``content`` (or legacy ``text``) is rendered; ``status`` and other
+    fields are stripped — the architect cares about WHAT to do, not
+    where we were in tracking it.
+    """
+    if not todos:
+        return base_query
+    contents = []
+    for t in todos:
+        if not isinstance(t, dict):
+            continue
+        content = (t.get("content") or t.get("text") or "").strip()
+        if content:
+            contents.append(content)
+    if not contents:
+        return base_query
+    # Number AFTER filtering so blanks don't leave gaps in the list.
+    todo_lines = [f"{i}. {c}" for i, c in enumerate(contents, start=1)]
+    base_clean = (base_query or "").strip()
+    # Skip the trailing context entirely when base_query is empty or just
+    # an affirmation — adding "(Original prompt: 'yes')" is noise. The
+    # canonical affirmation list lives in loki_planner so the regex
+    # detector and this exact-match check stay in sync.
+    suffix = ""
+    if base_clean and base_clean.lower() not in _PLANNER_AFFIRMATION_PHRASES:
+        suffix = (
+            f"\n\n(Original chat prompt that approved this plan: "
+            f"{base_clean!r})"
+        )
+    return (
+        "Execute the following plan (approved by the user via the "
+        "plan-review gate). The numbered items are the deliverables; "
+        "treat them as the primary brief:\n\n"
+        + "\n".join(todo_lines)
+        + suffix
+    )
 
 
 # ── Phantom-completion guard ────────────────────────────────────────────────
@@ -3075,6 +3139,56 @@ class EventEmittingRuntime(PARuntime):
             mem.get(self._ctx_key("loki_last_result", session_id), None),
         )
 
+    # ── Plan-review gate state ─────────────────────────────────────────
+    # When the planner has shown the user their existing chat plan and
+    # asked "run as-is, amend it, or cancel?", the runtime persists a
+    # session-scoped flag so the user's NEXT message is treated as the
+    # answer to that question — not as a fresh trigger of the gate.
+    # The flag is tolerant of missing memory backends; falling back to
+    # False just means the gate fires once more, never less.
+
+    def _load_loki_todos(
+        self, session_id: Optional[str]) -> List[Dict[str, Any]]:
+        """Return loki-owned todos from the session store, or [].
+
+        Filters by ``owner == "loki"`` so pipeline-seeded planner todos
+        (``owner == "planner"``) and pa_runtime transitions don't trip
+        the gate. Tolerant of missing session / store errors — a missing
+        list means the gate simply doesn't fire this turn.
+        """
+        if not session_id:
+            return []
+        try:
+            from src.memory.session_store import get_session_store
+            todos = get_session_store().list_todos(session_id) or []
+        except Exception as exc:
+            print(f"⚠️ [Loki] failed to load todos for plan-review gate: {exc}")
+            return []
+        return [t for t in todos if (t or {}).get("owner") == "loki"]
+
+    def _load_plan_review_active(
+        self, session_id: Optional[str]) -> bool:
+        if not session_id:
+            return False
+        try:
+            mem = self._get_memory()
+            return bool(mem.get(
+                self._ctx_key("loki_plan_review_active", session_id), False))
+        except Exception:
+            return False
+
+    def _set_plan_review_active(
+        self, session_id: Optional[str], value: bool) -> None:
+        if not session_id:
+            return
+        try:
+            mem = self._get_memory()
+            mem.set(
+                self._ctx_key("loki_plan_review_active", session_id),
+                bool(value))
+        except Exception as exc:
+            print(f"⚠️ [Loki] plan-review flag write failed: {exc}")
+
     def _save_context(self, plan: LokiActionPlan, user_prompt: str, reply: str,
                       last_result: Optional[str] = None,
                       session_id: Optional[str] = None) -> None:
@@ -3144,12 +3258,20 @@ class EventEmittingRuntime(PARuntime):
     # === Loki thinking (extracted for reuse) ===
 
     async def _loki_think(self, user_prompt: str, session_id: Optional[str] = None,
-                          ctx: Optional[TaskContext] = None) -> LokiActionPlan:
+                          ctx: Optional[TaskContext] = None,
+                          loki_todos: Optional[List[Dict[str, Any]]] = None,
+                          plan_review_active: bool = False) -> LokiActionPlan:
         """Run Loki's LLM planning — fast, non-blocking.
 
         When `ctx` is provided, the planner's lookup-progress callback
         is wired so the user sees "🔎 Looking at: ..." messages between
         tool-use rounds (focus_018+ inc.4).
+
+        ``loki_todos`` and ``plan_review_active`` carry the plan-review
+        gate's input state. The runtime fetches these once per turn and
+        passes them to the planner so the gate can fire deterministically
+        (LLM gets PLAN_CONFIRMATION_GUIDANCE; the parsed plan is
+        force-stamped to chat shape).
         """
         history, notes, deferred, last_result = self._load_context(session_id)
         # Surface this session's already-active scheduled jobs so Loki
@@ -3229,7 +3351,8 @@ class EventEmittingRuntime(PARuntime):
             return await asyncio.to_thread(
                 loki_plan, user_prompt, history, notes, deferred,
                 self._proactivity, llm, last_result, scheduled_jobs,
-                last_error, _stream_fn, on_lookup_round, build_outcomes, "loki",
+                last_error, _stream_fn, on_lookup_round, build_outcomes,
+                "loki", loki_todos, plan_review_active,
             )
 
     # === Message interjection (user sends while pipeline runs) ===
@@ -3644,7 +3767,41 @@ class EventEmittingRuntime(PARuntime):
 
             # Loki thinks (fast LLM call)
             history, notes, deferred, last_result = self._load_context(session_id)
-            action_plan = await self._loki_think(stripped, session_id=session_id, ctx=ctx)
+            # Plan-review gate input state — read once per turn. The
+            # planner uses these to decide whether to short-circuit a
+            # build affirmation into a confirmation prompt (PR #442
+            # follow-up). Loaded BEFORE _loki_think so they survive
+            # into the planner thread.
+            _existing_loki_todos = self._load_loki_todos(session_id)
+            _plan_review_active_before = self._load_plan_review_active(
+                session_id)
+            action_plan = await self._loki_think(
+                stripped, session_id=session_id, ctx=ctx,
+                loki_todos=_existing_loki_todos,
+                plan_review_active=_plan_review_active_before,
+            )
+
+            # Plan-review gate: the planner has decided this turn IS the
+            # gate (ran into a build affirmation while loki-owned todos
+            # were active). Force chat-shape regardless of any later
+            # override in this method, persist the flag so the user's
+            # next affirmation drives the dispatch, and skip to reply
+            # emission. The planner already stamped run_pipeline=False /
+            # actions=[]; we mirror it for defense in depth.
+            if getattr(action_plan, "plan_review_pending", False):
+                action_plan.run_pipeline = False
+                action_plan.actions = []
+                self._set_plan_review_active(session_id, True)
+                print(
+                    "🛑 [Loki] Plan-review gate fired — surfacing existing "
+                    "todos and asking user to confirm before dispatch."
+                )
+            elif _plan_review_active_before:
+                # The user just answered the gate. Clear the flag —
+                # whether they confirmed (build proceeds via the normal
+                # flow below, with the todos as added context) or
+                # diverged (chat continues), the prior gate is resolved.
+                self._set_plan_review_active(session_id, False)
 
             # Apply proactivity change if requested
             if action_plan.set_proactivity is not None:
@@ -3904,6 +4061,43 @@ class EventEmittingRuntime(PARuntime):
                 _only_standalone = all(
                     a.get("agent") in _standalone_agents
                     for a in action_plan.actions)
+
+            # ── Plan-review gate: post-confirmation dispatch ──────────
+            # The previous turn fired the gate ("Run this plan as-is,
+            # amend it, or cancel?"). This turn the user replied. If
+            # they confirmed (build/affirmation phrasing), run the
+            # pipeline with the existing loki-owned todos as the brief —
+            # at any proactivity level, since the gate already provided
+            # explicit user consent. If they replied with a writer-shape
+            # request (e.g. "amend it to also draft an op-ed") or the
+            # message looks like a chat divergence, leave it to the
+            # normal flow.
+            # Use the planner's _wants_build (matches build verbs AND bare
+            # affirmations like "yes" / "go" / "make it so"). The runtime's
+            # local _wants_build rejects bare affirmations on a fresh
+            # session because it has no prior build to anchor them to —
+            # but the gate already provides that anchor (the loki-owned
+            # todos), so the affirmation IS substantive in this context.
+            # `_existing_loki_todos` deliberately gates the post-confirm
+            # dispatch: if the user manually deleted their plan via the
+            # API between turn N (gate fired) and turn N+1 (this turn),
+            # an affirmation here doesn't auto-launch the pipeline —
+            # there's no plan to honor. The flag still gets cleared
+            # below, so the next turn flows normally and the LLM can
+            # decide whether to dispatch on its own merits.
+            _post_gate_confirm = (
+                _plan_review_active_before
+                and not getattr(action_plan, "plan_review_pending", False)
+                and not _has_writer_action
+                and _existing_loki_todos
+                and _planner_wants_build(stripped)
+            )
+            if _post_gate_confirm:
+                action_plan.run_pipeline = True
+                print(
+                    "✅ [Loki] Plan-review confirmed — dispatching pipeline "
+                    f"with {len(_existing_loki_todos)} todo(s) as brief."
+                )
             # focus_018 inc.2 — chat-first proactivity baseline.
             # Level 0 (silent): never auto-override; Loki's reply is final.
             # Level 1 (chat):   respect Loki's decision. No keyword override.
@@ -3917,6 +4111,13 @@ class EventEmittingRuntime(PARuntime):
                 not action_plan.run_pipeline
                 and self._proactivity >= 2
                 and (_has_build_kw or _has_confirmation)
+                # Plan-review gate authority: when the planner has
+                # decided this turn is a confirmation prompt (existing
+                # loki-owned todos + build affirmation), the build-keyword
+                # override MUST NOT re-trigger the dispatch. The user
+                # gets to see the plan and confirm before the pipeline
+                # spins up.
+                and not getattr(action_plan, "plan_review_pending", False)
             )
             # At proactivity 3 (root), override even when Loki only dispatched
             # standalone agents — the user clearly wants a file produced.
@@ -4033,6 +4234,16 @@ class EventEmittingRuntime(PARuntime):
 
             if needs_pipeline:
                 pipeline_query = self._resolve_pipeline_query(stripped, history)
+                # Plan-review gate (option a): when the user has just
+                # confirmed an existing chat plan, splice the loki-owned
+                # todos into the brief. The architect still sees the
+                # original ask via _resolve_pipeline_query; the appended
+                # plan list is what makes "build from the plan" land on
+                # the actually-discussed remediations instead of the
+                # bare confirmation phrase.
+                if _post_gate_confirm:
+                    pipeline_query = _augment_brief_with_todos(
+                        pipeline_query, _existing_loki_todos)
                 self._save_context(action_plan, stripped, action_plan.reply,
                                   session_id=session_id)
 
