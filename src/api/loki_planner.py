@@ -1216,23 +1216,30 @@ def plan(user_prompt: str, conversation_history: List[Dict],
             # Plan-review gate (defense in depth): if the gate is
             # firing, force the parsed plan to chat-shape regardless of
             # what the LLM emitted. The runtime trusts plan_review_pending
-            # as the authoritative signal. If the LLM's reply is empty
-            # or didn't list the todos, fall back to a deterministic
-            # re-render so the user always sees the plan + question.
+            # as the authoritative signal.
+            #
+            # The reply is ALWAYS the deterministic render — small L1
+            # LLMs frequently produce a substantive but non-canonical
+            # reply ("You've outlined a plan to tighten temperature and
+            # add a citation check. Here's what we have so far:") that
+            # omits the numbered list and the confirmation question.
+            # Reliability over voice for this UX moment: the user has
+            # to pick as-is / amend / cancel and needs to see the plan
+            # spelled out plainly. Loki's persona shines elsewhere; the
+            # gate is about clarity.
             if _plan_review_gate:
                 last_plan.run_pipeline = False
                 last_plan.actions = []
                 last_plan.lookups = []
                 last_plan.todos = []
                 last_plan.plan_review_pending = True
-                if not (last_plan.reply or "").strip():
-                    active = _active_loki_todos(loki_todos)
-                    rendered = _format_loki_todos_block(active)
-                    last_plan.reply = (
-                        "Here's the plan you set up earlier:\n"
-                        f"{rendered}\n\n"
-                        "Run this as-is, amend it, or cancel?"
-                    )
+                active = _active_loki_todos(loki_todos)
+                rendered = _format_loki_todos_block(active)
+                last_plan.reply = (
+                    "Here's the plan you set up earlier:\n"
+                    f"{rendered}\n\n"
+                    "Run this plan as-is, amend it, or cancel?"
+                )
                 try:
                     return _maybe_apply_preference(_stamp(last_plan))
                 finally:

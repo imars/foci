@@ -194,26 +194,37 @@ def test_gate_forces_chat_shape_regardless_of_llm(monkeypatch):
     assert plan.actions == []
     assert plan.todos == []
     assert plan.lookups == []
-    # The LLM's reply (even if non-ideal) is preserved when non-empty.
-    assert plan.reply == "On it."
+    # The LLM's reply is OVERWRITTEN with the deterministic render —
+    # reliability over voice for the gate UX. (Pre-fix the LLM's "On
+    # it." would have leaked through; small models then frequently
+    # omit the todo list or the confirmation question.)
+    assert "Tighten researcher temperature" in plan.reply
+    assert "Run this plan as-is, amend it, or cancel?" in plan.reply
     # Single LLM call: the gate short-circuits the lookup loop.
     assert len(llm.calls) == 1
 
 
-def test_gate_renders_fallback_reply_if_llm_empty(monkeypatch):
-    """If the LLM returns an empty reply, plan() falls back to a
-    deterministic re-render so the user always sees the plan + question."""
+def test_gate_reply_always_deterministic(monkeypatch):
+    """Even when the LLM returns a substantive but non-canonical reply
+    (the actual failure mode observed in the e2e smoke), plan() rewrites
+    it to the canonical numbered list + confirmation question. Reliability
+    over voice for the gate UX."""
     _no_reflections(monkeypatch)
 
     todos = [
         _todo("Tighten researcher temperature"),
         _todo("Add citation schema check"),
     ]
-    empty = (
-        '{"reply": "", "actions": [], "notes": [], "defer": [],'
+    # Substantive LLM reply that nonetheless omits the numbered list
+    # and the confirmation question. This is the regression case from
+    # the live e2e (small L1 model on cerebras/mistral routing).
+    fluffy = (
+        '{"reply": "You\'ve outlined a plan to tighten temperature and '
+        'add a schema check. Here\'s what we have so far:",'
+        ' "actions": [], "notes": [], "defer": [],'
         ' "run_pipeline": false, "lookups": [], "todos": []}'
     )
-    llm = _ScriptedLLM([empty])
+    llm = _ScriptedLLM([fluffy])
 
     plan = loki_planner.plan(
         user_prompt="let's go",
@@ -222,12 +233,26 @@ def test_gate_renders_fallback_reply_if_llm_empty(monkeypatch):
         loki_todos=todos, plan_review_active=False,
     )
     assert plan.plan_review_pending is True
-    # Deterministic re-render: numbered list + confirmation question.
+    # Canonical render: each todo by content + the confirmation question.
     assert "Tighten researcher temperature" in plan.reply
     assert "Add citation schema check" in plan.reply
-    assert ("confirm" in plan.reply.lower()
-            or "as-is" in plan.reply.lower()
-            or "amend" in plan.reply.lower())
+    assert "Run this plan as-is, amend it, or cancel?" in plan.reply
+    # The LLM's fluffy lead-in does NOT leak through.
+    assert "Here's what we have so far" not in plan.reply
+
+    # Empty-reply path also lands on the canonical render.
+    empty_llm = _ScriptedLLM([
+        '{"reply": "", "actions": [], "notes": [], "defer": [],'
+        ' "run_pipeline": false, "lookups": [], "todos": []}'
+    ])
+    plan2 = loki_planner.plan(
+        user_prompt="yes",
+        conversation_history=[], notes=[], deferred=[],
+        proactivity=1, llm=empty_llm,
+        loki_todos=todos, plan_review_active=False,
+    )
+    assert "Tighten researcher temperature" in plan2.reply
+    assert "Run this plan as-is, amend it, or cancel?" in plan2.reply
 
 
 def test_gate_inactive_when_already_answered(monkeypatch):
