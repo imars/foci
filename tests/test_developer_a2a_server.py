@@ -1,0 +1,557 @@
+"""Tests for the A2A server wrapping a Foci DeveloperAgent.
+
+Coverage:
+- Agent card shape: name, version, skills, capability flags, URL.
+- Executor: first-turn allocation reuses A2A task.id as foci Session.id;
+  resume turns route the prompt to the same Session.
+- Executor failure modes: BackendCalledProcessError → FAILED status;
+  unknown-session resume → FAILED status with clear message.
+- HTTP integration: spin the Starlette app under httpx ASGITransport,
+  GET the well-known agent card, assert structure.
+
+We never spawn a real CLI — `DeveloperAgent.send` is patched to a
+stub that records calls and returns canned text.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import tempfile
+from pathlib import Path
+from typing import List
+from unittest.mock import patch
+
+import httpx
+import pytest
+
+from a2a.server.events import EventQueue
+from a2a.server.agent_execution import RequestContext
+from a2a.server.context import ServerCallContext
+from a2a.helpers import new_text_message
+from a2a.types.a2a_pb2 import (
+    Message,
+    Part,
+    Role,
+    SendMessageRequest,
+    Task as A2ATask,
+    TaskState,
+)
+
+from src.agents.developer import (
+    BackendCalledProcessError,
+    DeveloperAgent,
+)
+from src.runtime.developer_a2a_server import (
+    A2A_AGENT_VERSION,
+    DeveloperAgentExecutor,
+    build_app,
+    make_agent_card,
+)
+from src.runtime.developer_a2a_skills import DEFAULT_SKILLS
+
+
+# ── helpers ─────────────────────────────────────────────────────────────────
+
+
+def _developer_in(tmp_path: Path) -> DeveloperAgent:
+    return DeveloperAgent(data_dir=tmp_path / "data" / "developer-a2a")
+
+
+def _user_message(text: str, *, task_id: str = "", context_id: str = "") -> Message:
+    """Build an A2A user Message with a single text Part. Empty
+    task/context ids omit the field — protobuf treats "" as
+    unset for string fields, which matches what the client sends
+    on a first turn."""
+    msg = new_text_message(text, role=Role.ROLE_USER)
+    if task_id:
+        msg.task_id = task_id
+    if context_id:
+        msg.context_id = context_id
+    return msg
+
+
+def _make_ctx(
+    msg: Message,
+    *,
+    task_id: str,
+    context_id: str,
+    current_task: A2ATask | None = None,
+) -> RequestContext:
+    """Build a RequestContext the way the SDK's request handler does
+    internally: a ServerCallContext, a SendMessageRequest wrapping
+    the user message, and the resolved task_id / context_id /
+    optional resume task. Centralised here so tests stay terse."""
+    return RequestContext(
+        call_context=ServerCallContext(),
+        request=SendMessageRequest(message=msg),
+        task_id=task_id,
+        context_id=context_id,
+        task=current_task,
+    )
+
+
+async def _drain(queue: EventQueue) -> List[object]:
+    """Drain every event off the queue, marking each task_done.
+
+    Critical detail: `EventQueue.close()` calls `await queue.join()`,
+    which blocks forever unless every enqueued event has been
+    `task_done()`'d. The simplest pattern in tests is to consume
+    everything first (with a short per-event timeout to avoid
+    hanging on an empty queue), THEN close. We do exactly that
+    here so the close path returns quickly.
+    """
+    events: List[object] = []
+    while True:
+        try:
+            ev = await asyncio.wait_for(queue.dequeue_event(), timeout=0.2)
+        except asyncio.TimeoutError:
+            break
+        events.append(ev)
+        queue.task_done()
+    return events
+
+
+async def _execute_and_drain(executor, ctx) -> List[object]:
+    """Run the executor against a fresh EventQueue and return the
+    events it pushed. Handles drain + close ordering so individual
+    tests don't have to.
+    """
+    queue = EventQueue()
+    try:
+        await executor.execute(ctx, queue)
+        return await _drain(queue)
+    finally:
+        await queue.close()
+
+
+# ── agent card ──────────────────────────────────────────────────────────────
+
+
+def test_agent_card_advertises_streaming_no_push_no_extended():
+    card = make_agent_card("127.0.0.1", 10001)
+    assert card.name == "Foci Developer"
+    assert card.version == A2A_AGENT_VERSION
+    assert card.capabilities.streaming is True
+    assert card.capabilities.push_notifications is False
+    assert card.capabilities.extended_agent_card is False
+    assert card.default_input_modes == ["text/plain"]
+    assert card.default_output_modes == ["text/plain"]
+
+
+def test_agent_card_url_reflects_host_port():
+    card = make_agent_card("0.0.0.0", 12345)
+    assert len(card.supported_interfaces) == 1
+    iface = card.supported_interfaces[0]
+    assert iface.protocol_binding == "JSONRPC"
+    assert iface.url == "http://0.0.0.0:12345/"
+
+
+def test_agent_card_lists_default_skills():
+    card = make_agent_card("127.0.0.1", 10001)
+    skill_ids = [s.id for s in card.skills]
+    assert skill_ids == [s.id for s in DEFAULT_SKILLS]
+    # Catch-all listed first so generic clients land on the right
+    # skill without parsing the list.
+    assert skill_ids[0] == "develop"
+
+
+# ── executor: first turn allocates a Session that mirrors the A2A task id ──
+
+
+@pytest.mark.asyncio
+async def test_executor_first_turn_allocates_session_keyed_by_context(tmp_path):
+    dev = _developer_in(tmp_path)
+    captured: List[tuple[str, str]] = []
+
+    def fake_send(sid: str, prompt: str) -> str:
+        captured.append((sid, prompt))
+        return f"reply for {prompt!r}"
+
+    with patch.object(dev, "send", side_effect=fake_send):
+        executor = DeveloperAgentExecutor(dev)
+
+        task_id = "11111111-1111-1111-1111-111111111111"
+        ctx_id = "task-slug-foo"
+        msg = _user_message("hello world", task_id=task_id, context_id=ctx_id)
+        ctx = _make_ctx(msg, task_id=task_id, context_id=ctx_id)
+        events = await _execute_and_drain(executor, ctx)
+
+    # First turn for a never-seen context_id ⇒ Session allocated with
+    # `session_id=` seeded from the A2A task_id (the find_or_new
+    # `session_id=` hint takes effect on the new_session path).
+    sess = dev.get_session(task_id)
+    assert sess.id == task_id
+    assert sess.task_slug == ctx_id
+    # The Developer's send was driven with the prompt body.
+    assert captured == [(task_id, "hello world")]
+    # Lifecycle on the wire: Task → WORKING status → artifact →
+    # COMPLETED status. Each A2A Task wraps one Developer turn;
+    # multi-turn happens by the client sending a fresh Task with the
+    # same context_id (NOT the same task_id). We assert by event
+    # type names so the test doesn't get tangled in protobuf
+    # import-paths.
+    type_names = [type(e).__name__ for e in events]
+    assert type_names[0] == "Task"
+    assert "TaskStatusUpdateEvent" in type_names
+    assert "TaskArtifactUpdateEvent" in type_names
+    # The artifact's text Part carries the Developer's reply verbatim.
+    artifact_events = [
+        e for e in events if type(e).__name__ == "TaskArtifactUpdateEvent"
+    ]
+    assert len(artifact_events) == 1
+    assert artifact_events[0].artifact.parts[0].text == (
+        "reply for 'hello world'"
+    )
+    # Final status is COMPLETED — terminal.
+    from a2a.types.a2a_pb2 import TaskState as _TS
+    status_events = [
+        e for e in events if type(e).__name__ == "TaskStatusUpdateEvent"
+    ]
+    assert status_events[-1].status.state == _TS.TASK_STATE_COMPLETED
+
+
+@pytest.mark.asyncio
+async def test_executor_second_turn_finds_existing_session_by_context_id(tmp_path):
+    """The multi-turn pattern: each turn arrives as a fresh A2A Task
+    (new task_id), but the same `context_id` resolves back to the
+    same foci Session. Pre-seed a Session, then send a turn whose
+    `context.task_id` is fresh while `context.context_id` matches
+    the existing slug — `find_or_new` picks up the existing Session
+    and routes the prompt to it."""
+    dev = _developer_in(tmp_path)
+    pre = dev.new_session(
+        session_id="22222222-2222-2222-2222-222222222222",
+        task_slug="ctx-bar",
+    )
+    captured: List[tuple[str, str]] = []
+
+    def fake_send(sid, prompt):
+        captured.append((sid, prompt))
+        return "ok"
+
+    with patch.object(dev, "send", side_effect=fake_send):
+        executor = DeveloperAgentExecutor(dev)
+        # Fresh A2A task_id, same context_id as pre-allocated Session.
+        new_a2a_task_id = "77777777-7777-7777-7777-777777777777"
+        msg = _user_message(
+            "follow-up", task_id=new_a2a_task_id, context_id="ctx-bar",
+        )
+        ctx = _make_ctx(msg, task_id=new_a2a_task_id, context_id="ctx-bar")
+        events = await _execute_and_drain(executor, ctx)
+
+    # Routed to the existing Session by context_id, NOT by task_id.
+    # No new Session was allocated — the registry still holds one.
+    assert captured == [(pre, "follow-up")]
+    assert len(dev.list_sessions()) == 1
+    # A fresh Task event IS emitted (each turn is its own A2A Task),
+    # plus the status/artifact updates.
+    type_names = [type(e).__name__ for e in events]
+    assert type_names[0] == "Task"
+    assert "TaskArtifactUpdateEvent" in type_names
+
+
+# ── executor: failure modes surface as FAILED status ────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_executor_backend_failure_marks_task_failed(tmp_path):
+    dev = _developer_in(tmp_path)
+
+    def boom(sid, prompt):
+        raise BackendCalledProcessError(
+            binary="claude",
+            returncode=2,
+            stderr="bad flag",
+            stdout="",
+            session_id=sid,
+        )
+
+    with patch.object(dev, "send", side_effect=boom):
+        executor = DeveloperAgentExecutor(dev)
+
+        task_id = "33333333-3333-3333-3333-333333333333"
+        msg = _user_message("hi", task_id=task_id, context_id="ctx-failure")
+        ctx = _make_ctx(msg, task_id=task_id, context_id="ctx-failure")
+        events = await _execute_and_drain(executor, ctx)
+
+    # The session was still allocated on the foci side, which is
+    # what lets an operator inspect the failed turn afterwards.
+    sess = dev.get_session(task_id)
+    assert sess.id == task_id
+    # No artifact got emitted; the last status update reports FAILED
+    # and carries the CLI's stderr tail. We pull the LAST status
+    # update because the executor pushes WORKING first.
+    artifact_events = [
+        e for e in events if type(e).__name__ == "TaskArtifactUpdateEvent"
+    ]
+    status_events = [
+        e for e in events if type(e).__name__ == "TaskStatusUpdateEvent"
+    ]
+    assert artifact_events == []
+    assert status_events
+    final = status_events[-1]
+    # TaskState.TASK_STATE_FAILED == 4 in the protobuf enum; assert
+    # symbolically against the enum value to stay version-resilient.
+    from a2a.types.a2a_pb2 import TaskState as _TS
+    assert final.status.state == _TS.TASK_STATE_FAILED
+    # The error tail makes it into the status message so callers
+    # can show users why the turn failed.
+    failure_text = final.status.message.parts[0].text
+    assert "bad flag" in failure_text
+
+
+@pytest.mark.asyncio
+async def test_executor_fresh_context_allocates_new_session(tmp_path):
+    """A turn arriving with a never-seen-before context_id allocates
+    a brand-new foci Session via `find_or_new`. The new Session's id
+    equals the SDK-allocated A2A task_id (passed through as the
+    `session_id=` hint to `find_or_new`)."""
+    dev = _developer_in(tmp_path)
+    captured: List[tuple[str, str]] = []
+
+    def fake_send(sid, prompt):
+        captured.append((sid, prompt))
+        return "ack"
+
+    with patch.object(dev, "send", side_effect=fake_send):
+        executor = DeveloperAgentExecutor(dev)
+        a2a_task_id = "55555555-5555-5555-5555-555555555555"
+        msg = _user_message(
+            "fresh start", task_id=a2a_task_id, context_id="ctx-fresh",
+        )
+        ctx = _make_ctx(msg, task_id=a2a_task_id, context_id="ctx-fresh")
+        await _execute_and_drain(executor, ctx)
+
+    assert len(dev.list_sessions()) == 1
+    sess = dev.list_sessions()[0]
+    # First turn for this context: Session.id seeded from the A2A
+    # task_id (find_or_new's `session_id=` hint takes effect on the
+    # new_session path; subsequent turns ignore it).
+    assert sess.id == a2a_task_id
+    assert sess.task_slug == "ctx-fresh"
+    assert captured == [(a2a_task_id, "fresh start")]
+
+
+@pytest.mark.asyncio
+async def test_executor_default_cwd_propagates_to_session(tmp_path):
+    """The operator-provided `default_cwd` (from `--cwd` on the
+    click entrypoint) flows down into the foci Session's `cwd` so
+    the spawned CLI subprocess runs in the right directory."""
+    dev = _developer_in(tmp_path)
+
+    with patch.object(dev, "send", return_value="ok"):
+        executor = DeveloperAgentExecutor(dev, default_cwd="/srv/work")
+        a2a_task_id = "66666666-6666-6666-6666-666666666666"
+        msg = _user_message(
+            "in-cwd", task_id=a2a_task_id, context_id="ctx-cwd",
+        )
+        ctx = _make_ctx(msg, task_id=a2a_task_id, context_id="ctx-cwd")
+        await _execute_and_drain(executor, ctx)
+
+    sess = dev.list_sessions()[0]
+    assert sess.cwd == "/srv/work"
+
+
+@pytest.mark.asyncio
+async def test_executor_default_cwd_none_means_inherit(tmp_path):
+    """`default_cwd=None` (the default) leaves Session.cwd unset, so
+    the spawned CLI inherits this process's cwd — matching the
+    pre-flag behaviour."""
+    dev = _developer_in(tmp_path)
+
+    with patch.object(dev, "send", return_value="ok"):
+        executor = DeveloperAgentExecutor(dev)  # default_cwd=None
+        a2a_task_id = "77777777-7777-7777-7777-777777777777"
+        msg = _user_message(
+            "no-cwd", task_id=a2a_task_id, context_id="ctx-nocwd",
+        )
+        ctx = _make_ctx(msg, task_id=a2a_task_id, context_id="ctx-nocwd")
+        await _execute_and_drain(executor, ctx)
+
+    sess = dev.list_sessions()[0]
+    assert sess.cwd is None
+
+
+# ── guards: empty-context aliasing, whitespace prompts, concurrent send ────
+
+
+def test_find_or_new_empty_string_aliases_sessions(tmp_path):
+    """Documenting the underlying behaviour: `find_or_new(task_slug='')`
+    DOES match an existing session with `task_slug == ''`. This is
+    why the executor must pass `task_slug = context.context_id or
+    None` — see the next test for the executor's call-site guard."""
+    dev = _developer_in(tmp_path)
+    s1 = dev.find_or_new(task_slug="", session_id="11111111")
+    s2 = dev.find_or_new(task_slug="", session_id="22222222")
+    # Empty string aliases: second call returns the first session.
+    assert s1 == s2 == "11111111"
+    assert len(dev.list_sessions()) == 1
+
+
+@pytest.mark.asyncio
+async def test_executor_normalises_empty_context_to_none_at_call_site(tmp_path):
+    """The executor's `task_slug=context.context_id or None`
+    normalisation prevents the empty-string aliasing bug above
+    even on paths that bypass the SDK's RequestContext-init
+    normalisation (custom request_context_builder, hand-crafted
+    JSON-RPC, …). We capture the kwargs `find_or_new` actually
+    receives to prove the defensive code is in place."""
+    dev = _developer_in(tmp_path)
+    captured_calls: List[dict] = []
+
+    real_find_or_new = dev.find_or_new
+
+    def spy(task_slug=None, **kwargs):
+        captured_calls.append({"task_slug": task_slug, **kwargs})
+        return real_find_or_new(task_slug=task_slug, **kwargs)
+
+    # Bypass RequestContext's empty-string-to-UUID normalisation
+    # by patching `context.context_id` after construction (the
+    # in-init builder runs only on first read, so we monkey-patch
+    # the attribute instead).
+    with patch.object(dev, "find_or_new", side_effect=spy), \
+         patch.object(dev, "send", return_value="ok"):
+        executor = DeveloperAgentExecutor(dev)
+        msg = _user_message("hi", task_id="dddddddd-dddd-dddd-dddd-dddddddddddd")
+        ctx = _make_ctx(msg, task_id="dddddddd-dddd-dddd-dddd-dddddddddddd",
+                        context_id="legit-ctx")
+        # Force-overwrite the resolved context_id to empty string,
+        # simulating a path where the SDK didn't normalise.
+        object.__setattr__(ctx, "_context_id", "")
+        await _execute_and_drain(executor, ctx)
+
+    assert captured_calls, "find_or_new was never called"
+    # The executor's `or None` normalisation kicks in: even though
+    # context.context_id was empty, find_or_new received None.
+    assert captured_calls[0]["task_slug"] is None
+
+
+@pytest.mark.asyncio
+async def test_executor_whitespace_prompt_marked_failed(tmp_path):
+    """A whitespace-only prompt is rejected via FAILED status (not
+    by raising), so the client gets a clean structured signal and
+    no CLI subprocess is invoked."""
+    dev = _developer_in(tmp_path)
+    captured: List[tuple[str, str]] = []
+
+    def fake_send(sid, prompt):
+        captured.append((sid, prompt))
+        return "should not run"
+
+    with patch.object(dev, "send", side_effect=fake_send):
+        executor = DeveloperAgentExecutor(dev)
+        msg = _user_message(
+            "   \t\n  ", task_id="cccccccc-cccc-cccc-cccc-cccccccccccc",
+            context_id="ctx-whitespace",
+        )
+        ctx = _make_ctx(
+            msg, task_id="cccccccc-cccc-cccc-cccc-cccccccccccc",
+            context_id="ctx-whitespace",
+        )
+        events = await _execute_and_drain(executor, ctx)
+
+    # CLI was never invoked.
+    assert captured == []
+    # Final status is FAILED with a clear message.
+    from a2a.types.a2a_pb2 import TaskState as _TS
+    status_events = [
+        e for e in events if type(e).__name__ == "TaskStatusUpdateEvent"
+    ]
+    assert status_events
+    final = status_events[-1]
+    assert final.status.state == _TS.TASK_STATE_FAILED
+    assert "non-empty" in final.status.message.parts[0].text
+
+
+def test_developer_send_serialises_concurrent_turns_per_session(tmp_path):
+    """The per-Session lock in `DeveloperAgent.send` serialises two
+    concurrent threads that hit the same session id. Without it,
+    `subprocess.run([claude, "--resume", session.id, ...])` would
+    interleave from two threads and corrupt Claude's session-store
+    JSONL. We verify the lock by giving `send` a stub that records
+    the order of `entered → returned` events; with the lock, no
+    overlap is possible (entered → returned → entered → returned).
+    """
+    import threading
+    from src.agents.developer import DeveloperAgent
+
+    dev = DeveloperAgent(data_dir=tmp_path)
+    sid = dev.new_session(task_slug="concurrent")
+
+    events: List[str] = []
+    events_lock = threading.Lock()
+    enter_evt = threading.Event()
+    release_evt = threading.Event()
+
+    # Replace the agent's `_run` so we don't actually spawn subprocess
+    # but DO take observable time inside the lock-protected region.
+    def fake_run(self, argv, stdin, *, cwd, session_id, env_extra=None):
+        with events_lock:
+            events.append(f"enter:{session_id}")
+        # The first thread to arrive sets `enter_evt` and waits for
+        # the second thread to TRY to enter. If the lock is broken,
+        # the second thread will append "enter" before we release.
+        if not enter_evt.is_set():
+            enter_evt.set()
+            release_evt.wait(timeout=2.0)
+        with events_lock:
+            events.append(f"exit:{session_id}")
+        return "ok"
+
+    # Bind the fake to this instance.
+    import types
+    dev._run = types.MethodType(fake_run, dev)
+
+    def go():
+        dev.send(sid, "ping")
+
+    t1 = threading.Thread(target=go)
+    t2 = threading.Thread(target=go)
+    t1.start()
+    # Wait for t1 to be inside the lock-protected section.
+    enter_evt.wait(timeout=2.0)
+    t2.start()
+    # Give t2 a moment to TRY to enter (it should be blocked on the lock).
+    import time as _time
+    _time.sleep(0.1)
+    # Now release t1 — it'll exit the section and t2 will enter.
+    release_evt.set()
+    t1.join(timeout=3.0)
+    t2.join(timeout=3.0)
+
+    # Without the lock: events would be [enter, enter, exit, exit].
+    # With the lock: events are [enter, exit, enter, exit] — strict
+    # alternation per (enter, exit) pair for the same session.
+    assert events == [
+        f"enter:{sid}",
+        f"exit:{sid}",
+        f"enter:{sid}",
+        f"exit:{sid}",
+    ], f"concurrent sends overlapped: {events}"
+
+
+# ── HTTP: agent card is reachable at the well-known path ────────────────────
+
+
+@pytest.mark.asyncio
+async def test_well_known_agent_card_endpoint(tmp_path):
+    dev = _developer_in(tmp_path)
+    app = build_app(dev, host="127.0.0.1", port=10001)
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://127.0.0.1:10001",
+    ) as client:
+        resp = await client.get("/.well-known/agent-card.json")
+    assert resp.status_code == 200
+    payload = resp.json()
+    assert payload["name"] == "Foci Developer"
+    assert payload["version"] == A2A_AGENT_VERSION
+    # Skills list comes through (JSON projection of the protobuf).
+    skill_ids = [s["id"] for s in payload["skills"]]
+    assert "develop" in skill_ids
+    assert "investigate" in skill_ids
+    # Streaming flag is the only true capability we ship in this PR.
+    assert payload["capabilities"]["streaming"] is True
+    assert payload["capabilities"].get("pushNotifications", False) is False
