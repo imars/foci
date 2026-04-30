@@ -33,6 +33,7 @@ rather than being deleted (per Foci's session-retention rule).
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import subprocess
@@ -411,7 +412,15 @@ class DeveloperAgent:
         self._default_backend = default_backend
         self._timeout = timeout
         self._sessions: Dict[str, Session] = {}
+        # `_turn_seq` is the highest issued sequence number; updated only
+        # by `_next_turn_seq()` (which uses an atomic itertools.count
+        # under the GIL — no lock needed even when concurrent `send()`
+        # calls hit DIFFERENT sessions, where the per-session lock
+        # doesn't apply). Kept as a plain int field too so `_rehydrate`
+        # can compare against existing on-disk `_seq` values and start
+        # the counter above the max.
         self._turn_seq: int = 0
+        self._turn_seq_counter: Callable[[], int] = itertools.count(1).__next__
         self._sandbox: Sandbox = sandbox if sandbox is not None else NullSandbox()
         # Per-Session lock for `send()` so two concurrent turns
         # against the same Session id (e.g. two A2A clients sharing
@@ -428,6 +437,10 @@ class DeveloperAgent:
         if self._data_dir is not None:
             self._data_dir.mkdir(parents=True, exist_ok=True)
             self._rehydrate()
+            # Rebuild the counter to start above the highest seq seen
+            # on disk, so rehydrated sessions don't get out-of-order
+            # successors.
+            self._turn_seq_counter = itertools.count(self._turn_seq + 1).__next__
 
     # -- session lifecycle -------------------------------------------------
 
@@ -645,8 +658,13 @@ class DeveloperAgent:
             out = backend.send(sess, prompt, _run_argv)
             sess.turn_count += 1
             sess.last_used_at = time.time()
-            self._turn_seq += 1
-            sess._seq = self._turn_seq
+            # itertools.count.__next__ is atomic under the GIL, so
+            # concurrent `send()` calls on DIFFERENT session ids (which
+            # don't share the per-session lock at the start of this
+            # method) still get unique, strictly-increasing values. A
+            # plain `self._turn_seq += 1` here would race: read-modify-
+            # write on a Python int isn't atomic across threads.
+            sess._seq = self._turn_seq_counter()
             self._persist(sess)
             return out
 

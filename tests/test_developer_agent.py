@@ -882,3 +882,80 @@ def test_register_backend_replace_true_lets_a2a_url_re_register():
     agent.register_backend(first)
     agent.register_backend(second, replace=True)  # explicit
     assert agent._backends["a2a:http://x"].marker == "second"
+
+
+# ── _turn_seq race ─────────────────────────────────────────────────────────
+
+
+def test_send_concurrent_across_distinct_sessions_produces_unique_seqs(
+    monkeypatch,
+):
+    """Different session ids don't share the per-session lock, so they
+    used to race on `self._turn_seq += 1` (read-modify-write on a Python
+    int isn't atomic across threads). With `itertools.count.__next__`
+    they should each get a distinct, monotonically increasing `_seq`.
+
+    We patch `DeveloperAgent._run` to a no-op so the test doesn't need
+    real subprocesses — the race we care about lives entirely in the
+    bookkeeping after `backend.send` returns.
+    """
+    import threading
+
+    agent = DeveloperAgent()
+
+    # No-op `_run` — backend.send returns this string. We don't care
+    # about the response, only the resulting `_seq` values.
+    monkeypatch.setattr(
+        DeveloperAgent, "_run",
+        lambda self, argv, stdin, cwd, session_id, env_extra=None: "ok",
+    )
+
+    sids = [agent.new_session() for _ in range(8)]
+    barrier = threading.Barrier(len(sids))
+    results: list[int] = []
+    results_lock = threading.Lock()
+
+    def worker(sid: str) -> None:
+        # Synchronize so all threads hit the post-backend bookkeeping
+        # close to simultaneously. Without this, GIL scheduling
+        # often serialises the work and hides the race.
+        barrier.wait()
+        agent.send(sid, "hi")
+        with results_lock:
+            results.append(agent.get_session(sid)._seq)
+
+    threads = [threading.Thread(target=worker, args=(sid,)) for sid in sids]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    # The whole point: every session got a UNIQUE seq. Pre-fix, a race
+    # on `self._turn_seq += 1` could give two sessions the same value.
+    assert len(results) == len(sids)
+    assert len(set(results)) == len(sids), (
+        f"expected {len(sids)} distinct _seq values, got {sorted(results)}"
+    )
+    # And they're all in the expected range (1..N inclusive).
+    assert sorted(results) == list(range(1, len(sids) + 1))
+
+
+def test_turn_seq_counter_resumes_above_rehydrated_max(tmp_path, captured):
+    """After rehydrate sets `_turn_seq` to the max persisted `_seq`,
+    the new `itertools.count` counter must start at `_turn_seq + 1`.
+    Verifies the new constructor logic (rebuild counter post-rehydrate).
+    """
+    seed = DeveloperAgent(data_dir=tmp_path)
+    sid = seed.new_session(task_slug="alpha")
+    seed.send(sid, "1")
+    seed.send(sid, "2")
+    max_seq = seed.get_session(sid)._seq
+    assert max_seq == 2
+
+    fresh = DeveloperAgent(data_dir=tmp_path)
+    other = fresh.new_session(task_slug="beta")
+    fresh.send(other, "first send on beta")
+    # The new session's first turn must get a seq strictly greater
+    # than anything on disk; otherwise list_sessions ordering breaks
+    # and rehydrated counters can collide with new turns.
+    assert fresh.get_session(other)._seq > max_seq
