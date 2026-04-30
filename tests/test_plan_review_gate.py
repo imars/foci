@@ -137,6 +137,30 @@ def test_no_gate_without_todos():
     assert BUILD_GUIDANCE in prompt
 
 
+def test_compose_prompt_accepts_gate_firing_kwarg():
+    """The pre-computed gate_firing kwarg overrides auto-detection.
+
+    plan() detects the gate once at the top of the call and passes the
+    boolean down so the detector doesn't re-run in _compose_prompt. This
+    test pins the contract: when gate_firing=True is supplied, the
+    PLAN_CONFIRMATION_GUIDANCE block is included even though the
+    detector itself (with loki_todos=[]) would say False.
+    """
+    # Sanity: with these args, the detector returns False — so any
+    # PLAN_CONFIRMATION_GUIDANCE in the result has to come from the
+    # explicit kwarg, not auto-detection.
+    assert not _wants_plan_confirmation(
+        "build it", [], plan_review_active=False)
+
+    prompt = _compose_prompt(
+        "build it", "no prior context.",
+        proactivity=1, loki_todos=[], plan_review_active=False,
+        gate_firing=True,
+    )
+    assert "[PLAN-REVIEW GATE" in prompt
+    assert BUILD_GUIDANCE not in prompt
+
+
 # ─── plan(): force-chat-shape on gate-firing turn ───────────────────────────
 
 
