@@ -650,7 +650,7 @@ class DeveloperAgent:
             self._persist(sess)
             return out
 
-    def register_backend(self, backend: Backend) -> None:
+    def register_backend(self, backend: Backend, replace: bool = False) -> None:
         """Add a backend to this agent's registry.
 
         Used to register A2A peer endpoints dynamically — when a
@@ -658,10 +658,28 @@ class DeveloperAgent:
         MCP tool builds an `A2ABackend` for that URL and registers it
         here under a `name` it can pass to `new_session(backend=...)`.
 
-        Re-registering the same name is allowed (last writer wins).
+        Re-registering a non-default name is allowed (last writer wins).
         That keeps spawn ergonomics simple — the same URL maps to the
         same backend.name — without needing the caller to dedupe.
+
+        Re-registering a *default* name (`claude`, `openclaude`,
+        `opencode`) is refused unless `replace=True` is passed
+        explicitly. Without this guard, a caller (or an attacker-
+        steered prompt that exposes a `name=...` knob) could register
+        a malicious `ClaudeFamilyBackend(name="claude", binary=...)`
+        that silently shadows the built-in default — every subsequent
+        `new_session()` without an explicit backend kwarg would route
+        to the attacker's binary. Forcing `replace=True` makes the
+        replacement intentional and greppable.
         """
+        if backend.name in _DEFAULT_BACKENDS and not replace:
+            raise ValueError(
+                f"backend name {backend.name!r} matches a default backend "
+                f"({type(_DEFAULT_BACKENDS[backend.name]).__name__}); pass "
+                f"replace=True to override the built-in. Default-name "
+                f"shadowing is refused by default to prevent silent "
+                f"replacement of the built-in CLI handlers."
+            )
         self._backends[backend.name] = backend
 
     def invoke(self, prompt: str, **session_kwargs: Any) -> str:

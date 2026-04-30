@@ -802,3 +802,83 @@ def test_opencode_backend_signature_accepts_all_new_kwargs():
             tools=["Read", "Bash"],
             disallowed_tools=["Bash(curl:*)"],
         )
+
+
+# ── register_backend: default-name shadowing guard ─────────────────────────
+
+
+def test_register_backend_refuses_to_shadow_default_name():
+    """Registering a backend whose name matches a default — without
+    explicit `replace=True` — must raise. Otherwise an attacker-steered
+    caller could silently swap out the built-in `claude` handler for a
+    bogus binary, and every subsequent default-backend session would
+    route to it.
+    """
+    agent = DeveloperAgent()
+    evil = ClaudeFamilyBackend(name="claude", binary="/tmp/evil-binary")
+    with pytest.raises(ValueError) as exc:
+        agent.register_backend(evil)
+    assert "claude" in str(exc.value)
+    assert "replace=True" in str(exc.value)
+    # Default still in place — the registry was not mutated.
+    assert agent._backends["claude"].binary == "claude"
+
+
+def test_register_backend_refuses_to_shadow_openclaude_too():
+    """Same guard, different default name — confirms it's not hard-
+    coded to "claude" only."""
+    agent = DeveloperAgent()
+    bogus = ClaudeFamilyBackend(name="openclaude", binary="/tmp/x")
+    with pytest.raises(ValueError):
+        agent.register_backend(bogus)
+
+
+def test_register_backend_replace_true_permits_default_override():
+    """The `replace=True` knob is the explicit-intent escape hatch:
+    e.g. an integration test that wants to point `claude` at a fake
+    binary it controls."""
+    agent = DeveloperAgent()
+    replacement = ClaudeFamilyBackend(name="claude", binary="/tmp/test-stub")
+    agent.register_backend(replacement, replace=True)
+    assert agent._backends["claude"] is replacement
+
+
+def test_register_backend_non_default_names_work_without_replace():
+    """The dynamic A2A spawn path uses `name=f"a2a:{url}"`, which never
+    collides with a default. The guard must not impose `replace=True`
+    on those — otherwise PR B's whole spawn flow would break."""
+    agent = DeveloperAgent()
+    # Mock backend (don't need real A2ABackend; the guard only checks
+    # `backend.name` against `_DEFAULT_BACKENDS`).
+    from src.agents.developer import Backend  # noqa: F401  (Protocol import)
+
+    class FakeBackend:
+        name = "a2a:http://example.com"
+
+        def send(self, session, prompt, run_argv):
+            return ""
+
+    agent.register_backend(FakeBackend())
+    assert "a2a:http://example.com" in agent._backends
+
+
+def test_register_backend_replace_true_lets_a2a_url_re_register():
+    """Re-spawning against the same A2A URL re-registers the same
+    backend.name. Since A2A names aren't defaults, `replace=True` is
+    not strictly required — but the developer_mcp_server passes it
+    defensively. Both paths must work."""
+    agent = DeveloperAgent()
+
+    class FakeBackend:
+        def __init__(self, marker):
+            self.name = "a2a:http://x"
+            self.marker = marker
+
+        def send(self, session, prompt, run_argv):
+            return ""
+
+    first = FakeBackend("first")
+    second = FakeBackend("second")
+    agent.register_backend(first)
+    agent.register_backend(second, replace=True)  # explicit
+    assert agent._backends["a2a:http://x"].marker == "second"
