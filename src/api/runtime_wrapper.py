@@ -306,6 +306,66 @@ def _is_discussion_question(text: str) -> bool:
     return False
 
 
+# ── Plan-review gate brief augmentation ─────────────────────────────────────
+# When the user confirms an existing chat plan ("yes" / "build it" after the
+# gate fired in a prior turn), the runtime appends the loki-owned todos to
+# the pipeline_query so the architect sees the actually-discussed remediations
+# instead of just the bare confirmation phrase. Extracted from the run_task
+# orchestration path so it can be unit-tested without spinning up a runtime.
+
+def _augment_brief_with_todos(base_query: str, todos: list) -> str:
+    """Build a pipeline brief that leads with the approved plan.
+
+    Returns ``base_query`` unchanged when ``todos`` has no usable content
+    items. Otherwise the plan is the primary brief — the architect/coder
+    sees the numbered remediations FIRST, with ``base_query`` demoted to
+    a trailing one-line context note. Without this ordering, an
+    ambiguous lead like "build from the plan" routed via
+    ``_resolve_pipeline_query`` overwhelms the todo list and small local
+    models latch onto the literal phrase (observed: a 3.2B coder built
+    a "house construction plan visualizer" instead of touching the
+    researcher temperature). The gate's job is to make the todos
+    authoritative; the brief shape has to match.
+
+    Skips entries with empty / whitespace-only content. Each todo's
+    ``content`` (or legacy ``text``) is rendered; ``status`` and other
+    fields are stripped — the architect cares about WHAT to do, not
+    where we were in tracking it.
+    """
+    if not todos:
+        return base_query
+    contents = []
+    for t in todos:
+        if not isinstance(t, dict):
+            continue
+        content = (t.get("content") or t.get("text") or "").strip()
+        if content:
+            contents.append(content)
+    if not contents:
+        return base_query
+    # Number AFTER filtering so blanks don't leave gaps in the list.
+    todo_lines = [f"{i}. {c}" for i, c in enumerate(contents, start=1)]
+    base_clean = (base_query or "").strip()
+    # Skip the trailing context entirely when base_query is empty or just
+    # an affirmation — adding "(Original prompt: 'yes')" is noise.
+    suffix = ""
+    if base_clean and base_clean.lower() not in {
+        "yes", "yep", "yeah", "ok", "okay", "sure", "go", "do it",
+        "let's go", "lets go", "make it so", "proceed", "continue",
+    }:
+        suffix = (
+            f"\n\n(Original chat prompt that approved this plan: "
+            f"{base_clean!r})"
+        )
+    return (
+        "Execute the following plan (approved by the user via the "
+        "plan-review gate). The numbered items are the deliverables; "
+        "treat them as the primary brief:\n\n"
+        + "\n".join(todo_lines)
+        + suffix
+    )
+
+
 # ── Phantom-completion guard ────────────────────────────────────────────────
 # T7 regression (2026-04-19, equation-editor E2E): the planner emitted
 # `reply="Fixed! The file now wraps raw input..."` with run_pipeline=False
@@ -4175,18 +4235,8 @@ class EventEmittingRuntime(PARuntime):
                 # the actually-discussed remediations instead of the
                 # bare confirmation phrase.
                 if _post_gate_confirm:
-                    todo_lines = []
-                    for i, t in enumerate(_existing_loki_todos, start=1):
-                        content = (
-                            (t.get("content") or t.get("text") or "").strip())
-                        if content:
-                            todo_lines.append(f"{i}. {content}")
-                    if todo_lines:
-                        pipeline_query = (
-                            f"{pipeline_query}\n\n"
-                            f"Build from this chat plan (already approved "
-                            f"by the user):\n" + "\n".join(todo_lines)
-                        )
+                    pipeline_query = _augment_brief_with_todos(
+                        pipeline_query, _existing_loki_todos)
                 self._save_context(action_plan, stripped, action_plan.reply,
                                   session_id=session_id)
 

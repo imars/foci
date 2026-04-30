@@ -283,3 +283,212 @@ def test_no_gate_without_todos_returns_normal_plan(monkeypatch):
 def test_plan_review_pending_defaults_to_false():
     plan = LokiActionPlan()
     assert plan.plan_review_pending is False
+
+
+# ─── Runtime: brief augmentation ────────────────────────────────────────────
+# Verifies the ``_augment_brief_with_todos`` helper that splices loki-owned
+# todos into the pipeline_query when the user confirms a previously-emitted
+# chat plan. The architect sees the actually-discussed remediations instead
+# of just the bare confirmation phrase ("yes" / "let's go").
+
+
+from src.api.runtime_wrapper import _augment_brief_with_todos
+
+
+class TestBriefAugmentation:
+    def test_plan_leads_brief(self):
+        todos = [
+            {"content": "Tighten researcher temperature from 0.7 to 0.3"},
+            {"content": "Add citation schema check"},
+        ]
+        result = _augment_brief_with_todos("build from the plan", todos)
+        # Plan is FIRST: the architect/coder shouldn't latch onto the
+        # ambiguous lead phrase ("build from the plan") and miss the
+        # actual todos. Regression test for the house-construction-plan
+        # failure mode observed in the e2e smoke.
+        first_line = result.split("\n")[0]
+        assert "Execute the following plan" in first_line
+        assert "approved by the user via the plan-review gate" in first_line
+        assert "1. Tighten researcher temperature from 0.7 to 0.3" in result
+        assert "2. Add citation schema check" in result
+        # Original prompt is demoted to a trailing context note.
+        assert "build from the plan" in result
+        idx_plan = result.index("1. Tighten")
+        idx_original = result.index("build from the plan")
+        assert idx_plan < idx_original, (
+            "plan must appear before the original prompt in the brief — "
+            "leading with the original prompt loses the todos"
+        )
+
+    def test_bare_yes_dropped_from_trailing_context(self):
+        # Bare affirmations are noise when echoed back as the original
+        # prompt. Drop them from the trailing context entirely.
+        todos = [{"content": "Tighten temperature"}]
+        for prompt in ("yes", "go", "make it so", "let's go", " YES "):
+            result = _augment_brief_with_todos(prompt, todos)
+            assert "Original chat prompt" not in result, \
+                f"trailing context should be suppressed for {prompt!r}"
+            assert "1. Tighten temperature" in result
+
+    def test_no_change_when_todos_empty(self):
+        assert _augment_brief_with_todos("build it", []) == "build it"
+        assert _augment_brief_with_todos("build it", None) == "build it"
+
+    def test_no_change_when_all_todos_blank(self):
+        # Entries without content (or only whitespace) yield no plan block.
+        todos = [{"content": ""}, {"content": "   "}, {"text": ""}]
+        assert _augment_brief_with_todos("build it", todos) == "build it"
+
+    def test_skips_blank_and_uses_legacy_text_field(self):
+        todos = [
+            {"content": ""},  # skipped
+            {"text": "Legacy text-only todo"},  # used via fallback
+            {"content": "Modern content todo"},
+        ]
+        result = _augment_brief_with_todos("yes", todos)
+        # Numbering renumbers after filtering — no gaps.
+        assert "1. Legacy text-only todo" in result
+        assert "2. Modern content todo" in result
+        assert "3. " not in result
+
+    def test_strips_status_metadata(self):
+        todos = [
+            {"content": "Do thing", "status": "pending", "owner": "loki"},
+        ]
+        result = _augment_brief_with_todos("build from the plan", todos)
+        assert "1. Do thing" in result
+        assert "pending" not in result
+        assert "loki" not in result
+
+    def test_handles_mixed_dict_and_garbage(self):
+        todos = [
+            "string-not-dict",
+            {"content": "Real todo"},
+            42,
+        ]
+        result = _augment_brief_with_todos("build from the plan", todos)
+        assert "1. Real todo" in result
+
+
+# ─── Runtime integration: post-gate dispatch ────────────────────────────────
+# Verifies the runtime's post-gate confirmation path: when ``plan_review_active``
+# was True coming in AND the user's prompt is a build-shape affirmation, the
+# pipeline launches with the todos appended to the brief. Avoids spinning up
+# the full runtime by patching ``_loki_think`` and ``_run_pipeline_background``.
+
+
+import asyncio
+from unittest.mock import AsyncMock, MagicMock, patch
+
+
+@pytest.fixture
+def runtime_with_session(tmp_path, monkeypatch):
+    """A bare EventEmittingRuntime with isolated session-store state."""
+    from src.memory import session_store as ss_mod
+    monkeypatch.setattr("src.config.slate.slate_data_dir",
+                        lambda: tmp_path, raising=False)
+    ss_mod._store_instance = None
+    ss_mod.SessionStore._instance = None
+
+    from src.api.runtime_wrapper import EventEmittingRuntime
+    runtime = EventEmittingRuntime()
+    sid = ss_mod.get_session_store().create(title="gate-e2e")["id"]
+    return runtime, sid
+
+
+def test_runtime_dispatches_with_todos_brief_after_confirmation(
+        runtime_with_session, monkeypatch):
+    """End-to-end runtime test: with loki-owned todos persisted and
+    ``plan_review_active=True`` set, a "yes" prompt should dispatch the
+    pipeline with the todos appended to ``pipeline_query``."""
+    runtime, sid = runtime_with_session
+
+    # Seed loki-owned todos as if turn 1 had emitted them.
+    from src.api.todo_events import write_todos
+    write_todos(sid, [
+        {"content": "Tighten researcher temperature from 0.7 to 0.3",
+         "status": "pending", "owner": "loki"},
+        {"content": "Add citation schema check",
+         "status": "pending", "owner": "loki"},
+    ], owner="loki")
+
+    # Set plan_review_active=True (would have been done by turn 2 firing
+    # the gate). Using the runtime helper so we exercise the same code path.
+    runtime._set_plan_review_active(sid, True)
+    assert runtime._load_plan_review_active(sid) is True
+
+    # Patch the planner to return a chat-shape plan WITHOUT plan_review_pending
+    # — the gate's already been answered, so the planner shouldn't re-trigger.
+    async def fake_loki_think(user_prompt, session_id=None, ctx=None,
+                               loki_todos=None, plan_review_active=False):
+        # Sanity: the runtime should pass these through.
+        assert plan_review_active is True
+        assert loki_todos and len(loki_todos) == 2
+        return LokiActionPlan(
+            reply="Engaging.", actions=[], run_pipeline=False,
+            plan_review_pending=False,
+        )
+
+    monkeypatch.setattr(runtime, "_loki_think", fake_loki_think)
+
+    # Capture the pipeline_query passed to _run_pipeline_background.
+    captured = {}
+
+    async def fake_pipeline_background(pipeline_query, task_id, ctx, task_start,
+                                        **kwargs):
+        captured["pipeline_query"] = pipeline_query
+        captured["task_id"] = task_id
+
+    monkeypatch.setattr(runtime, "_run_pipeline_background",
+                        fake_pipeline_background)
+
+    # Drive turn 3.
+    asyncio.run(runtime.run_task("yes", session_id=sid))
+
+    # The runtime should have dispatched the pipeline.
+    assert "pipeline_query" in captured, \
+        "pipeline did not dispatch — runtime missed the post-gate confirm path"
+    pq = captured["pipeline_query"]
+    # The plan leads the brief — architect sees the todos as the primary
+    # deliverable, not whatever lead phrase _resolve_pipeline_query
+    # surfaced from history.
+    assert pq.startswith("Execute the following plan")
+    assert "Tighten researcher temperature from 0.7 to 0.3" in pq
+    assert "Add citation schema check" in pq
+    # Bare "yes" is not echoed back as trailing context (noise).
+    assert "Original chat prompt" not in pq
+    # Flag was cleared after the user answered the gate.
+    assert runtime._load_plan_review_active(sid) is False
+
+
+def test_runtime_does_not_dispatch_without_prior_gate(
+        runtime_with_session, monkeypatch):
+    """Sanity: a bare "yes" with NO prior gate (plan_review_active=False)
+    must NOT auto-dispatch on the runtime side. At Gold mode (proactivity 1)
+    the LLM has to set run_pipeline=true explicitly; the runtime's
+    post-gate path is gated to ``plan_review_active=True``."""
+    runtime, sid = runtime_with_session
+
+    # No prior gate state; no todos either. Just a fresh "yes" turn.
+    assert runtime._load_plan_review_active(sid) is False
+
+    async def fake_loki_think(user_prompt, session_id=None, ctx=None,
+                               loki_todos=None, plan_review_active=False):
+        return LokiActionPlan(
+            reply="What for?", actions=[], run_pipeline=False,
+            plan_review_pending=False,
+        )
+
+    monkeypatch.setattr(runtime, "_loki_think", fake_loki_think)
+    pipeline_called = {"count": 0}
+
+    async def fake_pipeline(*a, **kw):
+        pipeline_called["count"] += 1
+
+    monkeypatch.setattr(runtime, "_run_pipeline_background", fake_pipeline)
+
+    asyncio.run(runtime.run_task("yes", session_id=sid))
+
+    assert pipeline_called["count"] == 0, \
+        "pipeline dispatched on a bare 'yes' with no prior gate — runtime " \
+        "is treating the affirmation as authoritative without consent"
