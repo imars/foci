@@ -3492,6 +3492,34 @@ class EventEmittingRuntime(PARuntime):
                 )
             yield
 
+    def _allocate_pipeline_generation(
+            self, session_id: Optional[str]) -> Optional[int]:
+        """Allocate the next monotonic pipeline generation for ``session_id``.
+
+        Each pipeline dispatched for a given session gets a strictly
+        increasing generation. ``_save_pipeline_result`` uses it to skip
+        stale completions: if pipeline N runs longer than N+1 and N+1
+        finishes first, N's later completion has a generation lower than
+        the recorded ``loki_last_completed_gen`` and becomes a no-op.
+
+        Sessionless calls return ``None`` — no shared completion state to
+        protect, no ordering to maintain.
+
+        Safe to call without holding the session lock. asyncio is
+        single-threaded on a given loop and this method has no ``await``
+        between reading and writing the counter, so two concurrent
+        dispatches (different async tasks) can't interleave the
+        get/+1/set sequence. Same approach as ``_session_lock``'s
+        registry get/create.
+        """
+        if not session_id:
+            return None
+        mem = self._get_memory()
+        key = self._ctx_key("loki_pipeline_next_gen", session_id)
+        gen = (mem.get(key, 0) or 0) + 1
+        mem.set(key, gen)
+        return gen
+
     def _setup_bus(self, task_id: str, session_id: Optional[str] = None) -> TaskContext:
         """Create and register a TaskContext with its own bus."""
         bus = create_bus(task_id)
@@ -4383,6 +4411,7 @@ class EventEmittingRuntime(PARuntime):
                         },
                     )
                     # Launch pipeline in BACKGROUND — don't block the user
+                    pipeline_gen = self._allocate_pipeline_generation(session_id)
                     asyncio.create_task(self._run_pipeline_background(
                         pipeline_query, task_id, ctx, task_start,
                         model_preference=model_pref,
@@ -4393,6 +4422,7 @@ class EventEmittingRuntime(PARuntime):
                             workspace_target_files
                             if workspace_target_files else None),
                         slug_hint=action_plan.slug_hint,
+                        pipeline_generation=pipeline_gen,
                     ))
                     return task_id  # Return immediately — user can keep chatting
 
@@ -4468,12 +4498,14 @@ class EventEmittingRuntime(PARuntime):
                     print(f"🧠 [Loki] Learner triggered neural pipeline: {pipeline_query[:80]}...")
                     self._save_context(action_plan, stripped, action_plan.reply,
                                       session_id=session_id)
+                    pipeline_gen = self._allocate_pipeline_generation(session_id)
                     asyncio.create_task(self._run_pipeline_background(
                         pipeline_query, task_id, ctx, task_start,
                         workspace_id=ws_id_for_task,
                         target_files=(
                             workspace_target_files
                             if workspace_target_files else None),
+                        pipeline_generation=pipeline_gen,
                     ))
                     return task_id
 
@@ -4540,7 +4572,8 @@ class EventEmittingRuntime(PARuntime):
                                        target_mode: Optional[str] = None,
                                        target_files: Optional[List[str]] = None,
                                        workspace_id: Optional[str] = None,
-                                       slug_hint: Optional[str] = None) -> None:
+                                       slug_hint: Optional[str] = None,
+                                       pipeline_generation: Optional[int] = None) -> None:
         """Run the full pipeline in background. User chat stays responsive.
 
         target_mode / target_files carry the self-modify flag from
@@ -4550,7 +4583,13 @@ class EventEmittingRuntime(PARuntime):
         workspace_id binds the pipeline to a registered Workspace.
         When set, the coder writes inside an isolated git worktree on
         that workspace's checkout instead of the default sandbox
-        out/{slug}/v{N}/ path."""
+        out/{slug}/v{N}/ path.
+
+        pipeline_generation is the monotonic stamp allocated at
+        dispatch time. ``_save_pipeline_result`` uses it to skip stale
+        completions when an older pipeline finishes after a newer one
+        has already written. ``None`` for sessionless calls (no
+        ordering to maintain)."""
         if target_mode:
             # Explicit stdout.write+flush because uvicorn's asyncio
             # event loop can swallow print() from background tasks
@@ -4644,6 +4683,7 @@ class EventEmittingRuntime(PARuntime):
                     )
                 await self._run_multipage_pipeline(
                     manifest, query, task_id, ctx, task_start,
+                    pipeline_generation=pipeline_generation,
                 )
                 return
 
@@ -5031,7 +5071,9 @@ class EventEmittingRuntime(PARuntime):
                     f"session:{ctx.session_id}" if ctx.session_id else None
                 ),
             )
-            self._save_pipeline_result(result, session_id=ctx.session_id)
+            await self._save_pipeline_result(
+                result, session_id=ctx.session_id,
+                pipeline_generation=pipeline_generation)
             # Write reflection journal entry (post-completion, non-blocking)
             try:
                 from src.reflection.journal import append_entry
@@ -5196,7 +5238,8 @@ class EventEmittingRuntime(PARuntime):
     async def _run_multipage_pipeline(self, manifest, query: str,
                                        task_id: str,
                                        ctx: TaskContext,
-                                       task_start: float) -> None:
+                                       task_start: float,
+                                       pipeline_generation: Optional[int] = None) -> None:
         """Drive N+1 pipeline runs (pages, then composition).
 
         Runs sequentially (design doc §7 M1 non-goal: L2 parallelism).
@@ -5204,6 +5247,10 @@ class EventEmittingRuntime(PARuntime):
         sees one coherent session stream. A failed page does not abort
         the run — composition still fires so the user can inspect
         partial output.
+
+        pipeline_generation is forwarded to ``_save_pipeline_result``
+        on the final composition run so stale-completion skipping
+        treats the multipage fan-out as a single dispatch.
         """
         from src.runtime.multipage import (
             build_composition_query,
@@ -5365,8 +5412,9 @@ class EventEmittingRuntime(PARuntime):
             # Persist session memory from the composition run so a
             # follow-up conversational turn can iterate on the site.
             if per_run:
-                self._save_pipeline_result(
-                    per_run[-1], session_id=ctx.session_id)
+                await self._save_pipeline_result(
+                    per_run[-1], session_id=ctx.session_id,
+                    pipeline_generation=pipeline_generation)
         except BaseException as e:
             status = "failed"
             _exc_type = type(e).__name__
@@ -5457,17 +5505,27 @@ class EventEmittingRuntime(PARuntime):
             )
 
         # Launch in background for !focus too
+        pipeline_gen = self._allocate_pipeline_generation(session_id)
         asyncio.create_task(self._run_pipeline_background(
             query, task_id, ctx, task_start,
             target_mode=target_mode,
             target_files=target_files,
+            pipeline_generation=pipeline_gen,
         ))
 
         return task_id
 
-    def _save_pipeline_result(self, result: Dict[str, Any],
-                              session_id: Optional[str] = None) -> None:
-        mem = self._get_memory()
+    async def _save_pipeline_result(
+            self, result: Dict[str, Any],
+            session_id: Optional[str] = None,
+            pipeline_generation: Optional[int] = None) -> None:
+        # Pull everything we need from `result` and disk BEFORE taking
+        # the session lock — the lock is shared with run_task's
+        # planner+dispatch (which can hold it across LLM rounds), so
+        # the critical section must stay tiny. The on-disk source-code
+        # read can be up to 50KB and lives on whatever disk the
+        # output_file points at; doing it inside the lock would queue
+        # every other turn for that session behind it.
         output_file = result.get("output_file", "")
         task_slug = result.get("task_slug", "")
         target_filename = result.get("target_filename", "")
@@ -5483,16 +5541,49 @@ class EventEmittingRuntime(PARuntime):
             except Exception:
                 pass
 
-        # Save rich context so follow-up builds can iterate on prior output
-        mem.set(self._ctx_key("loki_last_result", session_id),
-                f"Pipeline completed: {output_file}, success={result.get('success', False)}")
-        mem.set(self._ctx_key("loki_last_source", session_id), source_code[:8000] if source_code else "")
-        mem.set(self._ctx_key("loki_last_slug", session_id), task_slug)
-        mem.set(self._ctx_key("loki_last_filename", session_id), target_filename)
-        mem.set(self._ctx_key("loki_last_output_path", session_id), output_file)
-        mem.set(self._ctx_key("loki_last_version", session_id), result.get("output_version", 0))
-        # Sub-project carry (routing audit §5.2): persist so the next
-        # turn's iterative-mode block can restore it when the prompt
-        # doesn't re-name the nested path.
-        mem.set(self._ctx_key("loki_last_sub_project", session_id),
-                result.get("sub_project") or "")
+        # Per-session lock makes the seven loki_last_* writes atomic
+        # relative to other pipeline completions for the same session.
+        # Without it, two pipelines finishing concurrently can interleave
+        # writes and leave session memory in a half-N, half-N+1 state
+        # (e.g. loki_last_output_path from one run, loki_last_source from
+        # another). The same lock guards run_task's planner+dispatch, so
+        # _load_context in the next turn also sees a consistent snapshot.
+        # Callers (_run_pipeline_background, _run_multipage_pipeline) run
+        # in their own asyncio.create_task and never hold this lock at
+        # call time, so there's no self-deadlock.
+        async with self._session_lock(session_id):
+            mem = self._get_memory()
+            # Stale-completion skip (per-session generation stamp).
+            # Pipeline N dispatched before pipeline N+1 may finish AFTER
+            # N+1 if N runs longer. Without this guard, N's completion
+            # overwrites N+1's results — user sees stale state in the
+            # next turn ("which file did you write?" returns the wrong
+            # one). The generation is allocated at dispatch (monotonic
+            # per session) and checked against last_completed here.
+            # Sessionless / generation-less callers (legacy tests, ad-
+            # hoc invocations) bypass the check.
+            if pipeline_generation is not None and session_id:
+                last_key = self._ctx_key("loki_last_completed_gen", session_id)
+                last_completed = (mem.get(last_key, 0) or 0)
+                if pipeline_generation < last_completed:
+                    print(
+                        f"🪦 [SavePipeline] session={session_id[:8]} "
+                        f"skipping stale completion gen="
+                        f"{pipeline_generation} < last_completed="
+                        f"{last_completed}"
+                    )
+                    return
+                mem.set(last_key, pipeline_generation)
+            # Save rich context so follow-up builds can iterate on prior output
+            mem.set(self._ctx_key("loki_last_result", session_id),
+                    f"Pipeline completed: {output_file}, success={result.get('success', False)}")
+            mem.set(self._ctx_key("loki_last_source", session_id), source_code[:8000] if source_code else "")
+            mem.set(self._ctx_key("loki_last_slug", session_id), task_slug)
+            mem.set(self._ctx_key("loki_last_filename", session_id), target_filename)
+            mem.set(self._ctx_key("loki_last_output_path", session_id), output_file)
+            mem.set(self._ctx_key("loki_last_version", session_id), result.get("output_version", 0))
+            # Sub-project carry (routing audit §5.2): persist so the next
+            # turn's iterative-mode block can restore it when the prompt
+            # doesn't re-name the nested path.
+            mem.set(self._ctx_key("loki_last_sub_project", session_id),
+                    result.get("sub_project") or "")
