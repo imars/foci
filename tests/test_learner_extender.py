@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import json
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -14,6 +14,7 @@ from src.agents.learner_extender import (
     _evaluate_code,
     _format_pair_diff,
     _format_per_pair_feedback,
+    _format_prior_attempts,
     _parse_op_name,
     apply_proposal,
     apply_detector,
@@ -1545,3 +1546,176 @@ def test_read_proposal_outcomes_skips_corrupted_lines(tmp_path):
     out = read_proposal_outcomes(log_path=log)
     assert len(out) == 2
     assert {r["puzzle_id"] for r in out} == {"valid", "also_valid"}
+
+
+# ---------- Warm-start prompts (PRIOR ATTEMPTS block) ----------
+
+
+def _rec(*, name="op_x", matches=1, total=3, outcome_class="partial",
+         n_attempts=3, code="def _op_x(g, p):\n    return g",
+         timestamp="2026-04-30T10:00:00Z"):
+    return {
+        "name": name, "train_matches": matches, "train_total": total,
+        "outcome_class": outcome_class, "n_attempts": n_attempts,
+        "code": code, "timestamp": timestamp,
+    }
+
+
+def test_format_prior_attempts_empty_returns_empty_string():
+    """Cold-start callers (no prior log entries) must see no prompt
+    change. _format_prior_attempts returning '' is what _build_prompt
+    short-circuits on."""
+    assert _format_prior_attempts([]) == ""
+
+
+def test_format_prior_attempts_includes_partial_code():
+    out = _format_prior_attempts([_rec(matches=2, total=3)])
+    assert "PRIOR ATTEMPTS" in out
+    assert "op_x" in out
+    assert "(2/3" in out
+    # Partial-match record's code is included
+    assert "def _op_x" in out
+
+
+def test_format_prior_attempts_omits_zero_match_code():
+    """For zero-match records we show the summary line but NOT the
+    full code — the LLM doesn't need the wrong-from-the-start code,
+    just the signal that this name/approach has been tried."""
+    rec = _rec(matches=0, total=4, outcome_class="zero",
+               code="def _op_x(g, p):\n    return g[::-1]")
+    out = _format_prior_attempts([rec])
+    assert "op_x" in out
+    assert "(0/4" in out
+    assert "def _op_x" not in out, (
+        "zero-match code should NOT be included — only the summary")
+
+
+def test_format_prior_attempts_caps_records_most_recent_first():
+    # 5 records, oldest first (matching JSONL append order)
+    recs = [_rec(name=f"v{i}", timestamp=f"2026-04-30T0{i}:00:00Z")
+            for i in range(5)]
+    out = _format_prior_attempts(recs, max_records=2)
+    # Most recent (v4) appears
+    assert "v4" in out
+    # Second-most-recent (v3) appears
+    assert "v3" in out
+    # Older entries don't
+    assert "v0" not in out
+    assert "v1" not in out
+    # Order: v4 before v3 in the rendered text
+    assert out.index("v4") < out.index("v3")
+
+
+def test_format_prior_attempts_truncates_long_code():
+    long_code = "\n".join(f"    line_{i}" for i in range(60))
+    out = _format_prior_attempts(
+        [_rec(matches=1, total=3, code=long_code)],
+        max_code_lines=10)
+    # Truncation marker present
+    assert "more lines" in out
+    # Earlier lines shown
+    assert "line_0" in out
+    assert "line_9" in out
+    # Later lines NOT shown
+    assert "line_50" not in out
+
+
+def test_build_prompt_cold_start_unchanged_when_no_log(tmp_path,
+                                                        monkeypatch):
+    """Critical contract: a fresh repo (no log file) gets exactly the
+    cold-start prompt. PR #454 didn't change first-batch behavior;
+    this PR mustn't either."""
+    monkeypatch.setattr(
+        "src.agents.learner_extender._DEFAULT_PROPOSAL_LOG",
+        tmp_path / "missing.jsonl")
+    extender = LearnerExtender(llm=MagicMock())
+    entry = {
+        "puzzle_id": "test_pid",
+        "train_pairs": [{"input": [[1]], "output": [[2]]}],
+        "rule_description": "swap",
+        "mechanical": {"any_shape_change": False, "avg_size_ratio": 1.0,
+                        "max_new_colors": 1},
+    }
+    prompt = extender._build_prompt(entry)
+    assert "PRIOR ATTEMPTS" not in prompt
+    # Cold-start template content is present
+    assert "DSL primitive proposer" in prompt
+
+
+def test_build_prompt_warm_start_injects_block_when_priors_exist(
+        tmp_path, monkeypatch):
+    """When the log has prior partial-match records for THIS puzzle,
+    the prompt gains a PRIOR ATTEMPTS section."""
+    log = tmp_path / "extender.jsonl"
+    monkeypatch.setattr(
+        "src.agents.learner_extender._DEFAULT_PROPOSAL_LOG", log)
+
+    from src.agents.learner_extender import record_proposal_outcome
+    p = _make_proposal(
+        puzzle_id="test_pid", name="prev_attempt",
+        matches=1, total=3,
+        code="def _op_prev(g, p):\n    return g.copy()")
+    record_proposal_outcome(p, log_path=log)
+
+    extender = LearnerExtender(llm=MagicMock())
+    entry = {
+        "puzzle_id": "test_pid",
+        "train_pairs": [{"input": [[1]], "output": [[2]]}],
+        "rule_description": "swap",
+        "mechanical": {"any_shape_change": False, "avg_size_ratio": 1.0,
+                        "max_new_colors": 1},
+    }
+    prompt = extender._build_prompt(entry)
+    assert "PRIOR ATTEMPTS" in prompt
+    assert "prev_attempt" in prompt
+    assert "g.copy()" in prompt   # partial-match code is included
+    # Cold-start content still present (warm-start AUGMENTS, doesn't replace)
+    assert "DSL primitive proposer" in prompt
+
+
+def test_build_prompt_warm_start_filters_to_this_puzzle(
+        tmp_path, monkeypatch):
+    """Prior attempts on OTHER puzzles must NOT leak into this one's
+    prompt — each puzzle's history is independent."""
+    log = tmp_path / "extender.jsonl"
+    monkeypatch.setattr(
+        "src.agents.learner_extender._DEFAULT_PROPOSAL_LOG", log)
+
+    from src.agents.learner_extender import record_proposal_outcome
+    record_proposal_outcome(
+        _make_proposal(puzzle_id="OTHER", name="leak_attempt",
+                        matches=1, total=3),
+        log_path=log)
+
+    extender = LearnerExtender(llm=MagicMock())
+    entry = {
+        "puzzle_id": "TARGET",
+        "train_pairs": [{"input": [[1]], "output": [[2]]}],
+        "rule_description": "x",
+        "mechanical": {"any_shape_change": False, "avg_size_ratio": 1.0,
+                        "max_new_colors": 0},
+    }
+    prompt = extender._build_prompt(entry)
+    assert "leak_attempt" not in prompt
+    assert "PRIOR ATTEMPTS" not in prompt   # no prior records for TARGET
+
+
+def test_build_prompt_warm_start_handles_log_read_failure(
+        tmp_path, monkeypatch):
+    """If reading the log raises (corruption, permissions, ...), the
+    prompt builder falls back to cold-start. The whole PR's reason
+    for existing is to help — failing closed defeats the purpose."""
+    extender = LearnerExtender(llm=MagicMock())
+    entry = {
+        "puzzle_id": "test_pid",
+        "train_pairs": [{"input": [[1]], "output": [[2]]}],
+        "rule_description": "x",
+        "mechanical": {"any_shape_change": False, "avg_size_ratio": 1.0,
+                        "max_new_colors": 0},
+    }
+    with patch(
+            "src.agents.learner_extender.read_proposal_outcomes",
+            side_effect=OSError("permissions")):
+        prompt = extender._build_prompt(entry)
+    assert "PRIOR ATTEMPTS" not in prompt
+    assert "DSL primitive proposer" in prompt   # cold-start still works
