@@ -5467,6 +5467,28 @@ class EventEmittingRuntime(PARuntime):
 
     async def _save_pipeline_result(self, result: Dict[str, Any],
                                     session_id: Optional[str] = None) -> None:
+        # Pull everything we need from `result` and disk BEFORE taking
+        # the session lock — the lock is shared with run_task's
+        # planner+dispatch (which can hold it across LLM rounds), so
+        # the critical section must stay tiny. The on-disk source-code
+        # read can be up to 50KB and lives on whatever disk the
+        # output_file points at; doing it inside the lock would queue
+        # every other turn for that session behind it.
+        output_file = result.get("output_file", "")
+        task_slug = result.get("task_slug", "")
+        target_filename = result.get("target_filename", "")
+
+        # Read actual source code from the output file for iterative context
+        source_code = result.get("source_code") or ""
+        if not source_code and output_file:
+            try:
+                from pathlib import Path
+                p = Path(output_file)
+                if p.exists() and p.stat().st_size < 50_000:
+                    source_code = p.read_text(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
         # Per-session lock makes the seven loki_last_* writes atomic
         # relative to other pipeline completions for the same session.
         # Without it, two pipelines finishing concurrently can interleave
@@ -5479,21 +5501,6 @@ class EventEmittingRuntime(PARuntime):
         # call time, so there's no self-deadlock.
         async with self._session_lock(session_id):
             mem = self._get_memory()
-            output_file = result.get("output_file", "")
-            task_slug = result.get("task_slug", "")
-            target_filename = result.get("target_filename", "")
-
-            # Read actual source code from the output file for iterative context
-            source_code = result.get("source_code") or ""
-            if not source_code and output_file:
-                try:
-                    from pathlib import Path
-                    p = Path(output_file)
-                    if p.exists() and p.stat().st_size < 50_000:
-                        source_code = p.read_text(encoding="utf-8", errors="replace")
-                except Exception:
-                    pass
-
             # Save rich context so follow-up builds can iterate on prior output
             mem.set(self._ctx_key("loki_last_result", session_id),
                     f"Pipeline completed: {output_file}, success={result.get('success', False)}")
