@@ -11,6 +11,7 @@ import hashlib
 import time
 import threading
 import traceback as _tb
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Dict, Any, Optional, List, Tuple
 
@@ -522,6 +523,16 @@ class EventEmittingRuntime(PARuntime):
         self._thread_task_id: threading.local = threading.local()
         # Lock for task context access
         self._ctx_lock: threading.Lock = threading.Lock()
+
+        # Per-session asyncio locks for run_task serialization. Two
+        # concurrent run_task calls for the same session_id would
+        # otherwise interleave reads/writes against session-scoped
+        # SimpleMemory keys (loki_history, loki_plan_review_active,
+        # loki_build_outcomes, …). The plan-review gate makes this
+        # user-visible: both turns can read flag=True and dispatch the
+        # pipeline twice on a single confirmation. Sessionless calls
+        # are not locked — there's no shared state to protect.
+        self._session_locks: Dict[str, asyncio.Lock] = {}
 
         # Scheduler: durable cron/interval/one-shot job store + tick engine.
         # Instantiated here but NOT started — server.py starts/stops around
@@ -3411,6 +3422,76 @@ class EventEmittingRuntime(PARuntime):
     def _make_task_id(self, user_query: str) -> str:
         return hashlib.md5(f"{user_query}{time.time()}".encode()).hexdigest()[:12]
 
+    # Soft cap on the per-session lock registry. When the registry has
+    # this many entries, a new session opportunistically evicts one
+    # idle (unlocked) entry. Locks held in flight are never evicted —
+    # the cap may be temporarily exceeded under heavy concurrent load.
+    _SESSION_LOCKS_CAP = 1000
+
+    # Wait-time threshold (seconds) above which we log a same-session
+    # lock contention message. Tuned for "longer than a normal planner
+    # round (~200-800ms) but short enough to spot pile-ups during audit
+    # turns or pathological LLM stalls". Adjust if logs get noisy.
+    _SESSION_LOCK_WAIT_WARN_S = 2.0
+
+    @asynccontextmanager
+    async def _session_lock(self, session_id: Optional[str]):
+        """Yield a per-session asyncio.Lock for serializing ``run_task``.
+
+        Sessionless calls (no ``session_id``) yield without locking —
+        there's no shared session-scoped memory to protect. The lock
+        guards the planner + dispatch decision: ``_load_context``
+        through the ``asyncio.create_task(_run_pipeline_background)``
+        call. The pipeline itself runs OUTSIDE the lock so multiple
+        sessions still fan out concurrently.
+
+        The registry is bounded by ``_SESSION_LOCKS_CAP`` via
+        opportunistic eviction of idle (unlocked) entries. Held
+        locks are never evicted, so the cap is a soft ceiling.
+
+        Loop-binding: ``asyncio.Lock`` binds to the running event loop
+        on first use, and lock instances are not portable across loops.
+        In production this is invisible — the runtime is a per-process
+        singleton on the server's single event loop. In tests, each
+        ``asyncio.run()`` creates a fresh loop, so tests must use a
+        fresh runtime per test (and thus a fresh registry) to avoid
+        lock instances leaking across loops; the existing fixture
+        pattern handles this.
+
+        Observability: when acquiring the lock takes longer than
+        ``_SESSION_LOCK_WAIT_WARN_S``, we print a one-line message
+        naming the session. Surfaces the "lock held across LLM rounds"
+        trade-off concretely without committing to full telemetry.
+        """
+        if not session_id:
+            yield
+            return
+        # Registry get/create runs WITHOUT awaiting between read and
+        # write. asyncio is single-threaded on a given loop; no other
+        # coroutine can interleave between the .get() and the
+        # subsequent assignment as long as no `await` lands here. Do
+        # not introduce one — this is the meta-lock, in lieu of a real
+        # one.
+        lock = self._session_locks.get(session_id)
+        if lock is None:
+            if len(self._session_locks) >= self._SESSION_LOCKS_CAP:
+                for stale_id in list(self._session_locks.keys()):
+                    if not self._session_locks[stale_id].locked():
+                        del self._session_locks[stale_id]
+                        break
+            lock = asyncio.Lock()
+            self._session_locks[session_id] = lock
+        wait_start = time.monotonic()
+        async with lock:
+            wait_elapsed = time.monotonic() - wait_start
+            if wait_elapsed > self._SESSION_LOCK_WAIT_WARN_S:
+                print(
+                    f"⏳ [SessionLock] session={session_id[:8]} "
+                    f"waited {wait_elapsed:.1f}s — prior turn held the "
+                    f"lock across LLM/action work"
+                )
+            yield
+
     def _setup_bus(self, task_id: str, session_id: Optional[str] = None) -> TaskContext:
         """Create and register a TaskContext with its own bus."""
         bus = create_bus(task_id)
@@ -3738,705 +3819,716 @@ class EventEmittingRuntime(PARuntime):
         # branch assigns it.
         needs_pipeline = False
 
-        try:
-            # If this task was initiated by the scheduler (creator looks
-            # like "scheduler:<job_id>"), emit a structured event FIRST so
-            # the frontend can render a "⏰ fired by scheduler" badge on
-            # the task before Loki's normal planning events start.
-            if creator and creator.startswith("scheduler:"):
-                fired_job_id = creator.split(":", 1)[1]
-                fired_job = self._scheduler_skill.get(fired_job_id)
-                self._emit_to_ctx(
-                    ctx, "scheduler_fired", agent="scheduler",
-                    content=(
-                        f"⏰ Fired by scheduled job "
-                        f"{fired_job.name if fired_job else fired_job_id[:8]}"
-                    ),
-                    job_id=fired_job_id,
-                    job_name=(fired_job.name if fired_job else ""),
-                    generation=generation,
-                )
-
-            # Record the user's message server-side so it persists even if
-            # the frontend never gets a chance to sync (e.g. page reload,
-            # session switch before SSE stream ends).
-            self._emit_to_ctx(ctx, "agent_message", agent="user",
-                              content=user_query)
-
-            self._emit_to_ctx(ctx, "agent_start", agent="loki", content="Loki is thinking...")
-
-            # Loki thinks (fast LLM call)
-            history, notes, deferred, last_result = self._load_context(session_id)
-            # Plan-review gate input state — read once per turn. The
-            # planner uses these to decide whether to short-circuit a
-            # build affirmation into a confirmation prompt (PR #442
-            # follow-up). Loaded BEFORE _loki_think so they survive
-            # into the planner thread.
-            _existing_loki_todos = self._load_loki_todos(session_id)
-            _plan_review_active_before = self._load_plan_review_active(
-                session_id)
-            action_plan = await self._loki_think(
-                stripped, session_id=session_id, ctx=ctx,
-                loki_todos=_existing_loki_todos,
-                plan_review_active=_plan_review_active_before,
-            )
-
-            # Plan-review gate: the planner has decided this turn IS the
-            # gate (ran into a build affirmation while loki-owned todos
-            # were active). Force chat-shape regardless of any later
-            # override in this method, persist the flag so the user's
-            # next affirmation drives the dispatch, and skip to reply
-            # emission. The planner already stamped run_pipeline=False /
-            # actions=[]; we mirror it for defense in depth.
-            if getattr(action_plan, "plan_review_pending", False):
-                action_plan.run_pipeline = False
-                action_plan.actions = []
-                self._set_plan_review_active(session_id, True)
-                print(
-                    "🛑 [Loki] Plan-review gate fired — surfacing existing "
-                    "todos and asking user to confirm before dispatch."
-                )
-            elif _plan_review_active_before:
-                # The user just answered the gate. Clear the flag —
-                # whether they confirmed (build proceeds via the normal
-                # flow below, with the todos as added context) or
-                # diverged (chat continues), the prior gate is resolved.
-                self._set_plan_review_active(session_id, False)
-
-            # Apply proactivity change if requested
-            if action_plan.set_proactivity is not None:
-                self.proactivity = action_plan.set_proactivity
-                self._emit_to_ctx(ctx, "agent_message", agent="loki",
-                                  content=f"Proactivity set to {self._proactivity}",
-                                  proactivity=self._proactivity)
-
-            # Phantom-completion guard (T7 regression, 2026-04-19):
-            # the planner occasionally emits a confident "Fixed!" reply
-            # with run_pipeline=False and actions=[] — no file is
-            # modified and the claim is fabricated. Detect the pattern
-            # and rewrite the reply to an honest retry prompt before
-            # the user ever sees the hallucination. See
-            # _detect_phantom_completion for the signals; keep the
-            # detector conservative so pure chat turns ("are we done?")
-            # don't trip it.
-            if _detect_phantom_completion(
-                action_plan.reply,
-                action_plan.run_pipeline,
-                action_plan.actions,
-                stripped,
-            ):
-                print(
-                    "⚠️ [Loki] Phantom-completion detected: planner "
-                    f"emitted reply={action_plan.reply[:80]!r} with "
-                    "no actions and run_pipeline=False on a "
-                    "change-directive prompt. Rewriting reply."
-                )
-                action_plan.reply = _PHANTOM_COMPLETION_REPLY
-
-            # Emit Loki's reply IMMEDIATELY — user sees this right away
-            self._emit_to_ctx(ctx, "agent_message", agent="loki", content=action_plan.reply)
-
-            # Loki proposed in-conversation todos — persist them as the
-            # session's plan and emit a todo_state_change event so the
-            # UI's TodoPanel renders them live. Lighter than a Focus /
-            # pipeline; the user can amend, dispatch, or dismiss them
-            # in the next turn. Tolerant of missing session_id (CLI
-            # mode, tests) — write_todos() no-ops without one.
-            if getattr(action_plan, "todos", None) and ctx.session_id:
-                try:
-                    from src.api.todo_events import write_todos
-                    todos_payload = [
-                        {**t, "owner": "loki"}
-                        for t in action_plan.todos
-                    ]
-                    write_todos(
-                        ctx.session_id, todos_payload, owner="loki",
-                        emit=lambda sid, b, a, o:
-                            self._emit_todo_change(ctx, sid, b, a, o),
-                    )
-                    print(
-                        f"📋 [Loki] persisted {len(todos_payload)} todo(s) "
-                        f"from chat plan"
-                    )
-                except Exception as exc:
-                    print(f"⚠️ [Loki] todo persistence failed: {exc}")
-
-            # Scheduler intent: Loki flagged a temporal request → create the
-            # job via SchedulerSkill. We emit a structured schedule_created
-            # event so the frontend can render a card inline, AND a plain
-            # agent_message so existing chat renderers that ignore unknown
-            # event types still show a human-readable confirmation.
-            if action_plan.schedule:
-                try:
-                    job = self._apply_schedule_intent(
-                        action_plan.schedule,
-                        session_id=session_id,
-                        user_prompt=stripped,
-                    )
+        # Serialize concurrent run_task calls for the same session.
+        # Without this, two turns racing to read/write loki_* memory
+        # keys (history, plan_review_active, build_outcomes, …) can
+        # interleave — most visibly, both reading
+        # plan_review_active=True and dispatching the pipeline twice
+        # on a single confirmation. The pipeline launched at the
+        # dispatch site runs in a background asyncio task created via
+        # asyncio.create_task, so it executes AFTER this lock is
+        # released; cross-session parallelism is preserved because
+        # each session_id has its own lock.
+        async with self._session_lock(session_id):
+            try:
+                # If this task was initiated by the scheduler (creator looks
+                # like "scheduler:<job_id>"), emit a structured event FIRST so
+                # the frontend can render a "⏰ fired by scheduler" badge on
+                # the task before Loki's normal planning events start.
+                if creator and creator.startswith("scheduler:"):
+                    fired_job_id = creator.split(":", 1)[1]
+                    fired_job = self._scheduler_skill.get(fired_job_id)
                     self._emit_to_ctx(
-                        ctx, "schedule_created", agent="loki",
-                        content=f"📅 Scheduled: {job.name}",
-                        job_id=job.id,
-                        job_name=job.name,
-                        trigger_type=job.trigger_type,
-                        trigger_spec=job.trigger_spec,
-                        next_run_at=job.next_run_at,
-                        action_type=job.action_type,
-                    )
-                    self._emit_to_ctx(
-                        ctx, "agent_message", agent="loki",
+                        ctx, "scheduler_fired", agent="scheduler",
                         content=(
-                            f"📅 Scheduled: {job.name} — "
-                            f"{job.trigger_spec} (job {job.id[:8]})"
+                            f"⏰ Fired by scheduled job "
+                            f"{fired_job.name if fired_job else fired_job_id[:8]}"
                         ),
-                    )
-                except Exception as e:
-                    self._emit_to_ctx(
-                        ctx, "agent_message", agent="loki",
-                        content=f"⚠️ Could not schedule that: {e}",
+                        job_id=fired_job_id,
+                        job_name=(fired_job.name if fired_job else ""),
+                        generation=generation,
                     )
 
-            # Execute actions (if any)
-            last_action_result = None
-            # Track whether any non-pipeline agent failed so task_complete can
-            # honestly report success=False. Before this was added, the
-            # event was hard-coded to success=True and a swallowed exception
-            # in _execute_action (e.g. researcher falling back to an empty
-            # report) would be silently marked complete in the UI.
-            action_failures: List[Dict[str, str]] = []
+                # Record the user's message server-side so it persists even if
+                # the frontend never gets a chance to sync (e.g. page reload,
+                # session switch before SSE stream ends).
+                self._emit_to_ctx(ctx, "agent_message", agent="user",
+                                  content=user_query)
 
-            # Pipeline decision
-            # Analyst/triage/researcher are standalone agents — if Loki only
-            # dispatched standalone agents, never force the build pipeline.
-            _standalone_agents = {"analyst", "triage", "researcher", "emailer", "writer"}
-            _only_standalone = (
-                action_plan.actions
-                and all(a.get("agent") in _standalone_agents for a in action_plan.actions)
-            )
+                self._emit_to_ctx(ctx, "agent_start", agent="loki", content="Loki is thinking...")
 
-            _lower = stripped.lower()
-            _has_confirmation = any(kw in _lower for kw in self._CONFIRMATION_WORDS)
-            # Check if this session has prior output — if so, iterative words trigger pipeline
-            mem = self._get_memory()
-            _has_prior_build = bool(mem.get(self._ctx_key("loki_last_source", session_id), ""))
-            # _wants_build filters out greeting openers and suggestion-seeking
-            # phrasing ("what's a fun app to build?") that used to trip the
-            # substring-only keyword check. An 11-turn E2E run was repeatedly
-            # pulled into build mode by casual chat before this tightening.
-            _has_build_kw = _wants_build(stripped, has_prior_build=_has_prior_build)
-            if _has_build_kw and _has_prior_build and not any(
-                kw in _lower for kw in _BUILD_KEYWORDS
-            ):
-                print(f"🔄 [Loki] Iterative keyword detected with prior build in session → treating as build request")
-
-            # ── Writing-intent detection + writer-routing enforcement ──
-            # If the user's prompt is clearly a prose/writing request, the
-            # Writer agent is the right dispatch target — never the build
-            # pipeline (which produces HTML shells and code, not voiced
-            # prose). Enforced in runtime so the decision doesn't depend
-            # on the planner-LLM correctly resisting the build-keyword
-            # temptation.
-            _prose_keywords = (
-                "op-ed", "op ed", "oped",
-                "news dispatch", "news item",
-                "editorial", "article",
-                "essay", "essay on",
-                "blog post", "blurb",
-                "showcase blurb", "about page", "about copy",
-                "readme", "release note", "release notes",
-                "announcement", "changelog entry",
-                "email body", "email draft",
-                "commit message",
-                "draft a ", "write an op-ed", "write a post",
-                "publish an op-ed", "publish a post",
-                "voiced prose", "voice test",
-            )
-            _has_writer_kw = any(kw in _lower for kw in _prose_keywords)
-            _writer_actions = [
-                a for a in action_plan.actions if a.get("agent") == "writer"]
-            _has_writer_action = bool(_writer_actions)
-            # Inject a writer action if prose-intent is present and the
-            # planner didn't include one, OR augment the planner's
-            # minimal writer action with extracted fields if it did.
-            if _has_writer_kw or _has_writer_action:
-                # Parse explicit `<key> = <value>` hints from the user's
-                # prompt; fall back to sensible defaults.
-                writer_action: Dict[str, Any] = (
-                    _writer_actions[0] if _has_writer_action
-                    else {"agent": "writer", "task": stripped})
-
-                import re as __re_local
-                def _extract(field: str) -> Optional[str]:
-                    m = __re_local.search(
-                        rf"(?mi)^\s*{field}\s*=\s*(.+?)\s*$", stripped)
-                    if not m:
-                        return None
-                    val = m.group(1).strip()
-                    # Strip surrounding quotes if present.
-                    if (val.startswith('"') and val.endswith('"')) or \
-                       (val.startswith("'") and val.endswith("'")):
-                        val = val[1:-1]
-                    return val
-
-                for field in ("target_file", "style_guide_path",
-                              "content_type", "output_format",
-                              "length_hint", "byline",
-                              "n_candidates", "research_enabled",
-                              "voice"):
-                    # Only overwrite if the planner didn't already set
-                    # this key (respect explicit planner choices) OR if
-                    # the value it set is empty.
-                    if not writer_action.get(field):
-                        v = _extract(field)
-                        if v:
-                            writer_action[field] = v
-
-                # draft_mode: parse "true"/"false"
-                dm = _extract("draft_mode")
-                if dm is not None:
-                    writer_action["draft_mode"] = dm.lower() in (
-                        "true", "1", "yes")
-                elif "dry run" in _lower or "voice test" in _lower:
-                    writer_action["draft_mode"] = True
-
-                # context_files: expect bracketed list
-                cf = _extract("context_files")
-                if cf and cf.startswith("[") and cf.endswith("]"):
-                    inner = cf[1:-1]
-                    paths = [
-                        p.strip().strip('"').strip("'")
-                        for p in inner.split(",")
-                        if p.strip()
-                    ]
-                    if paths:
-                        writer_action["context_files"] = paths
-
-                # Reasonable defaults if still unset
-                if "content_type" not in writer_action:
-                    if "op-ed" in _lower or "op ed" in _lower or "oped" in _lower or "editorial" in _lower:
-                        writer_action["content_type"] = "op-ed"
-                    elif "dispatch" in _lower or "news item" in _lower:
-                        writer_action["content_type"] = "dispatch"
-                    elif "showcase" in _lower:
-                        writer_action["content_type"] = "showcase"
-                    elif "readme" in _lower:
-                        writer_action["content_type"] = "readme"
-                    elif "email" in _lower:
-                        writer_action["content_type"] = "email"
-                    elif "commit message" in _lower:
-                        writer_action["content_type"] = "commit-message"
-                    else:
-                        writer_action["content_type"] = "generic"
-
-                # Default target_file — tmp for drafts
-                if "target_file" not in writer_action:
-                    import hashlib as _hashlib
-                    h = _hashlib.md5(stripped.encode()).hexdigest()[:8]
-                    ext = ("md" if writer_action.get("output_format", "markdown") == "markdown"
-                           else writer_action.get("output_format", "txt"))
-                    writer_action["target_file"] = f"/tmp/writer_{h}.{ext}"
-
-                if not _has_writer_action:
-                    action_plan.actions.append(writer_action)
-                    _has_writer_action = True
-                    action_note = "intent detected → dispatching writer"
-                else:
-                    action_note = "action augmented with extracted fields"
-                print(
-                    f"📝 [Loki] Writer {action_note} "
-                    f"(voice={writer_action.get('voice') or 'default'}, "
-                    f"content_type={writer_action.get('content_type')}, "
-                    f"target_file={writer_action.get('target_file')}, "
-                    f"style_guide={'yes' if writer_action.get('style_guide_path') else 'no'}, "
-                    f"context_files={len(writer_action.get('context_files', []))}, "
-                    f"byline={'yes' if writer_action.get('byline') else 'auto'}, "
-                    f"n={writer_action.get('n_candidates', 1)}, "
-                    f"draft_mode={writer_action.get('draft_mode', False)})")
-            if _has_writer_action:
-                # Writer IS the right answer for this kind of task.
-                # Prevent the build-pipeline override from stomping it.
-                action_plan.run_pipeline = False
-                # Recompute _only_standalone now that we may have
-                # appended a writer action.
-                _only_standalone = all(
-                    a.get("agent") in _standalone_agents
-                    for a in action_plan.actions)
-
-            # ── Plan-review gate: post-confirmation dispatch ──────────
-            # The previous turn fired the gate ("Run this plan as-is,
-            # amend it, or cancel?"). This turn the user replied. If
-            # they confirmed (build/affirmation phrasing), run the
-            # pipeline with the existing loki-owned todos as the brief —
-            # at any proactivity level, since the gate already provided
-            # explicit user consent. If they replied with a writer-shape
-            # request (e.g. "amend it to also draft an op-ed") or the
-            # message looks like a chat divergence, leave it to the
-            # normal flow.
-            # Use the planner's _wants_build (matches build verbs AND bare
-            # affirmations like "yes" / "go" / "make it so"). The runtime's
-            # local _wants_build rejects bare affirmations on a fresh
-            # session because it has no prior build to anchor them to —
-            # but the gate already provides that anchor (the loki-owned
-            # todos), so the affirmation IS substantive in this context.
-            # `_existing_loki_todos` deliberately gates the post-confirm
-            # dispatch: if the user manually deleted their plan via the
-            # API between turn N (gate fired) and turn N+1 (this turn),
-            # an affirmation here doesn't auto-launch the pipeline —
-            # there's no plan to honor. The flag still gets cleared
-            # below, so the next turn flows normally and the LLM can
-            # decide whether to dispatch on its own merits.
-            _post_gate_confirm = (
-                _plan_review_active_before
-                and not getattr(action_plan, "plan_review_pending", False)
-                and not _has_writer_action
-                and _existing_loki_todos
-                and _planner_wants_build(stripped)
-            )
-            if _post_gate_confirm:
-                action_plan.run_pipeline = True
-                print(
-                    "✅ [Loki] Plan-review confirmed — dispatching pipeline "
-                    f"with {len(_existing_loki_todos)} todo(s) as brief."
+                # Loki thinks (fast LLM call)
+                history, notes, deferred, last_result = self._load_context(session_id)
+                # Plan-review gate input state — read once per turn. The
+                # planner uses these to decide whether to short-circuit a
+                # build affirmation into a confirmation prompt (PR #442
+                # follow-up). Loaded BEFORE _loki_think so they survive
+                # into the planner thread.
+                _existing_loki_todos = self._load_loki_todos(session_id)
+                _plan_review_active_before = self._load_plan_review_active(
+                    session_id)
+                action_plan = await self._loki_think(
+                    stripped, session_id=session_id, ctx=ctx,
+                    loki_todos=_existing_loki_todos,
+                    plan_review_active=_plan_review_active_before,
                 )
-            # focus_018 inc.2 — chat-first proactivity baseline.
-            # Level 0 (silent): never auto-override; Loki's reply is final.
-            # Level 1 (chat):   respect Loki's decision. No keyword override.
-            # Level 2 (active): keyword-driven auto-pipeline kicks in.
-            # Level 3 (root):   aggressive overrides + standalone-only fallback.
-            # Pre-focus_018 this check fired at `>= 1`, which forced the full
-            # pipeline on any build-keyword prompt at the default level —
-            # the opposite of the intended "chat-first with per-turn
-            # spawning" design for level 1.
-            proactive_override = (
-                not action_plan.run_pipeline
-                and self._proactivity >= 2
-                and (_has_build_kw or _has_confirmation)
-                # Plan-review gate authority: when the planner has
-                # decided this turn is a confirmation prompt (existing
-                # loki-owned todos + build affirmation), the build-keyword
-                # override MUST NOT re-trigger the dispatch. The user
-                # gets to see the plan and confirm before the pipeline
-                # spins up.
-                and not getattr(action_plan, "plan_review_pending", False)
-            )
-            # At proactivity 3 (root), override even when Loki only dispatched
-            # standalone agents — the user clearly wants a file produced.
-            # At level 2, when query explicitly asks for a FILE, standalone
-            # agents can't produce it so we still override.
-            _file_keywords = ("pdf", "script", "app", "program", "file", "document", "report")
-            _wants_file = any(kw in _lower for kw in _file_keywords)
-            if proactive_override and _only_standalone and self._proactivity < 3 and not _wants_file:
-                proactive_override = False  # Level 2: respect standalone-only (unless file requested)
-            if _has_writer_action:
-                # Writer is dispatched. The pipeline would produce HTML
-                # shells + code, not voiced prose. Never override.
-                proactive_override = False
-            if proactive_override:
-                print(f"⬆️ [Loki] Proactivity override: detected {'build request' if _has_build_kw else 'confirmation'} → run_pipeline=true")
 
-            # ── Discussion/question gate ──────────────────────────────
-            # Vetoes a pipeline dispatch when the user's prompt is a
-            # discussion/planning question. The planner LLM sometimes
-            # sets run_pipeline=true on mixed-intent prompts like
-            # "Let's build X. Before we start, what features should v1
-            # have?" — the user is clearly deferring the build to talk
-            # through scope. Run this AFTER proactive_override so the
-            # keyword heuristic gets vetoed too.
-            _is_discussion = _is_discussion_question(stripped)
-            if _is_discussion:
-                if action_plan.run_pipeline or proactive_override:
+                # Plan-review gate: the planner has decided this turn IS the
+                # gate (ran into a build affirmation while loki-owned todos
+                # were active). Force chat-shape regardless of any later
+                # override in this method, persist the flag so the user's
+                # next affirmation drives the dispatch, and skip to reply
+                # emission. The planner already stamped run_pipeline=False /
+                # actions=[]; we mirror it for defense in depth.
+                if getattr(action_plan, "plan_review_pending", False):
+                    action_plan.run_pipeline = False
+                    action_plan.actions = []
+                    self._set_plan_review_active(session_id, True)
                     print(
-                        f"💬 [Loki] Discussion-gate veto: prompt is a "
-                        f"question/deferral → staying in chat"
+                        "🛑 [Loki] Plan-review gate fired — surfacing existing "
+                        "todos and asking user to confirm before dispatch."
                     )
-                action_plan.run_pipeline = False
-                proactive_override = False
-                # Strip pipeline-triggering actions so the fallthrough
-                # `any(agent in architect/coder/tester/executor)` check
-                # below doesn't re-dispatch the pipeline. Writer is
-                # stripped too unless the user explicitly signalled a
-                # prose deliverable — a scope-advice question like
-                # "what's a sensible v1 scope? Two short paragraphs."
-                # is chat, not a writer brief. Before this guard, a
-                # writer dispatched on such a prompt received a
-                # summarised 50-char task ("provide a concise v1
-                # scope") with no grounding and hallucinated
-                # training-data boilerplate.
-                _stripped_agents = [
-                    "architect", "coder", "tester", "executor"
-                ]
-                if not _has_writer_kw:
-                    _stripped_agents.append("writer")
-                _pre_strip = len(action_plan.actions)
-                action_plan.actions = [
-                    a for a in action_plan.actions
-                    if a.get("agent") not in _stripped_agents
-                ]
-                if len(action_plan.actions) != _pre_strip:
-                    _has_writer_action = any(
-                        a.get("agent") == "writer"
-                        for a in action_plan.actions)
+                elif _plan_review_active_before:
+                    # The user just answered the gate. Clear the flag —
+                    # whether they confirmed (build proceeds via the normal
+                    # flow below, with the todos as added context) or
+                    # diverged (chat continues), the prior gate is resolved.
+                    self._set_plan_review_active(session_id, False)
+
+                # Apply proactivity change if requested
+                if action_plan.set_proactivity is not None:
+                    self.proactivity = action_plan.set_proactivity
+                    self._emit_to_ctx(ctx, "agent_message", agent="loki",
+                                      content=f"Proactivity set to {self._proactivity}",
+                                      proactivity=self._proactivity)
+
+                # Phantom-completion guard (T7 regression, 2026-04-19):
+                # the planner occasionally emits a confident "Fixed!" reply
+                # with run_pipeline=False and actions=[] — no file is
+                # modified and the claim is fabricated. Detect the pattern
+                # and rewrite the reply to an honest retry prompt before
+                # the user ever sees the hallucination. See
+                # _detect_phantom_completion for the signals; keep the
+                # detector conservative so pure chat turns ("are we done?")
+                # don't trip it.
+                if _detect_phantom_completion(
+                    action_plan.reply,
+                    action_plan.run_pipeline,
+                    action_plan.actions,
+                    stripped,
+                ):
+                    print(
+                        "⚠️ [Loki] Phantom-completion detected: planner "
+                        f"emitted reply={action_plan.reply[:80]!r} with "
+                        "no actions and run_pipeline=False on a "
+                        "change-directive prompt. Rewriting reply."
+                    )
+                    action_plan.reply = _PHANTOM_COMPLETION_REPLY
+
+                # Emit Loki's reply IMMEDIATELY — user sees this right away
+                self._emit_to_ctx(ctx, "agent_message", agent="loki", content=action_plan.reply)
+
+                # Loki proposed in-conversation todos — persist them as the
+                # session's plan and emit a todo_state_change event so the
+                # UI's TodoPanel renders them live. Lighter than a Focus /
+                # pipeline; the user can amend, dispatch, or dismiss them
+                # in the next turn. Tolerant of missing session_id (CLI
+                # mode, tests) — write_todos() no-ops without one.
+                if getattr(action_plan, "todos", None) and ctx.session_id:
+                    try:
+                        from src.api.todo_events import write_todos
+                        todos_payload = [
+                            {**t, "owner": "loki"}
+                            for t in action_plan.todos
+                        ]
+                        write_todos(
+                            ctx.session_id, todos_payload, owner="loki",
+                            emit=lambda sid, b, a, o:
+                                self._emit_todo_change(ctx, sid, b, a, o),
+                        )
+                        print(
+                            f"📋 [Loki] persisted {len(todos_payload)} todo(s) "
+                            f"from chat plan"
+                        )
+                    except Exception as exc:
+                        print(f"⚠️ [Loki] todo persistence failed: {exc}")
+
+                # Scheduler intent: Loki flagged a temporal request → create the
+                # job via SchedulerSkill. We emit a structured schedule_created
+                # event so the frontend can render a card inline, AND a plain
+                # agent_message so existing chat renderers that ignore unknown
+                # event types still show a human-readable confirmation.
+                if action_plan.schedule:
+                    try:
+                        job = self._apply_schedule_intent(
+                            action_plan.schedule,
+                            session_id=session_id,
+                            user_prompt=stripped,
+                        )
+                        self._emit_to_ctx(
+                            ctx, "schedule_created", agent="loki",
+                            content=f"📅 Scheduled: {job.name}",
+                            job_id=job.id,
+                            job_name=job.name,
+                            trigger_type=job.trigger_type,
+                            trigger_spec=job.trigger_spec,
+                            next_run_at=job.next_run_at,
+                            action_type=job.action_type,
+                        )
+                        self._emit_to_ctx(
+                            ctx, "agent_message", agent="loki",
+                            content=(
+                                f"📅 Scheduled: {job.name} — "
+                                f"{job.trigger_spec} (job {job.id[:8]})"
+                            ),
+                        )
+                    except Exception as e:
+                        self._emit_to_ctx(
+                            ctx, "agent_message", agent="loki",
+                            content=f"⚠️ Could not schedule that: {e}",
+                        )
+
+                # Execute actions (if any)
+                last_action_result = None
+                # Track whether any non-pipeline agent failed so task_complete can
+                # honestly report success=False. Before this was added, the
+                # event was hard-coded to success=True and a swallowed exception
+                # in _execute_action (e.g. researcher falling back to an empty
+                # report) would be silently marked complete in the UI.
+                action_failures: List[Dict[str, str]] = []
+
+                # Pipeline decision
+                # Analyst/triage/researcher are standalone agents — if Loki only
+                # dispatched standalone agents, never force the build pipeline.
+                _standalone_agents = {"analyst", "triage", "researcher", "emailer", "writer"}
                 _only_standalone = (
                     action_plan.actions
-                    and all(a.get("agent") in _standalone_agents
-                            for a in action_plan.actions)
+                    and all(a.get("agent") in _standalone_agents for a in action_plan.actions)
                 )
 
-            needs_pipeline = (
-                action_plan.run_pipeline  # Explicit pipeline request always honored
-                or proactive_override      # Build-keyword override (level-gated)
-                or (
-                    not _is_discussion
-                    and not _only_standalone
-                    and any(a.get("agent") in ("architect", "coder", "tester", "executor", "analyst") for a in action_plan.actions)
+                _lower = stripped.lower()
+                _has_confirmation = any(kw in _lower for kw in self._CONFIRMATION_WORDS)
+                # Check if this session has prior output — if so, iterative words trigger pipeline
+                mem = self._get_memory()
+                _has_prior_build = bool(mem.get(self._ctx_key("loki_last_source", session_id), ""))
+                # _wants_build filters out greeting openers and suggestion-seeking
+                # phrasing ("what's a fun app to build?") that used to trip the
+                # substring-only keyword check. An 11-turn E2E run was repeatedly
+                # pulled into build mode by casual chat before this tightening.
+                _has_build_kw = _wants_build(stripped, has_prior_build=_has_prior_build)
+                if _has_build_kw and _has_prior_build and not any(
+                    kw in _lower for kw in _BUILD_KEYWORDS
+                ):
+                    print(f"🔄 [Loki] Iterative keyword detected with prior build in session → treating as build request")
+
+                # ── Writing-intent detection + writer-routing enforcement ──
+                # If the user's prompt is clearly a prose/writing request, the
+                # Writer agent is the right dispatch target — never the build
+                # pipeline (which produces HTML shells and code, not voiced
+                # prose). Enforced in runtime so the decision doesn't depend
+                # on the planner-LLM correctly resisting the build-keyword
+                # temptation.
+                _prose_keywords = (
+                    "op-ed", "op ed", "oped",
+                    "news dispatch", "news item",
+                    "editorial", "article",
+                    "essay", "essay on",
+                    "blog post", "blurb",
+                    "showcase blurb", "about page", "about copy",
+                    "readme", "release note", "release notes",
+                    "announcement", "changelog entry",
+                    "email body", "email draft",
+                    "commit message",
+                    "draft a ", "write an op-ed", "write a post",
+                    "publish an op-ed", "publish a post",
+                    "voiced prose", "voice test",
                 )
-            )
+                _has_writer_kw = any(kw in _lower for kw in _prose_keywords)
+                _writer_actions = [
+                    a for a in action_plan.actions if a.get("agent") == "writer"]
+                _has_writer_action = bool(_writer_actions)
+                # Inject a writer action if prose-intent is present and the
+                # planner didn't include one, OR augment the planner's
+                # minimal writer action with extracted fields if it did.
+                if _has_writer_kw or _has_writer_action:
+                    # Parse explicit `<key> = <value>` hints from the user's
+                    # prompt; fall back to sensible defaults.
+                    writer_action: Dict[str, Any] = (
+                        _writer_actions[0] if _has_writer_action
+                        else {"agent": "writer", "task": stripped})
 
-            # focus_018 inc.2 — level 0 (silent) is strict chat. Loki's
-            # reply is the full turn; no pipeline, no standalone agents.
-            # This is enforced here (not at the prompt-gate level) so the
-            # user still sees Loki think and reply even at level 0.
-            if self._proactivity == 0:
-                if needs_pipeline or action_plan.actions:
-                    self._emit_to_ctx(
-                        ctx, "agent_message", agent="loki",
-                        content=(
-                            "Silent mode — I'll reply but won't dispatch "
-                            "any agents. Raise proactivity to 1 (chat) or "
-                            "higher to enable spawning."
-                        ),
-                    )
-                needs_pipeline = False
-                action_plan.actions = []
+                    import re as __re_local
+                    def _extract(field: str) -> Optional[str]:
+                        m = __re_local.search(
+                            rf"(?mi)^\s*{field}\s*=\s*(.+?)\s*$", stripped)
+                        if not m:
+                            return None
+                        val = m.group(1).strip()
+                        # Strip surrounding quotes if present.
+                        if (val.startswith('"') and val.endswith('"')) or \
+                           (val.startswith("'") and val.endswith("'")):
+                            val = val[1:-1]
+                        return val
 
-            _obs_record(
-                Layer.L1, EventType.USER_NEXT_ACTION,
-                session_id=session_id,
-                turn_id=task_id,
-                payload={
-                    "needs_pipeline": bool(needs_pipeline),
-                    "run_pipeline_planner": bool(action_plan.run_pipeline),
-                    "proactive_override": bool(proactive_override),
-                    "is_discussion": bool(_is_discussion),
-                    "has_build_kw": bool(_has_build_kw),
-                    "has_confirmation": bool(_has_confirmation),
-                    "has_prior_build": bool(_has_prior_build),
-                    "only_standalone": bool(_only_standalone),
-                    "has_writer_action": bool(_has_writer_action),
-                    "action_agents": [
-                        str(a.get("agent", ""))
-                        for a in (action_plan.actions or [])
-                    ],
-                    "reply_length": len(action_plan.reply or ""),
-                    "proactivity": self._proactivity,
-                },
-            )
+                    for field in ("target_file", "style_guide_path",
+                                  "content_type", "output_format",
+                                  "length_hint", "byline",
+                                  "n_candidates", "research_enabled",
+                                  "voice"):
+                        # Only overwrite if the planner didn't already set
+                        # this key (respect explicit planner choices) OR if
+                        # the value it set is empty.
+                        if not writer_action.get(field):
+                            v = _extract(field)
+                            if v:
+                                writer_action[field] = v
 
-            if needs_pipeline:
-                pipeline_query = self._resolve_pipeline_query(stripped, history)
-                # Plan-review gate (option a): when the user has just
-                # confirmed an existing chat plan, splice the loki-owned
-                # todos into the brief. The architect still sees the
-                # original ask via _resolve_pipeline_query; the appended
-                # plan list is what makes "build from the plan" land on
-                # the actually-discussed remediations instead of the
-                # bare confirmation phrase.
+                    # draft_mode: parse "true"/"false"
+                    dm = _extract("draft_mode")
+                    if dm is not None:
+                        writer_action["draft_mode"] = dm.lower() in (
+                            "true", "1", "yes")
+                    elif "dry run" in _lower or "voice test" in _lower:
+                        writer_action["draft_mode"] = True
+
+                    # context_files: expect bracketed list
+                    cf = _extract("context_files")
+                    if cf and cf.startswith("[") and cf.endswith("]"):
+                        inner = cf[1:-1]
+                        paths = [
+                            p.strip().strip('"').strip("'")
+                            for p in inner.split(",")
+                            if p.strip()
+                        ]
+                        if paths:
+                            writer_action["context_files"] = paths
+
+                    # Reasonable defaults if still unset
+                    if "content_type" not in writer_action:
+                        if "op-ed" in _lower or "op ed" in _lower or "oped" in _lower or "editorial" in _lower:
+                            writer_action["content_type"] = "op-ed"
+                        elif "dispatch" in _lower or "news item" in _lower:
+                            writer_action["content_type"] = "dispatch"
+                        elif "showcase" in _lower:
+                            writer_action["content_type"] = "showcase"
+                        elif "readme" in _lower:
+                            writer_action["content_type"] = "readme"
+                        elif "email" in _lower:
+                            writer_action["content_type"] = "email"
+                        elif "commit message" in _lower:
+                            writer_action["content_type"] = "commit-message"
+                        else:
+                            writer_action["content_type"] = "generic"
+
+                    # Default target_file — tmp for drafts
+                    if "target_file" not in writer_action:
+                        import hashlib as _hashlib
+                        h = _hashlib.md5(stripped.encode()).hexdigest()[:8]
+                        ext = ("md" if writer_action.get("output_format", "markdown") == "markdown"
+                               else writer_action.get("output_format", "txt"))
+                        writer_action["target_file"] = f"/tmp/writer_{h}.{ext}"
+
+                    if not _has_writer_action:
+                        action_plan.actions.append(writer_action)
+                        _has_writer_action = True
+                        action_note = "intent detected → dispatching writer"
+                    else:
+                        action_note = "action augmented with extracted fields"
+                    print(
+                        f"📝 [Loki] Writer {action_note} "
+                        f"(voice={writer_action.get('voice') or 'default'}, "
+                        f"content_type={writer_action.get('content_type')}, "
+                        f"target_file={writer_action.get('target_file')}, "
+                        f"style_guide={'yes' if writer_action.get('style_guide_path') else 'no'}, "
+                        f"context_files={len(writer_action.get('context_files', []))}, "
+                        f"byline={'yes' if writer_action.get('byline') else 'auto'}, "
+                        f"n={writer_action.get('n_candidates', 1)}, "
+                        f"draft_mode={writer_action.get('draft_mode', False)})")
+                if _has_writer_action:
+                    # Writer IS the right answer for this kind of task.
+                    # Prevent the build-pipeline override from stomping it.
+                    action_plan.run_pipeline = False
+                    # Recompute _only_standalone now that we may have
+                    # appended a writer action.
+                    _only_standalone = all(
+                        a.get("agent") in _standalone_agents
+                        for a in action_plan.actions)
+
+                # ── Plan-review gate: post-confirmation dispatch ──────────
+                # The previous turn fired the gate ("Run this plan as-is,
+                # amend it, or cancel?"). This turn the user replied. If
+                # they confirmed (build/affirmation phrasing), run the
+                # pipeline with the existing loki-owned todos as the brief —
+                # at any proactivity level, since the gate already provided
+                # explicit user consent. If they replied with a writer-shape
+                # request (e.g. "amend it to also draft an op-ed") or the
+                # message looks like a chat divergence, leave it to the
+                # normal flow.
+                # Use the planner's _wants_build (matches build verbs AND bare
+                # affirmations like "yes" / "go" / "make it so"). The runtime's
+                # local _wants_build rejects bare affirmations on a fresh
+                # session because it has no prior build to anchor them to —
+                # but the gate already provides that anchor (the loki-owned
+                # todos), so the affirmation IS substantive in this context.
+                # `_existing_loki_todos` deliberately gates the post-confirm
+                # dispatch: if the user manually deleted their plan via the
+                # API between turn N (gate fired) and turn N+1 (this turn),
+                # an affirmation here doesn't auto-launch the pipeline —
+                # there's no plan to honor. The flag still gets cleared
+                # below, so the next turn flows normally and the LLM can
+                # decide whether to dispatch on its own merits.
+                _post_gate_confirm = (
+                    _plan_review_active_before
+                    and not getattr(action_plan, "plan_review_pending", False)
+                    and not _has_writer_action
+                    and _existing_loki_todos
+                    and _planner_wants_build(stripped)
+                )
                 if _post_gate_confirm:
-                    pipeline_query = _augment_brief_with_todos(
-                        pipeline_query, _existing_loki_todos)
-                self._save_context(action_plan, stripped, action_plan.reply,
-                                  session_id=session_id)
+                    action_plan.run_pipeline = True
+                    print(
+                        "✅ [Loki] Plan-review confirmed — dispatching pipeline "
+                        f"with {len(_existing_loki_todos)} todo(s) as brief."
+                    )
+                # focus_018 inc.2 — chat-first proactivity baseline.
+                # Level 0 (silent): never auto-override; Loki's reply is final.
+                # Level 1 (chat):   respect Loki's decision. No keyword override.
+                # Level 2 (active): keyword-driven auto-pipeline kicks in.
+                # Level 3 (root):   aggressive overrides + standalone-only fallback.
+                # Pre-focus_018 this check fired at `>= 1`, which forced the full
+                # pipeline on any build-keyword prompt at the default level —
+                # the opposite of the intended "chat-first with per-turn
+                # spawning" design for level 1.
+                proactive_override = (
+                    not action_plan.run_pipeline
+                    and self._proactivity >= 2
+                    and (_has_build_kw or _has_confirmation)
+                    # Plan-review gate authority: when the planner has
+                    # decided this turn is a confirmation prompt (existing
+                    # loki-owned todos + build affirmation), the build-keyword
+                    # override MUST NOT re-trigger the dispatch. The user
+                    # gets to see the plan and confirm before the pipeline
+                    # spins up.
+                    and not getattr(action_plan, "plan_review_pending", False)
+                )
+                # At proactivity 3 (root), override even when Loki only dispatched
+                # standalone agents — the user clearly wants a file produced.
+                # At level 2, when query explicitly asks for a FILE, standalone
+                # agents can't produce it so we still override.
+                _file_keywords = ("pdf", "script", "app", "program", "file", "document", "report")
+                _wants_file = any(kw in _lower for kw in _file_keywords)
+                if proactive_override and _only_standalone and self._proactivity < 3 and not _wants_file:
+                    proactive_override = False  # Level 2: respect standalone-only (unless file requested)
+                if _has_writer_action:
+                    # Writer is dispatched. The pipeline would produce HTML
+                    # shells + code, not voiced prose. Never override.
+                    proactive_override = False
+                if proactive_override:
+                    print(f"⬆️ [Loki] Proactivity override: detected {'build request' if _has_build_kw else 'confirmation'} → run_pipeline=true")
 
-                # Detect model preference
-                model_pref = action_plan.model_preference
-                if not model_pref:
-                    if any(kw in _lower for kw in ("local llm", "local model", "run locally", "use local", "offline")):
-                        model_pref = "local"
-                    elif any(kw in _lower for kw in ("cloud model", "use cloud", "remote model")):
-                        model_pref = "cloud"
+                # ── Discussion/question gate ──────────────────────────────
+                # Vetoes a pipeline dispatch when the user's prompt is a
+                # discussion/planning question. The planner LLM sometimes
+                # sets run_pipeline=true on mixed-intent prompts like
+                # "Let's build X. Before we start, what features should v1
+                # have?" — the user is clearly deferring the build to talk
+                # through scope. Run this AFTER proactive_override so the
+                # keyword heuristic gets vetoed too.
+                _is_discussion = _is_discussion_question(stripped)
+                if _is_discussion:
+                    if action_plan.run_pipeline or proactive_override:
+                        print(
+                            f"💬 [Loki] Discussion-gate veto: prompt is a "
+                            f"question/deferral → staying in chat"
+                        )
+                    action_plan.run_pipeline = False
+                    proactive_override = False
+                    # Strip pipeline-triggering actions so the fallthrough
+                    # `any(agent in architect/coder/tester/executor)` check
+                    # below doesn't re-dispatch the pipeline. Writer is
+                    # stripped too unless the user explicitly signalled a
+                    # prose deliverable — a scope-advice question like
+                    # "what's a sensible v1 scope? Two short paragraphs."
+                    # is chat, not a writer brief. Before this guard, a
+                    # writer dispatched on such a prompt received a
+                    # summarised 50-char task ("provide a concise v1
+                    # scope") with no grounding and hallucinated
+                    # training-data boilerplate.
+                    _stripped_agents = [
+                        "architect", "coder", "tester", "executor"
+                    ]
+                    if not _has_writer_kw:
+                        _stripped_agents.append("writer")
+                    _pre_strip = len(action_plan.actions)
+                    action_plan.actions = [
+                        a for a in action_plan.actions
+                        if a.get("agent") not in _stripped_agents
+                    ]
+                    if len(action_plan.actions) != _pre_strip:
+                        _has_writer_action = any(
+                            a.get("agent") == "writer"
+                            for a in action_plan.actions)
+                    _only_standalone = (
+                        action_plan.actions
+                        and all(a.get("agent") in _standalone_agents
+                                for a in action_plan.actions)
+                    )
 
-                # Detect coding mode
-                coding_mode = action_plan.coding_mode
-                if not coding_mode:
-                    if any(kw in _lower for kw in ("diff cod", "diff-based", "diff mode", "snippet mode")):
-                        coding_mode = "diff"
-                    elif any(kw in _lower for kw in ("full file", "full-file", "regenerate full")):
-                        coding_mode = "full"
+                needs_pipeline = (
+                    action_plan.run_pipeline  # Explicit pipeline request always honored
+                    or proactive_override      # Build-keyword override (level-gated)
+                    or (
+                        not _is_discussion
+                        and not _only_standalone
+                        and any(a.get("agent") in ("architect", "coder", "tester", "executor", "analyst") for a in action_plan.actions)
+                    )
+                )
 
-                # Detect target output language. Planner is primary —
-                # it reads intent in context; regex below is a belt-and-
-                # braces fallback for phrasings the planner missed.
-                language = action_plan.language
-                if not language:
-                    if any(kw in _lower for kw in (
-                        "in lisp", "in common lisp", "in scheme",
-                        "in racket", "in clojure", "a lisp version",
-                        "write lisp", "port to lisp", "output lisp",
-                    )):
-                        language = "lisp"
+                # focus_018 inc.2 — level 0 (silent) is strict chat. Loki's
+                # reply is the full turn; no pipeline, no standalone agents.
+                # This is enforced here (not at the prompt-gate level) so the
+                # user still sees Loki think and reply even at level 0.
+                if self._proactivity == 0:
+                    if needs_pipeline or action_plan.actions:
+                        self._emit_to_ctx(
+                            ctx, "agent_message", agent="loki",
+                            content=(
+                                "Silent mode — I'll reply but won't dispatch "
+                                "any agents. Raise proactivity to 1 (chat) or "
+                                "higher to enable spawning."
+                            ),
+                        )
+                    needs_pipeline = False
+                    action_plan.actions = []
 
                 _obs_record(
-                    Layer.L1, EventType.DISPATCHED_TASK,
+                    Layer.L1, EventType.USER_NEXT_ACTION,
                     session_id=session_id,
                     turn_id=task_id,
                     payload={
-                        "pipeline_query_length": len(pipeline_query or ""),
-                        "model_preference": model_pref,
-                        "coding_mode": coding_mode,
-                        "language": language,
-                        "workspace_id": ws_id_for_task,
-                        "target_files_count": len(workspace_target_files or []),
-                        "slug_hint": action_plan.slug_hint,
-                        "target_mode": "workspace" if ws_id_for_task else "sandbox",
+                        "needs_pipeline": bool(needs_pipeline),
+                        "run_pipeline_planner": bool(action_plan.run_pipeline),
+                        "proactive_override": bool(proactive_override),
+                        "is_discussion": bool(_is_discussion),
+                        "has_build_kw": bool(_has_build_kw),
+                        "has_confirmation": bool(_has_confirmation),
+                        "has_prior_build": bool(_has_prior_build),
+                        "only_standalone": bool(_only_standalone),
+                        "has_writer_action": bool(_has_writer_action),
+                        "action_agents": [
+                            str(a.get("agent", ""))
+                            for a in (action_plan.actions or [])
+                        ],
+                        "reply_length": len(action_plan.reply or ""),
+                        "proactivity": self._proactivity,
                     },
                 )
-                # Launch pipeline in BACKGROUND — don't block the user
-                asyncio.create_task(self._run_pipeline_background(
-                    pipeline_query, task_id, ctx, task_start,
-                    model_preference=model_pref,
-                    coding_mode=coding_mode,
-                    language=language,
-                    workspace_id=ws_id_for_task,
-                    target_files=(
-                        workspace_target_files
-                        if workspace_target_files else None),
-                    slug_hint=action_plan.slug_hint,
-                ))
-                return task_id  # Return immediately — user can keep chatting
 
-            # Analyst fallback: if the query looks like an analysis request
-            # but Loki didn't dispatch the analyst, inject it.
-            #
-            # Tightened 2026-04-28: dropped over-broad terms ("task",
-            # "tasks", "system", "report", "load", "resource",
-            # "resources") that fired on casual chat ("we have a
-            # powerful git agent", "show me the upgrade documents")
-            # and pulled the analyst into Gold-mode turns where the
-            # user wasn't asking for observability. Skip the fallback
-            # entirely at proactivity 1 (Gold/chat) so the planner LLM
-            # stays in charge — the keyword scan still runs in
-            # Active/Root modes where proactive observability is the
-            # point.
-            _analyst_keywords = ("analy", "health", "diagnos",
-                                 "monitor", "metric", "observ",
-                                 "cpu utili", "memory utili")
-            _wants_analyst = any(kw in _lower for kw in _analyst_keywords)
-            _has_analyst = any(a.get("agent") == "analyst" for a in action_plan.actions)
-            if (_wants_analyst and not _has_analyst
-                    and self._proactivity >= 2):
-                action_plan.actions.append({"agent": "analyst", "task": stripped})
-                print(f"🔍 [Loki] Analyst fallback: injected analyst for query: {stripped[:60]}")
+                if needs_pipeline:
+                    pipeline_query = self._resolve_pipeline_query(stripped, history)
+                    # Plan-review gate (option a): when the user has just
+                    # confirmed an existing chat plan, splice the loki-owned
+                    # todos into the brief. The architect still sees the
+                    # original ask via _resolve_pipeline_query; the appended
+                    # plan list is what makes "build from the plan" land on
+                    # the actually-discussed remediations instead of the
+                    # bare confirmation phrase.
+                    if _post_gate_confirm:
+                        pipeline_query = _augment_brief_with_todos(
+                            pipeline_query, _existing_loki_todos)
+                    self._save_context(action_plan, stripped, action_plan.reply,
+                                      session_id=session_id)
 
-            # Non-pipeline actions (researcher, analyst, triage standalone)
-            # Observability: print every action the planner emitted so
-            # silent no-ops and paraphrased-task-field failures are
-            # visible in the log. Without this, a planner that emits
-            # zero actions (reply-only) looks identical to one that
-            # dispatches correctly, and a planner that summarises a
-            # verbatim brief into a short description is invisible
-            # until the downstream agent hallucinates.
-            if action_plan.actions:
-                print(f"🎬 [Loki] planner emitted {len(action_plan.actions)} action(s) for task {task_id}:")
-                for _i, _a in enumerate(action_plan.actions):
-                    _task_str = str(_a.get("task", ""))
-                    _keys = sorted(k for k in _a.keys() if k != "task")
-                    print(
-                        f"   [{_i}] agent={_a.get('agent','?')} "
-                        f"task_len={len(_task_str)} "
-                        f"keys={_keys}"
+                    # Detect model preference
+                    model_pref = action_plan.model_preference
+                    if not model_pref:
+                        if any(kw in _lower for kw in ("local llm", "local model", "run locally", "use local", "offline")):
+                            model_pref = "local"
+                        elif any(kw in _lower for kw in ("cloud model", "use cloud", "remote model")):
+                            model_pref = "cloud"
+
+                    # Detect coding mode
+                    coding_mode = action_plan.coding_mode
+                    if not coding_mode:
+                        if any(kw in _lower for kw in ("diff cod", "diff-based", "diff mode", "snippet mode")):
+                            coding_mode = "diff"
+                        elif any(kw in _lower for kw in ("full file", "full-file", "regenerate full")):
+                            coding_mode = "full"
+
+                    # Detect target output language. Planner is primary —
+                    # it reads intent in context; regex below is a belt-and-
+                    # braces fallback for phrasings the planner missed.
+                    language = action_plan.language
+                    if not language:
+                        if any(kw in _lower for kw in (
+                            "in lisp", "in common lisp", "in scheme",
+                            "in racket", "in clojure", "a lisp version",
+                            "write lisp", "port to lisp", "output lisp",
+                        )):
+                            language = "lisp"
+
+                    _obs_record(
+                        Layer.L1, EventType.DISPATCHED_TASK,
+                        session_id=session_id,
+                        turn_id=task_id,
+                        payload={
+                            "pipeline_query_length": len(pipeline_query or ""),
+                            "model_preference": model_pref,
+                            "coding_mode": coding_mode,
+                            "language": language,
+                            "workspace_id": ws_id_for_task,
+                            "target_files_count": len(workspace_target_files or []),
+                            "slug_hint": action_plan.slug_hint,
+                            "target_mode": "workspace" if ws_id_for_task else "sandbox",
+                        },
                     )
-                    if _task_str:
-                        _preview = _task_str.replace("\n", " ")[:200]
-                        print(f"       task_preview={_preview!r}")
-            else:
-                print(f"🎬 [Loki] planner emitted 0 actions for task {task_id} (reply-only)")
+                    # Launch pipeline in BACKGROUND — don't block the user
+                    asyncio.create_task(self._run_pipeline_background(
+                        pipeline_query, task_id, ctx, task_start,
+                        model_preference=model_pref,
+                        coding_mode=coding_mode,
+                        language=language,
+                        workspace_id=ws_id_for_task,
+                        target_files=(
+                            workspace_target_files
+                            if workspace_target_files else None),
+                        slug_hint=action_plan.slug_hint,
+                    ))
+                    return task_id  # Return immediately — user can keep chatting
 
-            for action in action_plan.actions:
-                agent_name = action.get("agent", "")
-                agent_task = action.get("task", stripped)
-                agents_used.append(agent_name)
+                # Analyst fallback: if the query looks like an analysis request
+                # but Loki didn't dispatch the analyst, inject it.
+                #
+                # Tightened 2026-04-28: dropped over-broad terms ("task",
+                # "tasks", "system", "report", "load", "resource",
+                # "resources") that fired on casual chat ("we have a
+                # powerful git agent", "show me the upgrade documents")
+                # and pulled the analyst into Gold-mode turns where the
+                # user wasn't asking for observability. Skip the fallback
+                # entirely at proactivity 1 (Gold/chat) so the planner LLM
+                # stays in charge — the keyword scan still runs in
+                # Active/Root modes where proactive observability is the
+                # point.
+                _analyst_keywords = ("analy", "health", "diagnos",
+                                     "monitor", "metric", "observ",
+                                     "cpu utili", "memory utili")
+                _wants_analyst = any(kw in _lower for kw in _analyst_keywords)
+                _has_analyst = any(a.get("agent") == "analyst" for a in action_plan.actions)
+                if (_wants_analyst and not _has_analyst
+                        and self._proactivity >= 2):
+                    action_plan.actions.append({"agent": "analyst", "task": stripped})
+                    print(f"🔍 [Loki] Analyst fallback: injected analyst for query: {stripped[:60]}")
 
-                self._emit_to_ctx(ctx, "agent_start", agent=agent_name,
-                                  content=f"{agent_name.title()} working on: {agent_task[:80]}...")
-                try:
-                    result = await asyncio.to_thread(
-                        self._execute_action, agent_name, agent_task, action)
-                    self._emit_to_ctx(ctx, "agent_message", agent=agent_name, content=result)
-                    last_action_result = result
-                except Exception as e:
-                    err_msg = str(e)
-                    action_failures.append({"agent": agent_name, "error": err_msg})
-                    self._emit_to_ctx(ctx, "error", agent=agent_name, content=err_msg)
+                # Non-pipeline actions (researcher, analyst, triage standalone)
+                # Observability: print every action the planner emitted so
+                # silent no-ops and paraphrased-task-field failures are
+                # visible in the log. Without this, a planner that emits
+                # zero actions (reply-only) looks identical to one that
+                # dispatches correctly, and a planner that summarises a
+                # verbatim brief into a short description is invisible
+                # until the downstream agent hallucinates.
+                if action_plan.actions:
+                    print(f"🎬 [Loki] planner emitted {len(action_plan.actions)} action(s) for task {task_id}:")
+                    for _i, _a in enumerate(action_plan.actions):
+                        _task_str = str(_a.get("task", ""))
+                        _keys = sorted(k for k in _a.keys() if k != "task")
+                        print(
+                            f"   [{_i}] agent={_a.get('agent','?')} "
+                            f"task_len={len(_task_str)} "
+                            f"keys={_keys}"
+                        )
+                        if _task_str:
+                            _preview = _task_str.replace("\n", " ")[:200]
+                            print(f"       task_preview={_preview!r}")
+                else:
+                    print(f"🎬 [Loki] planner emitted 0 actions for task {task_id} (reply-only)")
 
-            # Check if learner requested a pipeline dispatch (neural training)
-            if (last_action_result
-                    and isinstance(last_action_result, str)
-                    and last_action_result.startswith("PIPELINE_DISPATCH:")):
-                pipeline_query = last_action_result.split("PIPELINE_DISPATCH:", 1)[1].split("\n")[0].strip()
-                print(f"🧠 [Loki] Learner triggered neural pipeline: {pipeline_query[:80]}...")
-                self._save_context(action_plan, stripped, action_plan.reply,
-                                  session_id=session_id)
-                asyncio.create_task(self._run_pipeline_background(
-                    pipeline_query, task_id, ctx, task_start,
-                    workspace_id=ws_id_for_task,
-                    target_files=(
-                        workspace_target_files
-                        if workspace_target_files else None),
-                ))
-                return task_id
+                for action in action_plan.actions:
+                    agent_name = action.get("agent", "")
+                    agent_task = action.get("task", stripped)
+                    agents_used.append(agent_name)
 
-            # Save context
-            self._save_context(action_plan, stripped, action_plan.reply, last_action_result,
-                              session_id=session_id)
-
-            # Honest success accounting: if any non-pipeline agent failed
-            # (including a researcher fallback surfaced as RuntimeError),
-            # report task_complete with success=False and attach the first
-            # error so the UI can render it.
-            #
-            # Chat-only turns — no actions dispatched, no pipeline, no
-            # failures — emit nothing. Loki's reply already landed at
-            # line 3680; rendering a "✓ Task Complete" divider under
-            # casual chat ("Hello, Loki.") was confusing in Gold mode
-            # because it implies a task was attempted when none was.
-            chat_only = (
-                not agents_used
-                and not action_failures
-            )
-            if chat_only:
-                self._record_task(task_id, stripped, "chat",
-                                  "", task_start)
-            else:
-                task_succeeded = not action_failures
-                complete_content = action_plan.reply
-                if not task_succeeded:
-                    first = action_failures[0]
-                    complete_content = (
-                        f"{action_plan.reply}\n\n"
-                        f"⚠️ {first['agent']} failed: {first['error']}"
-                    )
-                self._emit_to_ctx(ctx, "task_complete", agent="system",
-                                  content=complete_content,
-                                  success=task_succeeded, task_id=task_id)
-                self._record_task(task_id, stripped,
-                                  "complete" if task_succeeded else "failed",
-                                  " → ".join(agents_used), task_start)
-        except Exception as e:
-            self._emit_to_ctx(ctx, "error", agent="system", content=str(e))
-            self._record_task(task_id, stripped, "failed",
-                              " → ".join(agents_used), task_start)
-        finally:
-            # Only teardown if pipeline wasn't launched in background
-            if not needs_pipeline:
-                # Persist non-pipeline events to session store too
-                if ctx.session_id and ctx.event_log:
+                    self._emit_to_ctx(ctx, "agent_start", agent=agent_name,
+                                      content=f"{agent_name.title()} working on: {agent_task[:80]}...")
                     try:
-                        from src.memory.session_store import get_session_store
-                        store = get_session_store()
-                        store.append_events(ctx.session_id, ctx.event_log)
-                    except Exception:
-                        pass
-                self._teardown_bus(task_id, ctx)
+                        result = await asyncio.to_thread(
+                            self._execute_action, agent_name, agent_task, action)
+                        self._emit_to_ctx(ctx, "agent_message", agent=agent_name, content=result)
+                        last_action_result = result
+                    except Exception as e:
+                        err_msg = str(e)
+                        action_failures.append({"agent": agent_name, "error": err_msg})
+                        self._emit_to_ctx(ctx, "error", agent=agent_name, content=err_msg)
+
+                # Check if learner requested a pipeline dispatch (neural training)
+                if (last_action_result
+                        and isinstance(last_action_result, str)
+                        and last_action_result.startswith("PIPELINE_DISPATCH:")):
+                    pipeline_query = last_action_result.split("PIPELINE_DISPATCH:", 1)[1].split("\n")[0].strip()
+                    print(f"🧠 [Loki] Learner triggered neural pipeline: {pipeline_query[:80]}...")
+                    self._save_context(action_plan, stripped, action_plan.reply,
+                                      session_id=session_id)
+                    asyncio.create_task(self._run_pipeline_background(
+                        pipeline_query, task_id, ctx, task_start,
+                        workspace_id=ws_id_for_task,
+                        target_files=(
+                            workspace_target_files
+                            if workspace_target_files else None),
+                    ))
+                    return task_id
+
+                # Save context
+                self._save_context(action_plan, stripped, action_plan.reply, last_action_result,
+                                  session_id=session_id)
+
+                # Honest success accounting: if any non-pipeline agent failed
+                # (including a researcher fallback surfaced as RuntimeError),
+                # report task_complete with success=False and attach the first
+                # error so the UI can render it.
+                #
+                # Chat-only turns — no actions dispatched, no pipeline, no
+                # failures — emit nothing. Loki's reply already landed at
+                # line 3680; rendering a "✓ Task Complete" divider under
+                # casual chat ("Hello, Loki.") was confusing in Gold mode
+                # because it implies a task was attempted when none was.
+                chat_only = (
+                    not agents_used
+                    and not action_failures
+                )
+                if chat_only:
+                    self._record_task(task_id, stripped, "chat",
+                                      "", task_start)
+                else:
+                    task_succeeded = not action_failures
+                    complete_content = action_plan.reply
+                    if not task_succeeded:
+                        first = action_failures[0]
+                        complete_content = (
+                            f"{action_plan.reply}\n\n"
+                            f"⚠️ {first['agent']} failed: {first['error']}"
+                        )
+                    self._emit_to_ctx(ctx, "task_complete", agent="system",
+                                      content=complete_content,
+                                      success=task_succeeded, task_id=task_id)
+                    self._record_task(task_id, stripped,
+                                      "complete" if task_succeeded else "failed",
+                                      " → ".join(agents_used), task_start)
+            except Exception as e:
+                self._emit_to_ctx(ctx, "error", agent="system", content=str(e))
+                self._record_task(task_id, stripped, "failed",
+                                  " → ".join(agents_used), task_start)
+            finally:
+                # Only teardown if pipeline wasn't launched in background
+                if not needs_pipeline:
+                    # Persist non-pipeline events to session store too
+                    if ctx.session_id and ctx.event_log:
+                        try:
+                            from src.memory.session_store import get_session_store
+                            store = get_session_store()
+                            store.append_events(ctx.session_id, ctx.event_log)
+                        except Exception:
+                            pass
+                    self._teardown_bus(task_id, ctx)
 
         return task_id
 
