@@ -774,6 +774,11 @@ _MINI_LEARNER = (
     "\n"
     "\n"
     "class LearnerAgent:\n"
+    "    _AUTO_APPLIED_DETECTOR_NAMES = [\n"
+    "        # AUTO-APPLIED-DETECTORS-START\n"
+    "        # AUTO-APPLIED-DETECTORS-END\n"
+    "    ]\n"
+    "\n"
     "    def _candidate_from_program(self, program, test_input,\n"
     "                                 train_examples, source, extras=None):\n"
     "        # stub\n"
@@ -923,6 +928,98 @@ def test_apply_detector_file_shape_error(tmp_path):
         "def _op_x(g, p):\n    return g", "x",
         search_space=[{}])
     with pytest.raises(RuntimeError, match="insertion anchor"):
+        apply_detector(p, learner_path=str(learner))
+
+
+def test_apply_detector_appends_to_auto_applied_list(tmp_path):
+    """The new splice — Phase-0 depth-1 wiring. Without this the
+    detector would only be reachable via composition search, which
+    can't catch puzzles solved by the primitive alone (composition
+    wraps each inner with a first_op)."""
+    learner = tmp_path / "learner.py"
+    learner.write_text(_MINI_LEARNER)
+    p = _make_solved_proposal_with_search(
+        "def _op_xyz(g, params):\n    return g",
+        "xyz", search_space=[{"k": 1}])
+    result = apply_detector(p, learner_path=str(learner))
+    assert result["applied"] is True
+    nc = result["new_content"]
+    # The method name lands inside the AUTO-APPLIED markers
+    start = nc.find("# AUTO-APPLIED-DETECTORS-START")
+    end = nc.find("# AUTO-APPLIED-DETECTORS-END")
+    assert start != -1 and end != -1 and start < end
+    region = nc[start:end]
+    assert '"_solve_xyz_puzzle"' in region
+
+
+def test_apply_detector_round_trip_populates_class_attr(tmp_path):
+    """Exec the spliced file and confirm _AUTO_APPLIED_DETECTOR_NAMES
+    contains the new method name. This is the contract solve_arc_iterative
+    relies on — if the splice lands but the class attr stays empty, the
+    Phase-0 loop iterates nothing."""
+    learner = tmp_path / "learner.py"
+    learner.write_text(_MINI_LEARNER)
+    p = _make_solved_proposal_with_search(
+        "def _op_my_thing(g, params):\n    return g",
+        "my_thing", search_space=[{"a": 1}])
+    result = apply_detector(p, learner_path=str(learner))
+    assert result["applied"] is True
+
+    ns: dict = {}
+    exec(compile(result["new_content"], str(learner), "exec"), ns)
+    cls = ns["LearnerAgent"]
+    assert "_solve_my_thing_puzzle" in cls._AUTO_APPLIED_DETECTOR_NAMES
+    # And the method exists, so getattr() in the loop will resolve it
+    assert hasattr(cls(), "_solve_my_thing_puzzle")
+
+
+def test_apply_detector_two_proposals_both_appear_in_auto_list(tmp_path):
+    """Sequential apply_detector calls both register — the splice
+    inserts above the END marker, so the second call doesn't overwrite
+    the first."""
+    learner = tmp_path / "learner.py"
+    learner.write_text(_MINI_LEARNER)
+
+    p1 = _make_solved_proposal_with_search(
+        "def _op_first(g, params):\n    return g",
+        "first", search_space=[{}])
+    r1 = apply_detector(p1, learner_path=str(learner))
+    assert r1["applied"] is True
+    learner.write_text(r1["new_content"])
+
+    p2 = _make_solved_proposal_with_search(
+        "def _op_second(g, params):\n    return g",
+        "second", search_space=[{}])
+    r2 = apply_detector(p2, learner_path=str(learner))
+    assert r2["applied"] is True
+
+    nc = r2["new_content"]
+    start = nc.find("# AUTO-APPLIED-DETECTORS-START")
+    end = nc.find("# AUTO-APPLIED-DETECTORS-END")
+    region = nc[start:end]
+    assert '"_solve_first_puzzle"' in region
+    assert '"_solve_second_puzzle"' in region
+    # Order: first appended before second
+    assert region.find('"_solve_first_puzzle"') < region.find(
+        '"_solve_second_puzzle"')
+
+
+def test_apply_detector_fails_loud_on_missing_auto_anchor(tmp_path):
+    """If the AUTO-APPLIED-DETECTORS-END marker is missing, splice
+    fails loud rather than silently skipping the Phase-0 wiring."""
+    # Strip the marker block from the fixture
+    bad_fixture = _MINI_LEARNER.replace(
+        "    _AUTO_APPLIED_DETECTOR_NAMES = [\n"
+        "        # AUTO-APPLIED-DETECTORS-START\n"
+        "        # AUTO-APPLIED-DETECTORS-END\n"
+        "    ]\n"
+        "\n", "")
+    learner = tmp_path / "learner.py"
+    learner.write_text(bad_fixture)
+    p = _make_solved_proposal_with_search(
+        "def _op_zzz(g, params):\n    return g",
+        "zzz", search_space=[{}])
+    with pytest.raises(RuntimeError, match="auto-applied end anchor"):
         apply_detector(p, learner_path=str(learner))
 
 

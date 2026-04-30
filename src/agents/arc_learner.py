@@ -247,6 +247,20 @@ def _mechanical_features(train_pairs: List[dict]) -> Dict[str, Any]:
 class ARCLearner(LearnerAgent):
     """LearnerAgent specialised for ARC puzzle solving."""
 
+    # Method names of auto-applied Phase-0 detectors. solve_arc_iterative
+    # iterates this list before the composition search so a standalone
+    # primitive has a depth-1 short-circuit path (composition wraps each
+    # inner with a first_op, which can't reach a "primitive solves it
+    # alone" puzzle). Managed by LearnerExtender.apply_detector — new
+    # entries get spliced between the START/END markers below; manual
+    # edits should be rare.
+    _AUTO_APPLIED_DETECTOR_NAMES = [
+        # AUTO-APPLIED-DETECTORS-START
+        "_solve_fill_zero_row_col_puzzle",
+        "_solve_inner_border_fill_puzzle",
+        # AUTO-APPLIED-DETECTORS-END
+    ]
+
     def solve_arc(self, puzzle_id: str, timeout: int = 120,
                   max_llm_attempts: int = 2,
                   llm_override=None,
@@ -864,13 +878,16 @@ class ARCLearner(LearnerAgent):
                     result["elapsed_s"] = round(time.time() - start, 1)
                     return result
 
-            # Auto-applied primitives from LearnerExtender. Each call
-            # enumerates a small param search space and short-circuits
-            # on first training_match=True. Cheap (≤9 entries × O(train
-            # _pairs) checks each); kept above composition so a
-            # standalone match doesn't get wrapped into a bogus 2-op.
-            for _det in (self._solve_fill_zero_row_col_puzzle,
-                         self._solve_inner_border_fill_puzzle):
+            # Auto-applied primitives from LearnerExtender. Each entry
+            # in _AUTO_APPLIED_DETECTOR_NAMES enumerates a small param
+            # search space and short-circuits on first
+            # training_match=True. Cheap (≤~10 entries × O(train_pairs)
+            # checks each); kept above composition so a standalone
+            # match doesn't get wrapped into a bogus 2-op program.
+            for _name in self._AUTO_APPLIED_DETECTOR_NAMES:
+                _det = getattr(self, _name, None)
+                if _det is None:
+                    continue
                 _cand = _det(test_input, train_examples)
                 if _cand is not None and _cand.get("_training_match"):
                     src = _cand.get("_source", _det.__name__)

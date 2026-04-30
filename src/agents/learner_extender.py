@@ -874,6 +874,9 @@ def apply_proposal(proposal: PrimitiveProposal,
 # (Pre-#421 these lived in src/agents/learner.py; the split moved them.)
 _LEARNER_DETECTOR_INSERTION_ANCHOR = "    def _solve_composition_puzzle(self,"
 _LEARNER_INNER_DETECTORS_ANCHOR = "self._solve_seed_ray_fill_puzzle,"
+# End marker of the _AUTO_APPLIED_DETECTOR_NAMES class-attribute list.
+# apply_detector inserts the new method name on a line just before this.
+_LEARNER_AUTO_APPLIED_END_ANCHOR = "# AUTO-APPLIED-DETECTORS-END"
 
 
 def generate_detector_code(op_name: str,
@@ -1051,6 +1054,27 @@ def apply_detector(proposal: PrimitiveProposal,
         new_content[:line_end]
         + new_entry
         + new_content[line_end:]
+    )
+
+    # Also register in the Phase-0 auto-applied detector list. Without
+    # this the detector is only reachable via composition's 2-op search
+    # (composition wraps each inner with a first_op, so a primitive
+    # that solves the puzzle ALONE is unreachable through that path).
+    # Anchor: the # AUTO-APPLIED-DETECTORS-END comment line. Insert a
+    # new "<method_name>", line just before it.
+    auto_end_idx = new_content.find(_LEARNER_AUTO_APPLIED_END_ANCHOR)
+    if auto_end_idx == -1:
+        raise RuntimeError(
+            f"{learner_path}: could not locate auto-applied end anchor "
+            f"`{_LEARNER_AUTO_APPLIED_END_ANCHOR}`; "
+            f"apply_detector's file-shape expectations are stale")
+    auto_line_start = new_content.rfind("\n", 0, auto_end_idx) + 1
+    auto_indent = new_content[auto_line_start:auto_end_idx]
+    auto_entry = f'{auto_indent}"{detector_method}",\n'
+    new_content = (
+        new_content[:auto_line_start]
+        + auto_entry
+        + new_content[auto_line_start:]
     )
 
     try:
