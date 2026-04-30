@@ -307,13 +307,13 @@ def cmd_help(args):
 
 
 def cmd_tiers(args):
-    from src.agents.learner import LearnerAgent
+    from src.agents.arc_learner import ARCLearner
     print("Available transformer tiers:\n")
     print(f"  {'tier':<8} {'d_model':<8} {'heads':<6} {'layers':<7} "
           f"{'~params':<10}")
     print(f"  {'-'*8} {'-'*8} {'-'*6} {'-'*7} {'-'*10}")
 
-    for name, (d, h, l) in LearnerAgent.TRANSFORMER_TIERS.items():
+    for name, (d, h, l) in ARCLearner.TRANSFORMER_TIERS.items():
         # Rough estimate using input_dim=1800
         from src.transformers.base import TransformerSpec, BaseTrainer
         spec = TransformerSpec(name='t', purpose='t', domain='arc',
@@ -321,7 +321,7 @@ def cmd_tiers(args):
                                num_layers=l)
         trainer = BaseTrainer(spec)
         n_params = sum(p.numel() for p in trainer.model.parameters())
-        default_mark = " (default)" if name == LearnerAgent.DEFAULT_TIER else ""
+        default_mark = " (default)" if name == ARCLearner.DEFAULT_TIER else ""
         print(f"  {name:<8} d{d:<7} {h:<6} {l:<7} "
               f"{n_params:>9,}{default_mark}")
     return 0
@@ -622,7 +622,7 @@ def cmd_bootstrap_symbolic(args):
     """
     import sqlite3
     from src.runtime.arc_data_store import get_store
-    from src.agents.learner import LearnerAgent
+    from src.agents.arc_learner import ARCLearner
     from src.transformers.concept_seq2seq import (
         dsl_program_to_concept_tokens, append_training_example,
         training_data_count,
@@ -632,28 +632,28 @@ def cmd_bootstrap_symbolic(args):
     )
 
     class Stub:
-        _candidate_from_program = LearnerAgent._candidate_from_program
-        _solve_geometric_puzzle = LearnerAgent._solve_geometric_puzzle
-        _solve_color_map_puzzle = LearnerAgent._solve_color_map_puzzle
-        _solve_crop_puzzle = LearnerAgent._solve_crop_puzzle
-        _solve_gravity_puzzle = LearnerAgent._solve_gravity_puzzle
-        _solve_marker_crop_puzzle = LearnerAgent._solve_marker_crop_puzzle
-        _solve_split_merge_puzzle = LearnerAgent._solve_split_merge_puzzle
-        _solve_periodic_fill_puzzle = LearnerAgent._solve_periodic_fill_puzzle
-        _solve_object_level_puzzle = LearnerAgent._solve_object_level_puzzle
-        _solve_tiling_puzzle = LearnerAgent._solve_tiling_puzzle
+        _candidate_from_program = ARCLearner._candidate_from_program
+        _solve_geometric_puzzle = ARCLearner._solve_geometric_puzzle
+        _solve_color_map_puzzle = ARCLearner._solve_color_map_puzzle
+        _solve_crop_puzzle = ARCLearner._solve_crop_puzzle
+        _solve_gravity_puzzle = ARCLearner._solve_gravity_puzzle
+        _solve_marker_crop_puzzle = ARCLearner._solve_marker_crop_puzzle
+        _solve_split_merge_puzzle = ARCLearner._solve_split_merge_puzzle
+        _solve_periodic_fill_puzzle = ARCLearner._solve_periodic_fill_puzzle
+        _solve_object_level_puzzle = ARCLearner._solve_object_level_puzzle
+        _solve_tiling_puzzle = ARCLearner._solve_tiling_puzzle
     stub = Stub()
 
     executors = [
-        LearnerAgent._solve_tiling_puzzle,
-        LearnerAgent._solve_geometric_puzzle,
-        LearnerAgent._solve_color_map_puzzle,
-        LearnerAgent._solve_crop_puzzle,
-        LearnerAgent._solve_gravity_puzzle,
-        LearnerAgent._solve_marker_crop_puzzle,
-        LearnerAgent._solve_split_merge_puzzle,
-        LearnerAgent._solve_periodic_fill_puzzle,
-        LearnerAgent._solve_object_level_puzzle,
+        ARCLearner._solve_tiling_puzzle,
+        ARCLearner._solve_geometric_puzzle,
+        ARCLearner._solve_color_map_puzzle,
+        ARCLearner._solve_crop_puzzle,
+        ARCLearner._solve_gravity_puzzle,
+        ARCLearner._solve_marker_crop_puzzle,
+        ARCLearner._solve_split_merge_puzzle,
+        ARCLearner._solve_periodic_fill_puzzle,
+        ARCLearner._solve_object_level_puzzle,
     ]
 
     store = get_store()
@@ -1039,13 +1039,13 @@ def cmd_solve_iter_batch(args):
 
     from src.runtime.llm_provider import LLMProvider, get_llm
     from src.runtime.signal_bus import get_signal_bus
-    from src.agents.learner import LearnerAgent
+    from src.agents.arc_learner import ARCLearner
     from src.agents.analyst import AnalystAgent
 
     signal_bus = get_signal_bus()
     llm = _build_solver_llm(verbose=True)
 
-    learner = LearnerAgent(llm=llm, signal_bus=signal_bus)
+    learner = ARCLearner(llm=llm, signal_bus=signal_bus)
 
     # Heartbeat so the process probe (./tools/arc/arc.py probe, Analyst, etc.)
     # can report progress, ETA, and current puzzle without shell-greps.
@@ -1082,6 +1082,8 @@ def cmd_solve_iter_batch(args):
                     diversity_window=args.diversity_window,
                     use_seq2seq_hint=use_seq2seq,
                     eval_mode=eval_mode,
+                    extend_on_failure=getattr(
+                        args, "extend_on_failure", False),
                 )
                 icon = {"correct": "✅", "wrong": "❌",
                         "parse_error": "⚠️", "error": "💥"
@@ -1241,7 +1243,7 @@ def cmd_solve_iter_remote(args):
           f"{args.llm_provider} / {args.llm_model} ===\n")
 
     from src.runtime.signal_bus import get_signal_bus
-    from src.agents.learner import LearnerAgent
+    from src.agents.arc_learner import ARCLearner
 
     try:
         llm = _build_remote_llm(args.llm_provider, args.llm_model)
@@ -1252,7 +1254,7 @@ def cmd_solve_iter_remote(args):
         print(f"❌ could not build LLM: {e}")
         return 2
 
-    learner = LearnerAgent(llm=llm, signal_bus=get_signal_bus())
+    learner = ARCLearner(llm=llm, signal_bus=get_signal_bus())
 
     results = []
     for i, pid in enumerate(puzzle_ids):
@@ -1264,6 +1266,8 @@ def cmd_solve_iter_remote(args):
                 max_iterations=args.max_iterations,
                 test_tool_budget=args.test_tool_budget,
                 eval_mode=True,  # GHA runs are reproducible; no feedback writes
+                extend_on_failure=getattr(
+                    args, "extend_on_failure", False),
             )
             icon = {"correct": "✅", "wrong": "❌",
                     "parse_error": "⚠️", "error": "💥"
@@ -1323,7 +1327,7 @@ def cmd_solve_iter(args):
 
     from src.runtime.llm_provider import LLMProvider, get_llm
     from src.runtime.signal_bus import get_signal_bus
-    from src.agents.learner import LearnerAgent
+    from src.agents.arc_learner import ARCLearner
     from src.agents.analyst import AnalystAgent
 
     signal_bus = get_signal_bus()
@@ -1331,7 +1335,7 @@ def cmd_solve_iter(args):
                   or "deepseek-v3.1:671b-cloud")
     llm = _build_solver_llm(verbose=True, model_name=model_name)
 
-    learner = LearnerAgent(llm=llm, signal_bus=signal_bus)
+    learner = ARCLearner(llm=llm, signal_bus=signal_bus)
     analyst = AnalystAgent(signal_bus=signal_bus, llm=llm)
 
     result = learner.solve_arc_iterative(
@@ -1341,6 +1345,7 @@ def cmd_solve_iter(args):
         score_threshold=args.score_threshold,
         diversity_window=args.diversity_window,
         eval_mode=getattr(args, "eval_mode", False),
+        extend_on_failure=getattr(args, "extend_on_failure", False),
     )
 
     # Summary
@@ -1572,7 +1577,7 @@ def _run_solver(ids=None, puzzles=5, start=0, attempts=1,
     """Shared solver invocation."""
     from src.runtime.llm_provider import LLMProvider, get_llm
     from src.runtime.signal_bus import get_signal_bus
-    from src.agents.learner import LearnerAgent
+    from src.agents.arc_learner import ARCLearner
     from src.agents.analyst import AnalystAgent
 
     # Resolve puzzle IDs
@@ -1625,7 +1630,7 @@ def _run_solver(ids=None, puzzles=5, start=0, attempts=1,
         llm = get_llm(remote=True)
 
     # Solve
-    learner = LearnerAgent(llm=llm, signal_bus=signal_bus)
+    learner = ARCLearner(llm=llm, signal_bus=signal_bus)
     analyst = AnalystAgent(signal_bus=signal_bus, llm=llm)
     results = learner.solve_arc_batch(
         puzzle_ids, max_attempts=attempts,
@@ -1838,6 +1843,12 @@ def build_parser():
     p_si.add_argument("--llm-model", dest="llm_model", type=str, default=None,
                        help="Ollama model to use (e.g. qwen3:4b). "
                             "Default: deepseek-v3.1:671b-cloud.")
+    p_si.add_argument("--extend-on-failure", dest="extend_on_failure",
+                       action="store_true",
+                       help="On a Phase-1 miss (status wrong/parse_error), "
+                            "invoke LearnerExtender.propose_primitive on the "
+                            "puzzle. Proposes only — never writes to dsl.py. "
+                            "Costs one extra LLM call per failed puzzle.")
     p_si.set_defaults(func=cmd_solve_iter)
 
     # solve-iter-batch
@@ -1864,6 +1875,12 @@ def build_parser():
                              "for reproducibility)")
     p_sib.add_argument("--tag", dest="tag", type=str, default=None,
                         help="Tag appended to the results JSON filename")
+    p_sib.add_argument("--extend-on-failure", dest="extend_on_failure",
+                        action="store_true",
+                        help="On a Phase-1 miss, invoke "
+                             "LearnerExtender.propose_primitive per puzzle. "
+                             "Proposes only — never writes to dsl.py. "
+                             "Costs one extra LLM call per failed puzzle.")
     p_sib.set_defaults(func=cmd_solve_iter_batch)
 
     # solve-iter-remote — GitHub Actions entry point
@@ -1885,6 +1902,11 @@ def build_parser():
                              "iteration. 0 disables the TEST protocol.")
     p_sir.add_argument("--tag", dest="tag", type=str, default=None,
                         help="Tag appended to the results JSON filename")
+    p_sir.add_argument("--extend-on-failure", dest="extend_on_failure",
+                        action="store_true",
+                        help="On a Phase-1 miss, invoke "
+                             "LearnerExtender.propose_primitive per puzzle. "
+                             "Proposes only — never writes to dsl.py.")
     p_sir.set_defaults(func=cmd_solve_iter_remote)
 
     # probe
