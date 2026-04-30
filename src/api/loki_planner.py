@@ -565,7 +565,8 @@ def _has_packages_listed(context: str) -> bool:
 
 def _compose_prompt(user_prompt: str, context: str, proactivity: int,
                     loki_todos: Optional[List[Dict[str, Any]]] = None,
-                    plan_review_active: bool = False) -> str:
+                    plan_review_active: bool = False,
+                    gate_firing: Optional[bool] = None) -> str:
     """Assemble the system prompt from the core + situation-specific sections.
 
     Sections are appended in a stable order so the LLM sees a predictable
@@ -574,9 +575,15 @@ def _compose_prompt(user_prompt: str, context: str, proactivity: int,
     ``plan_review_active`` is False), PLAN_CONFIRMATION_GUIDANCE is
     appended in place of BUILD_GUIDANCE — the user is approving an
     existing plan, not asking for a fresh build.
+
+    ``gate_firing`` lets the caller pass in a pre-computed detection
+    result so the detector runs exactly once per turn. ``None`` (the
+    default) auto-detects, which keeps standalone callers (tests,
+    one-shot helpers) working without a behavior change.
     """
-    gate_firing = _wants_plan_confirmation(
-        user_prompt, loki_todos, plan_review_active)
+    if gate_firing is None:
+        gate_firing = _wants_plan_confirmation(
+            user_prompt, loki_todos, plan_review_active)
     parts = [CORE_PROMPT.format(
         proactivity=proactivity,
         proactivity_label=PROACTIVITY_LABELS.get(proactivity, str(proactivity)),
@@ -1187,6 +1194,7 @@ def plan(user_prompt: str, conversation_history: List[Dict],
                 user_prompt, context, proactivity,
                 loki_todos=loki_todos,
                 plan_review_active=plan_review_active,
+                gate_firing=_plan_review_gate,
             )
             if is_final_round:
                 system += (
