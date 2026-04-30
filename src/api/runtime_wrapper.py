@@ -3428,6 +3428,12 @@ class EventEmittingRuntime(PARuntime):
     # the cap may be temporarily exceeded under heavy concurrent load.
     _SESSION_LOCKS_CAP = 1000
 
+    # Wait-time threshold (seconds) above which we log a same-session
+    # lock contention message. Tuned for "longer than a normal planner
+    # round (~200-800ms) but short enough to spot pile-ups during audit
+    # turns or pathological LLM stalls". Adjust if logs get noisy.
+    _SESSION_LOCK_WAIT_WARN_S = 2.0
+
     @asynccontextmanager
     async def _session_lock(self, session_id: Optional[str]):
         """Yield a per-session asyncio.Lock for serializing ``run_task``.
@@ -3442,10 +3448,30 @@ class EventEmittingRuntime(PARuntime):
         The registry is bounded by ``_SESSION_LOCKS_CAP`` via
         opportunistic eviction of idle (unlocked) entries. Held
         locks are never evicted, so the cap is a soft ceiling.
+
+        Loop-binding: ``asyncio.Lock`` binds to the running event loop
+        on first use, and lock instances are not portable across loops.
+        In production this is invisible — the runtime is a per-process
+        singleton on the server's single event loop. In tests, each
+        ``asyncio.run()`` creates a fresh loop, so tests must use a
+        fresh runtime per test (and thus a fresh registry) to avoid
+        lock instances leaking across loops; the existing fixture
+        pattern handles this.
+
+        Observability: when acquiring the lock takes longer than
+        ``_SESSION_LOCK_WAIT_WARN_S``, we print a one-line message
+        naming the session. Surfaces the "lock held across LLM rounds"
+        trade-off concretely without committing to full telemetry.
         """
         if not session_id:
             yield
             return
+        # Registry get/create runs WITHOUT awaiting between read and
+        # write. asyncio is single-threaded on a given loop; no other
+        # coroutine can interleave between the .get() and the
+        # subsequent assignment as long as no `await` lands here. Do
+        # not introduce one — this is the meta-lock, in lieu of a real
+        # one.
         lock = self._session_locks.get(session_id)
         if lock is None:
             if len(self._session_locks) >= self._SESSION_LOCKS_CAP:
@@ -3455,7 +3481,15 @@ class EventEmittingRuntime(PARuntime):
                         break
             lock = asyncio.Lock()
             self._session_locks[session_id] = lock
+        wait_start = time.monotonic()
         async with lock:
+            wait_elapsed = time.monotonic() - wait_start
+            if wait_elapsed > self._SESSION_LOCK_WAIT_WARN_S:
+                print(
+                    f"⏳ [SessionLock] session={session_id[:8]} "
+                    f"waited {wait_elapsed:.1f}s — prior turn held the "
+                    f"lock across LLM/action work"
+                )
             yield
 
     def _setup_bus(self, task_id: str, session_id: Optional[str] = None) -> TaskContext:
