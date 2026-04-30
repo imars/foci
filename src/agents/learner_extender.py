@@ -1467,3 +1467,123 @@ def _is_better(a: PrimitiveProposal, b: PrimitiveProposal) -> bool:
     rank = {"evaluated": 3, "exec_error": 2, "parse_error": 1,
              "no_function": 1}
     return rank.get(a.status, 0) > rank.get(b.status, 0)
+
+
+# ---------------------------------------------------------------------------
+# Cross-batch outcome persistence
+# ---------------------------------------------------------------------------
+#
+# Every extender invocation — full match, partial, zero match, banned,
+# error — appends a record to data/learner/extender_proposals.jsonl.
+# Append-only by design (see feedback_session_retention.md): we never
+# rewrite history, only add to it. Downstream consumers can:
+#   - inspect partial-match history per puzzle (does it converge over
+#     batches, or stagnate at the same matches/total?)
+#   - feed prior-attempt code into a future retry as seed (instead of
+#     starting cold each batch)
+#   - build a training corpus for whatever supersedes per-puzzle
+#     proposing (broader-search, reinforcement loop on the seq2seq, ...)
+
+
+_DEFAULT_PROPOSAL_LOG = Path("data/learner/extender_proposals.jsonl")
+
+
+def _classify_outcome(proposal: "PrimitiveProposal") -> str:
+    """Map proposal.status + matches into a coarse outcome class.
+
+    Returns one of:
+      'full'        — solves all training pairs (status=evaluated, matches=total)
+      'partial'     — at least one match but not all (status=evaluated)
+      'zero'        — code ran but matched no pairs (status=evaluated, matches=0)
+      'banned'      — banned_code (safety scan rejected the proposal)
+      'parse_error' — LLM produced unparseable JSON
+      'exec_error'  — code ran but raised at runtime
+      'other'       — anything else (no_function, llm_error, hook_error, ...)
+    """
+    s = proposal.status
+    if s == "evaluated":
+        if proposal.train_total > 0 and proposal.train_matches == proposal.train_total:
+            return "full"
+        if proposal.train_matches > 0:
+            return "partial"
+        return "zero"
+    if s in ("banned_code", "parse_error", "exec_error"):
+        return s.replace("_code", "")  # banned_code → banned
+    return "other"
+
+
+def record_proposal_outcome(
+    proposal: "PrimitiveProposal",
+    *,
+    puzzle_id: str = "",
+    batch_tag: Optional[str] = None,
+    log_path: Optional[Path] = None,
+) -> Path:
+    """Append the outcome of one extender invocation to a JSONL log.
+
+    Returns the absolute path written to. The puzzle_id arg overrides
+    proposal.puzzle_id when both are set — useful when the caller has
+    a more authoritative source.
+
+    Raises on I/O failure: callers who can't tolerate a write failure
+    should wrap. The hook in arc_learner.py wraps in try/except so a
+    full disk doesn't break the solver.
+    """
+    from datetime import datetime, timezone
+    target = Path(log_path) if log_path else _DEFAULT_PROPOSAL_LOG
+    target.parent.mkdir(parents=True, exist_ok=True)
+    record = {
+        "timestamp": datetime.now(timezone.utc).isoformat(
+            timespec="seconds").replace("+00:00", "Z"),
+        "puzzle_id": puzzle_id or proposal.puzzle_id,
+        "name": proposal.name,
+        "outcome_class": _classify_outcome(proposal),
+        "status": proposal.status,
+        "train_matches": proposal.train_matches,
+        "train_total": proposal.train_total,
+        "n_attempts": proposal.n_attempts,
+        "elapsed_s": proposal.elapsed_s,
+        "code": proposal.code,
+        "params_for_puzzle": proposal.params_for_puzzle,
+        "search_space": proposal.search_space,
+        "rationale": proposal.rationale,
+        "error": proposal.error,
+        "batch_tag": batch_tag,
+    }
+    with target.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(record, separators=(",", ":")) + "\n")
+    return target.resolve()
+
+
+def read_proposal_outcomes(
+    *,
+    log_path: Optional[Path] = None,
+    puzzle_id: Optional[str] = None,
+    outcome_class: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Load and optionally filter previously-recorded outcomes.
+
+    Filters compose: passing both puzzle_id and outcome_class returns
+    records that match both. Returns an empty list if the log doesn't
+    exist (a fresh repo with no batches run yet).
+    """
+    target = Path(log_path) if log_path else _DEFAULT_PROPOSAL_LOG
+    if not target.exists():
+        return []
+    out: List[Dict[str, Any]] = []
+    with target.open("r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue   # skip a corrupted line rather than fail the read
+            if puzzle_id is not None and rec.get("puzzle_id") != puzzle_id:
+                continue
+            if outcome_class is not None \
+                    and rec.get("outcome_class") != outcome_class:
+                continue
+            out.append(rec)
+    return out

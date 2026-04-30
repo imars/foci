@@ -1413,7 +1413,9 @@ class ARCLearner(LearnerAgent):
         failures are recorded but do not change the solver's verdict.
         """
         try:
-            from src.agents.learner_extender import LearnerExtender
+            from src.agents.learner_extender import (
+                LearnerExtender, record_proposal_outcome,
+            )
             mech = _mechanical_features(train_examples)
             test_pair = test_cases[0] if test_cases else None
             entry = {
@@ -1432,6 +1434,14 @@ class ARCLearner(LearnerAgent):
                   f"status={proposal.status}, "
                   f"attempts={proposal.n_attempts}, "
                   f"{proposal.elapsed_s}s)")
+            # Persist for cross-batch analysis. Wrapped separately so a
+            # disk-full or permissions error here doesn't lose the
+            # already-computed proposal — it stays in result["extender"]
+            # regardless.
+            try:
+                record_proposal_outcome(proposal, puzzle_id=puzzle_id)
+            except Exception as log_exc:
+                print(f"  ⚠️ [Extender] outcome log failed: {log_exc}")
         except Exception as e:
             result["extender"] = {"status": "hook_error", "error": str(e)}
             print(f"  ⚠️ [Extender] hook failed: {e}")
