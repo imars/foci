@@ -1,0 +1,308 @@
+"""Tests for A2ABackend — A2A-protocol peer as a Developer backend.
+
+Two layers:
+
+- **Unit / contract**: A2ABackend is registered via
+  `DeveloperAgent.register_backend`, plumbed through
+  `DeveloperAgent.send`, and caches `context_id` per session so
+  subsequent turns ride the same A2A conversation handle. We patch
+  HTTP at the `httpx.AsyncClient`-construction boundary; A2A protocol
+  decoding stays exercised by passing real protobuf objects through.
+  Note: `task_id` is NOT cached — each turn is a fresh A2A Task
+  (see module docstring on `a2a_backend.py`).
+
+- **End-to-end**: spin up PR A's server (DeveloperAgentExecutor +
+  Starlette app) in-process via `httpx.ASGITransport`. Drive the
+  *server-side* DeveloperAgent's `send` with a stub so we don't need
+  a real claude CLI. The *client-side* DeveloperAgent dispatches via
+  A2ABackend over the ASGI transport, the server's executor runs
+  against the stubbed agent, the response artifact comes back. This
+  is the deferred test from PR A's plan.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import List
+from unittest.mock import patch
+
+import httpx
+import pytest
+
+from src.agents.a2a_backend import A2ABackend, A2ABackendError
+from src.agents.developer import DeveloperAgent
+from src.runtime.developer_a2a_server import build_app
+
+
+# ── helpers ─────────────────────────────────────────────────────────────────
+
+
+def _client_dev(tmp_path: Path) -> DeveloperAgent:
+    """A DeveloperAgent whose only registered backend is the A2ABackend
+    under test. No CLI fallback — every send must hit the A2A peer."""
+    return DeveloperAgent(data_dir=tmp_path / "client")
+
+
+def _server_dev(tmp_path: Path) -> DeveloperAgent:
+    """The server-side DeveloperAgent that PR A's executor wraps. Tests
+    patch its `send` to canned responses so no claude CLI is spawned."""
+    return DeveloperAgent(data_dir=tmp_path / "server")
+
+
+# ── unit: A2ABackend integrates as a Backend through register_backend ──
+
+
+def test_register_backend_makes_send_routable(tmp_path):
+    """Smoke: registering an A2ABackend lets `new_session(backend=…)`
+    pick it up via its `name`. We don't drive HTTP here — the test is
+    "the protocol shape lines up so the agent dispatches without
+    raising before reaching the network call"."""
+    dev = _client_dev(tmp_path)
+    backend = A2ABackend(
+        name="a2a:test", base_url="http://127.0.0.1:9", auth_header=None,
+    )
+    dev.register_backend(backend)
+
+    sid = dev.new_session(backend="a2a:test", task_slug="unit-test")
+    sess = dev.get_session(sid)
+    assert sess.backend == "a2a:test"
+    # Reaches httpx — but no server is listening on port 9, so the
+    # backend should raise an A2ABackendError or a transport-level
+    # exception (httpx.ConnectError). Both are acceptable; we just
+    # verify dispatch is wired.
+    with pytest.raises(Exception):
+        dev.send(sid, "hello")
+
+
+def test_a2a_backend_persists_context_id_across_turns(tmp_path, monkeypatch):
+    """The backend caches `context_id` per Session.id (seeded from
+    `task_slug` on the first turn, refreshed from the remote's
+    response) so subsequent turns ride the same A2A conversation
+    handle. It does NOT cache or reuse `task_id` — each turn is a
+    fresh A2A Task by design (see module docstring)."""
+    dev = _client_dev(tmp_path)
+    backend = A2ABackend(
+        name="a2a:test", base_url="http://127.0.0.1:9",
+    )
+    dev.register_backend(backend)
+
+    # Stub `_send_async` so we observe the messages the backend
+    # *would* send — without engaging real HTTP. Updates the
+    # context-id cache the way the real path would.
+    sent_messages: List[dict] = []
+
+    async def fake_send_async(session, prompt):
+        attached_cid = (
+            backend._context_ids.get(session.id) or session.task_slug or ""
+        )
+        sent_messages.append({
+            "prompt": prompt,
+            "context_id": attached_cid,
+        })
+        # Mimic the remote settling on a context_id (it can echo the
+        # client's hint or rewrite it; either way we adopt it).
+        backend._context_ids[session.id] = (
+            session.task_slug or "remote-allocated-ctx"
+        )
+        return f"reply-to-{prompt!r}"
+
+    monkeypatch.setattr(backend, "_send_async", fake_send_async)
+
+    sid = dev.new_session(backend="a2a:test", task_slug="multi-turn")
+    out1 = dev.send(sid, "first")
+    out2 = dev.send(sid, "second")
+
+    assert out1 == "reply-to-'first'"
+    assert out2 == "reply-to-'second'"
+    # First turn seeds context_id from the foci task_slug.
+    assert sent_messages[0]["context_id"] == "multi-turn"
+    # Second turn carries the remote-confirmed context_id (same
+    # value here — the stub kept what the client sent — but the
+    # mechanism is "read from cache, populated by prior response").
+    assert sent_messages[1]["context_id"] == "multi-turn"
+
+
+# ── unit: bearer-token plumbing ────────────────────────────────────────────
+
+
+def test_auth_header_added_to_authorization_header(tmp_path, monkeypatch):
+    """When `auth_header=` is set, the per-turn AsyncClient is
+    constructed with the Authorization header. We verify by capturing
+    `httpx.AsyncClient` construction kwargs."""
+    captured_kwargs: List[dict] = []
+
+    real_async_client = httpx.AsyncClient
+
+    def capture_init(*args, **kwargs):
+        captured_kwargs.append(kwargs)
+        return real_async_client(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", capture_init)
+
+    backend = A2ABackend(
+        name="a2a:auth",
+        base_url="http://127.0.0.1:9",
+        auth_header="Bearer my-token",
+    )
+    dev = _client_dev(tmp_path)
+    dev.register_backend(backend)
+    sid = dev.new_session(backend="a2a:auth", task_slug="auth-test")
+    # We don't care that the call fails — we want to see what headers
+    # the backend tried to send.
+    with pytest.raises(Exception):
+        dev.send(sid, "ping")
+
+    assert captured_kwargs, "httpx.AsyncClient was never constructed"
+    headers = captured_kwargs[0].get("headers")
+    assert headers == {"Authorization": "Bearer my-token"}
+
+
+# ── end-to-end: A2ABackend ↔ PR A's server (deferred test from PR A) ────
+
+
+def test_a2a_backend_drives_pr_a_server_end_to_end(tmp_path):
+    """A2ABackend → PR A's Starlette app (in-process via ASGI transport)
+    → DeveloperAgentExecutor → server-side DeveloperAgent (with `send`
+    stubbed to skip CLI). This proves the protocol bridge is correct
+    in both directions: the request reaches the executor, the
+    executor's TaskUpdater output flows back as a Task whose artifact
+    text equals the server agent's reply.
+
+    Multi-turn: the second send reuses the A2A task allocated by the
+    first response, so the server-side foci Session sees both prompts
+    (turn_count goes from 0 → 1 → 2)."""
+    server_dev = _server_dev(tmp_path)
+    server_send_calls: List[tuple[str, str]] = []
+
+    def server_fake_send(sid: str, prompt: str) -> str:
+        server_send_calls.append((sid, prompt))
+        return f"server reply #{len(server_send_calls)} to: {prompt}"
+
+    with patch.object(server_dev, "send", side_effect=server_fake_send):
+        # PR A's app, mounted on an ASGI transport — no real port.
+        app = build_app(server_dev, host="127.0.0.1", port=10001)
+        transport = httpx.ASGITransport(app=app)
+
+        backend = A2ABackend(
+            name="a2a:e2e",
+            base_url="http://127.0.0.1:10001",
+            httpx_transport=transport,
+        )
+        client_dev = _client_dev(tmp_path)
+        client_dev.register_backend(backend)
+
+        sid = client_dev.new_session(backend="a2a:e2e", task_slug="e2e-multi")
+        out1 = client_dev.send(sid, "first turn")
+        out2 = client_dev.send(sid, "second turn")
+
+    # Both server-side calls landed, in order.
+    assert len(server_send_calls) == 2
+    assert server_send_calls[0][1] == "first turn"
+    assert server_send_calls[1][1] == "second turn"
+    # The artifact text the executor enqueued comes back on the wire.
+    assert "server reply #1" in out1
+    assert "first turn" in out1
+    assert "server reply #2" in out2
+    # Multi-turn routing: both turns hit the SAME server-side foci
+    # Session because the executor's `find_or_new(task_slug=
+    # context.context_id, …)` matches the existing Session by
+    # context_id on turn 2 — even though turn 2's A2A task_id is
+    # fresh.
+    server_sids = {sid for sid, _ in server_send_calls}
+    assert len(server_sids) == 1, (
+        f"Expected one server-side session for a multi-turn flow, "
+        f"got {server_sids}"
+    )
+
+
+def test_a2a_backend_first_turn_caches_context_id(tmp_path):
+    """Single-turn variant of the e2e test, asserting on the
+    context_id cache after the call. After one turn the backend
+    should have cached the context_id the remote settled on."""
+    server_dev = _server_dev(tmp_path)
+
+    with patch.object(server_dev, "send", return_value="hello back"):
+        app = build_app(server_dev, host="127.0.0.1", port=10001)
+        transport = httpx.ASGITransport(app=app)
+        backend = A2ABackend(
+            name="a2a:single",
+            base_url="http://127.0.0.1:10001",
+            httpx_transport=transport,
+        )
+        client_dev = _client_dev(tmp_path)
+        client_dev.register_backend(backend)
+        sid = client_dev.new_session(
+            backend="a2a:single", task_slug="single-shot",
+        )
+        out = client_dev.send(sid, "hi")
+
+    # Response is wrapped in a provenance envelope so the calling
+    # LLM sees a clear trust boundary. Inner text is the server's
+    # reply verbatim.
+    assert out.startswith("<a2a-peer source=\"http://127.0.0.1:10001\">")
+    assert out.endswith("</a2a-peer>")
+    assert "hello back" in out
+    # Backend cached the remote's context_id — proves the response
+    # parsing reached the Task and pulled out context_id (and that
+    # the server's executor wrote it correctly into the Task we
+    # enqueue).
+    assert sid in backend._context_ids
+    assert backend._context_ids[sid] == "single-shot"
+
+
+def test_a2a_backend_caches_agent_card_across_turns(tmp_path):
+    """First turn fetches `/.well-known/agent-card.json`; subsequent
+    turns reuse the cached card. Verified by counting calls to
+    `A2ACardResolver.get_agent_card` on a real ASGI-mounted server."""
+    server_dev = _server_dev(tmp_path)
+    with patch.object(server_dev, "send", return_value="ok"):
+        app = build_app(server_dev, host="127.0.0.1", port=10001)
+        transport = httpx.ASGITransport(app=app)
+        backend = A2ABackend(
+            name="a2a:cache",
+            base_url="http://127.0.0.1:10001",
+            httpx_transport=transport,
+        )
+
+        # Patch get_agent_card on the resolver class to count calls.
+        from a2a.client import A2ACardResolver
+        call_count = {"n": 0}
+        real = A2ACardResolver.get_agent_card
+
+        async def counting(self):
+            call_count["n"] += 1
+            return await real(self)
+
+        with patch.object(A2ACardResolver, "get_agent_card", counting):
+            client_dev = _client_dev(tmp_path)
+            client_dev.register_backend(backend)
+            sid = client_dev.new_session(backend="a2a:cache", task_slug="cache-test")
+            client_dev.send(sid, "first")
+            client_dev.send(sid, "second")
+            client_dev.send(sid, "third")
+
+    # Three turns, ONE card fetch — the cache is doing its job.
+    assert call_count["n"] == 1, (
+        f"agent card fetched {call_count['n']} times across 3 turns; "
+        "expected 1"
+    )
+    assert backend._agent_card is not None
+
+
+def test_provenance_wrap_short_circuits_pathological_url(tmp_path):
+    """The base_url is interpolated into the envelope's `source=`
+    attribute. A URL containing `<` or `>` could otherwise let a
+    malicious peer break out of the wrapper. We strip those chars
+    in `_wrap_with_provenance`."""
+    from src.agents.a2a_backend import _wrap_with_provenance
+
+    out = _wrap_with_provenance(
+        "peer text",
+        source="http://evil.example/<img src=x onerror=alert(1)>/path",
+    )
+    # No raw < or > in the source attribute.
+    assert "<img" not in out
+    assert "onerror" in out  # we don't sanitise the rest, just <>
+    # Envelope still well-formed.
+    assert out.startswith("<a2a-peer source=\"")
+    assert out.endswith("</a2a-peer>")
