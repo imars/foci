@@ -1033,6 +1033,77 @@ def _op_tile_map(grid: np.ndarray, params: Dict[str, Any]) -> np.ndarray:
     return out
 
 
+
+
+def _op_fill_zero_row_col(grid, params):
+    import numpy as np
+    result = grid.copy().astype(np.int64)
+    color = params.get('color', 2)
+    
+    # Find and fill all zero rows
+    zero_rows = np.where(np.all(grid == 0, axis=1))[0]
+    for row in zero_rows:
+        result[row, :] = color
+    
+    # Find and fill all zero columns
+    zero_cols = np.where(np.all(grid == 0, axis=0))[0]
+    for col in zero_cols:
+        result[:, col] = color
+    
+    return result
+
+
+
+def _op_inner_border_fill(grid, params):
+    import numpy as np
+    min_width = params.get('min_width', 3)
+    min_height = params.get('min_height', 3)
+    border_color = params.get('border_color', 8)
+    
+    output = grid.copy().astype(np.int64)
+    h, w = grid.shape
+    
+    # Find connected components of non-zero colors
+    visited = np.zeros_like(grid, dtype=bool)
+    
+    for i in range(h):
+        for j in range(w):
+            if grid[i, j] != 0 and not visited[i, j]:
+                # Find bounding box of this region
+                color = grid[i, j]
+                stack = [(i, j)]
+                visited[i, j] = True
+                min_i, max_i = i, i
+                min_j, max_j = j, j
+                
+                while stack:
+                    ci, cj = stack.pop()
+                    min_i = min(min_i, ci)
+                    max_i = max(max_i, ci)
+                    min_j = min(min_j, cj)
+                    max_j = max(max_j, cj)
+                    
+                    for di, dj in [(0, 1), (1, 0), (0, -1), (-1, 0)]:
+                        ni, nj = ci + di, cj + dj
+                        if 0 <= ni < h and 0 <= nj < w and not visited[ni, nj] and grid[ni, nj] == color:
+                            visited[ni, nj] = True
+                            stack.append((ni, nj))
+                
+                # Check if region meets minimum size requirements
+                region_width = max_j - min_j + 1
+                region_height = max_i - min_i + 1
+                
+                if region_width >= min_width and region_height >= min_height:
+                    # Add inner border (skip if region is too small for border)
+                    if region_width > 2 and region_height > 2:
+                        for y in range(min_i + 1, max_i):
+                            for x in range(min_j + 1, max_j):
+                                # Only fill if not on the outer edge
+                                if y > min_i and y < max_i and x > min_j and x < max_j:
+                                    output[y, x] = border_color
+    
+    return output
+
 # ---------------------------------------------------------------------------
 # Dispatcher
 # ---------------------------------------------------------------------------
@@ -1072,6 +1143,10 @@ OPS: Dict[str, Callable[[np.ndarray, Dict[str, Any]], np.ndarray]] = {
     "shape_match_recolor": _op_shape_match_recolor,
     "block_corner_ray": _op_block_corner_ray,
     "seed_ray_fill": _op_seed_ray_fill,
+    # Auto-applied by LearnerExtender for puzzle c1d99e64
+    "fill_zero_row_col": _op_fill_zero_row_col,
+    # Auto-applied by LearnerExtender for puzzle 50cb2852
+    "inner_border_fill": _op_inner_border_fill,
 }
 
 

@@ -810,8 +810,9 @@ def apply_proposal(proposal: PrimitiveProposal,
 # Iteration 2.5: auto-generate a Phase-0 detector and apply to learner.py
 # ---------------------------------------------------------------------------
 
-# Landmarks in src/agents/learner.py that we splice around. Like the
+# Landmarks in src/agents/arc_learner.py that we splice around. Like the
 # dsl.py anchors, these are stable strings — fail loud if they drift.
+# (Pre-#421 these lived in src/agents/learner.py; the split moved them.)
 _LEARNER_DETECTOR_INSERTION_ANCHOR = "    def _solve_composition_puzzle(self,"
 _LEARNER_INNER_DETECTORS_ANCHOR = "self._solve_seed_ray_fill_puzzle,"
 
@@ -883,7 +884,7 @@ def generate_detector_code(op_name: str,
 
 
 def apply_detector(proposal: PrimitiveProposal,
-                    learner_path: str = "src/agents/learner.py"
+                    learner_path: str = "src/agents/arc_learner.py"
                     ) -> Dict[str, Any]:
     """Insert an auto-generated detector into learner.py + register
     in the composition search's inner_detectors list.
@@ -1007,7 +1008,7 @@ def apply_detector(proposal: PrimitiveProposal,
 def commit_proposal_to_branch(proposal: PrimitiveProposal,
                                 branch_name: Optional[str] = None,
                                 dsl_path: str = "src/transformers/dsl.py",
-                                learner_path: str = "src/agents/learner.py",
+                                learner_path: str = "src/agents/arc_learner.py",
                                 repo_root: Optional[str] = None,
                                 apply_detector_too: bool = True,
                                 verbose: bool = True
