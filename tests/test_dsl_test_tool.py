@@ -2,7 +2,7 @@
 
 Two layers are covered:
   - `test_program` / `format_test_report` in src/transformers/dsl.py
-  - `_parse_test_blocks` + `_llm_call_with_test_tool` on LearnerAgent,
+  - `_parse_test_blocks` + `_llm_call_with_test_tool` on ARCLearner,
     which drives the inline ```test protocol during iterative solving.
 """
 from unittest.mock import MagicMock
@@ -13,7 +13,7 @@ from src.transformers.dsl import (
     run_program_on_examples as run_program,
     format_test_report,
 )
-from src.agents.learner import LearnerAgent
+from src.agents.arc_learner import ARCLearner
 
 
 # ── test_program helper ─────────────────────────────────────────────
@@ -95,7 +95,7 @@ def test_parse_test_blocks_basic():
         "```\n"
         "Let's see what that gives."
     )
-    learner = LearnerAgent(llm=None)
+    learner = ARCLearner(llm=None)
     progs = learner._parse_test_blocks(text)
     assert len(progs) == 1
     assert progs[0] == [{"op": "flip_h", "params": {}}]
@@ -107,7 +107,7 @@ def test_parse_test_blocks_bare_list_body():
         '[{"op": "rot90", "params": {}}]\n'
         "```"
     )
-    learner = LearnerAgent(llm=None)
+    learner = ARCLearner(llm=None)
     progs = learner._parse_test_blocks(text)
     assert progs == [[{"op": "rot90", "params": {}}]]
 
@@ -122,13 +122,13 @@ def test_parse_test_blocks_multiple_and_skips_bad():
         '{"program": "not-a-list"}\n'
         "```\n"
     )
-    learner = LearnerAgent(llm=None)
+    learner = ARCLearner(llm=None)
     progs = learner._parse_test_blocks(text)
     assert progs == [[{"op": "flip_v", "params": {}}]]
 
 
 def test_parse_test_blocks_empty():
-    learner = LearnerAgent(llm=None)
+    learner = ARCLearner(llm=None)
     assert learner._parse_test_blocks("") == []
     assert learner._parse_test_blocks("no fences here") == []
 
@@ -157,7 +157,7 @@ def _ex(inp, out):
 
 def test_llm_call_with_test_tool_runs_then_commits():
     """LLM emits one ```test block, then commits candidates on turn 2."""
-    learner = LearnerAgent(llm=None)
+    learner = ARCLearner(llm=None)
     examples = [_ex([[1, 2], [3, 4]], [[2, 1], [4, 3]])]
 
     test_block = (
@@ -190,7 +190,7 @@ def test_llm_call_with_test_tool_runs_then_commits():
 
 def test_llm_call_with_test_tool_forces_commit_when_budget_exhausted():
     """LLM keeps emitting test blocks; after budget we force commit."""
-    learner = LearnerAgent(llm=None)
+    learner = ARCLearner(llm=None)
     examples = [_ex([[1, 2], [3, 4]], [[2, 1], [4, 3]])]
 
     test_block = (
@@ -222,7 +222,7 @@ def test_llm_call_with_test_tool_forces_commit_when_budget_exhausted():
 def test_llm_call_with_test_tool_exits_on_stubborn_test_after_force():
     """If the LLM ignores the forced-commit instruction and still emits
     a test block, we bail out instead of looping forever."""
-    learner = LearnerAgent(llm=None)
+    learner = ARCLearner(llm=None)
     examples = [_ex([[1]], [[1]])]
     test_block = (
         "```test\n"
@@ -248,7 +248,7 @@ def test_llm_call_with_test_tool_exits_on_stubborn_test_after_force():
 
 def test_llm_call_with_test_tool_no_test_block_single_call():
     """If the LLM commits on the first turn, wrapper makes one LLM call."""
-    learner = LearnerAgent(llm=None)
+    learner = ARCLearner(llm=None)
     commit_block = (
         '{"candidates": [{"rule": "direct", "dsl_tokens": [], '
         '"predicted_output": [[1]]}], "best": 0, "status": "committed"}'

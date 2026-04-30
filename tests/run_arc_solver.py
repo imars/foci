@@ -94,7 +94,7 @@ def main():
     # Initialize Learner + Analyst
     from src.runtime.llm_provider import LLMProvider, get_llm
     from src.runtime.signal_bus import get_signal_bus
-    from src.agents.learner import LearnerAgent
+    from src.agents.arc_learner import ARCLearner
     from src.agents.analyst import AnalystAgent
 
     # Build model pool
@@ -135,7 +135,7 @@ def main():
         print(f"Ollama unavailable ({e}), falling back to default LLM")
         llm = get_llm(remote=True)
 
-    learner = LearnerAgent(llm=llm, signal_bus=signal_bus)
+    learner = ARCLearner(llm=llm, signal_bus=signal_bus)
     analyst = AnalystAgent(signal_bus=signal_bus, llm=llm)
 
     # Solve

@@ -167,11 +167,11 @@ def main() -> int:
              "composition_hit bucket)")
     args = ap.parse_args()
 
-    # Lazy import — LearnerAgent is heavy and the gap miner can work
+    # Lazy import — ARCLearner is heavy and the gap miner can work
     # via a stub that bypasses __init__ side effects.
-    from src.agents.learner import LearnerAgent
+    from src.agents.arc_learner import ARCLearner
 
-    class _StubLearner(LearnerAgent):
+    class _StubLearner(ARCLearner):
         def __init__(self):
             pass
 

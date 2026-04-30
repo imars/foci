@@ -130,10 +130,10 @@ def learner():
     # Small adapter — we only need _solve_seed_ray_fill_puzzle, not the
     # full Learner init (which requires models, LLM config, etc.). The
     # detector uses self._candidate_from_program, which is self-contained.
-    from src.agents.learner import LearnerAgent
-    # Avoid LearnerAgent.__init__ side effects by subclassing with a
+    from src.agents.arc_learner import ARCLearner
+    # Avoid ARCLearner.__init__ side effects by subclassing with a
     # no-op init.
-    class _Stub(LearnerAgent):
+    class _Stub(ARCLearner):
         def __init__(self):
             pass
     return _Stub()

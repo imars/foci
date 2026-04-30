@@ -223,13 +223,13 @@ def main():
 
     # Initialize
     from src.runtime.signal_bus import get_signal_bus
-    from src.agents.learner import LearnerAgent
+    from src.agents.arc_learner import ARCLearner
     from src.agents.analyst import AnalystAgent
 
     signal_bus = get_signal_bus()
     # Use first local model as default LLM
     primary_llm = pool[0][1]
-    learner = LearnerAgent(llm=primary_llm, signal_bus=signal_bus)
+    learner = ARCLearner(llm=primary_llm, signal_bus=signal_bus)
     analyst = AnalystAgent(signal_bus=signal_bus, llm=primary_llm)
 
     # Pre-load screener fleet
