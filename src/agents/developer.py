@@ -36,6 +36,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -357,6 +358,16 @@ class DeveloperAgent:
         self._sessions: Dict[str, Session] = {}
         self._turn_seq: int = 0
         self._sandbox: Sandbox = sandbox if sandbox is not None else NullSandbox()
+        # Per-Session lock for `send()` so two concurrent turns
+        # against the same Session id (e.g. two A2A clients sharing
+        # a context_id) serialise their CLI invocations. Without it,
+        # both threads call `subprocess.run([claude, "--resume",
+        # session.id, ...])` against the same Claude Code session-
+        # store JSONL — interleaved writes corrupt the transcript.
+        # The map itself is guarded by `_locks_guard` so allocation
+        # of a new lock is also thread-safe.
+        self._session_locks: Dict[str, threading.Lock] = {}
+        self._locks_guard: threading.Lock = threading.Lock()
 
         self._data_dir: Optional[Path] = Path(data_dir) if data_dir else None
         if self._data_dir is not None:
@@ -378,12 +389,28 @@ class DeveloperAgent:
         disallowed_tools: Optional[List[str]] = None,
         mcp_config: Optional[Dict[str, Any]] = None,
         nesting_depth: int = 0,
+        session_id: Optional[str] = None,
     ) -> str:
-        """Allocate a new session and return its id."""
+        """Allocate a new session and return its id.
+
+        `session_id` is normally generated here as a fresh UUID. The
+        A2A server passes the externally-allocated A2A `task.id`
+        instead, so the foci Session and the A2A Task share an
+        identity (both UUID-shaped). Collisions raise; callers that
+        need find-or-new semantics should use `find_or_new`.
+        """
         backend_name = backend or self._default_backend
         if backend_name not in self._backends:
             raise ValueError(f"unknown backend: {backend_name}")
-        sid = str(uuid.uuid4())
+        if session_id is None:
+            sid = str(uuid.uuid4())
+        else:
+            if session_id in self._sessions:
+                raise ValueError(
+                    f"session_id {session_id!r} already exists; "
+                    f"use a fresh id or look up the existing session"
+                )
+            sid = session_id
         sess = Session(
             id=sid,
             backend=backend_name,
@@ -493,43 +520,71 @@ class DeveloperAgent:
 
     # -- conversation ------------------------------------------------------
 
+    def _lock_for(self, session_id: str) -> threading.Lock:
+        """Return (lazily allocating) the per-Session lock used to
+        serialise concurrent `send()` turns against the same id.
+
+        The map itself is guarded so two threads racing on the first
+        turn of the same session don't double-allocate. After
+        allocation, the per-session lock is sticky until the agent
+        is dropped — the cost is one Lock object per active session,
+        which is negligible.
+        """
+        with self._locks_guard:
+            lock = self._session_locks.get(session_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._session_locks[session_id] = lock
+            return lock
+
     def send(self, session_id: str, prompt: str) -> str:
         """Send a turn to an existing session and return its stdout.
 
         Raises `BackendCalledProcessError` on non-zero CLI exit, or
         `BackendTimeoutError` if the CLI doesn't return within the
         configured timeout.
+
+        Thread-safety: holds a per-Session lock for the duration of
+        the CLI call + bookkeeping. Two concurrent calls with the
+        same `session_id` serialise; concurrent calls with different
+        ids run in parallel. Required because the underlying CLI
+        (Claude Code) keeps a single-writer JSONL session log keyed
+        by `session.id`; interleaved writes from two `--resume <UUID>`
+        invocations would corrupt the transcript. Surfaces under the
+        A2A server, which dispatches via `asyncio.to_thread` so two
+        clients sharing a `context_id` would otherwise race here.
         """
         sess = self.get_session(session_id)
-        backend = self._backends[sess.backend]
-        is_first = sess.turn_count == 0
-        argv = backend.build_argv(
-            session_id=sess.id,
-            is_first_turn=is_first,
-            system_prompt=sess.system_prompt,
-            permission_mode=sess.permission_mode,
-            allowed_tools=sess.allowed_tools,
-            tools=sess.tools,
-            disallowed_tools=sess.disallowed_tools,
-            mcp_config=sess.mcp_config,
-        )
-        # Tell the spawned CLI's MCP server (if any) what depth its
-        # process sits at, so a `developer_spawn(mcp_enabled=True)`
-        # call inside that session can refuse further nesting past
-        # the configured maximum. Always set — the MCP server reads
-        # it as 0 by default, but being explicit avoids a stale env
-        # value leaking in from whatever started this Python process.
-        env_extra = {"FOCI_DEVELOPER_NESTING_DEPTH": str(sess.nesting_depth)}
-        out = self._run(
-            argv, prompt, cwd=sess.cwd,
-            session_id=sess.id, env_extra=env_extra,
-        )
-        sess.turn_count += 1
-        sess.last_used_at = time.time()
-        self._turn_seq += 1
-        sess._seq = self._turn_seq
-        self._persist(sess)
-        return out
+        with self._lock_for(sess.id):
+            backend = self._backends[sess.backend]
+            is_first = sess.turn_count == 0
+            argv = backend.build_argv(
+                session_id=sess.id,
+                is_first_turn=is_first,
+                system_prompt=sess.system_prompt,
+                permission_mode=sess.permission_mode,
+                allowed_tools=sess.allowed_tools,
+                tools=sess.tools,
+                disallowed_tools=sess.disallowed_tools,
+                mcp_config=sess.mcp_config,
+            )
+            # Tell the spawned CLI's MCP server (if any) what depth its
+            # process sits at, so a `developer_spawn(mcp_enabled=True)`
+            # call inside that session can refuse further nesting past
+            # the configured maximum. Always set — the MCP server reads
+            # it as 0 by default, but being explicit avoids a stale env
+            # value leaking in from whatever started this Python process.
+            env_extra = {"FOCI_DEVELOPER_NESTING_DEPTH": str(sess.nesting_depth)}
+            out = self._run(
+                argv, prompt, cwd=sess.cwd,
+                session_id=sess.id, env_extra=env_extra,
+            )
+            sess.turn_count += 1
+            sess.last_used_at = time.time()
+            self._turn_seq += 1
+            sess._seq = self._turn_seq
+            self._persist(sess)
+            return out
 
     def invoke(self, prompt: str, **session_kwargs: Any) -> str:
         """One-shot convenience: spin up an ephemeral session, send one turn,

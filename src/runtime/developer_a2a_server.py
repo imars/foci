@@ -1,0 +1,463 @@
+# src/runtime/developer_a2a_server.py
+"""A2A server wrapping a Foci `DeveloperAgent`.
+
+External A2A clients (other Lokis, ADK / LangGraph / BeeAI peers,
+third-party agents) discover this server via the agent card at
+`/.well-known/agent-card.json`, then drive it over HTTP+JSON-RPC.
+The server bridges A2A's task-oriented stateful protocol to the
+Developer's session-oriented one:
+
+    A2A *conversation* (context_id)  ↔  foci.DeveloperAgent.Session
+    A2A context_id                   ↔  Session.task_slug
+    one A2A Task                     ↔  one Developer turn
+                                        (fresh task.id per turn)
+    A2A Message.parts                ↔  `prompt` arg to Session.send()
+    A2A Artifact                     ↔  the CLI's stdout for that turn
+    WORKING → COMPLETED              ↔  sync subprocess returns
+
+Multi-turn pattern (load-bearing — see `find_or_new` below):
+each user turn is a fresh A2A Task with conversation continuity
+carried by `context_id`. We complete the Task after the turn
+(terminal A2A state). The next user message arrives with the
+same `context_id` but typically no `task_id`; the SDK allocates
+a fresh `task_id`, and we look up the foci Session by the shared
+`context_id` via `find_or_new(task_slug=…)`. This sidesteps the
+SDK constraint that a Task can't be resumed once its ActiveTask
+consumer has shut down — a constraint long-running multi-step
+agents (e.g. LangGraph) work around with a long-lived `execute()`
+coroutine awaiting more messages on a queue, but our
+`DeveloperAgent.send` is a one-shot sync call so that pattern
+doesn't fit cleanly.
+
+`DeveloperAgent.new_session` accepts a `session_id=` override so
+the foci `Session.id` matches the SDK-allocated A2A `task.id` on
+the *first* turn of a new conversation (a small convenience —
+makes session JSON greppable by the wire-visible task.id at
+allocation time). After that the two ids diverge: each new turn
+has a fresh A2A `task.id` while the foci Session keeps its id.
+
+Boundaries (what this PR does NOT do; deliberate phase ordering):
+- No bearer/OAuth2 auth on the agent card. Default to 127.0.0.1
+  binding until that lands. Anyone reaching this port can drive
+  the Developer.
+- No push notifications. `capabilities.push_notifications=False`.
+- No cancel hook. `cancel()` raises UnsupportedOperationError;
+  `DeveloperAgent` cannot interrupt its own in-flight CLI subprocess
+  yet (separate follow-up).
+
+Entrypoint:
+    python -m src.runtime.developer_a2a_server --host 127.0.0.1 --port 10001
+
+The `DeveloperAgent` lives in-process and persists session metadata
+under `--data-dir` (defaults to `data/developer-a2a/`), sibling to
+the existing `data/developer/` (PARuntime-dispatched) and
+`data/developer-sub/` (MCP-spawned peer) trees so operators can tell
+at a glance which sessions came from where.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from pathlib import Path
+from typing import Optional
+
+import click
+import uvicorn
+from a2a.helpers import (
+    new_task_from_user_message,
+    new_text_message,
+)
+from a2a.server.agent_execution import AgentExecutor, RequestContext
+from a2a.server.events import EventQueue
+from a2a.server.request_handlers import DefaultRequestHandler
+from a2a.server.routes import (
+    create_agent_card_routes,
+    create_jsonrpc_routes,
+)
+from a2a.server.tasks import InMemoryTaskStore, TaskUpdater
+from a2a.types.a2a_pb2 import (
+    AgentCapabilities,
+    AgentCard,
+    AgentInterface,
+    Part,
+    TaskState,
+)
+from starlette.applications import Starlette
+
+from src.agents.developer import (
+    BackendCalledProcessError,
+    BackendTimeoutError,
+    DeveloperAgent,
+    UnknownSessionError,
+)
+from src.runtime.developer_a2a_skills import DEFAULT_SKILLS
+
+
+logger = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# Executor
+# ---------------------------------------------------------------------------
+
+
+class DeveloperAgentExecutor(AgentExecutor):
+    """Bridge between A2A's task lifecycle and `DeveloperAgent.send`.
+
+    Each `execute()` call follows the same shape:
+    1. Resolve the foci Session via `find_or_new(task_slug=
+       context_id, session_id=context.task_id)`. A new conversation
+       allocates a fresh Session whose id is seeded from the SDK-
+       allocated A2A task.id; subsequent turns under the same
+       context find that Session by slug regardless of the new
+       turn's task.id.
+    2. Push a WORKING status update so streaming clients see liveness.
+    3. Run the (sync, blocking) `developer.send()` call in a thread so
+       the event loop stays free.
+    4. Push the response as a text artifact and a COMPLETED status.
+
+    Failures from the CLI (`BackendCalledProcessError`,
+    `BackendTimeoutError`) become FAILED status updates with the
+    error tail in the message. `UnknownSessionError` is also
+    surfaced as FAILED — under `find_or_new` semantics this only
+    fires if the foci Session is closed in another thread between
+    `find_or_new` and `dev.send` (a concurrent-close race; rare
+    under the current single-Developer-per-server model but the
+    handler hedges against it).
+    """
+
+    def __init__(
+        self,
+        developer: DeveloperAgent,
+        *,
+        default_cwd: Optional[str] = None,
+    ) -> None:
+        """Wrap a `DeveloperAgent` for A2A dispatch.
+
+        `default_cwd` flows through to `find_or_new(cwd=…)` on each
+        new-Session allocation, so the operator-provided working
+        directory is what the Developer's CLI subprocess inherits.
+        Per-session cwd is fixed at allocation; subsequent turns
+        within the same conversation keep their initial cwd even if
+        the server's `default_cwd` changes (re-bound only by spinning
+        up a new server).
+        """
+        self.developer = developer
+        self._default_cwd = default_cwd
+
+    async def execute(
+        self,
+        context: RequestContext,
+        event_queue: EventQueue,
+    ) -> None:
+        # Always enqueue the Task event first — every turn is a fresh
+        # A2A Task. We mint it before any guard rejection so failure
+        # paths can route through `updater.failed()` instead of
+        # raising (raising hands the SDK an opaque exception; FAILED
+        # status gives the client a clean structured signal). Use
+        # the SDK's allocated `task.id`, NOT the Session.id, so the
+        # wire identity matches what the request handler is waiting
+        # for.
+        task = new_task_from_user_message(context.message)
+        if context.context_id:
+            task.context_id = context.context_id
+        await event_queue.enqueue_event(task)
+        updater = TaskUpdater(event_queue, task.id, task.context_id)
+
+        prompt = context.get_user_input() or ""
+        # Whitespace-only prompts shouldn't waste a CLI turn (subprocess
+        # startup + LLM call for a no-op). Reject the same way as
+        # missing/non-text Parts.
+        if not prompt.strip():
+            await updater.failed(
+                message=new_text_message(
+                    "DeveloperAgent only accepts non-empty text "
+                    "prompts; non-text Parts and whitespace-only "
+                    "prompts are not supported.",
+                    context_id=task.context_id,
+                    task_id=task.id,
+                ),
+            )
+            return
+
+        # Resolve the foci Session by `context_id` — that's the A2A
+        # handle for "this conversation". A new conversation gets a
+        # fresh Session; an in-flight conversation reuses its
+        # existing Session even if every turn arrives as a new A2A
+        # Task. The SDK's allocated `task.id` becomes the Session.id
+        # ONLY when no existing Session matches the slug; thereafter
+        # the foci Session.id and A2A task.id diverge cleanly.
+        #
+        # `context.context_id or None` is load-bearing: an empty
+        # string would otherwise match `find_or_new(task_slug="")`
+        # and alias every empty-context call onto one shared
+        # Session — a cross-tenant transcript leak. The SDK
+        # normally allocates a UUID, but defensive coding here is
+        # cheap and covers hand-crafted JSON-RPC bypass paths.
+        sid = self.developer.find_or_new(
+            task_slug=context.context_id or None,
+            session_id=context.task_id,
+            cwd=self._default_cwd,
+        )
+
+        await updater.update_status(TaskState.TASK_STATE_WORKING)
+
+        try:
+            # `DeveloperAgent.send` is synchronous and blocks for the
+            # CLI subprocess's full turn (potentially minutes). Punt
+            # to a worker thread so async clients streaming on the
+            # event queue don't stall. `DeveloperAgent.send` itself
+            # takes a per-Session lock so two concurrent A2A turns
+            # against the same context_id don't corrupt the CLI's
+            # session-store JSONL by interleaving writes.
+            response = await asyncio.to_thread(
+                self.developer.send, sid, prompt,
+            )
+        except UnknownSessionError as e:
+            # Under `find_or_new` the session was just allocated, so
+            # this only fires if a concurrent close raced the send.
+            logger.warning(
+                "A2A turn against session %s lost (concurrent "
+                "close?): %s", sid, e,
+            )
+            await updater.failed(
+                message=new_text_message(
+                    f"unknown session {sid!r}; start a new task",
+                    context_id=task.context_id,
+                    task_id=task.id,
+                ),
+            )
+            return
+        except (BackendCalledProcessError, BackendTimeoutError) as e:
+            logger.warning(
+                "A2A turn failed on session %s: %s", sid, e,
+            )
+            await updater.failed(
+                message=new_text_message(
+                    str(e),
+                    context_id=task.context_id,
+                    task_id=task.id,
+                ),
+            )
+            return
+        except Exception as e:  # noqa: BLE001 — boundary
+            # Catch-all for anything `developer.send` may surface that
+            # isn't a known DeveloperError subclass (KeyError from a
+            # backend lookup, OSError during _persist, …). Without
+            # this, the SDK's outer producer catches and marks the
+            # task FAILED with the raw exception's repr; routing
+            # through `updater.failed()` lets us emit a controlled
+            # message without leaking tracebacks over the wire.
+            logger.exception(
+                "A2A turn raised unexpected error on session %s", sid,
+            )
+            await updater.failed(
+                message=new_text_message(
+                    f"internal error: {type(e).__name__}",
+                    context_id=task.context_id,
+                    task_id=task.id,
+                ),
+            )
+            return
+
+        await updater.add_artifact(
+            parts=[Part(text=response)],
+            name="developer_response",
+        )
+        # Each A2A Task wraps exactly one Developer turn (see module
+        # docstring on the multi-turn pattern). COMPLETED is correct
+        # here: this Task is terminal; the next user message will
+        # arrive as a fresh Task that finds the same foci Session
+        # via context_id.
+        await updater.complete()
+
+    async def cancel(
+        self,
+        context: RequestContext,
+        event_queue: EventQueue,
+    ) -> None:
+        # DeveloperAgent has no in-flight subprocess interrupt today.
+        # Phase-4 follow-up: SIGTERM the subprocess + mark the task
+        # CANCELED. For now, signal "not supported" via FAILED so
+        # the client gets a structured response (raising
+        # `UnsupportedOperationError` would also work but the SDK
+        # serialises it less consistently across versions).
+        task = context.current_task
+        if task is None:
+            # No prior task means cancel arrived before the first
+            # SendMessage allocated one; nothing to fail. Return
+            # silently — the SDK request handler treats this as
+            # "no Task to cancel, ack the operation".
+            return
+        updater = TaskUpdater(event_queue, task.id, task.context_id)
+        await updater.failed(
+            message=new_text_message(
+                "DeveloperAgent cannot interrupt an in-flight CLI "
+                "subprocess yet; cancel is unsupported.",
+                context_id=task.context_id,
+                task_id=task.id,
+            ),
+        )
+
+
+# ---------------------------------------------------------------------------
+# Agent card
+# ---------------------------------------------------------------------------
+
+
+#: Version stamped onto the public agent card. Bump when the skill
+#: surface or capability flags change in a way clients care about.
+A2A_AGENT_VERSION: str = "0.1.0"
+
+
+def make_agent_card(
+    host: str,
+    port: int,
+    *,
+    name: str = "Foci Developer",
+    description: Optional[str] = None,
+) -> AgentCard:
+    """Build the public agent card for this server.
+
+    Kept as a function (not a module-level constant) because the
+    URL in `supported_interfaces` depends on the host/port the
+    operator binds to. Skill list lives in
+    `developer_a2a_skills.DEFAULT_SKILLS`; capability flags reflect
+    what this PR actually implements (streaming yes; push and
+    extended-card no — those land in follow-ups).
+    """
+    return AgentCard(
+        name=name,
+        description=description or (
+            "Foci's CLI-backed developer agent. Edits files, runs "
+            "Bash (denylisted), drives Foci's coder/git/research "
+            "specialists, and can fan out to peer Developers."
+        ),
+        version=A2A_AGENT_VERSION,
+        default_input_modes=["text/plain"],
+        default_output_modes=["text/plain"],
+        capabilities=AgentCapabilities(
+            streaming=True,
+            push_notifications=False,
+            extended_agent_card=False,
+        ),
+        supported_interfaces=[
+            AgentInterface(
+                protocol_binding="JSONRPC",
+                url=f"http://{host}:{port}/",
+            ),
+        ],
+        skills=list(DEFAULT_SKILLS),
+    )
+
+
+# ---------------------------------------------------------------------------
+# App builder
+# ---------------------------------------------------------------------------
+
+
+def build_app(
+    developer: DeveloperAgent,
+    *,
+    host: str,
+    port: int,
+    rpc_url: str = "/",
+    default_cwd: Optional[str] = None,
+) -> Starlette:
+    """Wire `DeveloperAgent` → executor → request handler → routes →
+    Starlette. Returned app is what `uvicorn.run` mounts.
+
+    Split out so tests can mount the app against an `httpx.AsyncClient`
+    in-process, without spinning up a real port.
+
+    `default_cwd` is the working directory that newly allocated
+    foci Sessions inherit (and therefore the cwd of the spawned
+    CLI subprocess). None means "inherit this process's cwd".
+    """
+    agent_card = make_agent_card(host, port)
+    handler = DefaultRequestHandler(
+        agent_executor=DeveloperAgentExecutor(
+            developer, default_cwd=default_cwd,
+        ),
+        task_store=InMemoryTaskStore(),
+        agent_card=agent_card,
+    )
+    routes = []
+    routes.extend(create_agent_card_routes(agent_card))
+    routes.extend(create_jsonrpc_routes(handler, rpc_url))
+    return Starlette(routes=routes)
+
+
+# ---------------------------------------------------------------------------
+# Click entrypoint
+# ---------------------------------------------------------------------------
+
+
+@click.command()
+@click.option(
+    "--host",
+    default="127.0.0.1",
+    show_default=True,
+    help=(
+        "Bind address. Default 127.0.0.1 because there is NO auth "
+        "on the agent card yet — anyone reaching the port can drive "
+        "the Developer. Bind to 0.0.0.0 only after wiring "
+        "securitySchemes (phase 2)."
+    ),
+)
+@click.option(
+    "--port",
+    default=10001,
+    show_default=True,
+    type=int,
+    help="HTTP port for the A2A endpoint and agent card.",
+)
+@click.option(
+    "--data-dir",
+    default="data/developer-a2a",
+    show_default=True,
+    type=click.Path(path_type=Path),
+    help=(
+        "DeveloperAgent persistence dir. Sibling to "
+        "data/developer/ (PARuntime-dispatched) and "
+        "data/developer-sub/ (MCP-spawned peer) so on-disk "
+        "trees stay distinct."
+    ),
+)
+@click.option(
+    "--cwd",
+    default=None,
+    type=click.Path(path_type=Path),
+    help=(
+        "Default working directory for newly allocated foci "
+        "Sessions (and therefore the cwd of each spawned CLI "
+        "subprocess). The cwd is fixed at Session allocation, so "
+        "every turn within one A2A conversation runs from the same "
+        "directory. None inherits this process's cwd."
+    ),
+)
+def main(
+    host: str,
+    port: int,
+    data_dir: Path,
+    cwd: Optional[Path],
+) -> None:
+    """Run the Foci Developer A2A server."""
+    logging.basicConfig(level=logging.INFO)
+    developer = DeveloperAgent(data_dir=data_dir)
+    default_cwd = str(cwd) if cwd is not None else None
+    app = build_app(
+        developer, host=host, port=port, default_cwd=default_cwd,
+    )
+    logger.info(
+        "Foci Developer A2A server listening on http://%s:%d "
+        "(agent card at /.well-known/agent-card.json) "
+        "default_cwd=%s",
+        host, port, default_cwd or "<inherit>",
+    )
+    uvicorn.run(app, host=host, port=port, log_level="info")
+
+
+if __name__ == "__main__":
+    main()

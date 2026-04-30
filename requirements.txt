@@ -59,6 +59,11 @@ uvicorn[standard]
 # MCP client
 mcp>=1.0.0
 
+# A2A protocol (Linux Foundation / Google) — used by the Developer's
+# A2A server (src/runtime/developer_a2a_server.py) so external A2A
+# clients can drive a Foci Developer over HTTP+JSON-RPC.
+a2a-sdk[http-server]>=1.0.0
+
 # Testing
 playwright
 pytest
