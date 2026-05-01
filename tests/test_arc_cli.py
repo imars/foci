@@ -35,6 +35,44 @@ def parser():
 
 
 # ---------------------------------------------------------------------------
+# Module-scope fake learners used by the per-puzzle watchdog tests below.
+# Defined here (not nested) so they're importable from a forked child.
+# ---------------------------------------------------------------------------
+
+
+class _FakeFastLearner:
+    """Returns a result dict immediately."""
+
+    def solve_arc_iterative(self, pid, **kwargs):
+        return {
+            "puzzle_id": pid,
+            "status": "correct",
+            "best_score": 1.0,
+            "iterations": [],
+            "elapsed_s": 0,
+            "model_used": "fake",
+        }
+
+
+class _FakeHangingLearner:
+    """Hangs forever — useful for asserting the watchdog actually kills."""
+
+    def solve_arc_iterative(self, pid, **kwargs):
+        import time
+        # Sleep for 5 minutes — well beyond any reasonable test timeout.
+        time.sleep(300)
+        return {"puzzle_id": pid, "status": "correct", "best_score": 1.0,
+                "iterations": [], "elapsed_s": 300, "model_used": "fake"}
+
+
+class _FakeCrashingLearner:
+    """Raises immediately."""
+
+    def solve_arc_iterative(self, pid, **kwargs):
+        raise RuntimeError("synthetic crash from test")
+
+
+# ---------------------------------------------------------------------------
 # Post-#421 smoke: arc.py module imports without exploding on stale
 # LearnerAgent references.
 # ---------------------------------------------------------------------------
@@ -196,3 +234,60 @@ class TestBootstrapSymbolicStubReplacement:
         assert isinstance(instance, ARCLearner)
         # Methods still resolve through the MRO.
         assert callable(instance._solve_geometric_puzzle)
+
+
+# ---------------------------------------------------------------------------
+# Item 2: per-puzzle multiprocessing watchdog. Bounds wall-clock time at the
+# OS level — defense in depth over PR #459's per-pair SIGALRM, which only
+# covers proposal exec.
+# ---------------------------------------------------------------------------
+
+
+class TestPuzzleTimeoutFlag:
+    def test_puzzle_timeout_default_zero(self, parser):
+        ns = parser.parse_args(["solve-iter-batch"])
+        assert ns.puzzle_timeout == 0
+
+    def test_puzzle_timeout_accepts_positive_int(self, parser):
+        ns = parser.parse_args(["solve-iter-batch",
+                                 "--puzzle-timeout", "600"])
+        assert ns.puzzle_timeout == 600
+
+
+class TestPuzzleWatchdog:
+    def test_fast_solve_passes_through(self):
+        mod = _load_arc_module()
+        learner = _FakeFastLearner()
+        # Generous timeout — the learner returns instantly so the parent
+        # never has to terminate.
+        r = mod._solve_one_with_timeout(
+            learner, "abc", solve_kwargs={}, timeout_s=30)
+        assert r["status"] == "correct"
+        assert r["puzzle_id"] == "abc"
+        assert r["best_score"] == 1.0
+
+    def test_hanging_solve_killed_at_timeout(self):
+        mod = _load_arc_module()
+        learner = _FakeHangingLearner()
+        # 1s timeout vs a 5-minute sleep — must kill and report error.
+        # Bound the test wall-clock by a healthy margin (<= 15s).
+        import time
+        started = time.time()
+        r = mod._solve_one_with_timeout(
+            learner, "wedge_puzzle", solve_kwargs={}, timeout_s=1)
+        elapsed = time.time() - started
+        assert r["status"] == "error"
+        assert "exceeded puzzle timeout" in r["error"]
+        assert r["puzzle_id"] == "wedge_puzzle"
+        # Returned within reason (terminate + 5s join window + slop)
+        assert elapsed < 15, f"watchdog took {elapsed:.1f}s, expected <15s"
+
+    def test_crashing_solve_returns_error_dict(self):
+        mod = _load_arc_module()
+        learner = _FakeCrashingLearner()
+        r = mod._solve_one_with_timeout(
+            learner, "boom", solve_kwargs={}, timeout_s=10)
+        assert r["status"] == "error"
+        assert "child crashed" in r["error"]
+        assert "synthetic crash from test" in r["error"]
+        assert r["puzzle_id"] == "boom"

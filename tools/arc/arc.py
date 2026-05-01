@@ -1011,6 +1011,110 @@ def cmd_experiments(args):
     return 0
 
 
+def _puzzle_watchdog_worker(learner, pid, solve_kwargs, q):
+    """Child entry-point for the per-puzzle wall-clock watchdog.
+
+    Runs `learner.solve_arc_iterative(pid, **solve_kwargs)` and pushes the
+    result dict — or the failure trace — onto the queue. Never raises:
+    parent treats `(no message in queue, child died)` as a crash and
+    converts it to an error result. Defined at module scope (rather than
+    as a closure inside `cmd_solve_iter_batch`) so the spawn-context
+    fallback can import it cleanly. The fork context (the default on
+    POSIX) doesn't need this, but consistency is cheap.
+    """
+    try:
+        r = learner.solve_arc_iterative(pid, **solve_kwargs)
+        q.put(("ok", r))
+    except BaseException as e:
+        import traceback
+        q.put(("err", repr(e), traceback.format_exc()))
+
+
+def _solve_one_with_timeout(learner, pid, solve_kwargs, timeout_s):
+    """Run one puzzle in a subprocess; kill if it exceeds `timeout_s`.
+
+    Defense in depth on top of PR #459's per-pair SIGALRM watchdog. SIGALRM
+    only covers `_evaluate_code`'s proposal exec — pathologies elsewhere in
+    the iterative loop (composition-search blow-up, validator infinite
+    loop, runaway iterative LLM call) can still wedge the parent. A
+    process boundary bounds them at the OS level.
+
+    Uses the `fork` context where available (cheap, ~50–200ms on macOS,
+    ~10ms Linux, parent learner state visible via copy-on-write). Falls
+    back to `spawn` on platforms without fork — `learner` has to be
+    picklable in that case; if it isn't, the child will fail and the
+    error is surfaced through the queue protocol.
+
+    Returns:
+        dict — same shape as `learner.solve_arc_iterative` on success;
+        `{"status": "error", ...}` if the child timed out or crashed.
+    """
+    import multiprocessing
+    import time as _time
+
+    try:
+        ctx = multiprocessing.get_context("fork")
+    except ValueError:
+        ctx = multiprocessing.get_context("spawn")
+
+    q = ctx.Queue()
+    started = _time.time()
+    p = ctx.Process(
+        target=_puzzle_watchdog_worker,
+        args=(learner, pid, solve_kwargs, q),
+    )
+    p.start()
+    p.join(timeout=timeout_s)
+
+    if p.is_alive():
+        # Timeout. Try graceful first, then SIGKILL.
+        p.terminate()
+        p.join(timeout=5)
+        if p.is_alive():
+            p.kill()
+            p.join()
+        return {
+            "puzzle_id": pid,
+            "status": "error",
+            "error": f"exceeded puzzle timeout ({timeout_s}s)",
+            "best_score": 0.0,
+            "iterations": [],
+            "elapsed_s": round(_time.time() - started, 2),
+            "model_used": "?",
+        }
+
+    # Child finished. Drain the queue with a short read deadline so we
+    # don't block forever if the child died before pushing anything.
+    try:
+        msg = q.get(timeout=2)
+    except Exception:
+        return {
+            "puzzle_id": pid,
+            "status": "error",
+            "error": (f"child exit code={p.exitcode} but no result on "
+                      f"queue"),
+            "best_score": 0.0,
+            "iterations": [],
+            "elapsed_s": round(_time.time() - started, 2),
+            "model_used": "?",
+        }
+
+    kind = msg[0]
+    if kind == "ok":
+        return msg[1]
+    # err
+    return {
+        "puzzle_id": pid,
+        "status": "error",
+        "error": f"child crashed: {msg[1]}",
+        "trace": msg[2] if len(msg) > 2 else "",
+        "best_score": 0.0,
+        "iterations": [],
+        "elapsed_s": round(_time.time() - started, 2),
+        "model_used": "?",
+    }
+
+
 def cmd_solve_iter_batch(args):
     """Run solve-iter on a batch of randomly-selected puzzles."""
     # Line-buffer stdout so per-puzzle progress shows up live in `tail -f`
@@ -1074,8 +1178,7 @@ def cmd_solve_iter_batch(args):
             heartbeat.updated_at = __import__("time").time()
             write_heartbeat(heartbeat)
             try:
-                r = learner.solve_arc_iterative(
-                    pid,
+                solve_kwargs = dict(
                     max_iterations=args.max_iterations,
                     parallel_candidates=args.parallel_candidates,
                     score_threshold=args.score_threshold,
@@ -1087,6 +1190,12 @@ def cmd_solve_iter_batch(args):
                     auto_apply_viable=getattr(
                         args, "auto_apply_viable", False),
                 )
+                puzzle_timeout = getattr(args, "puzzle_timeout", 0) or 0
+                if puzzle_timeout > 0:
+                    r = _solve_one_with_timeout(
+                        learner, pid, solve_kwargs, puzzle_timeout)
+                else:
+                    r = learner.solve_arc_iterative(pid, **solve_kwargs)
                 icon = {"correct": "✅", "wrong": "❌",
                         "parse_error": "⚠️", "error": "💥"
                         }.get(r["status"], "?")
@@ -1892,6 +2001,18 @@ def build_parser():
                              "puzzle's verdict to correct. Mutates source "
                              "files mid-batch — review the diff before "
                              "committing. Off by default.")
+    p_sib.add_argument("--puzzle-timeout", dest="puzzle_timeout",
+                        type=int, default=0,
+                        help="Per-puzzle wall-clock ceiling in seconds. "
+                             "When > 0, each puzzle's solve_arc_iterative "
+                             "runs in a forked subprocess that's killed "
+                             "after this many seconds and reported as an "
+                             "error. Defense in depth on top of #459's "
+                             "per-pair SIGALRM watchdog (which only "
+                             "covers proposal exec). Default 0 (disabled) "
+                             "to avoid the ~50–200ms fork overhead per "
+                             "puzzle on macOS — set e.g. 600 to bound "
+                             "worst-case at 10 min.")
     p_sib.set_defaults(func=cmd_solve_iter_batch)
 
     # solve-iter-remote — GitHub Actions entry point
