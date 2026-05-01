@@ -11,12 +11,12 @@ import subprocess
 import threading
 import time
 import uuid
-from unittest.mock import Mock
 
 import pytest
 
 from src.agents.developer import (
     BackendCalledProcessError,
+    BackendCancelledError,
     BackendTimeoutError,
     Chunk,
     ClaudeFamilyBackend,
@@ -30,22 +30,45 @@ from src.agents.developer import (
 
 @pytest.fixture
 def captured(monkeypatch):
-    """Patch subprocess.run and record every invocation's argv + stdin."""
+    """Patch subprocess.Popen and record every invocation's argv + stdin.
+
+    Mocks `Popen` (not `subprocess.run`) because `DeveloperAgent._run`
+    spawns explicitly so it can register the live process for
+    `cancel()` to interrupt.
+    """
     calls = []
 
-    def fake_run(cmd, *args, **kwargs):
-        calls.append({
+    def fake_popen(cmd, *args, **kwargs):
+        record = {
             "argv": list(cmd),
-            "stdin": kwargs.get("input"),
+            "stdin": None,  # filled in by communicate
             "cwd": kwargs.get("cwd"),
-        })
-        result = Mock()
-        result.stdout = f"reply#{len(calls)}"
-        result.stderr = ""
-        result.returncode = 0
-        return result
+            "env": kwargs.get("env"),
+        }
+        calls.append(record)
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+        class _FakePopen:
+            returncode = 0
+
+            def communicate(self, input=None, timeout=None):
+                record["stdin"] = input
+                return f"reply#{len(calls)}", ""
+
+            def poll(self):
+                return 0
+
+            def terminate(self):
+                pass
+
+            def kill(self):
+                pass
+
+            def wait(self, timeout=None):
+                return 0
+
+        return _FakePopen()
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
     return calls
 
 
@@ -69,12 +92,22 @@ def test_invoke_stringifies_cli_failure(monkeypatch):
     """invoke() preserves its 'always returns a string' contract by
     catching DeveloperError internally."""
 
-    def boom(cmd, *args, **kwargs):
-        raise subprocess.CalledProcessError(
-            returncode=2, cmd=cmd, output="", stderr="bad flag"
-        )
+    class _BoomPopen:
+        returncode = 2
 
-    monkeypatch.setattr(subprocess, "run", boom)
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def communicate(self, input=None, timeout=None):
+            return "", "bad flag"
+
+        def kill(self):
+            pass
+
+        def wait(self, timeout=None):
+            return 2
+
+    monkeypatch.setattr(subprocess, "Popen", _BoomPopen)
     agent = DeveloperAgent()
     out = agent.invoke("hi")
     assert "BackendCalledProcessError" in out
@@ -221,13 +254,51 @@ def test_opencode_backend_is_stubbed():
 # ── error propagation from send() ───────────────────────────────────────────
 
 
-def test_send_raises_backend_called_process_error(monkeypatch):
-    def boom(cmd, *args, **kwargs):
-        raise subprocess.CalledProcessError(
-            returncode=2, cmd=cmd, output="partial", stderr="bad flag"
-        )
+def _failing_popen_factory(returncode=2, stdout="partial", stderr="bad flag"):
+    """Builds a Popen-shaped fake whose communicate returns non-zero."""
 
-    monkeypatch.setattr(subprocess, "run", boom)
+    class _FailingPopen:
+        def __init__(self, *args, **kwargs):
+            self.returncode = returncode
+
+        def communicate(self, input=None, timeout=None):
+            return stdout, stderr
+
+        def kill(self):
+            pass
+
+        def wait(self, timeout=None):
+            return self.returncode
+
+    return _FailingPopen
+
+
+def _timeout_popen_factory(timeout=1.0):
+    """Builds a Popen-shaped fake whose communicate raises TimeoutExpired."""
+
+    class _TimeoutPopen:
+        returncode = None
+
+        def __init__(self, cmd, *args, **kwargs):
+            self._cmd = cmd
+
+        def communicate(self, input=None, timeout=None):
+            raise subprocess.TimeoutExpired(cmd=self._cmd, timeout=timeout)
+
+        def kill(self):
+            pass
+
+        def wait(self, timeout=None):
+            return -9
+
+    return _TimeoutPopen
+
+
+def test_send_raises_backend_called_process_error(monkeypatch):
+    monkeypatch.setattr(
+        subprocess, "Popen",
+        _failing_popen_factory(returncode=2, stdout="partial", stderr="bad flag"),
+    )
     agent = DeveloperAgent()
     sid = agent.new_session()
 
@@ -243,10 +314,7 @@ def test_send_raises_backend_called_process_error(monkeypatch):
 
 
 def test_send_raises_backend_timeout_error(monkeypatch):
-    def slow(cmd, *args, **kwargs):
-        raise subprocess.TimeoutExpired(cmd=cmd, timeout=1.0)
-
-    monkeypatch.setattr(subprocess, "run", slow)
+    monkeypatch.setattr(subprocess, "Popen", _timeout_popen_factory())
     agent = DeveloperAgent(timeout=1.0)
     sid = agent.new_session()
 
@@ -263,13 +331,10 @@ def test_send_raises_backend_timeout_error(monkeypatch):
 def test_failed_send_does_not_advance_turn_count(monkeypatch):
     """A failed turn shouldn't be treated as 'first turn done' on retry —
     otherwise the next attempt would skip --session-id / --system-prompt."""
-
-    def boom(cmd, *args, **kwargs):
-        raise subprocess.CalledProcessError(
-            returncode=1, cmd=cmd, output="", stderr="oops"
-        )
-
-    monkeypatch.setattr(subprocess, "run", boom)
+    monkeypatch.setattr(
+        subprocess, "Popen",
+        _failing_popen_factory(returncode=1, stdout="", stderr="oops"),
+    )
     agent = DeveloperAgent()
     sid = agent.new_session()
     with pytest.raises(BackendCalledProcessError):
@@ -1746,3 +1811,214 @@ async def test_send_stream_propagates_partial_then_error():
     assert "boom" in exc_info.value.stderr
     # Bookkeeping skipped on error — same contract as sync `send`.
     assert agent.get_session(sid).turn_count == 0
+
+
+# ── cancel() ────────────────────────────────────────────────────────────────
+
+
+def test_cancel_with_no_inflight_send_returns_false(captured):
+    """No `send()` is running for the given session id ⇒ cancel is a
+    no-op. Returns False so callers can distinguish "killed something"
+    from "nothing to do".
+    """
+    agent = DeveloperAgent()
+    sid = agent.new_session()
+    assert agent.cancel(sid) is False
+    # Cancel against a never-allocated id is also fine — same False.
+    assert agent.cancel("does-not-exist") is False
+
+
+def test_cancel_against_unknown_session_id_returns_false(captured):
+    """No registry coupling — cancel just looks at the in-flight Popen
+    map, so an id that was never allocated as a Session is still a
+    clean False."""
+    agent = DeveloperAgent()
+    assert agent.cancel("never-existed") is False
+
+
+def test_cancel_terminates_real_inflight_subprocess():
+    """End-to-end cancel against a genuinely running `sleep` subprocess.
+    Drives `send()` from one thread (which blocks inside `_run`'s
+    `proc.communicate`), then invokes `cancel()` from the test thread
+    and asserts the send terminates within the SIGTERM grace window.
+    """
+    import threading
+    import time
+
+    # Use a backend whose argv is `["sh", "-c", "sleep 60"]` — long
+    # enough that the test would hang for a minute if cancel didn't
+    # work, short enough that any real failure is obvious.
+    class _SleepyBackend:
+        name = "sleepy"
+
+        def send(self, session, prompt, run_argv):
+            return run_argv(["sh", "-c", "sleep 60"], "")
+
+    agent = DeveloperAgent(
+        backends={"sleepy": _SleepyBackend()},
+        default_backend="sleepy",
+        timeout=30.0,
+    )
+    sid = agent.new_session()
+
+    result_holder: dict = {}
+
+    def go():
+        try:
+            agent.send(sid, "ignored")
+            result_holder["ok"] = True
+        except BackendCancelledError as e:
+            result_holder["cancelled"] = e
+        except Exception as e:  # noqa: BLE001
+            result_holder["other"] = e
+
+    t = threading.Thread(target=go)
+    t.start()
+    # Wait for the send thread to actually register the Popen.
+    deadline = time.time() + 5.0
+    while time.time() < deadline:
+        if sid in agent._inflight:
+            break
+        time.sleep(0.02)
+    else:
+        t.join(timeout=1.0)
+        raise AssertionError(
+            f"send never registered an in-flight Popen; "
+            f"result={result_holder}"
+        )
+
+    started = time.time()
+    assert agent.cancel(sid) is True
+    t.join(timeout=5.0)
+    elapsed = time.time() - started
+    assert not t.is_alive(), "send thread didn't terminate after cancel"
+    # SIGTERM grace is 2s; the proc should die well within it.
+    assert elapsed < 4.0, f"cancel took too long: {elapsed:.2f}s"
+    assert "cancelled" in result_holder, f"unexpected: {result_holder}"
+    assert result_holder["cancelled"].session_id == sid
+
+
+def test_cancel_one_session_does_not_affect_another():
+    """Two long-running sends in flight against different session ids;
+    cancel one, the other keeps going.
+    """
+    import threading
+    import time
+
+    class _SleepyBackend:
+        name = "sleepy"
+
+        def __init__(self):
+            self.cmd = ["sh", "-c", "sleep 30"]
+
+        def send(self, session, prompt, run_argv):
+            return run_argv(self.cmd, "")
+
+    backend = _SleepyBackend()
+    agent = DeveloperAgent(
+        backends={"sleepy": backend},
+        default_backend="sleepy",
+        timeout=10.0,
+    )
+    sid_a = agent.new_session()
+    sid_b = agent.new_session()
+    results: dict = {}
+
+    def go(sid, key):
+        try:
+            agent.send(sid, "x")
+            results[key] = "ok"
+        except BackendCancelledError:
+            results[key] = "cancelled"
+        except Exception as e:  # noqa: BLE001
+            results[key] = e
+
+    ta = threading.Thread(target=go, args=(sid_a, "a"))
+    tb = threading.Thread(target=go, args=(sid_b, "b"))
+    ta.start()
+    tb.start()
+    # Wait for both to register their Popens.
+    deadline = time.time() + 5.0
+    while time.time() < deadline:
+        if sid_a in agent._inflight and sid_b in agent._inflight:
+            break
+        time.sleep(0.02)
+    else:
+        raise AssertionError("one or both sends never started")
+
+    assert agent.cancel(sid_a) is True
+    ta.join(timeout=5.0)
+    assert results.get("a") == "cancelled"
+
+    # B is still running. Cancel it too so the test exits cleanly
+    # (don't wait the full 30s sleep).
+    assert sid_b in agent._inflight
+    assert agent.cancel(sid_b) is True
+    tb.join(timeout=5.0)
+    assert results.get("b") == "cancelled"
+
+
+def test_cancel_takes_priority_over_called_process_error(monkeypatch):
+    """Even when the subprocess exits non-zero (the SIGKILL outcome),
+    cancel() takes precedence and `_run` raises BackendCancelledError
+    instead of BackendCalledProcessError. This is the load-bearing
+    guarantee for the executor's CANCELED-vs-FAILED ordering.
+    """
+
+    class _CooperativePopen:
+        """A Popen that simulates 'cancel() ran while I was waiting' by
+        consulting the agent's `_cancelled` map directly during
+        communicate(). When cancelled, it returns a non-zero exit
+        as if SIGKILL had landed — that's exactly the scenario the
+        precedence rule has to handle.
+        """
+
+        def __init__(self, agent_ref):
+            self._agent_ref = agent_ref
+            self.returncode = 0
+
+        def communicate(self, input=None, timeout=None):
+            # Simulate cancel() arriving mid-call: the agent's
+            # _cancelled map is populated *during* communicate.
+            sid = next(iter(self._agent_ref()._inflight.keys()), None)
+            if sid is not None:
+                self._agent_ref().cancel(sid)
+            self.returncode = -15  # SIGTERM exit on POSIX
+            return "", ""
+
+        def terminate(self):
+            self.returncode = -15
+
+        def kill(self):
+            self.returncode = -9
+
+        def wait(self, timeout=None):
+            return self.returncode
+
+    agent_holder: dict = {}
+
+    def factory(*args, **kwargs):
+        return _CooperativePopen(lambda: agent_holder["agent"])
+
+    monkeypatch.setattr(subprocess, "Popen", factory)
+    agent = DeveloperAgent()
+    agent_holder["agent"] = agent
+    sid = agent.new_session()
+    with pytest.raises(BackendCancelledError) as exc_info:
+        agent.send(sid, "x")
+    assert exc_info.value.session_id == sid
+    # And the registry was cleaned up.
+    assert sid not in agent._inflight
+    assert sid not in agent._cancelled
+
+
+def test_session_for_slug_finds_existing(captured):
+    """`session_for_slug` is the read-only counterpart to find_or_new
+    used by the A2A executor's cancel path. Should match by task_slug
+    without allocating a fresh session as a side effect."""
+    agent = DeveloperAgent()
+    sid = agent.new_session(task_slug="alpha")
+    assert agent.session_for_slug("alpha") == sid
+    # No side-effect allocation:
+    assert agent.session_for_slug("never-existed") is None
+    assert len(agent.list_sessions()) == 1

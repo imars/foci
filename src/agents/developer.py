@@ -121,6 +121,23 @@ class BackendTimeoutError(DeveloperError):
         return f"{self.binary} timed out after {self.timeout}s"
 
 
+@dataclass
+class BackendCancelledError(DeveloperError):
+    """The CLI was killed because `DeveloperAgent.cancel(session_id)`
+    was invoked (e.g. by the A2A executor's `cancel()` hook). Distinct
+    from `BackendCalledProcessError` so the executor can distinguish
+    operator-initiated cancellation from a legitimate non-zero exit:
+    the cancel path already emitted a CANCELED status update on the
+    wire, so swallowing this exception in the executor avoids a
+    double-status (CANCELED + FAILED) for the same task."""
+
+    binary: str
+    session_id: Optional[str] = None
+
+    def __str__(self) -> str:  # noqa: D401
+        return f"{self.binary} cancelled"
+
+
 # ---------------------------------------------------------------------------
 # Backends
 # ---------------------------------------------------------------------------
@@ -560,13 +577,26 @@ class DeveloperAgent:
         # Per-Session lock for `send()` so two concurrent turns
         # against the same Session id (e.g. two A2A clients sharing
         # a context_id) serialise their CLI invocations. Without it,
-        # both threads call `subprocess.run([claude, "--resume",
-        # session.id, ...])` against the same Claude Code session-
-        # store JSONL — interleaved writes corrupt the transcript.
-        # The map itself is guarded by `_locks_guard` so allocation
-        # of a new lock is also thread-safe.
+        # both threads spawn [claude, "--resume", session.id, ...]
+        # against the same Claude Code session-store JSONL —
+        # interleaved writes corrupt the transcript. The map itself
+        # is guarded by `_locks_guard` so allocation of a new lock
+        # is also thread-safe.
         self._session_locks: Dict[str, threading.Lock] = {}
         self._locks_guard: threading.Lock = threading.Lock()
+
+        # In-flight Popen registry for `cancel()`. `_inflight` maps
+        # session_id → live Popen so cancel() can SIGTERM/SIGKILL the
+        # subprocess from a different thread than `_run`. `_cancelled`
+        # records "cancel() killed this turn" so `_run` can convert
+        # the resulting non-zero exit into `BackendCancelledError`
+        # instead of `BackendCalledProcessError`. Both maps are guarded
+        # by `_inflight_lock` — a SEPARATE lock from the per-session
+        # `send()` lock above. Sharing them would deadlock cancel()
+        # against the very `send()` it's trying to interrupt.
+        self._inflight: Dict[str, "subprocess.Popen[str]"] = {}
+        self._cancelled: Dict[str, bool] = {}
+        self._inflight_lock: threading.Lock = threading.Lock()
 
         self._data_dir: Optional[Path] = Path(data_dir) if data_dir else None
         if self._data_dir is not None:
@@ -1028,33 +1058,167 @@ class DeveloperAgent:
         session_id: Optional[str],
         env_extra: Optional[Dict[str, str]] = None,
     ) -> str:
+        """Spawn the CLI subprocess, stream stdin in, wait with timeout,
+        and return stdout.
+
+        Implementation note: uses `subprocess.Popen` (not the higher-
+        level `subprocess.run`) so the live process handle can be
+        registered in `self._inflight[session_id]` and torn down by
+        `cancel()` from another thread. `subprocess.run` doesn't
+        expose its underlying Popen, which is why a SIGTERM hook
+        wasn't possible before this refactor. Sandbox-wrapping +
+        env-building is delegated to `_wrap_argv_and_env` so streaming
+        and sync paths share identical sandbox semantics.
+
+        Failure modes (preserved from the pre-refactor contract):
+        - non-zero exit  → `BackendCalledProcessError`
+        - timeout        → `BackendTimeoutError`
+        - cancel() ran   → `BackendCancelledError` (new); takes
+          precedence over the non-zero exit that SIGKILL produces, so
+          the executor doesn't double-emit CANCELED + FAILED.
+        """
         wrapped, env = self._wrap_argv_and_env(argv, cwd, env_extra)
+
+        proc = subprocess.Popen(
+            wrapped,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            cwd=cwd,
+            env=env,
+        )
+        # Register under `_inflight_lock` so a concurrent `cancel()`
+        # either sees the proc and signals it, or runs entirely before
+        # registration and returns False. Critically, only ONE turn per
+        # session_id can be live at any moment (the per-Session lock in
+        # `send()` enforces that), so an existing entry under the same
+        # key would be a bug; we don't guard against it explicitly
+        # because the invariant comes from upstream serialisation.
+        if session_id is not None:
+            with self._inflight_lock:
+                self._inflight[session_id] = proc
         try:
-            result = subprocess.run(
-                wrapped,
-                input=stdin,
-                text=True,
-                capture_output=True,
-                check=True,
-                cwd=cwd,
-                timeout=self._timeout,
-                env=env,
+            try:
+                stdout, stderr = proc.communicate(
+                    input=stdin, timeout=self._timeout,
+                )
+            except subprocess.TimeoutExpired as e:
+                # Reap the child so we don't leave a zombie around.
+                # Best-effort: a 2s wait covers well-behaved children;
+                # past that we just move on (the OS will clean up
+                # eventually).
+                proc.kill()
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    pass
+                raise BackendTimeoutError(
+                    binary=argv[0],
+                    timeout=(
+                        float(e.timeout) if e.timeout is not None else 0.0
+                    ),
+                    session_id=session_id,
+                ) from e
+        finally:
+            # Always unregister + read+clear the cancelled flag under
+            # the lock — even on the timeout path. The cancelled flag
+            # gates the BackendCalledProcessError-vs-BackendCancelled
+            # decision below; reading it inside the same critical
+            # section that pops `_inflight` avoids a race with a
+            # cancel() that arrives after communicate returned but
+            # before we finalize.
+            cancelled = False
+            if session_id is not None:
+                with self._inflight_lock:
+                    self._inflight.pop(session_id, None)
+                    cancelled = self._cancelled.pop(session_id, False)
+
+        if cancelled:
+            # cancel() SIGTERM/SIGKILL'd the proc; the non-zero exit
+            # below is its consequence, not an organic CLI failure.
+            # Surface the dedicated exception so the A2A executor
+            # knows to NOT emit FAILED (it already emitted CANCELED).
+            raise BackendCancelledError(
+                binary=argv[0], session_id=session_id,
             )
-            return result.stdout
-        except subprocess.CalledProcessError as e:
+        if proc.returncode != 0:
             raise BackendCalledProcessError(
                 binary=argv[0],
-                returncode=e.returncode,
-                stderr=e.stderr or "",
-                stdout=e.stdout or "",
+                returncode=proc.returncode,
+                stderr=stderr or "",
+                stdout=stdout or "",
                 session_id=session_id,
-            ) from e
-        except subprocess.TimeoutExpired as e:
-            raise BackendTimeoutError(
-                binary=argv[0],
-                timeout=float(e.timeout) if e.timeout is not None else 0.0,
-                session_id=session_id,
-            ) from e
+            )
+        return stdout
+
+    # -- cancellation ------------------------------------------------------
+
+    def cancel(self, session_id: str) -> bool:
+        """Interrupt an in-flight `send()` for `session_id`.
+
+        Returns True if a Popen was found and signalled; False if no
+        send() is currently running for that id. Idempotent — a second
+        cancel against the same finished turn is a no-op.
+
+        Threading: holds `_inflight_lock` only long enough to look up
+        the Popen and set the cancelled-flag. Signalling and the wait
+        happen OUTSIDE the lock — otherwise a long SIGTERM-grace would
+        block other sessions' bookkeeping. This method must NOT
+        acquire the per-Session `_lock_for(session_id)` lock — that
+        lock is held by the very `send()` call we're trying to
+        interrupt, so taking it here would deadlock.
+
+        Sequence:
+        1. SIGTERM the child; wait up to 2s for graceful shutdown.
+        2. SIGKILL if still alive; wait up to 2s for the kernel to
+           reap (best-effort; past that we move on).
+
+        The killed Popen's `communicate()` in `_run` then returns with
+        a non-zero exit code; `_run` consults `self._cancelled` and
+        raises `BackendCancelledError` instead of
+        `BackendCalledProcessError`.
+        """
+        with self._inflight_lock:
+            proc = self._inflight.get(session_id)
+            if proc is None:
+                return False
+            # Setting the flag here (under the lock) ensures the
+            # `_run` finally-block sees it before returning. Outside
+            # the lock the flag is invariant — only `_run` clears it.
+            self._cancelled[session_id] = True
+
+        # Signal + wait happen outside the lock — see the docstring
+        # for why. A 2s grace for SIGTERM is enough for any well-
+        # behaved CLI to flush stdout and exit; past that we
+        # SIGKILL and the kernel reaps shortly after.
+        proc.terminate()
+        try:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                # Stuck in uninterruptible sleep (rare — usually
+                # happens against a wedged kernel driver). The
+                # process will still die eventually; we just don't
+                # block this thread forever waiting.
+                pass
+        return True
+
+    def session_for_slug(self, task_slug: str) -> Optional[str]:
+        """Return the active Session id for `task_slug`, or None.
+
+        Read-only counterpart to `find_or_new` — used by the A2A
+        executor's `cancel()` path so a cancel against an unknown
+        context_id doesn't accidentally allocate a fresh session as
+        a side effect of the lookup.
+        """
+        for sess in self._sessions.values():
+            if sess.task_slug == task_slug:
+                return sess.id
+        return None
 
     async def _run_stream(
         self,
