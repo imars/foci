@@ -1092,15 +1092,23 @@ class DeveloperAgent:
             cwd=cwd,
             env=env,
         )
-        if stdin and proc.stdin is not None:
-            proc.stdin.write(stdin.encode())
-            try:
-                await proc.stdin.drain()
-            except (BrokenPipeError, ConnectionResetError):
-                # Child died before consuming all stdin; the wait()
-                # below will surface the actual exit reason. Don't
-                # mask it here.
-                pass
+        # Always close stdin after (optionally) writing — even when
+        # `stdin` is empty. Sync `_run` uses `subprocess.run(input=stdin)`
+        # which closes stdin via `communicate()` regardless of whether
+        # input is empty; we mirror that here. Without the close, a
+        # child that reads stdin (e.g. `claude -p` with an empty prompt
+        # passed via stdin) would block forever waiting for input that
+        # never arrives.
+        if proc.stdin is not None:
+            if stdin:
+                proc.stdin.write(stdin.encode())
+                try:
+                    await proc.stdin.drain()
+                except (BrokenPipeError, ConnectionResetError):
+                    # Child died before consuming all stdin; the wait()
+                    # below will surface the actual exit reason. Don't
+                    # mask it here.
+                    pass
             proc.stdin.close()
 
         # Compute a single deadline for the whole turn, then bound each
@@ -1113,35 +1121,47 @@ class DeveloperAgent:
             loop.time() + self._timeout if self._timeout is not None else None
         )
         timeout_hit = False
-        rc = 0
+        rc: Optional[int] = None
         try:
-            assert proc.stdout is not None
-            while True:
+            try:
+                assert proc.stdout is not None
+                while True:
+                    if deadline is not None:
+                        remaining = deadline - loop.time()
+                        if remaining <= 0:
+                            raise asyncio.TimeoutError
+                        line = await asyncio.wait_for(
+                            proc.stdout.readline(), timeout=remaining,
+                        )
+                    else:
+                        line = await proc.stdout.readline()
+                    if not line:
+                        break
+                    yield line.decode("utf-8", errors="replace")
                 if deadline is not None:
-                    remaining = deadline - loop.time()
-                    if remaining <= 0:
-                        raise asyncio.TimeoutError
-                    line = await asyncio.wait_for(
-                        proc.stdout.readline(), timeout=remaining,
+                    remaining = max(deadline - loop.time(), 0.0)
+                    rc = await asyncio.wait_for(
+                        proc.wait(), timeout=remaining,
                     )
                 else:
-                    line = await proc.stdout.readline()
-                if not line:
-                    break
-                yield line.decode("utf-8", errors="replace")
-            if deadline is not None:
-                remaining = max(deadline - loop.time(), 0.0)
-                rc = await asyncio.wait_for(proc.wait(), timeout=remaining)
-            else:
-                rc = await proc.wait()
-        except asyncio.TimeoutError:
-            timeout_hit = True
-            proc.terminate()
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=2.0)
+                    rc = await proc.wait()
             except asyncio.TimeoutError:
-                proc.kill()
-                await proc.wait()
+                timeout_hit = True
+        finally:
+            # Always reap if the child is still alive. Catches three
+            # paths: (a) timeout (timeout_hit=True), (b) the consumer
+            # aclose'd / broke out of the iterator mid-stream
+            # (GeneratorExit propagates through this finally), and
+            # (c) any other exception escaped the inner try without
+            # killing the child. Without this finally, an abandoned
+            # stream would leak the subprocess as a zombie.
+            if proc.returncode is None:
+                proc.terminate()
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+                except asyncio.TimeoutError:
+                    proc.kill()
+                    await proc.wait()
 
         if timeout_hit:
             raise BackendTimeoutError(
@@ -1150,7 +1170,7 @@ class DeveloperAgent:
                 session_id=session_id,
             )
 
-        if rc != 0:
+        if rc is not None and rc != 0:
             stderr_bytes = b""
             if proc.stderr is not None:
                 stderr_bytes = await proc.stderr.read()

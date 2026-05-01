@@ -1442,7 +1442,14 @@ def test_wrap_argv_and_env_is_shared_between_sync_and_streaming():
     """Sandbox parity invariant (§4.3 invariant 5): both `_run` (sync) and
     `_run_stream` (async) call `_wrap_argv_and_env`. If a future refactor
     accidentally divorces them, sandbox config would silently bypass on
-    streaming turns. This test pins source-level coupling via inspect."""
+    streaming turns. This test pins source-level coupling via inspect.
+
+    Augmented by `test_sandbox_wrap_called_for_both_sync_and_streaming`
+    below — the source-level pin catches a missing helper call (someone
+    inlines the wrapping in one path), the behavioural pin catches the
+    weaker case where both paths call wrap_argv but via different code
+    paths that could drift independently.
+    """
     import inspect
     from src.agents.developer import DeveloperAgent as DA
 
@@ -1454,6 +1461,172 @@ def test_wrap_argv_and_env_is_shared_between_sync_and_streaming():
     assert "_wrap_argv_and_env" in run_stream_src, (
         "_run_stream must call _wrap_argv_and_env — divergence would let "
         "streaming turns silently bypass PA Runtime's sandbox config"
+    )
+
+
+@pytest.mark.asyncio
+async def test_sandbox_wrap_called_for_both_sync_and_streaming():
+    """Behavioural pairing of the source-level test above: actually
+    exercise sync `send` and async `send_stream` end-to-end with a
+    recording Sandbox subclass; assert `wrap_argv` was called for
+    both paths with the same shape of argv.
+
+    This catches the failure mode where the source-level test passes
+    (both methods reference _wrap_argv_and_env by name) but a refactor
+    nonetheless divorces the actual sandbox-wrap call from one path —
+    e.g. the helper exists but a future edit accidentally bypasses it
+    on streaming turns. The recording sandbox sees the actual calls.
+    """
+    from src.runtime.sandbox import Sandbox
+
+    class _RecordingSandbox(Sandbox):
+        name = "recording"
+
+        def __init__(self):
+            self.calls: List[Tuple[str, List[str], Optional[str]]] = []
+
+        def wrap_argv(self, argv, cwd):
+            self.calls.append(("wrap", list(argv), cwd))
+            return list(argv)  # identity-wrap so the child still runs
+
+    sandbox = _RecordingSandbox()
+    # Use a fake backend that hands a fixed argv so the wrap call is
+    # deterministic across both paths. The argv runs `python -c "print('hi')"`
+    # so the test produces real output without needing the claude binary.
+    fixed_argv = [sys.executable, "-c", "print('hi')"]
+
+    class _FixedArgvBackend:
+        name = "fixed"
+
+        def send(self, session, prompt, run_argv):
+            return run_argv(fixed_argv, prompt)
+
+        async def send_stream(self, session, prompt, run_argv, run_argv_stream):
+            del run_argv  # streaming path drives run_argv_stream
+            async for chunk in run_argv_stream(fixed_argv, prompt):
+                yield chunk
+
+    agent = DeveloperAgent(
+        backends={"fixed": _FixedArgvBackend()},
+        default_backend="fixed",
+        sandbox=sandbox,
+    )
+    sid = agent.new_session()
+
+    # Sync path
+    sync_out = agent.send(sid, "")
+    assert sync_out == "hi\n"
+
+    # Streaming path
+    stream_chunks = [c async for c in agent.send_stream(sid, "")]
+    assert [c.text for c in stream_chunks] == ["hi\n"]
+
+    # Both paths must have hit wrap_argv with the same argv shape.
+    wrap_calls = [c for c in sandbox.calls if c[0] == "wrap"]
+    assert len(wrap_calls) == 2, (
+        f"expected wrap_argv called once per path (sync + streaming); "
+        f"got {len(wrap_calls)}: {sandbox.calls}"
+    )
+    sync_argv, stream_argv = wrap_calls[0][1], wrap_calls[1][1]
+    assert sync_argv == stream_argv == fixed_argv, (
+        "argv handed to sandbox.wrap_argv differs between sync and "
+        "streaming paths — sandbox parity invariant broken"
+    )
+
+
+@pytest.mark.asyncio
+async def test_run_stream_closes_stdin_even_when_empty():
+    """Sync `_run` uses `subprocess.run(input=stdin)` which closes
+    stdin via communicate() regardless of whether input is empty. The
+    streaming path must mirror this: a child that reads stdin (e.g.
+    `claude -p` with an empty-prompt edge case) would otherwise block
+    forever waiting for input that never arrives.
+
+    Pinned via a child that reads stdin to EOF, then prints. If stdin
+    isn't closed, the read blocks and the test times out.
+    """
+    agent = DeveloperAgent(timeout=3.0)
+    script = (
+        "import sys\n"
+        "data = sys.stdin.read()\n"  # blocks until EOF
+        "print(f'len:{len(data)}', flush=True)\n"
+    )
+    chunks = []
+    async for chunk in agent._run_stream(
+        argv=[sys.executable, "-c", script],
+        stdin="",
+        cwd=None,
+        session_id=None,
+    ):
+        chunks.append(chunk)
+    assert chunks == ["len:0\n"]
+
+
+@pytest.mark.asyncio
+async def test_run_stream_terminates_child_on_consumer_abandonment(monkeypatch):
+    """Consumer abandons mid-stream (break / aclose) → finally cleanup
+    terminates the child. Without the finally, an abandoned stream
+    leaks the subprocess as a zombie.
+
+    Pinned by capturing the proc via a wrapper around
+    `asyncio.create_subprocess_exec`: after `gen.aclose()`, the child's
+    `returncode` must be set (i.e. the process is dead). Negative
+    returncode on Unix = killed by signal (specifically SIGTERM = -15);
+    natural exit would be 0 since the script doesn't error.
+    """
+    captured: List[Any] = []
+    real_create = asyncio.create_subprocess_exec
+
+    async def capturing_create(*args, **kwargs):
+        proc = await real_create(*args, **kwargs)
+        captured.append(proc)
+        return proc
+
+    monkeypatch.setattr(
+        asyncio, "create_subprocess_exec", capturing_create,
+    )
+
+    agent = DeveloperAgent()
+    # Long-running child. If finally cleanup is missing, this script
+    # runs forever (until the OS reaps the orphan, which won't happen
+    # before the test process exits).
+    script = (
+        "import time\n"
+        "while True:\n"
+        "    print('tick', flush=True)\n"
+        "    time.sleep(0.01)\n"
+    )
+
+    gen = agent._run_stream(
+        argv=[sys.executable, "-c", script],
+        stdin="",
+        cwd=None,
+        session_id="abandon-sid",
+    )
+
+    # Consume one chunk, then break out — the consumer abandons mid-stream.
+    chunks = []
+    async for chunk in gen:
+        chunks.append(chunk)
+        break  # GeneratorExit fires through the generator on close
+
+    # Explicit aclose runs the finally deterministically (vs GC).
+    await gen.aclose()
+
+    assert len(captured) == 1, "create_subprocess_exec wrapper missed the call"
+    proc = captured[0]
+    # Cleanup may still be racing the test loop; give it a brief window.
+    # If the finally is missing entirely, this would hang until the
+    # outer test timeout.
+    await asyncio.wait_for(proc.wait(), timeout=3.0)
+    assert proc.returncode is not None, (
+        "child process not reaped after consumer abandonment"
+    )
+    # Negative returncode = killed by signal (SIGTERM=-15). Natural
+    # exit of the script can't happen — it's an infinite loop.
+    assert proc.returncode != 0, (
+        f"expected signal-kill (returncode < 0); got {proc.returncode} "
+        f"— did the script exit naturally before cleanup?"
     )
 
 
