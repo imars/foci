@@ -589,3 +589,58 @@ class TestAutoApplyViable:
             ad.assert_not_called()
 
         assert result["status"] == "wrong"
+
+
+# ---------------------------------------------------------------------------
+# Stagnation: hook routes a stagnated stub cleanly with no log write.
+# ---------------------------------------------------------------------------
+
+
+class TestHookHandlesStagnated:
+    def test_stagnated_proposal_not_persisted_and_no_exception(
+            self, stub_learner, fake_train_examples, fake_test_cases,
+            tmp_path, monkeypatch):
+        """When propose_primitive returns a stagnated stub, the hook:
+          - sets result["extender"] to the stub's dict
+          - does NOT write to the persistence log (would poison reads)
+          - does NOT raise
+          - does NOT trigger auto-apply (solves_training is False)
+        """
+        log = tmp_path / "extender.jsonl"
+        monkeypatch.setattr(
+            "src.agents.learner_extender._DEFAULT_PROPOSAL_LOG", log)
+        result = {"status": "wrong", "rule_description": ""}
+
+        # Build a stagnated stub identical to what _detect_stagnation
+        # produces — status="stagnated", solves_training False.
+        stagnated = _mk_proposal(
+            status="stagnated", matches=1, total=3,
+            name="", attempts=0, elapsed=0.0)
+        stagnated.solves_training = False
+
+        with patch("src.agents.learner_extender.LearnerExtender") as Ext, \
+             patch(
+                 "src.agents.learner_extender.record_proposal_outcome"
+             ) as mock_record, \
+             patch.object(
+                 stub_learner, "_auto_apply_proposal") as mock_auto:
+            Ext.return_value.propose_primitive.return_value = stagnated
+            stub_learner._run_extender_hook(
+                result=result, puzzle_id="stuck_pid",
+                train_examples=fake_train_examples,
+                test_cases=fake_test_cases, llm=stub_learner.llm,
+                auto_apply_viable=True,
+            )
+
+        # Result carries the stub
+        assert result["extender"] == stagnated.to_dict.return_value
+        assert result["extender"]["status"] == "stagnated"
+        # NOT logged — meta-decisions about whether to run the proposer
+        # must not pollute the proposal-outcome log.
+        mock_record.assert_not_called()
+        assert not log.exists()
+        # Auto-apply is gated on solves_training, which is False for a
+        # stagnated stub — confirm it never fires.
+        mock_auto.assert_not_called()
+        # Solver verdict untouched
+        assert result["status"] == "wrong"

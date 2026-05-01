@@ -127,6 +127,18 @@ def _build_proposal_namespace() -> Dict[str, Any]:
 
 _PROPOSAL_PER_PAIR_TIMEOUT_S = 10
 
+# Stagnation detection — skip the LLM call entirely when the persistence
+# log shows the proposer has stalled at the same outcome for the last N
+# attempts on this puzzle. The signature compared is
+# (outcome_class, train_matches, train_total). When all N most recent
+# records share that triple, the proposer has demonstrably hit its
+# ceiling on this puzzle: another retry burns ~5 LLM calls × ~30s with
+# zero expected progress. A new primitive landing or a different LLM
+# being wired in naturally re-engages the heuristic because the next
+# outcome's signature shifts. See PR #461 follow-up #4.
+_DEFAULT_STAGNATION_THRESHOLD = 3
+_STAGNATION_THRESHOLD_ENV = "FOCI_EXTENDER_STAGNATION_THRESHOLD"
+
 
 class _ProposalTimeoutError(Exception):
     """Raised when a proposal's fn() exec exceeds its per-pair budget."""
@@ -225,6 +237,8 @@ class PrimitiveProposal:
     status: str = "pending"   # pending | parse_error | banned_code |
                                # exec_error | no_function | runtime_error
                                # | invalid_output | evaluated | llm_error
+                               # | stagnated  (skipped — past N outcomes
+                               # showed no convergence on this puzzle)
     error: str = ""
     train_matches: int = 0
     train_total: int = 0
@@ -785,6 +799,69 @@ def _run_on_test(code: str, params: dict,
         return False
 
 
+def _resolve_stagnation_threshold(threshold: Optional[int]) -> int:
+    """Resolve the effective stagnation threshold.
+
+    Priority:
+      1. Explicit `threshold` arg (caller override)
+      2. `FOCI_EXTENDER_STAGNATION_THRESHOLD` env var (operator tunable)
+      3. _DEFAULT_STAGNATION_THRESHOLD (3)
+
+    Values <= 0 disable stagnation detection (the heuristic returns
+    "not stagnated" for any record set), so future sessions can opt out
+    without having to wire a new flag through every caller.
+    """
+    if threshold is not None:
+        return threshold
+    import os as _os
+    raw = _os.environ.get(_STAGNATION_THRESHOLD_ENV)
+    if raw is None:
+        return _DEFAULT_STAGNATION_THRESHOLD
+    try:
+        return int(raw)
+    except ValueError:
+        return _DEFAULT_STAGNATION_THRESHOLD
+
+
+def _detect_stagnation(
+    records: List[Dict[str, Any]],
+    *,
+    threshold: int,
+) -> Optional[Dict[str, Any]]:
+    """Return a {'signature': ..., 'count': N} dict when the most recent
+    `threshold` records all share the same
+    `(outcome_class, train_matches, train_total)` triple. Otherwise None.
+
+    Records are expected in append (chronological) order — the JSONL log
+    appends to EOF, so `records[-N:]` are the newest N. If `records` has
+    fewer than `threshold` entries, returns None (cold-start: let the
+    proposer run normally).
+
+    A "full"-class outcome in the most recent record is treated as NOT
+    stagnated even if the triple matches across N records — the
+    in-batch auto-apply path should have landed it, so the puzzle is
+    presumed novel. This is defensive only; by construction a viable
+    proposal flips the puzzle's status before we'd revisit it.
+
+    Threshold <= 0 disables detection (always returns None).
+    """
+    if threshold <= 0 or len(records) < threshold:
+        return None
+    recent = records[-threshold:]
+    signatures = [
+        (r.get("outcome_class"), r.get("train_matches"), r.get("train_total"))
+        for r in recent
+    ]
+    first = signatures[0]
+    if any(sig != first for sig in signatures[1:]):
+        return None
+    if first[0] == "full":
+        # Defensive: a full-match outcome means a prior batch should
+        # have landed it. Re-run rather than skip.
+        return None
+    return {"signature": first, "count": threshold}
+
+
 class LearnerExtender:
     """Proposes new DSL primitives for primitive_gap puzzles.
 
@@ -832,7 +909,9 @@ class LearnerExtender:
     def propose_primitive(self,
                             puzzle_entry: dict,
                             max_retries: int = 4,
-                            verbose: bool = False) -> PrimitiveProposal:
+                            verbose: bool = False,
+                            stagnation_threshold: Optional[int] = None,
+                            ) -> PrimitiveProposal:
         """Prompt the LLM for one primitive proposal + validate it,
         with a retry-with-feedback loop.
 
@@ -853,10 +932,44 @@ class LearnerExtender:
         verification batch had 2 puzzles whose proposals reached
         partial-match (1/N) and stagnated at the previous max_retries=2
         cap; widening the budget gives the LLM more chances to converge.
+
+        Stagnation short-circuit: if the persistence log shows the past
+        `stagnation_threshold` outcomes for this puzzle all share the
+        same (outcome_class, matches, total) triple, returns a stub
+        proposal with status='stagnated' WITHOUT calling the LLM. The
+        threshold defaults to _DEFAULT_STAGNATION_THRESHOLD (3) and is
+        overridable via the kwarg or the FOCI_EXTENDER_STAGNATION_THRESHOLD
+        env var. Pass <= 0 to disable.
         """
         pid = puzzle_entry.get("puzzle_id", "?")
         train_pairs = puzzle_entry.get("train_pairs", [])
         t0 = time.time()
+
+        # Stagnation short-circuit (PR #461 follow-up #4). Read the
+        # persistence log for this puzzle and bail before any LLM call
+        # if the proposer has demonstrably stalled. Wrap in try/except
+        # — a corrupted log MUST NOT prevent a proposal attempt.
+        threshold = _resolve_stagnation_threshold(stagnation_threshold)
+        if pid and pid != "?" and threshold > 0:
+            try:
+                prior = read_proposal_outcomes(puzzle_id=pid)
+            except Exception:
+                prior = []
+            stag = _detect_stagnation(prior, threshold=threshold)
+            if stag is not None:
+                cls, m, t = stag["signature"]
+                stub = PrimitiveProposal(puzzle_id=pid)
+                stub.status = "stagnated"
+                stub.error = (
+                    f"skipped LLM call: last {stag['count']} outcomes "
+                    f"all converged to outcome_class={cls!r} "
+                    f"matches={m}/{t}; proposer has stalled on this puzzle"
+                )
+                stub.train_matches = int(m or 0)
+                stub.train_total = int(t or 0)
+                stub.elapsed_s = round(time.time() - t0, 2)
+                stub.n_attempts = 0
+                return stub
 
         # Accumulate attempts. best_proposal is re-assigned each time
         # we find a strictly better result.

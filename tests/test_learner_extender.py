@@ -11,6 +11,7 @@ from src.agents.learner_extender import (
     PrimitiveProposal,
     _ProposalTimeoutError,
     _code_safety_violations,
+    _detect_stagnation,
     _extract_json,
     _evaluate_code,
     _format_pair_diff,
@@ -18,6 +19,7 @@ from src.agents.learner_extender import (
     _format_prior_attempts,
     _parse_op_name,
     _proposal_exec_timeout,
+    _resolve_stagnation_threshold,
     _run_on_test,
     apply_proposal,
     apply_detector,
@@ -1851,3 +1853,308 @@ def test_run_on_test_returns_false_on_timeout():
     elapsed = time.time() - t0
     assert elapsed < 15
     assert result is False
+
+
+# ---------- Stagnation detection ----------
+
+
+def _stag_record(outcome_class="partial", matches=1, total=3, name="op"):
+    """Build a minimal persistence-log record dict for stagnation tests."""
+    return {
+        "outcome_class": outcome_class,
+        "train_matches": matches,
+        "train_total": total,
+        "name": name,
+        "n_attempts": 5,
+        "code": "def _op_op(g, p): return g",
+        "puzzle_id": "puzX",
+        "timestamp": "2026-05-01T00:00:00Z",
+    }
+
+
+def test_detect_stagnation_returns_none_when_fewer_than_threshold():
+    records = [_stag_record(), _stag_record()]
+    assert _detect_stagnation(records, threshold=3) is None
+
+
+def test_detect_stagnation_returns_signature_when_all_match():
+    records = [_stag_record(), _stag_record(), _stag_record()]
+    out = _detect_stagnation(records, threshold=3)
+    assert out is not None
+    assert out["count"] == 3
+    assert out["signature"] == ("partial", 1, 3)
+
+
+def test_detect_stagnation_returns_none_when_signatures_differ():
+    records = [
+        _stag_record(matches=1),
+        _stag_record(matches=2),
+        _stag_record(matches=1),
+    ]
+    assert _detect_stagnation(records, threshold=3) is None
+
+
+def test_detect_stagnation_uses_only_recent_records():
+    """Older non-matching records don't break stagnation if recent N match."""
+    records = [
+        _stag_record(matches=2),  # old, different — ignored
+        _stag_record(matches=1),
+        _stag_record(matches=1),
+        _stag_record(matches=1),
+    ]
+    out = _detect_stagnation(records, threshold=3)
+    assert out is not None
+    assert out["signature"] == ("partial", 1, 3)
+
+
+def test_detect_stagnation_disabled_when_threshold_zero_or_negative():
+    records = [_stag_record(), _stag_record(), _stag_record()]
+    assert _detect_stagnation(records, threshold=0) is None
+    assert _detect_stagnation(records, threshold=-1) is None
+
+
+def test_detect_stagnation_treats_full_outcome_as_not_stagnated():
+    """Defensive: a 'full' outcome means a prior batch should have
+    landed it. Don't skip, even if N records all show full."""
+    records = [
+        _stag_record(outcome_class="full", matches=3, total=3),
+        _stag_record(outcome_class="full", matches=3, total=3),
+        _stag_record(outcome_class="full", matches=3, total=3),
+    ]
+    assert _detect_stagnation(records, threshold=3) is None
+
+
+def test_resolve_stagnation_threshold_explicit_overrides_env(monkeypatch):
+    monkeypatch.setenv("FOCI_EXTENDER_STAGNATION_THRESHOLD", "7")
+    assert _resolve_stagnation_threshold(2) == 2
+
+
+def test_resolve_stagnation_threshold_uses_env_when_no_arg(monkeypatch):
+    monkeypatch.setenv("FOCI_EXTENDER_STAGNATION_THRESHOLD", "5")
+    assert _resolve_stagnation_threshold(None) == 5
+
+
+def test_resolve_stagnation_threshold_falls_back_on_bad_env(monkeypatch):
+    monkeypatch.setenv("FOCI_EXTENDER_STAGNATION_THRESHOLD", "not-a-number")
+    # Falls back to default (3); the test is robust to default-bumps via
+    # importing the constant.
+    from src.agents.learner_extender import _DEFAULT_STAGNATION_THRESHOLD
+    assert _resolve_stagnation_threshold(None) == _DEFAULT_STAGNATION_THRESHOLD
+
+
+def test_resolve_stagnation_threshold_default_when_unset(monkeypatch):
+    monkeypatch.delenv("FOCI_EXTENDER_STAGNATION_THRESHOLD", raising=False)
+    from src.agents.learner_extender import _DEFAULT_STAGNATION_THRESHOLD
+    assert _resolve_stagnation_threshold(None) == _DEFAULT_STAGNATION_THRESHOLD
+
+
+def _seed_log_with_stagnated_records(tmp_path, puzzle_id, n=3,
+                                      matches=1, total=3,
+                                      outcome_class="partial"):
+    """Write `n` identical-signature records to the persistence log
+    and return the path. Identical signature = same triple of
+    (outcome_class, train_matches, train_total)."""
+    log = tmp_path / "extender_proposals.jsonl"
+    with log.open("w", encoding="utf-8") as f:
+        for i in range(n):
+            rec = {
+                "timestamp": f"2026-05-01T00:00:0{i}Z",
+                "puzzle_id": puzzle_id,
+                "name": f"op_v{i}",
+                "outcome_class": outcome_class,
+                "status": "evaluated",
+                "train_matches": matches,
+                "train_total": total,
+                "n_attempts": 5,
+                "elapsed_s": 30.0,
+                "code": "def _op_x(g, p): return g",
+                "params_for_puzzle": {},
+                "search_space": [],
+                "rationale": "",
+                "error": "",
+                "batch_tag": "tagged",
+            }
+            f.write(json.dumps(rec) + "\n")
+    return log
+
+
+def test_propose_primitive_skips_stagnated_puzzle(tmp_path, monkeypatch):
+    """Seed log with 3 identical-signature partial records; propose
+    must short-circuit to status='stagnated' WITHOUT invoking the LLM."""
+    log = _seed_log_with_stagnated_records(tmp_path, puzzle_id="stuck01")
+    monkeypatch.setattr(
+        "src.agents.learner_extender._DEFAULT_PROPOSAL_LOG", log)
+
+    llm = MagicMock()
+    ext = LearnerExtender(llm)
+    result = ext.propose_primitive({
+        "puzzle_id": "stuck01",
+        "train_pairs": [
+            _pair([[1, 2]], [[2, 1]]),
+            _pair([[3, 4]], [[4, 3]]),
+        ],
+    })
+    assert result.status == "stagnated"
+    assert result.solves_training is False
+    assert "stalled" in result.error or "converged" in result.error
+    # Crucially, the LLM was NOT consulted.
+    llm.invoke.assert_not_called()
+    # And the stagnated stub carries forward the cohort's matches/total
+    # so downstream readers see the ceiling.
+    assert result.train_matches == 1
+    assert result.train_total == 3
+    assert result.n_attempts == 0
+
+
+def test_propose_primitive_runs_when_signatures_differ(tmp_path, monkeypatch):
+    """3 records with DIFFERENT signatures → no stagnation; LLM runs."""
+    log = tmp_path / "extender_proposals.jsonl"
+    with log.open("w", encoding="utf-8") as f:
+        for matches in (0, 1, 2):
+            f.write(json.dumps({
+                "timestamp": f"2026-05-01T00:00:0{matches}Z",
+                "puzzle_id": "exploring", "name": "op",
+                "outcome_class": "partial",
+                "status": "evaluated",
+                "train_matches": matches, "train_total": 3,
+                "n_attempts": 5, "elapsed_s": 30.0,
+                "code": "def _op_op(g, p): return g",
+                "params_for_puzzle": {}, "search_space": [],
+                "rationale": "", "error": "", "batch_tag": "x",
+            }) + "\n")
+    monkeypatch.setattr(
+        "src.agents.learner_extender._DEFAULT_PROPOSAL_LOG", log)
+
+    proposal_json = json.dumps({
+        "name": "flip", "rationale": "flip",
+        "code": "def _op_flip(grid, params):\n    return np.fliplr(grid)",
+        "params_for_puzzle": {},
+    })
+    ext = LearnerExtender(_fake_llm(proposal_json))
+    result = ext.propose_primitive({
+        "puzzle_id": "exploring",
+        "train_pairs": [_pair([[1, 2]], [[2, 1]])],
+    })
+    assert result.status != "stagnated"
+    # LLM was actually called.
+    assert ext.llm.invoke.call_count >= 1
+
+
+def test_propose_primitive_runs_with_fewer_than_threshold_records(
+        tmp_path, monkeypatch):
+    """1 record (< default threshold of 3) → cold-start; LLM runs."""
+    log = _seed_log_with_stagnated_records(tmp_path, "fresh01", n=1)
+    monkeypatch.setattr(
+        "src.agents.learner_extender._DEFAULT_PROPOSAL_LOG", log)
+    proposal_json = json.dumps({
+        "name": "id", "rationale": "id",
+        "code": "def _op_id(grid, params):\n    return grid",
+        "params_for_puzzle": {},
+    })
+    ext = LearnerExtender(_fake_llm(proposal_json))
+    result = ext.propose_primitive({
+        "puzzle_id": "fresh01",
+        "train_pairs": [_pair([[1]], [[1]])],
+    })
+    assert result.status != "stagnated"
+    assert ext.llm.invoke.call_count >= 1
+
+
+def test_propose_primitive_stagnation_threshold_kwarg_overrides(
+        tmp_path, monkeypatch):
+    """Pass threshold=2 via kwarg; 2 identical records now trigger skip."""
+    log = _seed_log_with_stagnated_records(tmp_path, "tunable01", n=2)
+    monkeypatch.setattr(
+        "src.agents.learner_extender._DEFAULT_PROPOSAL_LOG", log)
+
+    llm = MagicMock()
+    ext = LearnerExtender(llm)
+    result = ext.propose_primitive(
+        {"puzzle_id": "tunable01",
+         "train_pairs": [_pair([[1]], [[1]])]},
+        stagnation_threshold=2,
+    )
+    assert result.status == "stagnated"
+    llm.invoke.assert_not_called()
+
+
+def test_propose_primitive_stagnation_disabled_with_threshold_zero(
+        tmp_path, monkeypatch):
+    """threshold=0 disables detection; LLM runs even with stagnated log."""
+    log = _seed_log_with_stagnated_records(tmp_path, "force_run", n=5)
+    monkeypatch.setattr(
+        "src.agents.learner_extender._DEFAULT_PROPOSAL_LOG", log)
+    proposal_json = json.dumps({
+        "name": "id", "rationale": "id",
+        "code": "def _op_id(grid, params):\n    return grid",
+        "params_for_puzzle": {},
+    })
+    ext = LearnerExtender(_fake_llm(proposal_json))
+    result = ext.propose_primitive(
+        {"puzzle_id": "force_run",
+         "train_pairs": [_pair([[1]], [[1]])]},
+        stagnation_threshold=0,
+    )
+    assert result.status != "stagnated"
+    assert ext.llm.invoke.call_count >= 1
+
+
+def test_propose_primitive_stagnation_via_env_var(tmp_path, monkeypatch):
+    """FOCI_EXTENDER_STAGNATION_THRESHOLD=2 lets a 2-record log skip."""
+    log = _seed_log_with_stagnated_records(tmp_path, "envtest", n=2)
+    monkeypatch.setattr(
+        "src.agents.learner_extender._DEFAULT_PROPOSAL_LOG", log)
+    monkeypatch.setenv("FOCI_EXTENDER_STAGNATION_THRESHOLD", "2")
+
+    llm = MagicMock()
+    ext = LearnerExtender(llm)
+    result = ext.propose_primitive({
+        "puzzle_id": "envtest",
+        "train_pairs": [_pair([[1]], [[1]])],
+    })
+    assert result.status == "stagnated"
+    llm.invoke.assert_not_called()
+
+
+def test_propose_primitive_stagnation_corrupted_log_does_not_skip(
+        tmp_path, monkeypatch):
+    """A corrupted persistence log MUST NOT prevent a proposal attempt
+    — bail to cold-start rather than leak the read failure."""
+    log = tmp_path / "extender_proposals.jsonl"
+    log.write_text("this is not jsonl at all\n{broken")
+    monkeypatch.setattr(
+        "src.agents.learner_extender._DEFAULT_PROPOSAL_LOG", log)
+    proposal_json = json.dumps({
+        "name": "id", "rationale": "id",
+        "code": "def _op_id(grid, params):\n    return grid",
+        "params_for_puzzle": {},
+    })
+    ext = LearnerExtender(_fake_llm(proposal_json))
+    result = ext.propose_primitive({
+        "puzzle_id": "corrupted",
+        "train_pairs": [_pair([[1]], [[1]])],
+    })
+    # Either the log read returns [] (ignoring corruption) or the
+    # try/except in propose_primitive eats it — either way, NOT stagnated.
+    assert result.status != "stagnated"
+
+
+def test_propose_primitive_stagnation_other_puzzles_dont_count(
+        tmp_path, monkeypatch):
+    """Records for OTHER puzzles in the log don't trigger stagnation
+    on a fresh puzzle."""
+    log = _seed_log_with_stagnated_records(tmp_path, "other01", n=5)
+    monkeypatch.setattr(
+        "src.agents.learner_extender._DEFAULT_PROPOSAL_LOG", log)
+    proposal_json = json.dumps({
+        "name": "id", "rationale": "id",
+        "code": "def _op_id(grid, params):\n    return grid",
+        "params_for_puzzle": {},
+    })
+    ext = LearnerExtender(_fake_llm(proposal_json))
+    result = ext.propose_primitive({
+        "puzzle_id": "different_pid",
+        "train_pairs": [_pair([[1]], [[1]])],
+    })
+    assert result.status != "stagnated"
+    assert ext.llm.invoke.call_count >= 1

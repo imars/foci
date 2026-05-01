@@ -1456,20 +1456,30 @@ class ARCLearner(LearnerAgent):
             extender = LearnerExtender(llm, signal_bus=self.signal_bus)
             proposal = extender.propose_primitive(entry, verbose=False)
             result["extender"] = proposal.to_dict()
-            mark = "✅" if proposal.solves_training else "❌"
-            print(f"  🧬 [Extender] {mark} {proposal.name or '<no-name>'} "
-                  f"({proposal.train_matches}/{proposal.train_total}, "
-                  f"status={proposal.status}, "
-                  f"attempts={proposal.n_attempts}, "
-                  f"{proposal.elapsed_s}s)")
-            # Persist for cross-batch analysis. Wrapped separately so a
-            # disk-full or permissions error here doesn't lose the
-            # already-computed proposal — it stays in result["extender"]
-            # regardless.
-            try:
-                record_proposal_outcome(proposal, puzzle_id=puzzle_id)
-            except Exception as log_exc:
-                print(f"  ⚠️ [Extender] outcome log failed: {log_exc}")
+            if proposal.status == "stagnated":
+                # Stagnation skips are meta-decisions about whether to
+                # run the proposer — NOT proposal outcomes. Don't poison
+                # the persistence log: future stagnation reads see "3
+                # stagnated records" and would infinite-skip.
+                print(f"  🧬 [Extender] ⏭️  skipped: stagnated "
+                      f"({proposal.train_matches}/{proposal.train_total}, "
+                      f"{proposal.elapsed_s}s) — past outcomes show no "
+                      f"convergence on this puzzle")
+            else:
+                mark = "✅" if proposal.solves_training else "❌"
+                print(f"  🧬 [Extender] {mark} {proposal.name or '<no-name>'} "
+                      f"({proposal.train_matches}/{proposal.train_total}, "
+                      f"status={proposal.status}, "
+                      f"attempts={proposal.n_attempts}, "
+                      f"{proposal.elapsed_s}s)")
+                # Persist for cross-batch analysis. Wrapped separately so a
+                # disk-full or permissions error here doesn't lose the
+                # already-computed proposal — it stays in result["extender"]
+                # regardless.
+                try:
+                    record_proposal_outcome(proposal, puzzle_id=puzzle_id)
+                except Exception as log_exc:
+                    print(f"  ⚠️ [Extender] outcome log failed: {log_exc}")
 
             # Optional in-batch auto-apply. Opt-in only — auto-mutating
             # dsl.py mid-batch needs deliberate user invocation.
