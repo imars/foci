@@ -397,6 +397,58 @@ def _format_training_pairs(train_pairs: List[dict], max_pairs: int = 4) -> str:
     return "\n\n".join(out)
 
 
+def _format_prior_attempts(records: List[Dict[str, Any]],
+                            max_records: int = 3,
+                            max_code_lines: int = 40) -> str:
+    """Build a 'PRIOR ATTEMPTS' block from past extender outcomes for
+    one puzzle. Returns '' when records is empty so cold-start
+    callers see no behavioral change.
+
+    For each record up to `max_records`:
+      - One-line summary (name, matches/total, outcome_class, attempts)
+      - For partial-match records, the full code (truncated to
+        `max_code_lines`) so the LLM can iterate from the closest
+        prior attempt rather than start cold.
+
+    Records are shown most-recent first (we iterate the list as-is —
+    the JSONL log is append-only, so newest is at the end; reverse
+    to put it first).
+    """
+    if not records:
+        return ""
+    # Most recent first; cap to max_records.
+    ordered = list(reversed(records))[:max_records]
+    lines: List[str] = [
+        "PRIOR ATTEMPTS ON THIS PUZZLE (most recent first):",
+        "",
+        "These are previous extender proposals that did NOT fully solve",
+        "the training pairs. You can build on the best partial — or",
+        "take a different angle entirely if the prior structure is wrong.",
+        "",
+    ]
+    for i, rec in enumerate(ordered, 1):
+        name = rec.get("name") or "(unnamed)"
+        m = rec.get("train_matches", 0)
+        t = rec.get("train_total", 0)
+        cls = rec.get("outcome_class", "?")
+        att = rec.get("n_attempts", 0)
+        ts = rec.get("timestamp", "")
+        lines.append(
+            f"--- Attempt {i}: {name}  ({m}/{t}, {cls}, "
+            f"{att} retries, {ts}) ---")
+        if cls == "partial" and rec.get("code"):
+            code_lines = (rec["code"] or "").split("\n")
+            shown = code_lines[:max_code_lines]
+            lines.append("Code (matched {0}/{1} pairs):".format(m, t))
+            lines.extend(f"  {ln}" for ln in shown)
+            if len(code_lines) > max_code_lines:
+                lines.append(
+                    f"  ...[truncated; {len(code_lines) - max_code_lines}"
+                    f" more lines]")
+        lines.append("")
+    return "\n".join(lines)
+
+
 def _strip_comments_and_strings(code: str) -> str:
     """Replace the body of every comment and string literal with spaces,
     preserving offsets so error messages stay sensible. Lets the safety
@@ -669,7 +721,7 @@ class LearnerExtender:
 
     def _build_prompt(self, puzzle_entry: dict) -> str:
         mech = puzzle_entry.get("mechanical", {}) or {}
-        return _PROMPT_TEMPLATE.format(
+        base = _PROMPT_TEMPLATE.format(
             puzzle_id=puzzle_entry.get("puzzle_id", "?"),
             training_pairs_text=_format_training_pairs(
                 puzzle_entry.get("train_pairs", [])),
@@ -679,6 +731,22 @@ class LearnerExtender:
             avg_size_ratio=mech.get("avg_size_ratio", "?"),
             max_new_colors=mech.get("max_new_colors", "?"),
         )
+        # Warm-start: if the persistence log has prior attempts on this
+        # puzzle, append a "PRIOR ATTEMPTS" block so the LLM iterates
+        # against history instead of relitigating the same wrong
+        # structure each batch (cross-batch trajectory of 4938f0c2
+        # showed proposals stagnating at 1/3 with shifting names but
+        # the same broken shape — see PR #454's verification table).
+        pid = puzzle_entry.get("puzzle_id", "")
+        if pid:
+            try:
+                prior = read_proposal_outcomes(puzzle_id=pid)
+            except Exception:
+                prior = []
+            warm_block = _format_prior_attempts(prior)
+            if warm_block:
+                return base + "\n\n" + warm_block
+        return base
 
     def propose_primitive(self,
                             puzzle_entry: dict,
