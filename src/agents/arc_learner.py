@@ -3316,30 +3316,10 @@ class ARCLearner(LearnerAgent):
     # Auto-generated Phase-0 detector for the place_3x3_blocks_around_markers op,
     # applied by LearnerExtender for puzzle ce22a75a.
     # Each non-zero cell (color 5) becomes the center of a 3x3 block of 1s, truncated to fit grid boundaries. This captures the pattern of expanding points into local regions without changing grid shape.
-    _PLACE_3X3_BLOCKS_AROUND_MARKERS_SEARCH = [
-            {},
-            {
-                    "radius": 2
-            },
-            {
-                    "block_color": 1
-            },
-            {
-                    "block_color": 2
-            },
-            {
-                    "marker_color": 5
-            },
-            {
-                    "marker_color": 3
-            },
-            {
-                    "radius": 1
-            },
-            {
-                    "radius": 3
-            }
-    ]
+    # The op ignores `params`; all original 8 entries dispatched
+    # identically. Collapsed to a single empty entry — see #466 for
+    # the upstream codegen fix that prevents future occurrences.
+    _PLACE_3X3_BLOCKS_AROUND_MARKERS_SEARCH = [{}]
 
     def _solve_place_3x3_blocks_around_markers_puzzle(self,
                                  test_input: List[List[int]],
