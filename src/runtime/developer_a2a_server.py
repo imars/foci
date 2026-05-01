@@ -846,7 +846,10 @@ def main(
     # Refuse-to-bind: non-loopback without auth is a footgun (anyone on
     # the network drives the Developer). The escape hatch exists for
     # CI / local-dev sandboxes; the default is to fail closed.
-    if host != "127.0.0.1" and host != "localhost" and token is None:
+    # `::1` is IPv6 loopback. `localhost` is allowed as a convenience
+    # for IPv4/IPv6-dual-stack dev workflows; operators with a
+    # hostile /etc/hosts have already lost the machine.
+    if host not in {"127.0.0.1", "::1", "localhost"} and token is None:
         if not allow_no_auth:
             raise click.UsageError(
                 f"refusing to bind {host!r} without a bearer token. "

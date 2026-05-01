@@ -22,8 +22,9 @@ Backwards-compatible one-shot:
                                 # **kwargs are forwarded to new_session().
 
 CLI failures from `send()` raise `DeveloperError` subclasses
-(`BackendCalledProcessError`, `BackendTimeoutError`) so an autonomous
-caller can route on the failure mode.
+(`BackendCalledProcessError`, `BackendTimeoutError`,
+`BackendCancelledError`) so an autonomous caller can route on the
+failure mode.
 
 Optional disk persistence: pass `data_dir=...` to persist sessions under
 `<data_dir>/<task_slug>/<session-id>.json`. Sessions without a task_slug
@@ -136,6 +137,15 @@ class BackendCancelledError(DeveloperError):
 
     def __str__(self) -> str:  # noqa: D401
         return f"{self.binary} cancelled"
+
+
+#: Grace period (seconds) given to a child after SIGTERM before SIGKILL,
+#: and after SIGKILL before we move on. Two seconds covers any well-
+#: behaved CLI flushing stdout and exiting; past that the OS reaps
+#: eventually. Used by both `cancel()` (signal path) and `_run`'s
+#: timeout path (to reap the child after kill). Single constant so a
+#: future tuning of the grace doesn't drift across three call sites.
+_CHILD_REAP_GRACE_S: float = 2.0
 
 
 # ---------------------------------------------------------------------------
@@ -777,10 +787,12 @@ class DeveloperAgent:
         (e.g. A2ABackend) it's whatever the backend extracts from the
         wire response.
 
-        Raises `BackendCalledProcessError` on non-zero CLI exit, or
+        Raises `BackendCalledProcessError` on non-zero CLI exit,
         `BackendTimeoutError` if the CLI doesn't return within the
-        configured timeout. Non-CLI backends raise their own subclasses
-        of `DeveloperError`.
+        configured timeout, or `BackendCancelledError` if a concurrent
+        `cancel(session_id)` call SIGTERM/SIGKILL'd the in-flight
+        subprocess. Non-CLI backends raise their own subclasses of
+        `DeveloperError`.
 
         Thread-safety: holds a per-Session lock for the duration of
         the backend call + bookkeeping. Two concurrent calls with the
@@ -1105,12 +1117,12 @@ class DeveloperAgent:
                 )
             except subprocess.TimeoutExpired as e:
                 # Reap the child so we don't leave a zombie around.
-                # Best-effort: a 2s wait covers well-behaved children;
-                # past that we just move on (the OS will clean up
+                # Best-effort: `_CHILD_REAP_GRACE_S` covers well-behaved
+                # children; past that we move on (the OS will clean up
                 # eventually).
                 proc.kill()
                 try:
-                    proc.wait(timeout=2.0)
+                    proc.wait(timeout=_CHILD_REAP_GRACE_S)
                 except subprocess.TimeoutExpired:
                     pass
                 raise BackendTimeoutError(
@@ -1170,14 +1182,23 @@ class DeveloperAgent:
         interrupt, so taking it here would deadlock.
 
         Sequence:
-        1. SIGTERM the child; wait up to 2s for graceful shutdown.
-        2. SIGKILL if still alive; wait up to 2s for the kernel to
-           reap (best-effort; past that we move on).
+        1. SIGTERM the child; wait up to `_CHILD_REAP_GRACE_S` for
+           graceful shutdown.
+        2. SIGKILL if still alive; wait up to `_CHILD_REAP_GRACE_S`
+           for the kernel to reap (best-effort; past that we move on).
 
         The killed Popen's `communicate()` in `_run` then returns with
         a non-zero exit code; `_run` consults `self._cancelled` and
         raises `BackendCancelledError` instead of
         `BackendCalledProcessError`.
+
+        Known race: a cancel that arrives between `subprocess.Popen()`
+        returning and `_run` registering the proc in `_inflight`
+        observes no entry and returns False, even though a child was
+        just spawned for that session. The window is microseconds
+        (one Popen-to-dict-assign in Python). Callers that need
+        guaranteed cancellation should retry until True or the task
+        reaches a terminal state via the executor.
         """
         with self._inflight_lock:
             proc = self._inflight.get(session_id)
@@ -1189,16 +1210,24 @@ class DeveloperAgent:
             self._cancelled[session_id] = True
 
         # Signal + wait happen outside the lock — see the docstring
-        # for why. A 2s grace for SIGTERM is enough for any well-
-        # behaved CLI to flush stdout and exit; past that we
-        # SIGKILL and the kernel reaps shortly after.
-        proc.terminate()
+        # for why. `_CHILD_REAP_GRACE_S` for SIGTERM is enough for any
+        # well-behaved CLI to flush stdout and exit; past that we
+        # SIGKILL and the kernel reaps shortly after. ProcessLookupError
+        # can fire if the child raced past terminate (already exited);
+        # that's a benign success — proc is gone.
         try:
-            proc.wait(timeout=2.0)
+            proc.terminate()
+        except ProcessLookupError:
+            return True
+        try:
+            proc.wait(timeout=_CHILD_REAP_GRACE_S)
         except subprocess.TimeoutExpired:
-            proc.kill()
             try:
-                proc.wait(timeout=2.0)
+                proc.kill()
+            except ProcessLookupError:
+                return True
+            try:
+                proc.wait(timeout=_CHILD_REAP_GRACE_S)
             except subprocess.TimeoutExpired:
                 # Stuck in uninterruptible sleep (rare — usually
                 # happens against a wedged kernel driver). The

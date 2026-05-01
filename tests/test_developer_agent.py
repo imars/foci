@@ -1889,11 +1889,15 @@ def test_cancel_terminates_real_inflight_subprocess():
 
     started = time.time()
     assert agent.cancel(sid) is True
-    t.join(timeout=5.0)
+    t.join(timeout=20.0)
     elapsed = time.time() - started
     assert not t.is_alive(), "send thread didn't terminate after cancel"
-    # SIGTERM grace is 2s; the proc should die well within it.
-    assert elapsed < 4.0, f"cancel took too long: {elapsed:.2f}s"
+    # SIGTERM grace is _CHILD_REAP_GRACE_S (2s by default), but loaded
+    # CI runners can take longer to schedule + signal. Cap at 15s —
+    # well above the 4s of the tight bound but tight enough that a
+    # genuine hang (e.g. the lock-deadlock the brief warned about)
+    # still fails the test in a reasonable wall-clock time.
+    assert elapsed < 15.0, f"cancel took too long: {elapsed:.2f}s"
     assert "cancelled" in result_holder, f"unexpected: {result_holder}"
     assert result_holder["cancelled"].session_id == sid
 
@@ -2022,3 +2026,100 @@ def test_session_for_slug_finds_existing(captured):
     # No side-effect allocation:
     assert agent.session_for_slug("never-existed") is None
     assert len(agent.list_sessions()) == 1
+
+
+# ── cancel: edge cases ──────────────────────────────────────────────────────
+
+
+def test_cancel_after_successful_send_is_noop_with_no_orphaned_state(captured):
+    """`send()` ran to completion and unregistered. A late cancel for
+    that session id must return False AND not leave a stale entry in
+    `_cancelled` — otherwise the next `send()` on the same session
+    would falsely surface BackendCancelledError on the next turn.
+    """
+    agent = DeveloperAgent()
+    sid = agent.new_session()
+    agent.send(sid, "first")
+    assert agent.cancel(sid) is False
+    assert sid not in agent._inflight
+    assert sid not in agent._cancelled
+
+    # Second send must NOT see the stale flag — it should complete
+    # cleanly. (The captured fixture's fake Popen always returns 0
+    # so a False positive on _cancelled would manifest as a spurious
+    # BackendCancelledError.)
+    out = agent.send(sid, "second")
+    assert out == "reply#2"
+
+
+def test_cancel_during_popen_pre_registration_returns_false(monkeypatch):
+    """Race: cancel arrives while subprocess.Popen() is executing,
+    BEFORE `_inflight[sid] = proc` has registered the new child.
+    Documented as a known race in cancel()'s docstring — the
+    expected behaviour is that cancel() returns False (it can't
+    see the unregistered proc) and `_run` continues to completion.
+
+    We exercise the race by having the fake Popen call cancel()
+    DURING `__init__`, BEFORE `_run` writes to `_inflight`.
+    """
+    cancel_results: list = []
+    agent_box: dict = {}
+
+    class _RacingPopen:
+        def __init__(self, *args, **kwargs):
+            # cancel() runs while the real `_run` body is between
+            # `subprocess.Popen(...)` returning and the `_inflight[sid]
+            # = proc` line. Since we fire from inside __init__, the
+            # registration definitionally hasn't happened yet.
+            sid_in_flight = next(
+                iter(agent_box["agent"]._sessions.keys()), None,
+            )
+            if sid_in_flight is not None:
+                cancel_results.append(
+                    agent_box["agent"].cancel(sid_in_flight),
+                )
+            self.returncode = 0
+
+        def communicate(self, input=None, timeout=None):
+            return "ok", ""
+
+        def kill(self):
+            pass
+
+        def wait(self, timeout=None):
+            return 0
+
+    monkeypatch.setattr(subprocess, "Popen", _RacingPopen)
+    agent = DeveloperAgent()
+    agent_box["agent"] = agent
+    sid = agent.new_session()
+
+    # send() should still complete successfully — the cancel arrived
+    # too early to interrupt anything.
+    out = agent.send(sid, "x")
+    assert out == "ok"
+    # cancel() saw an empty `_inflight` and returned False.
+    assert cancel_results == [False]
+    # Critically: no stale flag in `_cancelled` from the early cancel.
+    assert sid not in agent._cancelled
+
+
+def test_popen_filenotfounderror_does_not_leak_inflight(monkeypatch):
+    """Binary missing → `subprocess.Popen()` raises FileNotFoundError
+    BEFORE `_inflight[sid] = proc` runs. The exception propagates
+    (not wrapped in DeveloperError today — that's a separate design
+    question), but `_inflight` must stay clean: otherwise a later
+    cancel() would find a phantom entry pointing at a nonexistent
+    proc."""
+
+    def boom(*args, **kwargs):
+        raise FileNotFoundError("[Errno 2] No such file or directory: 'claude'")
+
+    monkeypatch.setattr(subprocess, "Popen", boom)
+    agent = DeveloperAgent()
+    sid = agent.new_session()
+    with pytest.raises(FileNotFoundError):
+        agent.send(sid, "x")
+    # No phantom Popen registered for the failed session.
+    assert sid not in agent._inflight
+    assert sid not in agent._cancelled

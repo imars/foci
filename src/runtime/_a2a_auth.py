@@ -25,20 +25,24 @@ with response-time observability can't recover the token byte-by-byte.
 from __future__ import annotations
 
 import hmac
-from typing import Iterable, Optional
+from typing import Iterable, Mapping, Optional
 
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
 
-#: Paths that bypass auth. The well-known agent-card endpoint MUST stay
-#: public — clients fetch it to discover that auth is required in the
-#: first place. Keep this list short and explicit; anything outside
-#: requires a valid bearer token.
-_PUBLIC_PATHS: frozenset[str] = frozenset({
-    "/.well-known/agent-card.json",
-})
+#: Method-scoped paths that bypass auth. The well-known agent-card
+#: endpoint MUST stay public on GET (and HEAD for cache probes) —
+#: clients fetch it to discover that auth is required in the first
+#: place. Anything else (POST/PUT/DELETE/PATCH on the same path, or
+#: any method on a different path) flows through the bearer check.
+#: Add an entry here ONLY for endpoints that must be reachable BEFORE
+#: the client knows the token (i.e. discovery / well-known URIs);
+#: never bypass auth for any endpoint that handles session data.
+_PUBLIC_PATHS: Mapping[str, frozenset[str]] = {
+    "/.well-known/agent-card.json": frozenset({"GET", "HEAD"}),
+}
 
 
 class BearerAuthMiddleware(BaseHTTPMiddleware):
@@ -53,14 +57,17 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
         app,
         *,
         token: str,
-        public_paths: Iterable[str] = _PUBLIC_PATHS,
+        public_paths: Mapping[str, Iterable[str]] = _PUBLIC_PATHS,
     ) -> None:
         super().__init__(app)
         self._token = token
-        self._public = frozenset(public_paths)
+        self._public: Mapping[str, frozenset[str]] = {
+            path: frozenset(methods) for path, methods in public_paths.items()
+        }
 
     async def dispatch(self, request: Request, call_next) -> Response:
-        if request.url.path in self._public:
+        allowed_methods = self._public.get(request.url.path)
+        if allowed_methods is not None and request.method in allowed_methods:
             return await call_next(request)
 
         provided = _extract_bearer(request.headers.get("authorization"))
@@ -81,20 +88,32 @@ def _extract_bearer(header_value: Optional[str]) -> Optional[str]:
     """Pull `<token>` out of an `Authorization: Bearer <token>` header.
 
     Returns None for any shape we don't accept (missing header, wrong
-    scheme, empty token). Case-insensitive on the scheme name per
-    RFC 6750. Strips one space after the scheme and rejects extra
-    whitespace runs — a `Bearer  x` with two spaces is a malformed
-    client, not an attack we care to accommodate.
+    scheme, empty token, or extra whitespace). Case-insensitive on the
+    scheme name per RFC 6750. Requires exactly one ASCII space between
+    `Bearer` and the token; `Bearer  x` (double space), `Bearer x ` /
+    ` Bearer x` (leading/trailing whitespace), or `Bearer x y` (token
+    containing whitespace) all return None — these are malformed
+    clients, not requests we accommodate. Returning the trimmed form
+    would silently accept variants and weaken the constant-time
+    comparison guarantee against the configured token.
     """
     if not header_value:
         return None
-    parts = header_value.split(" ", 1)
+    # RFC 6750: "Bearer" SP token68. token68 is `[A-Za-z0-9._~+/-]+=*`
+    # — no whitespace. We accept the more permissive "any non-empty
+    # non-whitespace token" since the actual comparison is constant-
+    # time against the configured value. The strict shape gate is
+    # what matters: leading/trailing whitespace and multi-space runs
+    # are all rejected here so the only thing that varies between a
+    # valid request and a near-miss is the token bytes themselves.
+    if header_value != header_value.strip():
+        return None
+    parts = header_value.split(" ")
     if len(parts) != 2:
         return None
     scheme, token = parts
     if scheme.lower() != "bearer":
         return None
-    token = token.strip()
     if not token:
         return None
     return token

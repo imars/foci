@@ -1002,12 +1002,12 @@ async def test_jsonrpc_endpoint_rejects_wrong_token(tmp_path):
 
 @pytest.mark.asyncio
 async def test_jsonrpc_endpoint_accepts_correct_token(tmp_path):
-    """The right token gets past the auth gate. We don't probe the
-    JSON-RPC method itself (covered elsewhere); we just want to see
-    that the middleware steps aside — anything other than 401 means
-    the auth check passed and the request reached the JSON-RPC
-    handler. SDK responds 200 with a JSON-RPC error for an empty
-    envelope, which is fine for this assertion."""
+    """The right token gets past the auth gate AND reaches the
+    JSON-RPC handler. We don't probe the method itself (covered
+    elsewhere); we want a 200 with a recognizable JSON-RPC envelope
+    proving the request flowed through middleware and the SDK's
+    request handler shaped a response — `!= 401` would also pass on
+    a 500 from a downstream crash, hiding regressions."""
     dev = _developer_in(tmp_path)
     app = build_app(
         dev, host="127.0.0.1", port=10001, bearer_token="s3cret",
@@ -1018,7 +1018,14 @@ async def test_jsonrpc_endpoint_accepts_correct_token(tmp_path):
         headers={"Authorization": "Bearer s3cret"},
     ) as client:
         resp = await client.post("/", json={"jsonrpc": "2.0", "id": 1})
-    assert resp.status_code != 401
+    assert resp.status_code == 200
+    payload = resp.json()
+    # JSON-RPC 2.0 envelope: either {result: ...} or {error: ...}.
+    # Sending an empty envelope means the SDK rejects it with an
+    # error — that's fine; what matters is that the handler
+    # produced a JSON-RPC-shaped response instead of a 500/auth
+    # rejection.
+    assert "jsonrpc" in payload or "error" in payload
 
 
 @pytest.mark.asyncio
@@ -1104,6 +1111,85 @@ def test_main_rejects_both_token_args(tmp_path):
     )
     assert result.exit_code != 0
     assert "mutually exclusive" in result.output
+
+
+# ── auth: Authorization header parser shape ─────────────────────────────────
+
+
+@pytest.mark.parametrize("header,reason", [
+    ("", "empty header"),
+    ("Bearer", "scheme without token (no space)"),
+    ("Basic xyz", "wrong scheme"),
+    ("Bearer ", "trailing space, empty token"),
+    (" Bearer foo", "leading whitespace"),
+    ("Bearer  foo", "double space (lenient parse would accept 'foo' — must reject)"),
+    ("Bearer foo ", "trailing whitespace after token"),
+    ("Bearer foo bar", "token containing whitespace (multi-word)"),
+])
+def test_extract_bearer_rejects_malformed_headers(header, reason):
+    """The parser must reject every shape that isn't exactly
+    `Bearer <token>` with one ASCII space and no surrounding
+    whitespace. Pinning every malformed shape so a future regression
+    that loosens the parser surfaces here."""
+    from src.runtime._a2a_auth import _extract_bearer
+    assert _extract_bearer(header) is None, f"should reject: {reason}"
+
+
+@pytest.mark.parametrize("header,expected", [
+    ("Bearer s3cret", "s3cret"),
+    # Case-insensitive scheme name per RFC 6750.
+    ("bearer s3cret", "s3cret"),
+    ("BEARER s3cret", "s3cret"),
+    ("BeArEr s3cret", "s3cret"),
+])
+def test_extract_bearer_accepts_well_formed(header, expected):
+    """Well-formed `Bearer <token>` is accepted; scheme name match
+    is case-insensitive but the token is not normalised."""
+    from src.runtime._a2a_auth import _extract_bearer
+    assert _extract_bearer(header) == expected
+
+
+@pytest.mark.asyncio
+async def test_jsonrpc_endpoint_rejects_lowercase_bearer_with_wrong_token(tmp_path):
+    """End-to-end: a request with `Authorization: bearer wrong`
+    (lowercase scheme + wrong token) reaches the middleware and is
+    rejected with 401. Pins that scheme-name-case-insensitivity
+    doesn't accidentally bypass the comparison.
+    """
+    dev = _developer_in(tmp_path)
+    app = build_app(
+        dev, host="127.0.0.1", port=10001, bearer_token="s3cret",
+    )
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://127.0.0.1:10001",
+        headers={"Authorization": "bearer wrong"},
+    ) as client:
+        resp = await client.post("/", json={"jsonrpc": "2.0", "id": 1})
+    assert resp.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_well_known_agent_card_rejects_non_get_methods_under_auth(tmp_path):
+    """The public-path bypass is method-scoped: only GET/HEAD on the
+    agent-card path skip auth. POST/PUT/DELETE on the same path go
+    through the bearer check. Today the route handler doesn't accept
+    those methods anyway (they'll 405), but the middleware must fail
+    closed before the routing layer — so a future change can't
+    accidentally expose a sensitive handler at the same path.
+    """
+    dev = _developer_in(tmp_path)
+    app = build_app(
+        dev, host="127.0.0.1", port=10001, bearer_token="s3cret",
+    )
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://127.0.0.1:10001",
+    ) as client:
+        # POST without auth → 401 (NOT 405). The middleware fails
+        # closed before the router can decide POST is unsupported.
+        resp = await client.post("/.well-known/agent-card.json", json={})
+    assert resp.status_code == 401
 
 
 # ── executor: cancel() interrupts in-flight send and emits CANCELED ─────────
@@ -1265,6 +1351,14 @@ async def test_executor_swallows_cancelled_error_no_double_status(tmp_path):
     assert all(
         e.status.state != _TS.TASK_STATE_FAILED for e in status_events
     ), f"saw FAILED in {[e.status.state for e in status_events]}"
+    # The cancel() path on the executor's other arm is what emits
+    # CANCELED. If execute() ALSO emitted CANCELED, the client would
+    # see two terminal statuses for one task — same double-status bug
+    # in a different shape. The BackendCancelledError arm must be
+    # silent.
+    assert all(
+        e.status.state != _TS.TASK_STATE_CANCELED for e in status_events
+    ), f"execute() leaked CANCELED: {[e.status.state for e in status_events]}"
 
 
 @pytest.mark.asyncio
