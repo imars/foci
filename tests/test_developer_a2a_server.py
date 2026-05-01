@@ -40,6 +40,7 @@ from a2a.types.a2a_pb2 import (
 
 from src.agents.developer import (
     BackendCalledProcessError,
+    Chunk,
     DeveloperAgent,
 )
 from src.runtime.developer_a2a_server import (
@@ -125,6 +126,52 @@ async def _execute_and_drain(executor, ctx) -> List[object]:
         await queue.close()
 
 
+def _patch_send_stream(dev, *, side_effect=None, return_value=None, chunks=None):
+    """Phase 4 test adapter — patches `dev.send_stream` (async iterator)
+    with a fake that mirrors the previous `dev.send` (sync string) shape.
+
+    Why this exists: the executor moved from `await asyncio.to_thread(
+    dev.send, sid, prompt)` to `async for chunk in dev.send_stream(sid,
+    prompt)`. Tests that previously did `patch.object(dev, "send",
+    side_effect=...)` need an async-generator equivalent. This helper
+    keeps the diff mechanical.
+
+    Three modes:
+    - `side_effect=fn` — `fn(sid, prompt) -> str` runs once per call;
+      the returned string becomes one Chunk. If `fn` raises, the
+      exception propagates from the async generator (consumed by the
+      executor's `async for`).
+    - `return_value="ok"` — yields one Chunk with that text on every call.
+    - `chunks=["a", "b"]` — yields N Chunks per call, exercising the
+      multi-chunk executor path that Phase 4 wires up.
+
+    Multiple modes raise; pass exactly one.
+    """
+    set_modes = sum(
+        x is not None for x in (side_effect, return_value, chunks)
+    )
+    if set_modes != 1:
+        raise ValueError(
+            "_patch_send_stream takes exactly one of side_effect / "
+            "return_value / chunks"
+        )
+
+    if side_effect is not None:
+        async def fake_stream(sid, prompt):
+            text = side_effect(sid, prompt)  # may raise
+            yield Chunk(text=text)
+    elif return_value is not None:
+        async def fake_stream(sid, prompt):
+            yield Chunk(text=return_value)
+    else:
+        # chunks is not None
+        async def fake_stream(sid, prompt):
+            for c in chunks:
+                yield Chunk(text=c)
+
+    return patch.object(dev, "send_stream", side_effect=fake_stream)
+
+
 # ── agent card ──────────────────────────────────────────────────────────────
 
 
@@ -168,7 +215,7 @@ async def test_executor_first_turn_allocates_session_keyed_by_context(tmp_path):
         captured.append((sid, prompt))
         return f"reply for {prompt!r}"
 
-    with patch.object(dev, "send", side_effect=fake_send):
+    with _patch_send_stream(dev, side_effect=fake_send):
         executor = DeveloperAgentExecutor(dev)
 
         task_id = "11111111-1111-1111-1111-111111111111"
@@ -195,14 +242,28 @@ async def test_executor_first_turn_allocates_session_keyed_by_context(tmp_path):
     assert type_names[0] == "Task"
     assert "TaskStatusUpdateEvent" in type_names
     assert "TaskArtifactUpdateEvent" in type_names
-    # The artifact's text Part carries the Developer's reply verbatim.
+    # Phase 4 wire shape: N chunk artifact events (append=True,
+    # last_chunk=False) followed by exactly one terminal frame
+    # (append=True, last_chunk=True, empty parts). The fake_send patch
+    # yields one Chunk per call, so this test sees N=1 chunk event +
+    # 1 terminal frame = 2 total. Concatenating the text Parts of the
+    # non-terminal events gives the full response.
     artifact_events = [
         e for e in events if type(e).__name__ == "TaskArtifactUpdateEvent"
     ]
-    assert len(artifact_events) == 1
-    assert artifact_events[0].artifact.parts[0].text == (
-        "reply for 'hello world'"
+    chunk_events = [e for e in artifact_events if not e.last_chunk]
+    terminal_events = [e for e in artifact_events if e.last_chunk]
+    assert len(terminal_events) == 1, (
+        f"expected exactly one last_chunk=True terminal frame; "
+        f"got {len(terminal_events)}"
     )
+    assert terminal_events[0].artifact.parts == [], (
+        "terminal frame should have empty parts (signals end-of-stream)"
+    )
+    streamed_text = "".join(
+        ev.artifact.parts[0].text for ev in chunk_events
+    )
+    assert streamed_text == "reply for 'hello world'"
     # Final status is COMPLETED — terminal.
     from a2a.types.a2a_pb2 import TaskState as _TS
     status_events = [
@@ -230,7 +291,7 @@ async def test_executor_second_turn_finds_existing_session_by_context_id(tmp_pat
         captured.append((sid, prompt))
         return "ok"
 
-    with patch.object(dev, "send", side_effect=fake_send):
+    with _patch_send_stream(dev, side_effect=fake_send):
         executor = DeveloperAgentExecutor(dev)
         # Fresh A2A task_id, same context_id as pre-allocated Session.
         new_a2a_task_id = "77777777-7777-7777-7777-777777777777"
@@ -267,7 +328,7 @@ async def test_executor_backend_failure_marks_task_failed(tmp_path):
             session_id=sid,
         )
 
-    with patch.object(dev, "send", side_effect=boom):
+    with _patch_send_stream(dev, side_effect=boom):
         executor = DeveloperAgentExecutor(dev)
 
         task_id = "33333333-3333-3333-3333-333333333333"
@@ -314,7 +375,7 @@ async def test_executor_fresh_context_allocates_new_session(tmp_path):
         captured.append((sid, prompt))
         return "ack"
 
-    with patch.object(dev, "send", side_effect=fake_send):
+    with _patch_send_stream(dev, side_effect=fake_send):
         executor = DeveloperAgentExecutor(dev)
         a2a_task_id = "55555555-5555-5555-5555-555555555555"
         msg = _user_message(
@@ -340,7 +401,7 @@ async def test_executor_default_cwd_propagates_to_session(tmp_path):
     the spawned CLI subprocess runs in the right directory."""
     dev = _developer_in(tmp_path)
 
-    with patch.object(dev, "send", return_value="ok"):
+    with _patch_send_stream(dev, return_value="ok"):
         executor = DeveloperAgentExecutor(dev, default_cwd="/srv/work")
         a2a_task_id = "66666666-6666-6666-6666-666666666666"
         msg = _user_message(
@@ -360,7 +421,7 @@ async def test_executor_default_cwd_none_means_inherit(tmp_path):
     pre-flag behaviour."""
     dev = _developer_in(tmp_path)
 
-    with patch.object(dev, "send", return_value="ok"):
+    with _patch_send_stream(dev, return_value="ok"):
         executor = DeveloperAgentExecutor(dev)  # default_cwd=None
         a2a_task_id = "77777777-7777-7777-7777-777777777777"
         msg = _user_message(
@@ -411,7 +472,7 @@ async def test_executor_normalises_empty_context_to_none_at_call_site(tmp_path):
     # in-init builder runs only on first read, so we monkey-patch
     # the attribute instead).
     with patch.object(dev, "find_or_new", side_effect=spy), \
-         patch.object(dev, "send", return_value="ok"):
+         _patch_send_stream(dev, return_value="ok"):
         executor = DeveloperAgentExecutor(dev)
         msg = _user_message("hi", task_id="dddddddd-dddd-dddd-dddd-dddddddddddd")
         ctx = _make_ctx(msg, task_id="dddddddd-dddd-dddd-dddd-dddddddddddd",
@@ -439,7 +500,7 @@ async def test_executor_whitespace_prompt_marked_failed(tmp_path):
         captured.append((sid, prompt))
         return "should not run"
 
-    with patch.object(dev, "send", side_effect=fake_send):
+    with _patch_send_stream(dev, side_effect=fake_send):
         executor = DeveloperAgentExecutor(dev)
         msg = _user_message(
             "   \t\n  ", task_id="cccccccc-cccc-cccc-cccc-cccccccccccc",
@@ -555,3 +616,120 @@ async def test_well_known_agent_card_endpoint(tmp_path):
     # Streaming flag is the only true capability we ship in this PR.
     assert payload["capabilities"]["streaming"] is True
     assert payload["capabilities"].get("pushNotifications", False) is False
+
+
+# ── Phase 4: streaming wire shape ───────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_executor_streams_multiple_chunks_as_distinct_artifact_events(
+    tmp_path,
+):
+    """Phase 4's load-bearing test: when `developer.send_stream` yields
+    N chunks, the executor emits N distinct `TaskArtifactUpdateEvent`s
+    (each with `append=True, last_chunk=False`) plus one terminal frame
+    (`append=True, last_chunk=True`, empty parts). This is what a
+    streaming A2A client sees on the wire — `artifact_update` events
+    arriving as the model produces tokens, not all at once after the
+    full turn completes.
+
+    Pre-Phase-4 the executor emitted exactly one artifact_update with
+    the full response; this test pins the new behaviour as the
+    contract Phase 5 (long-lived) and any future phase must preserve.
+    """
+    dev = _developer_in(tmp_path)
+
+    with _patch_send_stream(dev, chunks=["alpha\n", "beta\n", "gamma"]):
+        executor = DeveloperAgentExecutor(dev)
+        task_id = "55555555-5555-5555-5555-555555555555"
+        msg = _user_message("p", task_id=task_id, context_id="ctx-stream")
+        ctx = _make_ctx(msg, task_id=task_id, context_id="ctx-stream")
+        events = await _execute_and_drain(executor, ctx)
+
+    artifact_events = [
+        e for e in events if type(e).__name__ == "TaskArtifactUpdateEvent"
+    ]
+    chunk_events = [e for e in artifact_events if not e.last_chunk]
+    terminal_events = [e for e in artifact_events if e.last_chunk]
+
+    # 3 chunks emitted → 3 chunk artifact events on the wire.
+    assert len(chunk_events) == 3, (
+        f"expected 3 chunk events (one per yield); got {len(chunk_events)}"
+    )
+    assert [ev.artifact.parts[0].text for ev in chunk_events] == [
+        "alpha\n", "beta\n", "gamma",
+    ]
+    # Each chunk event must carry append=True so the client's coalescer
+    # appends to the same artifact instead of replacing it.
+    assert all(ev.append for ev in chunk_events)
+    assert all(not ev.last_chunk for ev in chunk_events)
+
+    # Exactly one terminal frame with empty parts.
+    assert len(terminal_events) == 1
+    assert terminal_events[0].append is True
+    assert terminal_events[0].last_chunk is True
+    assert list(terminal_events[0].artifact.parts) == []
+
+    # Status sequence ends with COMPLETED.
+    from a2a.types.a2a_pb2 import TaskState as _TS
+    status_events = [
+        e for e in events if type(e).__name__ == "TaskStatusUpdateEvent"
+    ]
+    assert status_events[-1].status.state == _TS.TASK_STATE_COMPLETED
+
+
+@pytest.mark.asyncio
+async def test_executor_partial_then_error_keeps_emitted_chunks_and_fails(
+    tmp_path,
+):
+    """When `send_stream` raises mid-stream (BackendCalledProcessError
+    after some chunks), the chunks already emitted as `artifact_update`
+    events stay visible to the client (A2A artifacts are append-only)
+    and the terminal status is FAILED — no terminal `last_chunk=True`
+    frame, no COMPLETED.
+
+    Design doc §3.3 / §4.2 partial-then-error semantics. This is the
+    consumer-side proof of the executor's exception handling that
+    matches what `_run_stream` produces in Phase 2.
+    """
+    from src.agents.developer import Chunk as _Chunk
+
+    async def fake_stream(sid, prompt):
+        yield _Chunk(text="partial-1\n")
+        yield _Chunk(text="partial-2\n")
+        raise BackendCalledProcessError(
+            binary="claude",
+            returncode=1,
+            stderr="boom",
+            stdout="",
+            session_id=sid,
+        )
+
+    dev = _developer_in(tmp_path)
+    with patch.object(dev, "send_stream", side_effect=fake_stream):
+        executor = DeveloperAgentExecutor(dev)
+        task_id = "66666666-6666-6666-6666-666666666666"
+        msg = _user_message("p", task_id=task_id, context_id="ctx-partial")
+        ctx = _make_ctx(msg, task_id=task_id, context_id="ctx-partial")
+        events = await _execute_and_drain(executor, ctx)
+
+    artifact_events = [
+        e for e in events if type(e).__name__ == "TaskArtifactUpdateEvent"
+    ]
+    # Two chunk events emitted before the error; partial-stream stays.
+    chunk_events = [e for e in artifact_events if not e.last_chunk]
+    assert len(chunk_events) == 2
+    assert [ev.artifact.parts[0].text for ev in chunk_events] == [
+        "partial-1\n", "partial-2\n",
+    ]
+    # No terminal `last_chunk=True` frame on the FAILED path — the
+    # FAILED status update is the wire signal.
+    assert all(not e.last_chunk for e in artifact_events)
+
+    # Final status is FAILED, not COMPLETED. The status message carries
+    # the BackendCalledProcessError tail.
+    from a2a.types.a2a_pb2 import TaskState as _TS
+    status_events = [
+        e for e in events if type(e).__name__ == "TaskStatusUpdateEvent"
+    ]
+    assert status_events[-1].status.state == _TS.TASK_STATE_FAILED

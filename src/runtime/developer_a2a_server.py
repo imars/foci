@@ -61,6 +61,7 @@ import asyncio
 import logging
 from pathlib import Path
 from typing import Optional
+from uuid import uuid4
 
 import click
 import uvicorn
@@ -203,17 +204,38 @@ class DeveloperAgentExecutor(AgentExecutor):
 
         await updater.update_status(TaskState.TASK_STATE_WORKING)
 
+        # Pin a single artifact_id for the entire turn so the SDK's
+        # append-coalescing works: append=True asks the consumer to
+        # extend the artifact with this id rather than allocate a new
+        # one. Without this, every add_artifact() call below would
+        # auto-generate a fresh id and the SDK would log
+        # "append=True for nonexistent artifact" + drop the chunk.
+        artifact_id = uuid4().hex
+
         try:
-            # `DeveloperAgent.send` is synchronous and blocks for the
-            # CLI subprocess's full turn (potentially minutes). Punt
-            # to a worker thread so async clients streaming on the
-            # event queue don't stall. `DeveloperAgent.send` itself
-            # takes a per-Session lock so two concurrent A2A turns
-            # against the same context_id don't corrupt the CLI's
-            # session-store JSONL by interleaving writes.
-            response = await asyncio.to_thread(
-                self.developer.send, sid, prompt,
-            )
+            # Phase 4: stream chunks live as the Developer's backend
+            # produces them. Each chunk surfaces to the A2A client as
+            # its own `artifact_update` event with `append=True,
+            # last_chunk=False`; the terminal frame below marks the
+            # response complete with `last_chunk=True`. Pre-streaming
+            # clients consuming sync `agent.send` still see the same
+            # final-string aggregation — the Phase 1 protocol stub
+            # preserved that contract.
+            #
+            # `DeveloperAgent.send_stream` is async-native; no
+            # `asyncio.to_thread` punt needed. The agent still holds a
+            # per-Session lock for the duration of the stream so two
+            # concurrent A2A turns against the same context_id don't
+            # corrupt the CLI's session-store JSONL by interleaving
+            # writes.
+            async for chunk in self.developer.send_stream(sid, prompt):
+                await updater.add_artifact(
+                    artifact_id=artifact_id,
+                    parts=[Part(text=chunk.text)],
+                    name="developer_response",
+                    append=True,
+                    last_chunk=False,
+                )
         except UnknownSessionError as e:
             # Under `find_or_new` the session was just allocated, so
             # this only fires if a concurrent close raced the send.
@@ -233,6 +255,11 @@ class DeveloperAgentExecutor(AgentExecutor):
             logger.warning(
                 "A2A turn failed on session %s: %s", sid, e,
             )
+            # Partial-then-error: chunks already emitted via
+            # `add_artifact(append=True)` stay visible to the client.
+            # A2A artifacts are append-only, so FAILED is the
+            # right terminal state without rolling back the partial
+            # output. Design doc §3.3 / §4.2.
             await updater.failed(
                 message=new_text_message(
                     str(e),
@@ -242,9 +269,9 @@ class DeveloperAgentExecutor(AgentExecutor):
             )
             return
         except Exception as e:  # noqa: BLE001 — boundary
-            # Catch-all for anything `developer.send` may surface that
-            # isn't a known DeveloperError subclass (KeyError from a
-            # backend lookup, OSError during _persist, …). Without
+            # Catch-all for anything `developer.send_stream` may surface
+            # that isn't a known DeveloperError subclass (KeyError from
+            # a backend lookup, OSError during _persist, …). Without
             # this, the SDK's outer producer catches and marks the
             # task FAILED with the raw exception's repr; routing
             # through `updater.failed()` lets us emit a controlled
@@ -261,9 +288,18 @@ class DeveloperAgentExecutor(AgentExecutor):
             )
             return
 
+        # Terminal artifact frame so the client knows the response is
+        # done. `last_chunk=True` with empty parts is the wire signal
+        # the SDK's streaming clients use to coalesce the appended
+        # chunks into one logical artifact. Same artifact_id as the
+        # chunks above so the terminal frame is recognised as their
+        # last_chunk marker, not a separate artifact.
         await updater.add_artifact(
-            parts=[Part(text=response)],
+            artifact_id=artifact_id,
+            parts=[],
             name="developer_response",
+            append=True,
+            last_chunk=True,
         )
         # Each A2A Task wraps exactly one Developer turn (see module
         # docstring on the multi-turn pattern). COMPLETED is correct
