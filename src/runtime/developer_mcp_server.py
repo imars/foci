@@ -820,6 +820,36 @@ def _ssrf_check_a2a_url(a2a_url: str, allow_local: bool) -> Optional[str]:
     1. Parse + scheme (always enforced — file:// is never an A2A peer).
     2. Host present (always enforced).
     3. DNS resolution + IP-range check (skipped under allow_local).
+
+    Known limitations (defense-in-depth gaps to close in a future PR):
+
+    * **DNS-rebind TOCTOU**: this helper resolves the host once via
+      `socket.getaddrinfo`, but the actual HTTP request inside
+      `A2ABackend.send` re-resolves the same hostname when httpx
+      connects. An attacker controlling a public-facing DNS record can
+      return a public IP for the guard's lookup (passing) and a private
+      IP for the connection (bypass). The mixed-record check inside
+      `_resolve_to_ips` only catches single-resolution rebinds. To
+      close this fully, the guard would need to (a) resolve once here,
+      (b) hand the resolved IP literal to httpx via a custom transport
+      or `connect_to`-style override, and (c) preserve the original
+      `Host:` header so TLS certificate validation still works.
+
+    * **HTTP redirect bypass**: this helper validates the URL handed
+      to it. If the A2A peer at a validated public URL returns a 3xx
+      redirect to `http://169.254.169.254/...`, the SSRF guard is
+      bypassed unless httpx refuses to follow it. The current
+      `A2ABackend` relies on httpx's *default* `follow_redirects=False`
+      — it doesn't pass the kwarg explicitly. A future hardening pass
+      should pin that explicitly on the AsyncClient AND add an
+      `event_hooks` `request` hook that re-runs `_ssrf_check_a2a_url`
+      on every outgoing URL.
+
+    Both gaps live in `src/agents/a2a_backend.py`, not here. Tracked
+    for a follow-up PR; in the meantime, operators running this in an
+    environment with potentially adversarial prompts should pair this
+    application-level guard with an egress firewall that blocks RFC1918
+    + link-local destinations regardless of DNS.
     """
     try:
         parsed = urlparse(a2a_url)

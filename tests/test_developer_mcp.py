@@ -1365,3 +1365,198 @@ def test_ssrf_check_allow_local_does_not_relax_host_required_check():
     err = helper("http:///foo", allow_local=True)
     assert err is not None
     assert "no host" in err.lower()
+
+
+def test_ssrf_check_dns_rebind_mixed_records_refused(monkeypatch):
+    """Hostname resolving to BOTH a public IP AND a private IP must be
+    refused — that's the canonical DNS-rebind bypass vector.
+
+    The helper's docstring claims defense against this ('we check every
+    record returned and refuse if ANY is private'). Pin it with a test
+    that monkeypatches `getaddrinfo` to return mixed records so the
+    contract can't silently regress.
+    """
+    import socket as _socket
+    from src.runtime import developer_mcp_server as srv
+
+    def fake_getaddrinfo(host, port, *args, **kwargs):
+        # Public IPv4 first, then RFC1918. Real attacker scenario: the
+        # remote DNS returns both records and the connecting client
+        # picks one — picking the private one is the bypass.
+        return [
+            (_socket.AF_INET, _socket.SOCK_STREAM, 0, "",
+             ("93.184.216.34", 0)),
+            (_socket.AF_INET, _socket.SOCK_STREAM, 0, "",
+             ("10.0.0.1", 0)),
+        ]
+
+    monkeypatch.setattr(srv.socket, "getaddrinfo", fake_getaddrinfo)
+    err = developer_mcp_server._ssrf_check_a2a_url(
+        "http://attacker-rebind.example.com/", allow_local=False,
+    )
+    assert err is not None, "mixed public+private DNS records must refuse"
+    assert "10.0.0.1" in err, (
+        f"refusal must cite the private IP; got: {err!r}"
+    )
+
+
+def test_ssrf_check_alt_ip_encodings_to_loopback_refused():
+    """Pin the helper's behavior on alternative IPv4 encodings that
+    decode to loopback (127.0.0.0/8). The threat model: if any of
+    these slip past the guard but `getaddrinfo` later decodes them
+    to 127.0.0.1 inside httpx, that's an SSRF bypass.
+
+    `ipaddress.ip_address()` rejects these (strict dotted-decimal).
+    The helper then falls through to `socket.getaddrinfo`, which on
+    most Unix platforms accepts and decodes them via `inet_aton`.
+    Each of the forms below has been observed to decode to 127.0.0.1
+    on this codebase's CI (Linux + macOS). The helper MUST refuse
+    them all.
+
+    Notable absence: `0177.0.0.1` (leading-zero "octal" form). On
+    glibc `inet_aton` decodes leading-zero octets as octal, so
+    0177→127. On macOS's `inet_aton`, leading zeros are silently
+    treated as DECIMAL, so 0177→177 (a different public IP, not a
+    bypass to loopback). That platform variance means the form isn't
+    a reliable cross-platform attack and we don't pin it here. If
+    the deployment platform changes, revisit.
+    """
+    helper = developer_mcp_server._ssrf_check_a2a_url
+    encoded_loopback_urls = [
+        "http://2130706433/",     # decimal-as-int → 127.0.0.1
+        "http://0x7f.0.0.1/",      # hex first octet → 127.0.0.1
+        "http://127.1/",           # short form → 127.0.0.1
+    ]
+    for url in encoded_loopback_urls:
+        err = helper(url, allow_local=False)
+        assert err is not None, (
+            f"{url} bypassed the SSRF guard. getaddrinfo decoded it "
+            f"to a private IP but the helper let it through, which "
+            f"means a real SSRF can reach loopback through this URL "
+            f"shape."
+        )
+        # Refusal must cite the loopback range so the message is
+        # actionable and not just generic "did not resolve".
+        assert (
+            "127.0.0.1" in err
+            or "private/loopback/link-local" in err
+        ), (
+            f"refusal for {url} should cite the resolved private IP; "
+            f"got: {err!r}"
+        )
+
+
+def test_a2a_spawn_allow_local_permits_rfc1918_too(
+    reset_sub_developer, monkeypatch,
+):
+    """`allow_local=True` should relax IP-range checks for RFC1918
+    (e.g. 10.0.0.1, 192.168.x.x) and link-local (169.254.x.x), not
+    just loopback. Common targets: dev VPNs, Tailscale-style overlays.
+    """
+    from src.agents import a2a_backend as a2a_module
+
+    constructed = []
+
+    class StubA2A:
+        def __init__(self, name, base_url, auth_header=None, **_kwargs):
+            self.name = name
+            self.base_url = base_url
+            constructed.append(self)
+
+        def send(self, session, prompt, run_argv):
+            return "stub"
+
+    monkeypatch.setattr(a2a_module, "A2ABackend", StubA2A)
+
+    for url in (
+        "http://10.0.0.5/",
+        "http://192.168.1.20/",
+        "http://169.254.169.254/",
+    ):
+        res = developer_mcp_server.developer_spawn(
+            backend="a2a", a2a_url=url, allow_local=True,
+        )
+        assert res["ok"] is True, (
+            f"allow_local=True should permit {url}; got error: {res.get('error')}"
+        )
+
+    assert len(constructed) == 3
+
+
+def test_a2a_spawn_allow_local_kwarg_propagated_to_helper(
+    reset_sub_developer, monkeypatch,
+):
+    """`developer_spawn(allow_local=True)` must forward the kwarg to
+    `_ssrf_check_a2a_url`. A future refactor that drops the forwarding
+    (e.g. hardcodes `allow_local=False` at the call site) would break
+    the contract silently — the integration test would still pass via
+    the public-host code path. Spy on the helper to confirm propagation.
+    """
+    seen_kwargs = []
+
+    real_helper = developer_mcp_server._ssrf_check_a2a_url
+
+    def spy(url, allow_local):
+        seen_kwargs.append({"url": url, "allow_local": allow_local})
+        return real_helper(url, allow_local=allow_local)
+
+    monkeypatch.setattr(
+        developer_mcp_server, "_ssrf_check_a2a_url", spy,
+    )
+
+    # Stub backend so we don't touch the network.
+    from src.agents import a2a_backend as a2a_module
+
+    class StubA2A:
+        def __init__(self, name, base_url, auth_header=None, **_kwargs):
+            self.name, self.base_url = name, base_url
+
+        def send(self, session, prompt, run_argv):
+            return "stub"
+
+    monkeypatch.setattr(a2a_module, "A2ABackend", StubA2A)
+
+    developer_mcp_server.developer_spawn(
+        backend="a2a", a2a_url="http://127.0.0.1/", allow_local=True,
+    )
+    assert seen_kwargs == [
+        {"url": "http://127.0.0.1/", "allow_local": True}
+    ]
+
+
+def test_a2a_spawn_unresolvable_host_is_refused_no_network(
+    reset_sub_developer, monkeypatch,
+):
+    """Same intent as test_a2a_spawn_unresolvable_host_is_refused but
+    with a monkeypatched resolver — removes the dependency on the
+    test environment's DNS behavior (some corporate resolvers / captive
+    portals NXDOMAIN-substitute the .invalid TLD)."""
+    import socket as _socket
+    from src.runtime import developer_mcp_server as srv
+
+    def fake_getaddrinfo(host, port, *args, **kwargs):
+        raise _socket.gaierror(-2, "Name or service not known")
+
+    monkeypatch.setattr(srv.socket, "getaddrinfo", fake_getaddrinfo)
+
+    res = developer_mcp_server.developer_spawn(
+        backend="a2a",
+        a2a_url="http://does-not-exist.example/",
+    )
+    assert res["ok"] is False
+    assert "did not resolve" in res["error"]
+
+
+def test_a2a_spawn_empty_url_string_refused(reset_sub_developer):
+    """Empty-string a2a_url falls through the existing `if not a2a_url`
+    short-circuit, but a malformed-but-non-empty URL like `http:///`
+    (no host) reaches the SSRF helper. Pin both."""
+    res = developer_mcp_server.developer_spawn(backend="a2a", a2a_url="")
+    assert res["ok"] is False
+    assert "requires a2a_url" in res["error"]
+
+    res = developer_mcp_server.developer_spawn(
+        backend="a2a", a2a_url="http:///foo",
+    )
+    assert res["ok"] is False
+    assert "no host" in res["error"]
