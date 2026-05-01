@@ -5,8 +5,11 @@ binaries to be installed or networked. Each fake_run captures the argv the
 agent built, which is what we actually want to assert on.
 """
 
+import asyncio
 import json
 import subprocess
+import threading
+import time
 import uuid
 from unittest.mock import Mock
 
@@ -15,11 +18,13 @@ import pytest
 from src.agents.developer import (
     BackendCalledProcessError,
     BackendTimeoutError,
+    Chunk,
     ClaudeFamilyBackend,
     DeveloperAgent,
     DeveloperError,
     OpenCodeBackend,
     UnknownSessionError,
+    default_send_stream,
 )
 
 
@@ -1087,3 +1092,189 @@ def test_turn_seq_counter_starts_above_max_across_multiple_sessions(
     fresh.send(new_sid, "first")
     # Must be > max across ALL rehydrated sessions, not just the last.
     assert fresh.get_session(new_sid)._seq > max_existing
+
+
+# ── Phase 1 streaming surface ───────────────────────────────────────────────
+#
+# Phase 1 lands `send_stream` on `DeveloperAgent` and on every concrete
+# `Backend`, with the per-backend impls all delegating to
+# `default_send_stream` — i.e. yielding the full sync response as one
+# Chunk. Per-backend streaming overrides arrive in Phase 2 (CLI) and
+# Phase 4 (A2A). These tests pin the contract Phase 2+ have to preserve:
+# zero behavioural change for sync callers, single-Chunk fallback for
+# streaming callers, and the same per-Session lock semantics as sync `send`.
+
+
+class _RecordingBackend:
+    """Sync backend that records every send() call. Exposes the protocol
+    surface (send + send_stream) so DeveloperAgent treats it identically
+    to a real backend. send_stream delegates to default_send_stream so
+    we exercise the Phase-1 fallback path end-to-end."""
+
+    name = "recording"
+
+    def __init__(self, response="ok"):
+        self.response = response
+        self.calls = []
+
+    def send(self, session, prompt, run_argv):
+        self.calls.append((session.id, prompt))
+        return self.response
+
+    async def send_stream(self, session, prompt, run_argv):
+        async for s in default_send_stream(self, session, prompt, run_argv):
+            yield s
+
+
+@pytest.mark.asyncio
+async def test_send_stream_phase1_yields_full_sync_response_as_one_chunk():
+    """The Phase-1 contract: streaming surface returns the full sync
+    response as a single Chunk. This is what every Phase 2+ backend
+    must continue to satisfy when its consumer collects the iterator."""
+    backend = _RecordingBackend(response="hello world")
+    agent = DeveloperAgent(
+        backends={"recording": backend}, default_backend="recording",
+    )
+    sid = agent.new_session()
+
+    chunks = [c async for c in agent.send_stream(sid, "hi")]
+
+    assert chunks == [Chunk(text="hello world")]
+    assert backend.calls == [(sid, "hi")]
+
+
+@pytest.mark.asyncio
+async def test_send_stream_runs_post_turn_bookkeeping():
+    """`turn_count`, `last_used_at`, and `_seq` must update after a
+    successful stream — same as sync `send`. Phase 2 and beyond rely on
+    this; if streaming skipped bookkeeping, persistence + ordering
+    invariants would silently drift on streaming-only callers."""
+    backend = _RecordingBackend(response="x")
+    agent = DeveloperAgent(
+        backends={"recording": backend}, default_backend="recording",
+    )
+    sid = agent.new_session()
+    sess = agent.get_session(sid)
+    assert sess.turn_count == 0
+    assert sess._seq == 0
+    initial_last_used = sess.last_used_at
+
+    [c async for c in agent.send_stream(sid, "hi")]
+
+    assert sess.turn_count == 1
+    assert sess._seq > 0
+    assert sess.last_used_at >= initial_last_used
+
+
+@pytest.mark.asyncio
+async def test_send_stream_serialises_concurrent_calls_on_same_session_id():
+    """Two coroutines streaming against the same session_id must
+    serialise via the per-Session lock — the same lock sync `send`
+    uses. The lock is acquired on a worker thread (asyncio.to_thread)
+    so the second coroutine parks without blocking the event loop.
+
+    Asserted by counting peak in-flight calls inside the backend: if
+    serialisation works, peak is 1; if both ran in parallel it would
+    be 2.
+    """
+
+    class _ConcurrencyTrackingBackend:
+        name = "tracking"
+
+        def __init__(self):
+            self.in_flight = 0
+            self.peak = 0
+            self._lock = threading.Lock()
+
+        def send(self, session, prompt, run_argv):
+            with self._lock:
+                self.in_flight += 1
+                self.peak = max(self.peak, self.in_flight)
+            # Sleep on the worker thread (default_send_stream punts
+            # `send` to to_thread). 50ms is long enough for a parallel
+            # second call to overlap if we missed serialisation.
+            time.sleep(0.05)
+            with self._lock:
+                self.in_flight -= 1
+            return "done"
+
+        async def send_stream(self, session, prompt, run_argv):
+            async for s in default_send_stream(self, session, prompt, run_argv):
+                yield s
+
+    backend = _ConcurrencyTrackingBackend()
+    agent = DeveloperAgent(
+        backends={"tracking": backend}, default_backend="tracking",
+    )
+    sid = agent.new_session()
+
+    async def collect():
+        return [c async for c in agent.send_stream(sid, "hi")]
+
+    await asyncio.gather(collect(), collect())
+
+    assert backend.peak == 1, (
+        f"peak in-flight = {backend.peak}; concurrent send_streams against "
+        "the same session_id did not serialise on the per-Session lock"
+    )
+
+
+@pytest.mark.asyncio
+async def test_send_stream_releases_lock_on_consumer_abandonment():
+    """If the consumer abandons the iterator (breaks out without
+    consuming all chunks, or the async generator is closed by the
+    runtime), the lock must still be released. Otherwise a subsequent
+    `send` against the same session_id would deadlock.
+
+    Pins `finally`-clause correctness — without it, this test
+    deadlocks the second `send` call.
+    """
+    backend = _RecordingBackend(response="full response")
+    agent = DeveloperAgent(
+        backends={"recording": backend}, default_backend="recording",
+    )
+    sid = agent.new_session()
+
+    # Open the async generator, take ONE chunk, then close it without
+    # consuming further. Phase 1 only emits one chunk so this drains
+    # the stream — but the test's intent is to exercise the
+    # close-without-full-consume path (which Phase 2+ will actually
+    # hit when consumers break out mid-stream).
+    gen = agent.send_stream(sid, "first")
+    chunks = []
+    async for c in gen:
+        chunks.append(c)
+        break
+    await gen.aclose()
+
+    # If the lock leaked, this sync send would block forever. Run it
+    # under a short asyncio.wait_for via to_thread so the test fails
+    # cleanly on regression instead of hanging indefinitely.
+    out = await asyncio.wait_for(
+        asyncio.to_thread(agent.send, sid, "second"),
+        timeout=2.0,
+    )
+    assert out == "full response"
+    # First (streaming) turn + second (sync) turn → two backend calls.
+    assert backend.calls == [(sid, "first"), (sid, "second")]
+
+
+def test_concrete_backends_implement_send_stream():
+    """Static check that each concrete `Backend` has an async
+    `send_stream`. Catches an accidental rename / removal that would
+    otherwise only surface at runtime under `await agent.send_stream`."""
+    for backend_cls in (ClaudeFamilyBackend, OpenCodeBackend):
+        assert hasattr(backend_cls, "send_stream"), (
+            f"{backend_cls.__name__} must expose send_stream (Phase 1)"
+        )
+        assert asyncio.iscoroutinefunction(
+            backend_cls.send_stream
+        ) or _is_async_generator_function(backend_cls.send_stream), (
+            f"{backend_cls.__name__}.send_stream must be async "
+            "(yields chunks)"
+        )
+
+
+def _is_async_generator_function(fn):
+    import inspect
+    return inspect.isasyncgenfunction(fn)
