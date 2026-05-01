@@ -105,6 +105,67 @@ def _build_proposal_namespace() -> Dict[str, Any]:
     return ns
 
 
+# ---------------------------------------------------------------------------
+# Proposal exec watchdog
+# ---------------------------------------------------------------------------
+#
+# 2026-05-01 wedge postmortem: a scale-100 batch ran 92% CPU for 4+ hours
+# stuck on a single puzzle. Most likely cause: an LLM-proposed primitive
+# with a CPU-bound infinite loop (e.g. `while True:` with a buggy break
+# condition for some grid shape). The safety scan blocks unsafe TOKENS
+# (imports, exec, etc.) but cannot prevent infinite loops in proposal
+# code itself. Without a timeout, _evaluate_code spins forever.
+#
+# Fix: SIGALRM watchdog around each fn() call. Default budget 10s per
+# pair — a primitive on a 30×30 grid should run in ms; 10s is generous
+# headroom for legit work without letting a runaway eat hours.
+#
+# Falls back to no-op on platforms without SIGALRM (Windows). On Unix
+# the alarm only delivers to the main thread; the extender runs there
+# in our deployment so this is fine. If we ever multiplex proposals
+# across threads, swap to a multiprocessing.Process watchdog.
+
+_PROPOSAL_PER_PAIR_TIMEOUT_S = 10
+
+
+class _ProposalTimeoutError(Exception):
+    """Raised when a proposal's fn() exec exceeds its per-pair budget."""
+
+
+import contextlib  # NOTE: kept inline so the rest of this module's
+                    # imports stay alphabetic at the top of the file
+
+
+@contextlib.contextmanager
+def _proposal_exec_timeout(seconds: int):
+    """Context manager that raises _ProposalTimeoutError if its body
+    runs longer than `seconds`. Uses SIGALRM (Unix only); on platforms
+    without SIGALRM (Windows), no-op pass-through.
+
+    Caller must run on the main thread — Python only delivers SIGALRM
+    to the main thread. _evaluate_code and _run_on_test do; the
+    extender hook in arc_learner.py does too.
+    """
+    import signal
+    sigalrm = getattr(signal, "SIGALRM", None)
+    if sigalrm is None or seconds <= 0:
+        # No watchdog available, or disabled. Run uninterrupted.
+        yield
+        return
+
+    def _on_alarm(signum, frame):
+        raise _ProposalTimeoutError(
+            f"proposal exec exceeded {seconds}s budget")
+
+    old_handler = signal.signal(sigalrm, _on_alarm)
+    signal.alarm(seconds)
+    try:
+        yield
+    finally:
+        signal.alarm(0)
+        signal.signal(sigalrm, old_handler)
+
+
 # Imports are validated structurally via AST in _check_imports_ast;
 # regex can't reliably distinguish `from scipy import ndimage` (allowed
 # — it imports the same submodule as `import scipy.ndimage`) from
@@ -654,7 +715,8 @@ def _evaluate_code(code: str,
         try:
             inp = np.array(pair["input"], dtype=np.int64)
             expected = np.array(pair["output"], dtype=np.int64)
-            out = fn(inp.copy(), dict(params))
+            with _proposal_exec_timeout(_PROPOSAL_PER_PAIR_TIMEOUT_S):
+                out = fn(inp.copy(), dict(params))
             out_arr = np.asarray(out)
             matched = (out_arr.shape == expected.shape
                        and bool(np.array_equal(out_arr, expected)))
@@ -666,9 +728,27 @@ def _evaluate_code(code: str,
                           else list(out_arr),
                 "error": "",
             })
+        except _ProposalTimeoutError as e:
+            # The proposal looped (or took absurdly long) on this pair.
+            # Treat as a miss with a clear signal — and do NOT retry
+            # subsequent pairs against the same function: if it ran
+            # away on pair N it'll likely run away on N+1 too. The
+            # extender's outer retry loop gets to ask for new code
+            # entirely.
+            per_pair.append({
+                "matched": False, "output": None,
+                "error": f"_ProposalTimeoutError: {e}",
+            })
+            for _remaining in train_pairs[len(per_pair):]:
+                per_pair.append({
+                    "matched": False, "output": None,
+                    "error": ("skipped after prior pair timed out — "
+                              "function suspected of looping"),
+                })
+            break
         except Exception as e:
-            # Any exception on this pair counts as a miss; continue so
-            # we get a full tally (useful when the function matches 2/3
+            # Any other exception counts as a miss; continue so we
+            # get a full tally (useful when the function matches 2/3
             # — that's better signal than "crashes").
             per_pair.append({
                 "matched": False,
@@ -695,12 +775,13 @@ def _run_on_test(code: str, params: dict,
         return None
     try:
         inp = np.array(test_input, dtype=np.int64)
-        out = fn(inp.copy(), dict(params))
+        with _proposal_exec_timeout(_PROPOSAL_PER_PAIR_TIMEOUT_S):
+            out = fn(inp.copy(), dict(params))
         exp = np.array(test_expected, dtype=np.int64)
         out_arr = np.asarray(out)
         return (out_arr.shape == exp.shape
                 and bool(np.array_equal(out_arr, exp)))
-    except Exception:
+    except (_ProposalTimeoutError, Exception):
         return False
 
 

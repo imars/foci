@@ -9,6 +9,7 @@ import pytest
 from src.agents.learner_extender import (
     LearnerExtender,
     PrimitiveProposal,
+    _ProposalTimeoutError,
     _code_safety_violations,
     _extract_json,
     _evaluate_code,
@@ -16,6 +17,8 @@ from src.agents.learner_extender import (
     _format_per_pair_feedback,
     _format_prior_attempts,
     _parse_op_name,
+    _proposal_exec_timeout,
+    _run_on_test,
     apply_proposal,
     apply_detector,
     generate_detector_code,
@@ -1719,3 +1722,132 @@ def test_build_prompt_warm_start_handles_log_read_failure(
         prompt = extender._build_prompt(entry)
     assert "PRIOR ATTEMPTS" not in prompt
     assert "DSL primitive proposer" in prompt   # cold-start still works
+
+
+# ---------- Proposal exec watchdog (wedge prevention) ----------
+# 2026-05-01 wedge: a scale-100 batch ran 92% CPU for 4+ hours stuck
+# on one puzzle, most likely from an LLM-proposed primitive with an
+# infinite loop. _evaluate_code now wraps each fn() call with a
+# SIGALRM-based timeout so a runaway proposal aborts cleanly instead
+# of hanging the batch.
+
+
+def test_proposal_exec_timeout_passes_through_when_fast():
+    """The context manager is a no-op for code that finishes promptly."""
+    import time
+    t0 = time.time()
+    with _proposal_exec_timeout(10):
+        x = 1 + 1
+    assert time.time() - t0 < 1
+    assert x == 2
+
+
+def test_proposal_exec_timeout_raises_on_overrun():
+    import time
+    t0 = time.time()
+    with pytest.raises(_ProposalTimeoutError):
+        with _proposal_exec_timeout(1):
+            while True:
+                pass
+    elapsed = time.time() - t0
+    # Timer fired in roughly 1s — generous upper bound for jitter
+    assert 0.5 < elapsed < 3.0, (
+        f"watchdog should have fired around 1s; took {elapsed:.1f}s")
+
+
+def test_proposal_exec_timeout_zero_seconds_is_disabled():
+    """Passing seconds<=0 disables the watchdog (escape hatch for
+    diagnostic runs that want to wait the LLM out)."""
+    with _proposal_exec_timeout(0):
+        pass   # must not raise even without a timer
+
+
+def test_proposal_exec_timeout_restores_signal_handler():
+    """After the context manager exits, the prior SIGALRM handler must
+    be restored. Critical for nested timeout scenarios."""
+    import signal
+    if not hasattr(signal, "SIGALRM"):
+        pytest.skip("SIGALRM unavailable")
+    before = signal.getsignal(signal.SIGALRM)
+    with _proposal_exec_timeout(5):
+        # Inside the CM, our handler is installed
+        assert signal.getsignal(signal.SIGALRM) is not before
+    # On exit it goes back to whatever it was
+    assert signal.getsignal(signal.SIGALRM) is before
+
+
+def test_evaluate_code_aborts_infinite_loop_proposal():
+    """End-to-end: a proposal with `while True:` no longer hangs the
+    extender. The wedge prevention's load-bearing test."""
+    import time
+    code = (
+        "def _op_runaway(grid, params):\n"
+        "    while True:\n"
+        "        pass\n"
+        "    return grid\n"
+    )
+    train = [_pair([[0]], [[0]])]
+    t0 = time.time()
+    status, err, matches, total, name, per_pair = _evaluate_code(
+        code, {}, train)
+    elapsed = time.time() - t0
+    # 10s default + a little overhead; must NOT take 30s+
+    assert elapsed < 15, f"watchdog should have fired at ~10s; took {elapsed:.1f}s"
+    assert status == "evaluated"   # the call itself completes
+    assert matches == 0
+    assert per_pair[0]["matched"] is False
+    assert "_ProposalTimeoutError" in per_pair[0]["error"]
+
+
+def test_evaluate_code_skips_remaining_pairs_after_timeout():
+    """If the proposal looped on pair 1, don't waste time running it
+    on pair 2 — it's almost certainly going to loop there too. Skip
+    remaining pairs with a clear marker."""
+    import time
+    code = (
+        "def _op_runaway(grid, params):\n"
+        "    while True:\n"
+        "        pass\n"
+    )
+    train = [_pair([[0]], [[0]]), _pair([[1]], [[1]]),
+             _pair([[2]], [[2]])]
+    t0 = time.time()
+    status, err, matches, total, name, per_pair = _evaluate_code(
+        code, {}, train)
+    elapsed = time.time() - t0
+    # Even with 3 pairs, total time should be ~10s (one timeout) not
+    # ~30s (a timeout per pair).
+    assert elapsed < 15, (
+        f"only one pair should have hit the watchdog; took {elapsed:.1f}s")
+    assert total == 3
+    assert per_pair[0]["error"].startswith("_ProposalTimeoutError")
+    assert "skipped" in per_pair[1]["error"]
+    assert "skipped" in per_pair[2]["error"]
+
+
+def test_evaluate_code_normal_proposals_unaffected():
+    """Fast proposals run unchanged through the timeout wrapper."""
+    code = (
+        "def _op_identity(grid, params):\n"
+        "    return grid\n"
+    )
+    train = [_pair([[1, 2]], [[1, 2]])]
+    status, err, m, t, name, per_pair = _evaluate_code(code, {}, train)
+    assert status == "evaluated"
+    assert m == 1
+
+
+def test_run_on_test_returns_false_on_timeout():
+    """Held-out test runner has the same watchdog. On timeout it
+    classifies the proposal as test-incorrect rather than test-correct."""
+    code = (
+        "def _op_runaway(grid, params):\n"
+        "    while True:\n"
+        "        pass\n"
+    )
+    import time
+    t0 = time.time()
+    result = _run_on_test(code, {}, [[0]], [[0]])
+    elapsed = time.time() - t0
+    assert elapsed < 15
+    assert result is False
