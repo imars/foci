@@ -37,8 +37,36 @@ from src.agents.a2a_backend import (
     A2ABackendError,
     _SSRFGuardedTransport,
 )
-from src.agents.developer import DeveloperAgent
+from src.agents.developer import Chunk, DeveloperAgent
 from src.runtime.developer_a2a_server import build_app
+
+
+def _patch_server_send_stream(
+    server_dev, *, side_effect=None, return_value=None,
+):
+    """Adapt the e2e tests' previous `patch.object(server_dev, "send",
+    ...)` shape to Phase 4's `send_stream` (async iterator) by yielding
+    one Chunk per call carrying the side_effect/return_value text.
+
+    The end-to-end tests stub the server-side Developer so the test
+    doesn't need a real claude CLI; before Phase 4 they patched the
+    sync `send`, but the executor now consumes `send_stream`.
+    """
+    if (side_effect is None) == (return_value is None):
+        raise ValueError(
+            "_patch_server_send_stream takes exactly one of "
+            "side_effect or return_value"
+        )
+
+    if side_effect is not None:
+        async def fake_stream(sid, prompt):
+            text = side_effect(sid, prompt)
+            yield Chunk(text=text)
+    else:
+        async def fake_stream(sid, prompt):
+            yield Chunk(text=return_value)
+
+    return patch.object(server_dev, "send_stream", side_effect=fake_stream)
 
 
 # ── helpers ─────────────────────────────────────────────────────────────────
@@ -185,7 +213,7 @@ def test_a2a_backend_drives_pr_a_server_end_to_end(tmp_path):
         server_send_calls.append((sid, prompt))
         return f"server reply #{len(server_send_calls)} to: {prompt}"
 
-    with patch.object(server_dev, "send", side_effect=server_fake_send):
+    with _patch_server_send_stream(server_dev, side_effect=server_fake_send):
         # PR A's app, mounted on an ASGI transport — no real port.
         app = build_app(server_dev, host="127.0.0.1", port=10001)
         transport = httpx.ASGITransport(app=app)
@@ -234,7 +262,7 @@ def test_a2a_backend_first_turn_caches_context_id(tmp_path):
     should have cached the context_id the remote settled on."""
     server_dev = _server_dev(tmp_path)
 
-    with patch.object(server_dev, "send", return_value="hello back"):
+    with _patch_server_send_stream(server_dev, return_value="hello back"):
         app = build_app(server_dev, host="127.0.0.1", port=10001)
         transport = httpx.ASGITransport(app=app)
         backend = A2ABackend(
@@ -269,7 +297,7 @@ def test_a2a_backend_caches_agent_card_across_turns(tmp_path):
     turns reuse the cached card. Verified by counting calls to
     `A2ACardResolver.get_agent_card` on a real ASGI-mounted server."""
     server_dev = _server_dev(tmp_path)
-    with patch.object(server_dev, "send", return_value="ok"):
+    with _patch_server_send_stream(server_dev, return_value="ok"):
         app = build_app(server_dev, host="127.0.0.1", port=10001)
         transport = httpx.ASGITransport(app=app)
         backend = A2ABackend(
@@ -849,3 +877,130 @@ def test_async_client_kwargs_pin_does_not_swallow_unrelated_errors(
     kwargs = captured_kwargs[0]
     assert kwargs.get("follow_redirects") is False
     assert "request" in kwargs.get("event_hooks", {})
+
+
+# ── Phase 4: A2ABackend.send_stream forwards chunks live ────────────────────
+
+
+def test_a2a_backend_send_stream_yields_chunks_live_end_to_end(tmp_path):
+    """End-to-end check that each artifact_update event from the
+    server-side executor surfaces as a distinct chunk on the
+    `A2ABackend.send_stream` consumer side. Three chunks emitted by
+    the server → three chunks observed inside the provenance envelope
+    on the client. This is the load-bearing Phase 4 test for the
+    backend half (the server-side wire shape is pinned in
+    test_developer_a2a_server.py).
+    """
+    server_dev = _server_dev(tmp_path)
+
+    # Server-side stream that yields three distinct chunks. Mirrors
+    # what a Phase 2 ClaudeFamilyBackend.send_stream would produce:
+    # incremental stdout lines as the CLI runs.
+    async def fake_server_stream(sid, prompt):
+        for chunk in ["alpha\n", "beta\n", "gamma"]:
+            yield Chunk(text=chunk)
+
+    with patch.object(server_dev, "send_stream", side_effect=fake_server_stream):
+        app = build_app(server_dev, host="127.0.0.1", port=10001)
+        transport = httpx.ASGITransport(app=app)
+        backend = A2ABackend(
+            name="a2a:stream",
+            base_url="http://127.0.0.1:10001",
+            httpx_transport=transport,
+            allow_local=True,
+        )
+        client_dev = _client_dev(tmp_path)
+        client_dev.register_backend(backend)
+        sid = client_dev.new_session(
+            backend="a2a:stream", task_slug="stream-shot",
+        )
+
+        # Drive client-side `send_stream` and collect every yielded chunk.
+        async def collect():
+            return [
+                c async for c in client_dev.send_stream(sid, "p")
+            ]
+        chunks = asyncio.run(collect())
+
+    # Wire shape on the client side:
+    # 1. Opening provenance tag (one chunk on its own)
+    # 2. Each server-side artifact_update text (joined with leading "\n"
+    #    on chunks 2..N to match sync `"\n".join(...)`)
+    # 3. Closing provenance tag with leading "\n"
+    texts = [c.text for c in chunks]
+    assert texts[0].startswith('<a2a-peer source="http://127.0.0.1:10001">'), (
+        f"first chunk should be the opening provenance tag; got {texts[0]!r}"
+    )
+    assert texts[-1] == "\n</a2a-peer>", (
+        f"last chunk should be the closing provenance tag; got {texts[-1]!r}"
+    )
+    inner = texts[1:-1]
+    # Three server-side chunks → three inner chunks. The first inner
+    # chunk is verbatim; subsequent chunks have a leading "\n"
+    # separator (matches `_send_async`'s `"\n".join(...)`).
+    assert len(inner) == 3, (
+        f"expected 3 streamed inner chunks, got {len(inner)}: {inner}"
+    )
+    assert inner[0] == "alpha\n"
+    assert inner[1] == "\nbeta\n"
+    assert inner[2] == "\ngamma"
+
+    # Sanity: the joined output equals what sync `send` would have
+    # produced (preserving PR #457's "\n".join behaviour). This is the
+    # invariant any consumer of `send_stream` can rely on.
+    streamed = "".join(texts)
+    assert streamed == (
+        '<a2a-peer source="http://127.0.0.1:10001">\n'
+        "alpha\n\nbeta\n\ngamma\n</a2a-peer>"
+    )
+
+
+def test_a2a_backend_send_stream_concat_matches_sync_send(tmp_path):
+    """`"".join(c.text async for c in send_stream(...))` ≡ `send(...)`.
+    This is the invariant the protocol design promises (design doc
+    §3.4): consumers that don't care about live streaming can still
+    treat `send_stream` as a sync `send` equivalent by concatenating.
+
+    Pinned via the same fake server emitting the same chunks for both
+    paths; sync produces the wrap-with-provenance output, streaming
+    produces chunks that concatenate to the same string.
+    """
+    server_dev = _server_dev(tmp_path)
+
+    async def fake_server_stream(sid, prompt):
+        for chunk in ["one", "two", "three"]:
+            yield Chunk(text=chunk)
+
+    with patch.object(server_dev, "send_stream", side_effect=fake_server_stream):
+        app = build_app(server_dev, host="127.0.0.1", port=10001)
+        transport = httpx.ASGITransport(app=app)
+        backend = A2ABackend(
+            name="a2a:parity",
+            base_url="http://127.0.0.1:10001",
+            httpx_transport=transport,
+            allow_local=True,
+        )
+        client_dev = _client_dev(tmp_path)
+        client_dev.register_backend(backend)
+
+        # Sync path
+        sid_sync = client_dev.new_session(
+            backend="a2a:parity", task_slug="sync-parity",
+        )
+        sync_out = client_dev.send(sid_sync, "p")
+
+        # Streaming path
+        sid_stream = client_dev.new_session(
+            backend="a2a:parity", task_slug="stream-parity",
+        )
+
+        async def collect():
+            return "".join([
+                c.text async for c in client_dev.send_stream(sid_stream, "p")
+            ])
+        stream_out = asyncio.run(collect())
+
+    assert sync_out == stream_out, (
+        f"send / send_stream divergence: sync produced {sync_out!r}, "
+        f"streaming produced {stream_out!r}"
+    )

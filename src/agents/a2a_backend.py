@@ -66,7 +66,6 @@ from src.agents.developer import (
     DeveloperError,
     RunArgvFn,
     RunArgvStreamFn,
-    default_send_stream,
 )
 from src.runtime._ssrf import (
     _ssrf_check_a2a_url,
@@ -216,18 +215,87 @@ class A2ABackend:
         run_argv: RunArgvFn,
         run_argv_stream: RunArgvStreamFn,
     ) -> AsyncIterator[str]:
-        """Phase-1 fallback. Phase 4 replaces this to yield each
-        `artifact_update` chunk live as the SDK's streaming response
-        produces them, instead of aggregating in `_send_async` and
-        returning the joined string. Both runners are unused — A2A
-        talks over HTTP, not subprocesses."""
-        del run_argv_stream  # not applicable to HTTP backends
-        async for s in default_send_stream(self, session, prompt, run_argv):
-            yield s
+        """Yields each `artifact_update` text Part live as the SDK's
+        streaming response produces it, wrapped in the same `<a2a-peer
+        source="…">…</a2a-peer>` provenance envelope that sync `send`
+        emits. Both runners are unused — A2A talks over HTTP, not
+        subprocesses.
+
+        Wire shape: opening tag is yielded first; each chunk is yielded
+        with a leading "\\n" separator (except the first) so the
+        concatenation byte-matches sync `send`'s `"\\n".join(...)`
+        output; closing tag carries the trailing "\\n". This makes
+        `"".join(c.text async for c in agent.send_stream(...))`
+        equivalent to `agent.send(...)` for any A2A-backed Session,
+        which is the invariant any consumer can rely on.
+
+        Trust boundary: the provenance envelope is load-bearing — it
+        marks the bytes as untrusted peer output so a calling LLM sees
+        a clear boundary. Streaming preserves it; the envelope tags
+        arrive as their own chunks and frame the streamed content.
+        """
+        del run_argv, run_argv_stream  # not applicable to HTTP backends
+        safe_source = self.base_url.replace("<", "").replace(">", "")
+        yield f'<a2a-peer source="{safe_source}">\n'
+        first = True
+        async for chunk in self._send_stream_chunks_async(session, prompt):
+            if first:
+                yield chunk
+                first = False
+            else:
+                # Match sync's `"\n".join` join behaviour by injecting a
+                # newline before each non-first chunk. Combined with the
+                # next chunk in one yield to halve the event count.
+                yield "\n" + chunk
+        yield "\n</a2a-peer>"
 
     # ------------------------------------------------------------------ async core
 
     async def _send_async(self, session: "Session", prompt: str) -> str:
+        """Aggregating sync core. Consumes the streaming primitive and
+        joins with `"\\n"` to preserve PR #457's join-with-newline
+        behaviour, then wraps with provenance.
+
+        Sync callers (PA Runtime, MCP `developer_send`) get exactly the
+        same string they got pre-streaming-refactor — no behaviour
+        change for them. The chunks-then-join pattern is used so the
+        streaming and sync paths share the wire-iteration logic via
+        `_send_stream_chunks_async`."""
+        chunks: List[str] = []
+        async for c in self._send_stream_chunks_async(session, prompt):
+            chunks.append(c)
+        if not chunks:
+            # `_send_stream_chunks_async` only raises on the missing-
+            # fallback path; if it ran clean and yielded nothing,
+            # surface the same error so sync callers' contract holds.
+            raise A2ABackendError(
+                f"A2A peer at {self.base_url!r} returned no terminal "
+                f"task, message, or artifact"
+            )
+        text = "\n".join(chunks)
+        return _wrap_with_provenance(text, source=self.base_url)
+
+    async def _send_stream_chunks_async(
+        self, session: "Session", prompt: str,
+    ) -> AsyncIterator[str]:
+        """Wire-iteration primitive shared between `_send_async` (sync
+        aggregation) and `send_stream` (live streaming with provenance
+        wrap).
+
+        Yields each text Part from the A2A peer's `artifact_update`
+        events as they arrive. After the stream completes, falls back
+        to the terminal Task or final Message text yielded as one
+        chunk if no `artifact_update` was seen — this covers servers
+        that embed artifacts in the terminal Task (PR #456 documented
+        this priority order; we preserve it).
+
+        Updates `_context_ids` from the terminal Task before returning,
+        so subsequent turns through this Session continue under the
+        same A2A conversation handle.
+
+        Raises `A2ABackendError` if the peer returned no terminal task,
+        message, or artifact (same shape as PR #457's pre-refactor
+        sync `_send_async`)."""
         # Lazy import keeps `from src.agents.a2a_backend import …`
         # cheap when a2a-sdk isn't installed (tests of unrelated
         # modules don't pay the dep cost).
@@ -373,7 +441,7 @@ class A2ABackend:
                 # we have ids to cache and a fallback text source.
                 latest_task = None
                 final_message = None
-                aggregated_artifact_chunks: List[str] = []
+                saw_artifact_chunk = False
                 async for chunk in client.send_message(request):
                     # `payload_kind` rather than `field` to avoid
                     # shadowing `dataclasses.field` imported at module
@@ -384,9 +452,11 @@ class A2ABackend:
                     elif payload_kind == "message":
                         final_message = chunk.message
                     elif payload_kind == "artifact_update":
-                        aggregated_artifact_chunks.extend(
-                            _text_parts(chunk.artifact_update.artifact.parts),
-                        )
+                        for text_part in _text_parts(
+                            chunk.artifact_update.artifact.parts,
+                        ):
+                            saw_artifact_chunk = True
+                            yield text_part
                     # status_update events carry no artifact text;
                     # only useful for state observation.
             finally:
@@ -398,29 +468,29 @@ class A2ABackend:
             # the same conversation handle.
             self._context_ids[session.id] = latest_task.context_id
 
-        # Resolve the response text in priority order:
-        # 1. Aggregated artifact_update chunks (universal — every A2A
-        #    server emits these for the response payload).
-        # 2. The terminal Task's own artifacts (some servers embed
-        #    artifacts in the final Task instead of streaming them).
-        # 3. A trailing Message reply (Message-only interactions).
-        # Doing this BEFORE checking `latest_task is None` matters:
-        # some servers stream `artifact_update + status_update` and
-        # never re-emit a terminal `task` chunk. Without this order
-        # we'd discard the artifacts entirely.
-        if aggregated_artifact_chunks:
-            text = "\n".join(aggregated_artifact_chunks)
-        elif latest_task is not None:
+        # Fallback for non-streaming-shape servers: if we saw no
+        # `artifact_update` chunks during the iteration, yield from
+        # the terminal Task or final Message as one final chunk.
+        # Priority order matches PR #457's pre-refactor sync resolution:
+        # 1. artifact_update chunks (handled live above; sets
+        #    `saw_artifact_chunk` and short-circuits this fallback)
+        # 2. Terminal Task's embedded artifacts (some servers embed
+        #    artifacts in the final Task instead of streaming them)
+        # 3. Trailing Message reply (Message-only interactions)
+        if saw_artifact_chunk:
+            return
+        if latest_task is not None:
             text = _flatten_task_response(latest_task)
-        elif final_message is not None:
-            text = _flatten_message(final_message)
-        else:
-            raise A2ABackendError(
-                f"A2A peer at {self.base_url!r} returned no terminal "
-                f"task, message, or artifact"
-            )
-
-        return _wrap_with_provenance(text, source=self.base_url)
+            if text:
+                yield text
+                return
+        if final_message is not None:
+            yield _flatten_message(final_message)
+            return
+        raise A2ABackendError(
+            f"A2A peer at {self.base_url!r} returned no terminal "
+            f"task, message, or artifact"
+        )
 
 
 # ---------------------------------------------------------------------------
