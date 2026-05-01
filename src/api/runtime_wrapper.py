@@ -544,6 +544,29 @@ class EventEmittingRuntime(PARuntime):
         # by name via get_skill("scheduler"). Not handed out by default.
         self._skills: Dict[str, Any] = {"scheduler": self._scheduler_skill}
 
+        # Phase 3 — wire the developer node's UI streaming hook. PA
+        # Runtime's `developer_node` reads `self.developer_stream_fn`
+        # (set here, None on bare PARuntime) and uses it to drive
+        # `developer.send_stream(...)` chunks through the existing
+        # PR #275 `partial_message` event channel. Same wire format
+        # `loki_planner` uses today; UI side
+        # (`PipelineLog.svelte`) coalesces chunks by `stream_id`
+        # without changing.
+        #
+        # `chunk_text=lambda c: c.text` — `DeveloperAgent.send_stream`
+        # yields `Chunk` dataclasses with a `.text` field, not the
+        # `.content` LangChain message chunks expose. Caller-specific
+        # extractor; the helper's default (`getattr(c, "content", None)
+        # or str(c)`) would fall through to `str(c)` and emit the
+        # repr instead of the text.
+        async def _developer_stream_fn(chunk_iter):
+            return await self._emit_partial_tokens_async(
+                chunk_iter,
+                agent="developer",
+                chunk_text=lambda c: c.text,
+            )
+        self.developer_stream_fn = _developer_stream_fn
+
     @property
     def proactivity(self) -> int:
         return self._proactivity
@@ -1111,6 +1134,77 @@ class EventEmittingRuntime(PARuntime):
             pass
 
     # --- Token streaming (focus_023 inc.1) ---
+
+    async def _emit_partial_tokens_async(
+        self,
+        chunk_iter,
+        *,
+        agent: str = "system",
+        stream_id: Optional[str] = None,
+        chunk_text=lambda c: getattr(c, "content", None) or str(c),
+    ) -> str:
+        """Async sibling of `_emit_partial_tokens`. Consumes an async
+        chunk iterator (e.g. `DeveloperAgent.send_stream(...)` from
+        Phases 1-2 of the A2A streaming refactor) and emits per-chunk
+        `partial_message` events plus one final atomic `agent_message`
+        with the concatenated text.
+
+        Phase 3 entry point for PA Runtime developer-node streaming.
+        Wire format is identical to the sync helper (same UI consumer
+        on the `PipelineLog.svelte` side) so nothing on the
+        UI/persistence layer changes.
+
+        Differences from the sync version:
+        - `async for` over the chunk iterator — natural for awaiting
+          downstream chunks without blocking the event loop.
+        - `chunk_text` extractor stays sync; a lambda over an async-
+          yielded value is fine and keeps the customisation point the
+          same shape callers already understand.
+        """
+        import uuid as _uuid
+        sid = stream_id or _uuid.uuid4().hex[:8]
+        ctx = self._get_current_ctx()
+        if ctx is None:
+            return ""
+        buffer: List[str] = []
+        seq = 0
+        err_msg: Optional[str] = None
+        try:
+            async for chunk in chunk_iter:
+                try:
+                    delta = str(chunk_text(chunk) or "")
+                except Exception:
+                    delta = str(chunk or "")
+                if not delta:
+                    continue
+                buffer.append(delta)
+                self._emit_to_ctx(
+                    ctx, "partial_message", agent=agent,
+                    content=delta,
+                    stream_id=sid, seq=seq, done=False,
+                )
+                seq += 1
+        except Exception as exc:
+            err_msg = str(exc)[:400]
+        # Always close the stream so a live UI bubble doesn't hang —
+        # mirrors the sync helper's contract exactly.
+        self._emit_to_ctx(
+            ctx, "partial_message", agent=agent,
+            content="",
+            stream_id=sid, seq=seq, done=True,
+            error=err_msg or "",
+        )
+        # Atomic agent_message for non-streaming consumers (session
+        # persistence, non-SSE clients). `metadata.streamed=True` tells
+        # the UI to suppress double-render.
+        full = "".join(buffer).strip()
+        if full or err_msg:
+            self._emit_to_ctx(
+                ctx, "agent_message", agent=agent,
+                content=full or f"[stream error: {err_msg}]",
+                stream_id=sid, streamed=True,
+            )
+        return full
 
     def _emit_partial_tokens(
         self,
