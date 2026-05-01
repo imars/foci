@@ -105,10 +105,10 @@ concrete backends gain `send_stream` in the relevant phase:
   `default_send_stream(backend, …)` invoked from each backend's
   `send_stream` — Protocols can't carry default impls cleanly, so we don't
   pretend they can.
-- Phase 2: `A2ABackend.send_stream` overrides — yields each `artifact_update`
-  chunk live as it arrives.
-- Phase 3: `ClaudeFamilyBackend.send_stream` overrides — replaces
+- Phase 2: `ClaudeFamilyBackend.send_stream` overrides — replaces
   `subprocess.run` with `asyncio.create_subprocess_exec` + line-by-line stdout.
+- Phase 4: `A2ABackend.send_stream` overrides — yields each `artifact_update`
+  chunk live as it arrives.
 
 **Type lift between agent and backend.** Agent yields `Chunk`; backend yields
 `str`. The agent wraps each backend `str` into `Chunk(text=s)` on the way out.
@@ -164,28 +164,45 @@ Three semantics decisions baked in here:
   status — A2A artifacts are append-only, so the partial output stays visible
   to the client and the failure is a clean state transition.
 
-**Sandbox parity invariant**: `_run_argv_stream` MUST call
+**Sandbox parity invariant**: `_run_argv_stream` (Phase 2) MUST call
 `self._sandbox.wrap_argv(...)` and set `FOCI_DEVELOPER_NESTING_DEPTH` via the
 same shared helper as `_run`. Factored as a private `_build_run_context()` on
 `DeveloperAgent` returning `(wrapped_argv, env)` so streaming and sync share
 the wrapping mechanically, not by convention. This is the failure mode that
 would silently bypass PA Runtime's sandbox config on streaming turns (§4.3).
+The invariant is *asserted* here; **verify with each Sandbox impl during
+Phase 2** — argv-shape compatibility is given (both subprocess APIs accept
+argv lists), but SIGINT propagation, fd-inheritance, and timeout-induced
+kill semantics differ between sync `subprocess.run` and async
+`asyncio.create_subprocess_exec` and need per-impl confirmation.
 
 ### 3.4 Sync compat
 
 `DeveloperAgent.send` stays sync and stays implementation-equivalent to today
-through Phase 4 — same `subprocess.run`, same exceptions, same return shape.
-**Sync callers see zero behavioural change.**
+through Phase 5 — same `subprocess.run`, same exceptions, same return shape
+for that window. The migration path differs per caller:
 
-This is the lowest-risk migration shape: streaming is opt-in via a new method.
-The MCP `developer_send` tool and the `developer_node` keep their current sync
-calls. They migrate to `await agent.send_stream(...)` only if/when they want
-streaming (PA Runtime, today, doesn't — see §4.3).
+- **PA Runtime** migrates to async in **Phase 3** to consume `send_stream`
+  for UI streaming (the product feature driving this whole bundle).
+  `graph.invoke` → `graph.astream` / `astream_events`; `developer_node`
+  becomes `async def`. Other PA Runtime nodes can stay sync — LangGraph
+  runs sync nodes in a thread pool — but the developer node has to be
+  async to emit chunks.
+- **MCP `developer_send` tool** stays sync indefinitely. The MCP wire
+  shape doesn't have a clean streaming primitive (progress notifications +
+  final result is the closest), and sub-Developers driving each other
+  don't need UI-grade streaming — the final string suffices. Sync `send`
+  lives on as the MCP tool's adapter.
+- **`DeveloperAgent.invoke`** stays sync; it's a one-shot helper used by
+  tests and ad-hoc callers, not a hot path.
+
+Phase 6 (drop sync `send`) only becomes scheduleable if MCP gains a
+streaming response shape. **Default answer: keep sync `send` indefinitely.**
 
 We deliberately don't implement sync `send` as `asyncio.run(send_stream)` —
 `asyncio.run` from inside a running event loop raises, and we don't want to
 litter the call graph with "is there a loop already running" checks. The two
-entry points are independent until Phase 5 (which is unscheduled — see §5).
+entry points stay independent.
 
 ## 4. Multi-turn Task lifecycle (Unlock B)
 
@@ -232,7 +249,7 @@ URIs only, no per-extension params. Today's `long-lived/v1` needs no
 configuration, so this is fine. A hypothetical v2 wanting parameters (e.g.
 `max_turns`, `idle_timeout`) couldn't ride in `extensions` and would have to
 co-locate config in `Message.metadata` keyed by the same URI. Surface kept
-out of scope for Phase 4; documenting so a future v2 doesn't relitigate.
+out of scope for Phase 5; documenting so a future v2 doesn't relitigate.
 
 Default behaviour (extension absent) is unchanged from PR #456 — every
 existing client keeps working with no opt-in. No behaviour change.
@@ -281,7 +298,7 @@ async def execute(self, context, event_queue):
             return
 
         # Long-lived: yield to INPUT_REQUIRED, await next message on the
-        # SDK's per-Task queue. Concrete mechanism TBC during Phase 4 by
+        # SDK's per-Task queue. Concrete mechanism TBC during Phase 5 by
         # reading the a2a-samples LangGraph reference linked in §8.
         await updater.update_status(TaskState.TASK_STATE_INPUT_REQUIRED)
         next_msg = await self._await_next_message(task.id)
@@ -289,7 +306,7 @@ async def execute(self, context, event_queue):
 ```
 
 `_await_next_message` is the SDK's per-Task input-queue mechanism — concrete
-implementation lands in Phase 4 (table in §5). Single source of truth for the
+implementation lands in Phase 5 (table in §5). Single source of truth for the
 phase number.
 
 ### 4.3 PA Runtime boundary
@@ -303,61 +320,78 @@ refactor preserves:
    `data_dir="data/developer"`. The A2A server owns its own at
    [developer_a2a_server.py:448](../../src/runtime/developer_a2a_server.py#L448)
    with `data_dir="data/developer-a2a"`. No shared sessions, no shared
-   `_session_locks`. Streaming changes do not introduce shared state.
+   `_session_locks`. Streaming changes do not introduce shared state. (Open
+   question — should this stay split, or should A2A peers be able to drive
+   PA Runtime's actual brain at scale? Out of scope for this PR; flagged in
+   §7 Q4.)
 
-2. **PA Runtime stays sync indefinitely.** [`graph.invoke` at
-   pa_runtime.py:1686](../../src/runtime/pa_runtime.py#L1686) is sync,
-   `developer_node` at
-   [pa_runtime.py:1347](../../src/runtime/pa_runtime.py#L1347) is sync, calls
-   sync `developer.send(...)`. Phases 1-4 keep sync `send` working
-   bit-identically. The only thing that would force PA Runtime to migrate
-   (`graph.ainvoke` + async nodes everywhere) is Phase 5 — explicitly
-   unscheduled (see §5).
+2. **PA Runtime migrates to async in Phase 3.**
+   [`graph.invoke` at pa_runtime.py:1686](../../src/runtime/pa_runtime.py#L1686)
+   becomes `graph.astream` / `astream_events`; `developer_node` at
+   [pa_runtime.py:1347](../../src/runtime/pa_runtime.py#L1347) becomes
+   `async def` and consumes `developer.send_stream` chunk-by-chunk to emit
+   them onto whatever event channel PR #275's tool-use streaming uses. Other
+   PA Runtime nodes can stay sync (LangGraph runs them in a thread pool);
+   only the developer node needs to be async to emit chunks. After Phase 3,
+   the only sync `send` caller is the MCP `developer_send` tool — see §3.4
+   for why that stays sync.
 
 3. **No nested-asyncio risk.** `A2ABackend.send` keeps its `asyncio.run`
-   wrapper for sync callers (PA Runtime, MCP `developer_send`).
+   wrapper for sync callers (MCP `developer_send`).
    `A2ABackend.send_stream` is async-native for async callers (the A2A
-   executor). The two paths never coexist on one stack: any `async def`
-   caller of `developer.send_stream` runs without an enclosing
-   `asyncio.run`, and any sync caller of `developer.send` has no enclosing
-   loop. This is enforced structurally, not by check.
+   executor and, after Phase 3, PA Runtime's `developer_node`). The two
+   paths never coexist on one stack: any `async def` caller of
+   `developer.send_stream` runs without an enclosing `asyncio.run`, and
+   any sync caller of `developer.send` has no enclosing loop. This is
+   enforced structurally, not by check.
 
-4. **MCP nesting boundary terminates streaming.** When PA Runtime spawns a
-   sub-Developer that drives an A2A peer (`developer_spawn(backend='a2a')`),
-   the call chain is sub-Developer's CLI → `developer_send` MCP tool at
-   [developer_mcp_server.py:1016](../../src/runtime/developer_mcp_server.py#L1016)
-   → returns a single string. The MCP tool stays sync; streaming chunks from
-   the A2A peer are aggregated inside `A2ABackend.send` and the sub-Developer
-   sees one final string. Not a bug — a deliberate scope cut. Streaming over
-   MCP would mean a new MCP tool shape (or a streaming RPC), out of scope for
-   this design. Documented so it's not a surprise.
+4. **MCP nesting boundary terminates *peer* streaming, not CLI streaming.**
+   When PA Runtime spawns a sub-Developer that drives an A2A peer
+   (`developer_spawn(backend='a2a')`), streaming makes it through every
+   layer except the innermost MCP RPC: the sub-Developer's own CLI stdout
+   streams via `_run_argv_stream` ✓; its `developer_send` MCP tool call to
+   drive the A2A peer aggregates the peer's chunks into a final string
+   inside `A2ABackend.send` ✗; that string then surfaces in the
+   sub-Developer's tool-result stream as a single chunk ✓. So the
+   sub-Developer's reasoning around the peer's response is non-streaming,
+   but everything wrapping it is. Streaming over the MCP wire would mean
+   either progress-notification-per-chunk + final aggregate or a new
+   streaming RPC shape — out of scope for this design (see §3.4).
 
-5. **Sandbox + env-var plumbing must be reused.** `_run_argv_stream` (Phase
-   3) MUST share the `_sandbox.wrap_argv(...)` and
+5. **Sandbox + env-var plumbing must be reused.** `_run_argv_stream`
+   (Phase 2) MUST share the `_sandbox.wrap_argv(...)` and
    `FOCI_DEVELOPER_NESTING_DEPTH` plumbing with the existing sync `_run`
    through a shared `_build_run_context()` helper (§3.3). If streaming had
    its own copy of the wrapping logic, PA Runtime's sandbox config would
    silently bypass on streaming turns — the most dangerous failure mode in
-   this entire refactor. The shared helper makes parity mechanical.
+   this entire refactor. The shared helper makes parity mechanical. Per-
+   impl SIGINT/fd/timeout semantics still need confirmation during Phase 2
+   (§3.3).
 
 ### 4.4 foci Session ↔ A2A Task
 
 Already 1-to-many today (one Session, many Tasks via context_id). After
-Phase 4 the same Session may also map 1-to-1 to a single long-lived Task.
+Phase 5 the same Session may also map 1-to-1 to a single long-lived Task.
 **No data-model change required** — `find_or_new(task_slug=context_id)`
 already does the right thing in both modes.
 
 ## 5. Phasing
 
+Re-ordered from the v1 draft after concluding PA Runtime UI streaming is
+essential (not deferrable). CLI streaming becomes the foundational phase
+because it's a hard prerequisite for both the PA Runtime UI integration and
+the A2A executor's chunk forwarding.
+
 | Phase | Scope | PR shape |
 |---|---|---|
-| **1 (this doc)** | Design + small protocol stub: add `send_stream` method on `DeveloperAgent` and on `Backend`, with default impls that yield the result of sync `send` as one chunk via a shared `default_send_stream` helper. No callers use it yet — lands the protocol surface so Phases 2-4 are purely additive. **No behaviour change is the feature.** | One PR — this `.md` + ~50 lines of stub code + 1 fallback test. |
-| **2** | `A2ABackend.send_stream` forwards `artifact_update` chunks live. `developer_a2a_server`'s executor calls `send_stream` and emits `add_artifact(append=True)` per chunk. CLI backends still single-chunk. Adds wire-shape test (mock A2A peer emitting >1 chunks; assert each surfaces as a distinct `artifact_update` event). Existing `tests/test_developer_a2a_server.py` and `tests/test_a2a_backend.py` must stay green — pre-streaming clients see the same final-string aggregation via sync `send`. | One PR. |
-| **3** | `ClaudeFamilyBackend.send_stream` — `_run_argv_stream` with `asyncio.create_subprocess_exec` + line iteration + child-cleanup-on-timeout (§3.3). Real CLI stdout streams end-to-end. Wire test asserts chunks arrive while the CLI is still running (latency-sensitive but the budget is generous). Sandbox parity test: same `_build_run_context()` helper exercised from both sync `_run` and `_run_argv_stream`. | One PR. |
-| **4** | Long-lived executor pattern. `_is_long_lived(context)` dispatch via `metadata["foci.long_lived"]` — inspected once, sticky. Per-Task input queue + `INPUT_REQUIRED` transitions. Wire test for a two-turn conversation under one `task_id`. | One PR. |
-| **5 (unscheduled)** | Drop sync `send`. Forces PA Runtime to `graph.ainvoke` + async nodes throughout, MCP `developer_send` to async, etc. Large blast radius for no UX win — sync callers don't gain anything from forced async migration. **Not scheduled** unless a downstream caller (e.g. PA Runtime UI streaming) makes the migration cost worth paying. Documented so the option is visible but the default answer is "no". | Not scheduled. |
+| **1 (this doc)** | Design + small protocol stub: add `send_stream` method on `DeveloperAgent` and on `Backend`, with default impls that yield the result of sync `send` as one chunk via a shared `default_send_stream` helper. No callers use it yet — lands the protocol surface so later phases are purely additive. **No behaviour change is the feature.** | One PR — this `.md` + ~50 lines of stub code + 1 fallback test. |
+| **2** | `ClaudeFamilyBackend.send_stream` — `_run_argv_stream` with `asyncio.create_subprocess_exec` + line iteration + child-cleanup-on-timeout (§3.3). Real CLI stdout streams end-to-end. Wire test asserts chunks arrive while the CLI is still running (latency-sensitive but the budget is generous). Sandbox parity test: same `_build_run_context()` helper exercised from both sync `_run` and `_run_argv_stream`; per-Sandbox-impl SIGINT/fd/timeout semantics confirmed (§3.3). **Front-loaded** because (a) it's a prerequisite for Phases 3 and 4 (you can't stream tokens you don't have), and (b) it's the riskiest piece — flush issues early. | One PR. |
+| **3** | PA Runtime `developer_node` migrates to `async def` and streams chunks through LangGraph (`astream` / `astream_events`) onto the existing tool-use streaming event channel from PR #275. **The product feature this whole bundle is justified by.** Other PA Runtime nodes stay sync — LangGraph thread-pools them. UI surface (whatever consumes the streaming event channel today) gains live Developer progress. | One PR — touches `pa_runtime.py`, the streaming event bus, and the UI consumer. Largest scope of any phase; verify PR #275's bus shape before scoping (see §7 Q1). |
+| **4** | `A2ABackend.send_stream` forwards `artifact_update` chunks live. `developer_a2a_server`'s executor calls `send_stream` and emits `add_artifact(append=True)` per chunk. Wire-shape test with a mock peer emitting >1 chunks; assert each surfaces as a distinct `artifact_update` event. Existing `tests/test_developer_a2a_server.py` and `tests/test_a2a_backend.py` must stay green — pre-streaming clients see the same final-string aggregation via sync `send`. | One PR — independent of Phase 3 (different files), could parallelize. |
+| **5** | Long-lived A2A executor pattern. `Message.extensions` carries the `https://foci.dev/a2a/extensions/long-lived/v1` URI on opt-in clients (§4.1); inspected once, sticky. Per-Task input queue + `INPUT_REQUIRED` transitions. `AgentExtension` advertised on the agent card with `required=False`. Wire test for a two-turn conversation under one `task_id`. | One PR. |
+| **6 (unscheduled)** | Drop sync `send`. After Phase 3 the only remaining sync caller is the MCP `developer_send` tool — sub-Developers driving each other don't need UI-grade streaming, and MCP doesn't have a clean streaming response shape. **Default answer: keep sync `send` indefinitely.** Only on the table if MCP gains streaming or `developer_send` is rebuilt as a different RPC shape. | Not scheduled. |
 
-Phase 1 is the only one that lands without behaviour change. Phases 2-4 each
+Phase 1 is the only one that lands without behaviour change. Phases 2-5 each
 touch the wire — the test for each phase is a real end-to-end streaming
 scenario, not just unit coverage.
 
@@ -378,7 +412,7 @@ async def default_send_stream(
     """Phase-1 fallback: run sync `send` on a worker thread, yield the
     full string as one chunk. Each concrete backend's `send_stream`
     delegates here until the relevant phase replaces it (Phase 2 for
-    A2ABackend, Phase 3 for ClaudeFamilyBackend)."""
+    ClaudeFamilyBackend, Phase 4 for A2ABackend)."""
     text = await asyncio.to_thread(backend.send, session, prompt, run_argv)
     yield text
 
@@ -408,7 +442,7 @@ Each concrete backend's Phase-1 `send_stream` is a one-liner delegating to
 ```python
 class ClaudeFamilyBackend:
     async def send_stream(self, session, prompt, run_argv_stream):
-        # Phase 1 fallback. Phase 3 replaces with create_subprocess_exec.
+        # Phase 1 fallback. Phase 2 replaces with create_subprocess_exec.
         # `run_argv_stream` is unused at this layer — the fallback calls
         # sync `self.send(...)` which uses the sync `run_argv` it already
         # has via the agent's runner-pair (§3.3).
@@ -431,32 +465,51 @@ Test surface added in Phase 1:
 
 ## 7. Open questions for review
 
-> **Resolved during review** (kept for the decision record): the original
-> draft asked whether to dispatch long-lived via a metadata key, a dedicated
-> skill ID, or a capabilities extension. A2A v1's proto already exposes
-> `AgentCapabilities.extensions` (`repeated AgentExtension`) and
-> `Message.extensions` (`repeated string`) for exactly this purpose, so the
-> answer is **the spec-blessed extension URI mechanism** (§4.1). Two
-> sub-decisions baked in: `required=False` on the AgentExtension (long-lived
-> is opt-in), and a known v2 caveat that per-extension params can't ride in
-> `Message.extensions` (would need `Message.metadata` keyed by URI).
+> **Resolved during review** (kept for the decision record):
+> - **Dispatch mechanism for long-lived.** Original draft proposed a
+>   metadata key or skill ID; A2A v1's proto already exposes
+>   `AgentCapabilities.extensions` (`repeated AgentExtension`) and
+>   `Message.extensions` (`repeated string`) for exactly this purpose. Use
+>   the spec-blessed extension URI mechanism (§4.1) with `required=False`.
+>   Per-extension params caveat: can't ride in `Message.extensions`; v2
+>   would need `Message.metadata` keyed by URI.
+> - **Phasing order.** Original v1 phasing put A2A streaming before CLI
+>   streaming. Reordered after concluding PA Runtime UI streaming is
+>   essential — CLI streaming is the foundational prerequisite, PA Runtime
+>   integration is the product feature, A2A executor and long-lived follow.
+>   See §5 for the rephased table.
 
-1. **Phasing order — Phase 2 before Phase 3?** Phase 2's value is small if
-   Loki-to-Loki is the only consumer (each side already has the full text).
-   Phase 3 (CLI streaming) is the bigger UX win. **Lean: ship in order** —
-   Phase 2 unblocks external A2A peers we don't control, is strictly smaller,
-   and de-risks the executor shape before the subprocess plumbing arrives.
+1. **PR #275's streaming integration surface — does Phase 3 reuse it
+   cleanly or refactor it?** PR #275 ships tool-use streaming with live
+   token coalescing in foci's UI. Phase 3 needs to plug
+   `developer.send_stream` chunks into the same event channel. If PR #275's
+   bus is generic enough (e.g., LangGraph's standard `astream_events`),
+   Phase 3 is a clean additive change. If it's hardcoded to specific node
+   types or has a custom event shape, Phase 3 may require refactoring the
+   bus first — bumps the phase's cost meaningfully. **Verification deferred
+   to Phase 3 prerequisite work**; Phases 1-2 are useful regardless of how
+   this resolves and shouldn't block on it.
 2. **Sync compat sunset.** Keep sync `send` indefinitely, or schedule its
-   removal? **Lean: keep indefinitely** — sync callers (MCP tool, PARuntime
-   node) don't gain anything from forced async migration, and the duplication
-   cost is low. Phase 5 is a placeholder, not a commitment.
+   removal? **Lean: keep indefinitely** — after Phase 3 the only sync
+   caller is the MCP `developer_send` tool, and the MCP wire doesn't have
+   a clean streaming primitive. Phase 6 is a placeholder, not a commitment.
 3. **Cancellation interaction.** PR #463 added SSRF redirect-bypass guards;
    PR #458 added cancel-hook plumbing. Streaming + cancel is an obvious
    pairing — should `send_stream` honour `asyncio.CancelledError` and
    propagate to the subprocess (SIGTERM)? **Lean: yes, but defer to a
-   separate PR** that lands after Phase 3. The `_run_argv_stream` cleanup
+   separate PR** that lands after Phase 2. The `_run_argv_stream` cleanup
    path (§3.3) already knows how to terminate the child; cancellation just
    wires another trigger into it.
+4. **PA Runtime / A2A server `DeveloperAgent` separation — keep split or
+   unify at scale?** Today: two separate instances, two persistence dirs,
+   no shared state (§4.3 invariant 1). Stays split through Phase 5. At
+   hundreds-of-Lokis scale, external A2A peers may need to drive PA
+   Runtime's actual brain (not a sidecar Developer). Unifying means
+   running the A2A server inside PA Runtime's process and sharing the
+   `DeveloperAgent`. **Out of scope for this bundle**; flag for a future
+   design pass once the demand surfaces. The key risk to the future
+   decision: A2A peers are untrusted by default, PA Runtime's sessions
+   are trusted-local — unification needs a per-session trust model.
 
 ## 8. References
 
