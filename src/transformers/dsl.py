@@ -1104,6 +1104,294 @@ def _op_inner_border_fill(grid, params):
     
     return output
 
+
+
+def _op_connect_markers(grid, params):
+    import numpy as np
+    output = grid.copy().astype(np.int64)
+    markers = np.argwhere(grid == 8)
+    
+    # Check horizontal alignment (same row)
+    rows = np.unique(markers[:, 0])
+    for r in rows:
+        row_markers = markers[markers[:, 0] == r]
+        cols = row_markers[:, 1]
+        if len(cols) >= 2:
+            cols_sorted = np.sort(cols)
+            for i in range(len(cols_sorted) - 1):
+                c1, c2 = cols_sorted[i], cols_sorted[i+1]
+                output[r, c1+1:c2] = 3
+    
+    # Check vertical alignment (same column)
+    cols = np.unique(markers[:, 1])
+    for c in cols:
+        col_markers = markers[markers[:, 1] == c]
+        rows = col_markers[:, 0]
+        if len(rows) >= 2:
+            rows_sorted = np.sort(rows)
+            for i in range(len(rows_sorted) - 1):
+                r1, r2 = rows_sorted[i], rows_sorted[i+1]
+                output[r1+1:r2, c] = 3
+    
+    return output
+
+
+
+def _op_mirror_top_blocks_to_bottom(grid, params):
+    import numpy as np
+    import scipy.ndimage
+    
+    # Find non-zero rows
+    non_zero_rows = np.any(grid != 0, axis=1)
+    
+    # Label connected non-zero row blocks
+    labeled, num_blocks = scipy.ndimage.label(non_zero_rows)
+    
+    # If no blocks found, return original grid
+    if num_blocks == 0:
+        return grid
+    
+    # Get the top block (first labeled block)
+    top_block_mask = labeled == 1
+    
+    # Extract the top block rows
+    top_block_indices = np.where(top_block_mask)[0]
+    top_block = grid[top_block_mask]
+    
+    # Create output grid
+    result = grid.copy()
+    
+    # Place the top block at the bottom in reverse order
+    bottom_start = grid.shape[0] - len(top_block_indices)
+    result[bottom_start:bottom_start + len(top_block_indices)] = top_block[::-1]
+    
+    return result.astype(np.int64)
+
+
+
+def _op_place_gap_markers_below(grid, params):
+    import numpy as np
+    import scipy.ndimage as nd
+    
+    output = grid.copy().astype(np.int64)
+    h, w = grid.shape
+    
+    # Get all colors except background (0) and marker color (4)
+    colors = np.unique(grid)
+    colors = colors[(colors != 0) & (colors != 4)]
+    
+    for color in colors:
+        mask = (grid == color)
+        labeled, num_components = nd.label(mask)
+        
+        for comp_label in range(1, num_components + 1):
+            comp_mask = (labeled == comp_label)
+            
+            # Find the bounding box of the component
+            slices = nd.find_objects(comp_mask)[0]
+            comp_rows = slices[0]
+            comp_cols = slices[1]
+            
+            # For each column in the component, check for gaps (holes)
+            for col in range(comp_cols.start, comp_cols.stop):
+                col_data = comp_mask[comp_rows, col]
+                if np.any(col_data == 0):  # There is a gap in this column
+                    # Place marker at the bottom of the grid in this column
+                    output[-1, col] = 4
+    
+    return output
+
+
+
+def _op_split_region_corner_colors(grid, params):
+    import numpy as np
+    from scipy.ndimage import label
+    
+    # Find all contiguous zero rows (splits)
+    zero_rows = np.all(grid == 0, axis=1)
+    if not np.any(zero_rows):
+        return np.zeros((0, 0), dtype=np.int64)
+    
+    # Find start and end of each contiguous zero block
+    zero_diff = np.diff(zero_rows.astype(int), prepend=0, append=0)
+    starts = np.where(zero_diff == 1)[0]
+    ends = np.where(zero_diff == -1)[0]
+    splits = list(zip(starts, ends))
+    
+    # If no splits, return empty
+    if len(splits) == 0:
+        return np.zeros((0, 0), dtype=np.int64)
+    
+    # Split grid into regions
+    regions = []
+    prev_end = 0
+    for s, e in splits:
+        if s > prev_end:
+            regions.append(grid[prev_end:s, :])
+        prev_end = e
+    if prev_end < grid.shape[0]:
+        regions.append(grid[prev_end:, :])
+    
+    # For each region, get top-left corner colors of connected components
+    all_region_colors = []
+    for region in regions:
+        mask = region != 0
+        labeled, num_features = label(mask, structure=np.ones((3, 3)))
+        colors = []
+        for i in range(1, num_features + 1):
+            region_mask = labeled == i
+            rows, cols = np.where(region_mask)
+            if len(rows) == 0:
+                continue
+            min_row = np.min(rows)
+            min_cols = cols[rows == min_row]
+            corner_col = np.min(min_cols) if len(min_cols) > 0 else np.min(cols)
+            color = region[min_row, corner_col]
+            colors.append(color)
+        all_region_colors.append(colors)
+    
+    # Find the minimum number of components across regions
+    min_components = min([len(colors) for colors in all_region_colors]) if all_region_colors else 0
+    if min_components == 0:
+        return np.zeros((len(regions), 0), dtype=np.int64)
+    
+    # Build result: each row is a region, each column is a component
+    result = np.array([colors[:min_components] for colors in all_region_colors], dtype=np.int64)
+    return result
+
+
+
+def _op_block_corner_markers(grid, params):
+    import numpy as np
+    from scipy import ndimage
+    
+    target_color = params.get('target_color', 5)
+    marker_colors = params.get('marker_colors', [1, 2, 3, 4])
+    dilation_steps = params.get('dilation_steps', 1)
+    
+    # Create a mask for the target color
+    mask = (grid == target_color).astype(np.int64)
+    
+    # Label connected components
+    labeled, num_features = ndimage.label(mask)
+    
+    # Initialize output grid
+    output = grid.copy().astype(np.int64)
+    
+    # For each component, check if it is a 2x2 block
+    for i in range(1, num_features + 1):
+        component_mask = (labeled == i)
+        if np.sum(component_mask) != 4:
+            continue
+        
+        # Get bounding box
+        slices = ndimage.find_objects(component_mask)[0]
+        r_start, r_end = slices[0].start, slices[0].stop
+        c_start, c_end = slices[1].start, slices[1].stop
+        
+        # Check if it's exactly 2x2
+        if (r_end - r_start != 2) or (c_end - c_start != 2):
+            continue
+        
+        # Dilate the component mask
+        dilated = ndimage.binary_dilation(component_mask, iterations=dilation_steps)
+        
+        # Get the corners of the dilated region
+        corners = [
+            (r_start - dilation_steps, c_start - dilation_steps),  # top-left
+            (r_start - dilation_steps, c_end + dilation_steps - 1),  # top-right
+            (r_end + dilation_steps - 1, c_start - dilation_steps),  # bottom-left
+            (r_end + dilation_steps - 1, c_end + dilation_steps - 1)   # bottom-right
+        ]
+        
+        # Place markers only if the corner is within grid bounds and currently empty
+        for idx, (r, c) in enumerate(corners):
+            if 0 <= r < grid.shape[0] and 0 <= c < grid.shape[1] and output[r, c] == 0:
+                output[r, c] = marker_colors[idx]
+    
+    return output
+
+
+
+def _op_extract_color_bbox_and_fill_down(grid, params):
+    import numpy as np
+    # Create mask for all non-background cells (non-1)
+    mask = grid != 1
+    if not np.any(mask):
+        return np.zeros((0, 0), dtype=np.int64)
+    
+    # Get bounding box coordinates
+    coords = np.argwhere(mask)
+    r_min, c_min = coords.min(axis=0)
+    r_max, c_max = coords.max(axis=0)
+    bbox = grid[r_min:r_max+1, c_min:c_max+1]
+    
+    result = np.zeros_like(bbox)
+    
+    # Process each column
+    for j in range(bbox.shape[1]):
+        col = bbox[:, j]
+        colored_indices = np.where(col != 1)[0]
+        
+        if len(colored_indices) > 0:
+            # Fill from each colored cell downward until next colored cell or original background
+            for i in range(len(colored_indices)):
+                start_idx = colored_indices[i]
+                color = col[start_idx]
+                
+                # Find the next non-background cell OR original background (1)
+                end_idx = len(col)
+                for k in range(start_idx + 1, len(col)):
+                    if col[k] != 1 or grid[r_min + k, c_min + j] == 1:
+                        end_idx = k
+                        break
+                
+                # Fill the segment
+                result[start_idx:end_idx, j] = color
+    
+    return result.astype(np.int64)
+
+
+
+def _op_vertical_symmetric_tile(grid, params):
+    import numpy as np
+    
+    # Find the bounding box of non-zero elements
+    non_zero = np.nonzero(grid)
+    if len(non_zero[0]) == 0:
+        return grid
+    min_row, max_row = np.min(non_zero[0]), np.max(non_zero[0])
+    min_col, max_col = np.min(non_zero[1]), np.max(non_zero[1])
+    
+    # Crop to the bounding box
+    content = grid[min_row:max_row+1, min_col:max_col+1]
+    
+    # Create the mirrored version (flip vertically)
+    mirrored = np.flipud(content)
+    
+    # Build the symmetric pattern: mirrored + original
+    pattern = np.vstack([mirrored, content])
+    pattern_height = pattern.shape[0]
+    
+    # Calculate the starting position - align so original content stays in place
+    # The pattern starts at min_row - mirrored_height
+    start_row = min_row - mirrored.shape[0]
+    
+    # Create result grid
+    result = np.zeros_like(grid)
+    h, w = grid.shape
+    
+    # Tile the pattern vertically to cover the entire grid
+    for row in range(h):
+        # Calculate which row in the pattern corresponds to this grid row
+        pattern_row_index = (row - start_row) % pattern_height
+        
+        # Only copy if we're within the pattern's column range
+        if min_col + pattern.shape[1] <= w:
+            result[row, min_col:min_col + pattern.shape[1]] = pattern[pattern_row_index]
+    
+    return result.astype(np.int64)
+
 # ---------------------------------------------------------------------------
 # Dispatcher
 # ---------------------------------------------------------------------------
@@ -1147,6 +1435,20 @@ OPS: Dict[str, Callable[[np.ndarray, Dict[str, Any]], np.ndarray]] = {
     "fill_zero_row_col": _op_fill_zero_row_col,
     # Auto-applied by LearnerExtender for puzzle 50cb2852
     "inner_border_fill": _op_inner_border_fill,
+    # Auto-applied by LearnerExtender for puzzle 253bf280
+    "connect_markers": _op_connect_markers,
+    # Auto-applied by LearnerExtender for puzzle 496994bd
+    "mirror_top_blocks_to_bottom": _op_mirror_top_blocks_to_bottom,
+    # Auto-applied by LearnerExtender for puzzle 54d82841
+    "place_gap_markers_below": _op_place_gap_markers_below,
+    # Auto-applied by LearnerExtender for puzzle 780d0b14
+    "split_region_corner_colors": _op_split_region_corner_colors,
+    # Auto-applied by LearnerExtender for puzzle 95990924
+    "block_corner_markers": _op_block_corner_markers,
+    # Auto-applied by LearnerExtender for puzzle a740d043
+    "extract_color_bbox_and_fill_down": _op_extract_color_bbox_and_fill_down,
+    # Auto-applied by LearnerExtender for puzzle f25ffba3
+    "vertical_symmetric_tile": _op_vertical_symmetric_tile,
 }
 
 

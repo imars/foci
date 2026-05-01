@@ -258,6 +258,13 @@ class ARCLearner(LearnerAgent):
         # AUTO-APPLIED-DETECTORS-START
         "_solve_fill_zero_row_col_puzzle",
         "_solve_inner_border_fill_puzzle",
+        "_solve_connect_markers_puzzle",
+        "_solve_mirror_top_blocks_to_bottom_puzzle",
+        "_solve_place_gap_markers_below_puzzle",
+        "_solve_split_region_corner_colors_puzzle",
+        "_solve_block_corner_markers_puzzle",
+        "_solve_extract_color_bbox_and_fill_down_puzzle",
+        "_solve_vertical_symmetric_tile_puzzle",
         # AUTO-APPLIED-DETECTORS-END
     ]
 
@@ -2799,6 +2806,338 @@ class ARCLearner(LearnerAgent):
                 return cand
         return None
 
+    # Auto-generated Phase-0 detector for the connect_markers op,
+    # applied by LearnerExtender for puzzle 253bf280.
+    # Changed the slicing to exclude the marker positions when filling with connection lines. Instead of filling from c1 to c2+1 (which overwrites markers), now fill from c1+1 to c2 (only the space between 
+    _CONNECT_MARKERS_SEARCH = [
+            {}
+    ]
+
+    def _solve_connect_markers_puzzle(self,
+                                 test_input: List[List[int]],
+                                 train_examples: List[dict]
+                                 ) -> Optional[Dict[str, Any]]:
+        """Auto-generated detector for the connect_markers primitive.
+
+        Enumerates a small search space of plausible params
+        proposed by the LearnerExtender and delegates to
+        _candidate_from_program for training_match validation.
+        """
+        if not train_examples or not test_input or not test_input[0]:
+            return None
+        # Same-shape contract: bail out on shape change.
+        for ex in train_examples:
+            if (len(ex["input"]) != len(ex["output"])
+                    or len(ex["input"][0])
+                    != len(ex["output"][0])):
+                return None
+        for params in self._CONNECT_MARKERS_SEARCH:
+            program = [{
+                "op": "connect_markers",
+                "params": params,
+            }]
+            cand = self._candidate_from_program(
+                program, test_input, train_examples,
+                source="connect_markers_rule_executor",
+                extras={"_params": params},
+            )
+            if cand and cand.get("_training_match"):
+                return cand
+        return None
+
+    # Auto-generated Phase-0 detector for the mirror_top_blocks_to_bottom op,
+    # applied by LearnerExtender for puzzle 496994bd.
+    # This primitive captures the pattern of copying the top non-zero blocks (groups of consecutive non-zero rows) to the bottom in reverse order. It handles variable block sizes and spacing, which fixed ro
+    _MIRROR_TOP_BLOCKS_TO_BOTTOM_SEARCH = [
+            {}
+    ]
+
+    def _solve_mirror_top_blocks_to_bottom_puzzle(self,
+                                 test_input: List[List[int]],
+                                 train_examples: List[dict]
+                                 ) -> Optional[Dict[str, Any]]:
+        """Auto-generated detector for the mirror_top_blocks_to_bottom primitive.
+
+        Enumerates a small search space of plausible params
+        proposed by the LearnerExtender and delegates to
+        _candidate_from_program for training_match validation.
+        """
+        if not train_examples or not test_input or not test_input[0]:
+            return None
+        # Same-shape contract: bail out on shape change.
+        for ex in train_examples:
+            if (len(ex["input"]) != len(ex["output"])
+                    or len(ex["input"][0])
+                    != len(ex["output"][0])):
+                return None
+        for params in self._MIRROR_TOP_BLOCKS_TO_BOTTOM_SEARCH:
+            program = [{
+                "op": "mirror_top_blocks_to_bottom",
+                "params": params,
+            }]
+            cand = self._candidate_from_program(
+                program, test_input, train_examples,
+                source="mirror_top_blocks_to_bottom_rule_executor",
+                extras={"_params": params},
+            )
+            if cand and cand.get("_training_match"):
+                return cand
+        return None
+
+    # Auto-generated Phase-0 detector for the place_gap_markers_below op,
+    # applied by LearnerExtender for puzzle 54d82841.
+    # For each connected component of non-zero color, find the columns with vertical gaps (holes) in the component and place color 4 in the bottom row of the grid in those columns. This captures the pattern
+    _PLACE_GAP_MARKERS_BELOW_SEARCH = [
+            {}
+    ]
+
+    def _solve_place_gap_markers_below_puzzle(self,
+                                 test_input: List[List[int]],
+                                 train_examples: List[dict]
+                                 ) -> Optional[Dict[str, Any]]:
+        """Auto-generated detector for the place_gap_markers_below primitive.
+
+        Enumerates a small search space of plausible params
+        proposed by the LearnerExtender and delegates to
+        _candidate_from_program for training_match validation.
+        """
+        if not train_examples or not test_input or not test_input[0]:
+            return None
+        # Same-shape contract: bail out on shape change.
+        for ex in train_examples:
+            if (len(ex["input"]) != len(ex["output"])
+                    or len(ex["input"][0])
+                    != len(ex["output"][0])):
+                return None
+        for params in self._PLACE_GAP_MARKERS_BELOW_SEARCH:
+            program = [{
+                "op": "place_gap_markers_below",
+                "params": params,
+            }]
+            cand = self._candidate_from_program(
+                program, test_input, train_examples,
+                source="place_gap_markers_below_rule_executor",
+                extras={"_params": params},
+            )
+            if cand and cand.get("_training_match"):
+                return cand
+        return None
+
+    # Auto-generated Phase-0 detector for the split_region_corner_colors op,
+    # applied by LearnerExtender for puzzle 780d0b14.
+    # The previous version only handled a single split (two regions). The third training pair has two splits (three regions). Now we find all contiguous zero-row splits and split the grid into multiple regi
+    _SPLIT_REGION_CORNER_COLORS_SEARCH = [
+            {}
+    ]
+
+    def _solve_split_region_corner_colors_puzzle(self,
+                                 test_input: List[List[int]],
+                                 train_examples: List[dict]
+                                 ) -> Optional[Dict[str, Any]]:
+        """Auto-generated detector for the split_region_corner_colors primitive.
+
+        Enumerates a small search space of plausible params
+        proposed by the LearnerExtender and delegates to
+        _candidate_from_program for training_match validation.
+        """
+        if not train_examples or not test_input or not test_input[0]:
+            return None
+        # Same-shape contract: bail out on shape change.
+        for ex in train_examples:
+            if (len(ex["input"]) != len(ex["output"])
+                    or len(ex["input"][0])
+                    != len(ex["output"][0])):
+                return None
+        for params in self._SPLIT_REGION_CORNER_COLORS_SEARCH:
+            program = [{
+                "op": "split_region_corner_colors",
+                "params": params,
+            }]
+            cand = self._candidate_from_program(
+                program, test_input, train_examples,
+                source="split_region_corner_colors_rule_executor",
+                extras={"_params": params},
+            )
+            if cand and cand.get("_training_match"):
+                return cand
+        return None
+
+    # Auto-generated Phase-0 detector for the block_corner_markers op,
+    # applied by LearnerExtender for puzzle 95990924.
+    # This primitive detects 2x2 blocks of a target color and places four numbered markers (1,2,3,4) at the corners of a dilated region around each block, ensuring markers are only placed in empty cells and
+    _BLOCK_CORNER_MARKERS_SEARCH = [
+            {
+                    "target_color": 5,
+                    "marker_colors": [
+                            1,
+                            2,
+                            3,
+                            4
+                    ],
+                    "dilation_steps": 1
+            },
+            {
+                    "target_color": 5,
+                    "marker_colors": [
+                            1,
+                            2,
+                            3,
+                            4
+                    ],
+                    "dilation_steps": 2
+            },
+            {
+                    "target_color": 5,
+                    "marker_colors": [
+                            2,
+                            3,
+                            4,
+                            5
+                    ],
+                    "dilation_steps": 1
+            },
+            {
+                    "target_color": 3,
+                    "marker_colors": [
+                            1,
+                            2,
+                            3,
+                            4
+                    ],
+                    "dilation_steps": 1
+            },
+            {
+                    "target_color": 4,
+                    "marker_colors": [
+                            1,
+                            2,
+                            3,
+                            4
+                    ],
+                    "dilation_steps": 1
+            },
+            {
+                    "target_color": 5,
+                    "marker_colors": [
+                            6,
+                            7,
+                            8,
+                            9
+                    ],
+                    "dilation_steps": 1
+            }
+    ]
+
+    def _solve_block_corner_markers_puzzle(self,
+                                 test_input: List[List[int]],
+                                 train_examples: List[dict]
+                                 ) -> Optional[Dict[str, Any]]:
+        """Auto-generated detector for the block_corner_markers primitive.
+
+        Enumerates a small search space of plausible params
+        proposed by the LearnerExtender and delegates to
+        _candidate_from_program for training_match validation.
+        """
+        if not train_examples or not test_input or not test_input[0]:
+            return None
+        # Same-shape contract: bail out on shape change.
+        for ex in train_examples:
+            if (len(ex["input"]) != len(ex["output"])
+                    or len(ex["input"][0])
+                    != len(ex["output"][0])):
+                return None
+        for params in self._BLOCK_CORNER_MARKERS_SEARCH:
+            program = [{
+                "op": "block_corner_markers",
+                "params": params,
+            }]
+            cand = self._candidate_from_program(
+                program, test_input, train_examples,
+                source="block_corner_markers_rule_executor",
+                extras={"_params": params},
+            )
+            if cand and cand.get("_training_match"):
+                return cand
+        return None
+
+    # Auto-generated Phase-0 detector for the extract_color_bbox_and_fill_down op,
+    # applied by LearnerExtender for puzzle a740d043.
+    # Fixed the fill logic to properly stop at original grid background (1) when filling downward. The previous version only looked for the next colored cell in the bbox, but should also stop when encounter
+    _EXTRACT_COLOR_BBOX_AND_FILL_DOWN_SEARCH = [
+            {}
+    ]
+
+    def _solve_extract_color_bbox_and_fill_down_puzzle(self,
+                                 test_input: List[List[int]],
+                                 train_examples: List[dict]
+                                 ) -> Optional[Dict[str, Any]]:
+        """Auto-generated detector for the extract_color_bbox_and_fill_down primitive.
+
+        Enumerates a small search space of plausible params
+        proposed by the LearnerExtender and delegates to
+        _candidate_from_program for training_match validation.
+        """
+        if not train_examples or not test_input or not test_input[0]:
+            return None
+        # Same-shape contract: bail out on shape change.
+        for ex in train_examples:
+            if (len(ex["input"]) != len(ex["output"])
+                    or len(ex["input"][0])
+                    != len(ex["output"][0])):
+                return None
+        for params in self._EXTRACT_COLOR_BBOX_AND_FILL_DOWN_SEARCH:
+            program = [{
+                "op": "extract_color_bbox_and_fill_down",
+                "params": params,
+            }]
+            cand = self._candidate_from_program(
+                program, test_input, train_examples,
+                source="extract_color_bbox_and_fill_down_rule_executor",
+                extras={"_params": params},
+            )
+            if cand and cand.get("_training_match"):
+                return cand
+        return None
+
+    # Auto-generated Phase-0 detector for the vertical_symmetric_tile op,
+    # applied by LearnerExtender for puzzle f25ffba3.
+    # Fixed NameError by correcting variable names. Changed the tiling logic to properly create vertical symmetry by mirroring the content above itself and tiling this pattern throughout the grid. The patte
+    _VERTICAL_SYMMETRIC_TILE_SEARCH = [
+            {}
+    ]
+
+    def _solve_vertical_symmetric_tile_puzzle(self,
+                                 test_input: List[List[int]],
+                                 train_examples: List[dict]
+                                 ) -> Optional[Dict[str, Any]]:
+        """Auto-generated detector for the vertical_symmetric_tile primitive.
+
+        Enumerates a small search space of plausible params
+        proposed by the LearnerExtender and delegates to
+        _candidate_from_program for training_match validation.
+        """
+        if not train_examples or not test_input or not test_input[0]:
+            return None
+        # Same-shape contract: bail out on shape change.
+        for ex in train_examples:
+            if (len(ex["input"]) != len(ex["output"])
+                    or len(ex["input"][0])
+                    != len(ex["output"][0])):
+                return None
+        for params in self._VERTICAL_SYMMETRIC_TILE_SEARCH:
+            program = [{
+                "op": "vertical_symmetric_tile",
+                "params": params,
+            }]
+            cand = self._candidate_from_program(
+                program, test_input, train_examples,
+                source="vertical_symmetric_tile_rule_executor",
+                extras={"_params": params},
+            )
+            if cand and cand.get("_training_match"):
+                return cand
+        return None
+
     def _solve_composition_puzzle(self,
                                    test_input: List[List[int]],
                                    train_examples: List[dict]
@@ -2877,6 +3216,13 @@ class ARCLearner(LearnerAgent):
             self._solve_split_merge_puzzle,
             self._solve_periodic_fill_puzzle,
             self._solve_seed_ray_fill_puzzle,
+            self._solve_vertical_symmetric_tile_puzzle,
+            self._solve_extract_color_bbox_and_fill_down_puzzle,
+            self._solve_block_corner_markers_puzzle,
+            self._solve_split_region_corner_colors_puzzle,
+            self._solve_place_gap_markers_below_puzzle,
+            self._solve_mirror_top_blocks_to_bottom_puzzle,
+            self._solve_connect_markers_puzzle,
             self._solve_inner_border_fill_puzzle,
             self._solve_fill_zero_row_col_puzzle,
             self._solve_tiling_puzzle,
