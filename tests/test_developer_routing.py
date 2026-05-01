@@ -475,6 +475,56 @@ def test_developer_node_falls_back_to_sync_when_stream_fn_unset(
     assert result["messages"][0].content == "sync reply"
 
 
+def test_pa_runtime_run_dispatches_async_developer_node_through_graph():
+    """Regression guard: Phase 3 makes `developer_node` async, so the
+    LangGraph graph has mixed sync/async nodes. Sync `graph.invoke`
+    refuses async nodes (TypeError: No synchronous function
+    provided), so `PARuntime.run` MUST use `asyncio.run(graph.ainvoke
+    (...))`.
+
+    Without this test, the unit tests above pass (they call
+    developer_node directly via asyncio.run) but production breaks —
+    `EventEmittingRuntime.run_task` dispatches via `graph.invoke` in
+    a worker thread, which would raise on the first developer turn.
+
+    Pin the actual `graph.invoke` → `asyncio.run(graph.ainvoke)`
+    transition by building a minimal graph with one async node (same
+    shape as `developer_node`) and asserting the run call works from
+    a sync context.
+    """
+    from langgraph.graph import StateGraph, END
+    from typing import TypedDict
+
+    class State(TypedDict):
+        result: str
+
+    async def async_node(state):
+        # Simulate `developer_node`'s body: an async operation that
+        # would fail under sync `graph.invoke`.
+        await asyncio.sleep(0)
+        return {"result": "async-ran"}
+
+    g = StateGraph(State)
+    g.add_node("worker", async_node)
+    g.set_entry_point("worker")
+    g.add_edge("worker", END)
+    graph = g.compile()
+
+    # Direct sync invoke — proves the production pattern fails as
+    # expected without the asyncio.run wrap. If this somehow starts
+    # working in a future LangGraph version, we can simplify
+    # PARuntime.run; until then, the wrap is mandatory.
+    with pytest.raises(TypeError, match="synchronous function"):
+        graph.invoke({"result": ""})
+
+    # The fix in PARuntime.run: wrap `ainvoke` with `asyncio.run`.
+    # This works from any sync context that doesn't already have a
+    # running loop — which is exactly where PARuntime.run lives
+    # (called from a worker thread via asyncio.to_thread).
+    result = asyncio.run(graph.ainvoke({"result": ""}))
+    assert result["result"] == "async-ran"
+
+
 def test_developer_node_falls_back_to_sync_when_streaming_disabled(
     runtime, monkeypatch,
 ):

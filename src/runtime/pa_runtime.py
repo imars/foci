@@ -1741,7 +1741,19 @@ print("Python version:", sys.version)
             f"slug={initial_state.get('task_slug', '?')!r} "
             f"messages={len(_msgs)} "
             f"target_mode={initial_state.get('target_mode') or 'sandbox'}")
-        result = self.graph.invoke(initial_state, config)
+        # Phase 3: `developer_node` is `async def` so the graph
+        # contains async nodes alongside the sync ones. LangGraph's
+        # sync `graph.invoke` raises `TypeError: No synchronous
+        # function provided` when it encounters an async node — must
+        # use `ainvoke` for any graph with async nodes. We wrap with
+        # `asyncio.run` because `self.run` is a sync function called
+        # from a worker thread (via `asyncio.to_thread` in
+        # `EventEmittingRuntime.run_task`); `asyncio.run` creates a
+        # fresh event loop on that thread, which is exactly what we
+        # need. One loop spin-up per pipeline turn (not per LLM
+        # call) — negligible cost. Mixed sync/async nodes work
+        # natively under `ainvoke`; sync nodes get thread-pooled.
+        result = asyncio.run(self.graph.ainvoke(initial_state, config))
         target_filename = result.get("target_filename") or self._get_target_filename(initial_state.get("focus_manifest"), initial_state.get("user_query", ""))
         task_slug = result.get("task_slug") or initial_state.get("task_slug", "")
         sub_project = result.get("sub_project") or initial_state.get("sub_project") or None
