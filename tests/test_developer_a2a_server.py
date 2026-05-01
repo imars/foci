@@ -45,8 +45,10 @@ from src.agents.developer import (
 )
 from src.runtime.developer_a2a_server import (
     A2A_AGENT_VERSION,
+    BEARER_SCHEME_NAME,
     DeveloperAgentExecutor,
     build_app,
+    main as a2a_main,
     make_agent_card,
 )
 from src.runtime.developer_a2a_skills import DEFAULT_SKILLS
@@ -933,3 +935,171 @@ def test_agent_card_advertises_long_lived_extension():
         "it must still get a working agent (one-shot mode). "
         "required=True breaks every PR #456 client."
     )
+
+
+# ── auth: bearer-token middleware + agent-card advertisement ────────────────
+
+
+def test_agent_card_no_auth_by_default():
+    """Default `make_agent_card` doesn't advertise any security scheme
+    — back-compat with existing callers (tests, dev-mode 127 binds)."""
+    card = make_agent_card("127.0.0.1", 10001)
+    assert len(card.security_schemes) == 0
+    assert len(card.security_requirements) == 0
+
+
+def test_agent_card_advertises_bearer_when_required():
+    """`require_auth=True` registers an HTTP Bearer scheme and lists
+    it as a requirement on every endpoint."""
+    card = make_agent_card("127.0.0.1", 10001, require_auth=True)
+    assert BEARER_SCHEME_NAME in card.security_schemes
+    scheme_msg = card.security_schemes[BEARER_SCHEME_NAME]
+    # The HTTP-auth oneof is selected, with `scheme="bearer"` (the
+    # OpenAPI-aligned wire identifier A2A clients dispatch on).
+    assert scheme_msg.WhichOneof("scheme") == "http_auth_security_scheme"
+    assert scheme_msg.http_auth_security_scheme.scheme == "bearer"
+    # Exactly one requirement, listing the bearer scheme.
+    assert len(card.security_requirements) == 1
+    assert BEARER_SCHEME_NAME in card.security_requirements[0].schemes
+
+
+@pytest.mark.asyncio
+async def test_jsonrpc_endpoint_requires_bearer_when_token_set(tmp_path):
+    """Hitting `/` (the JSON-RPC endpoint) without an Authorization
+    header returns 401."""
+    dev = _developer_in(tmp_path)
+    app = build_app(
+        dev, host="127.0.0.1", port=10001, bearer_token="s3cret",
+    )
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://127.0.0.1:10001",
+    ) as client:
+        resp = await client.post("/", json={"jsonrpc": "2.0", "id": 1})
+    assert resp.status_code == 401
+    # WWW-Authenticate header tells RFC-compliant clients which scheme
+    # to retry under.
+    assert "Bearer" in resp.headers.get("WWW-Authenticate", "")
+
+
+@pytest.mark.asyncio
+async def test_jsonrpc_endpoint_rejects_wrong_token(tmp_path):
+    """Wrong token also yields 401, never 200 — even though the
+    request body would otherwise be a valid JSON-RPC envelope."""
+    dev = _developer_in(tmp_path)
+    app = build_app(
+        dev, host="127.0.0.1", port=10001, bearer_token="s3cret",
+    )
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://127.0.0.1:10001",
+        headers={"Authorization": "Bearer wrong"},
+    ) as client:
+        resp = await client.post("/", json={"jsonrpc": "2.0", "id": 1})
+    assert resp.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_jsonrpc_endpoint_accepts_correct_token(tmp_path):
+    """The right token gets past the auth gate. We don't probe the
+    JSON-RPC method itself (covered elsewhere); we just want to see
+    that the middleware steps aside — anything other than 401 means
+    the auth check passed and the request reached the JSON-RPC
+    handler. SDK responds 200 with a JSON-RPC error for an empty
+    envelope, which is fine for this assertion."""
+    dev = _developer_in(tmp_path)
+    app = build_app(
+        dev, host="127.0.0.1", port=10001, bearer_token="s3cret",
+    )
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://127.0.0.1:10001",
+        headers={"Authorization": "Bearer s3cret"},
+    ) as client:
+        resp = await client.post("/", json={"jsonrpc": "2.0", "id": 1})
+    assert resp.status_code != 401
+
+
+@pytest.mark.asyncio
+async def test_well_known_agent_card_unauthenticated_when_token_set(tmp_path):
+    """The well-known agent card endpoint stays public even when
+    auth is configured — clients need to read it before they know
+    HOW to authenticate."""
+    dev = _developer_in(tmp_path)
+    app = build_app(
+        dev, host="127.0.0.1", port=10001, bearer_token="s3cret",
+    )
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://127.0.0.1:10001",
+    ) as client:
+        # No Authorization header — should still succeed.
+        resp = await client.get("/.well-known/agent-card.json")
+    assert resp.status_code == 200
+    payload = resp.json()
+    # Card now also advertises the Bearer requirement.
+    assert "securitySchemes" in payload
+    assert BEARER_SCHEME_NAME in payload["securitySchemes"]
+
+
+# ── auth: refuse-to-bind guard on the click entrypoint ─────────────────────
+
+
+def test_main_refuses_non_loopback_without_auth(tmp_path):
+    """Bind to a public host without `--bearer-token` and without
+    `--allow-no-auth` ⇒ click usage error, no server starts.
+    `tmp_path / "data"` keeps the test from touching the operator's
+    real persistence dir."""
+    from click.testing import CliRunner
+
+    runner = CliRunner()
+    result = runner.invoke(
+        a2a_main,
+        [
+            "--host", "0.0.0.0",
+            "--data-dir", str(tmp_path / "data"),
+        ],
+    )
+    assert result.exit_code != 0
+    # The UsageError text mentions both the offending host and the
+    # available escape hatches so the operator knows how to proceed.
+    assert "0.0.0.0" in result.output
+    assert "--bearer-token" in result.output
+
+
+def test_main_refuses_when_env_var_unset(tmp_path):
+    """`--bearer-token-env FOO` with FOO unset ⇒ usage error, not a
+    silent fallback to no-auth."""
+    from click.testing import CliRunner
+
+    runner = CliRunner()
+    result = runner.invoke(
+        a2a_main,
+        [
+            "--host", "127.0.0.1",
+            "--data-dir", str(tmp_path / "data"),
+            "--bearer-token-env", "DEFINITELY_NOT_SET_VAR_XYZ",
+        ],
+        env={},  # ensure the var is absent
+    )
+    assert result.exit_code != 0
+    assert "DEFINITELY_NOT_SET_VAR_XYZ" in result.output
+
+
+def test_main_rejects_both_token_args(tmp_path):
+    """`--bearer-token` and `--bearer-token-env` together ⇒ usage
+    error — operator's intent is ambiguous."""
+    from click.testing import CliRunner
+
+    runner = CliRunner()
+    result = runner.invoke(
+        a2a_main,
+        [
+            "--host", "127.0.0.1",
+            "--data-dir", str(tmp_path / "data"),
+            "--bearer-token", "literal",
+            "--bearer-token-env", "SOME_VAR",
+        ],
+    )
+    assert result.exit_code != 0
+    assert "mutually exclusive" in result.output

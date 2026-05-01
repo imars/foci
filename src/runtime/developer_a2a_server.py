@@ -36,19 +36,22 @@ makes session JSON greppable by the wire-visible task.id at
 allocation time). After that the two ids diverge: each new turn
 has a fresh A2A `task.id` while the foci Session keeps its id.
 
+Auth: HTTP Bearer is supported via `--bearer-token` /
+`--bearer-token-env`. The well-known agent card stays public
+(clients fetch it to discover that auth is required); every other
+route is gated. Binding to a non-loopback host without auth is
+refused by default — pass `--allow-no-auth` to opt out for local
+testing. OAuth2 / OIDC / mTLS are deliberately out of scope here;
+they live behind a follow-up.
+
 Boundaries (what this PR does NOT do; deliberate phase ordering):
-- No bearer/OAuth2 auth on the agent card. Default to 127.0.0.1
-  binding until that lands. Anyone reaching this port can drive
-  the Developer.
+- No OAuth2 / OIDC / mTLS auth schemes (Bearer only).
 - Push notifications are opt-in via `--enable-push-notifications`.
   When the flag is set the agent card advertises
   `capabilities.push_notifications=True`, the request handler accepts
   `tasks/pushNotificationConfig/*` JSON-RPC methods, and outbound
   POSTs are HMAC-SHA256 signed (see `src/runtime/_a2a_push.py`).
   Default off so existing callers stay bit-identical.
-- No cancel hook. `cancel()` raises UnsupportedOperationError;
-  `DeveloperAgent` cannot interrupt its own in-flight CLI subprocess
-  yet (separate follow-up).
 
 Entrypoint:
     python -m src.runtime.developer_a2a_server --host 127.0.0.1 --port 10001
@@ -64,6 +67,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from pathlib import Path
 from typing import Optional
 from uuid import uuid4
@@ -96,6 +100,7 @@ from a2a.types.a2a_pb2 import (
     TaskState,
 )
 from starlette.applications import Starlette
+from starlette.middleware import Middleware
 
 from src.agents.developer import (
     BackendCalledProcessError,
@@ -103,6 +108,7 @@ from src.agents.developer import (
     DeveloperAgent,
     UnknownSessionError,
 )
+from src.runtime._a2a_auth import BearerAuthMiddleware
 from src.runtime._a2a_push import (
     PushNotificationSSRFError,
     SignedPushNotificationSender,
@@ -439,6 +445,13 @@ class DeveloperAgentExecutor(AgentExecutor):
 A2A_AGENT_VERSION: str = "0.1.0"
 
 
+#: Key under which the bearer scheme is registered in the agent card's
+#: `security_schemes` map and referenced from `security_requirements`.
+#: Lifted to a module constant so the server, the client side, and
+#: tests refer to one canonical name without typos drifting them apart.
+BEARER_SCHEME_NAME: str = "bearer"
+
+
 def make_agent_card(
     host: str,
     port: int,
@@ -446,6 +459,7 @@ def make_agent_card(
     name: str = "Foci Developer",
     description: Optional[str] = None,
     push_notifications: bool = False,
+    require_auth: bool = False,
 ) -> AgentCard:
     """Build the public agent card for this server.
 
@@ -461,8 +475,15 @@ def make_agent_card(
     `tasks/pushNotificationConfig/*` JSON-RPC methods, so a True flag
     without a sender would advertise a feature that doesn't work.
     Default off keeps existing callers bit-identical.
+
+    `require_auth=True` advertises HTTP Bearer auth via
+    `security_schemes` + `security_requirements`. The card itself
+    is still served unauthenticated (clients need to read it to know
+    HOW to authenticate); the JSON-RPC endpoint is what becomes
+    gated. Off by default so existing callers (tests, dev-mode 127
+    binds) keep their zero-friction setup.
     """
-    return AgentCard(
+    card = AgentCard(
         name=name,
         description=description or (
             "Foci's CLI-backed developer agent. Edits files, runs "
@@ -507,6 +528,21 @@ def make_agent_card(
         ],
         skills=list(DEFAULT_SKILLS),
     )
+    if require_auth:
+        # SecurityScheme is a oneof; populating .http_auth_security_scheme
+        # selects the HTTP-auth shape. `scheme="bearer"` is what the A2A
+        # spec aligns with OpenAPI's HTTP security scheme — a conformant
+        # client reads this and knows to send `Authorization: Bearer …`.
+        card.security_schemes[BEARER_SCHEME_NAME].http_auth_security_scheme.scheme = (
+            "bearer"
+        )
+        # `security_requirements` is a list of "any of" requirement
+        # objects; each requirement's `schemes` map names which
+        # registered scheme(s) must be satisfied. One requirement with
+        # one scheme = "every endpoint requires a Bearer token".
+        sr = card.security_requirements.add()
+        sr.schemes[BEARER_SCHEME_NAME].list.extend([])
+    return card
 
 
 # ---------------------------------------------------------------------------
@@ -524,6 +560,7 @@ def build_app(
     enable_push_notifications: bool = False,
     push_httpx_client: Optional[httpx.AsyncClient] = None,
     push_allow_local: bool = False,
+    bearer_token: Optional[str] = None,
 ) -> Starlette:
     """Wire `DeveloperAgent` → executor → request handler → routes →
     Starlette. Returned app is what `uvicorn.run` mounts.
@@ -558,9 +595,17 @@ def build_app(
     pointing at RFC1918, loopback, link-local, multicast, or
     cloud-metadata IPs. Set True for local development against
     `localhost:port` webhooks.
+
+    `bearer_token` (when set) installs `BearerAuthMiddleware` and
+    flips the agent card's `security_schemes` to advertise the
+    requirement. None ⇒ no middleware is wired and the card stays
+    unauthenticated — back-compat for tests and operators who keep
+    the server bound to 127.0.0.1.
     """
     agent_card = make_agent_card(
-        host, port, push_notifications=enable_push_notifications,
+        host, port,
+        push_notifications=enable_push_notifications,
+        require_auth=bearer_token is not None,
     )
     push_config_store = None
     push_sender = None
@@ -601,12 +646,46 @@ def build_app(
     routes = []
     routes.extend(create_agent_card_routes(agent_card))
     routes.extend(create_jsonrpc_routes(handler, rpc_url))
-    return Starlette(routes=routes)
+    middleware = []
+    if bearer_token is not None:
+        middleware.append(
+            Middleware(BearerAuthMiddleware, token=bearer_token),
+        )
+    return Starlette(routes=routes, middleware=middleware)
 
 
 # ---------------------------------------------------------------------------
 # Click entrypoint
 # ---------------------------------------------------------------------------
+
+
+def _resolve_bearer_token(
+    cli_token: Optional[str],
+    env_var: Optional[str],
+) -> Optional[str]:
+    """Return the bearer token from `--bearer-token` (literal) or
+    `--bearer-token-env` (env-var indirection), or None.
+
+    Env-var indirection is preferred operationally because secrets on
+    a CLI invocation leak through `ps`, shell history, and process
+    accounting. The CLI literal is kept for ergonomic local testing
+    only. Refuses both at once so the operator's intent is unambiguous.
+    """
+    if cli_token and env_var:
+        raise click.UsageError(
+            "--bearer-token and --bearer-token-env are mutually "
+            "exclusive; pick one."
+        )
+    if cli_token:
+        return cli_token
+    if env_var:
+        token = os.environ.get(env_var)
+        if not token:
+            raise click.UsageError(
+                f"--bearer-token-env {env_var!r} is unset or empty"
+            )
+        return token
+    return None
 
 
 @click.command()
@@ -615,10 +694,11 @@ def build_app(
     default="127.0.0.1",
     show_default=True,
     help=(
-        "Bind address. Default 127.0.0.1 because there is NO auth "
-        "on the agent card yet — anyone reaching the port can drive "
-        "the Developer. Bind to 0.0.0.0 only after wiring "
-        "securitySchemes (phase 2)."
+        "Bind address. Default 127.0.0.1. Binding to a non-loopback "
+        "address (e.g. 0.0.0.0) requires either --bearer-token / "
+        "--bearer-token-env or the explicit --allow-no-auth escape "
+        "hatch — without auth, anyone reaching the port drives the "
+        "Developer."
     ),
 )
 @click.option(
@@ -679,6 +759,35 @@ def build_app(
         "`localhost:port` webhooks."
     ),
 )
+@click.option(
+    "--bearer-token",
+    default=None,
+    help=(
+        "Literal Bearer token required on every JSON-RPC request "
+        "(not on the well-known agent card). Prefer "
+        "--bearer-token-env for production — CLI args leak through "
+        "`ps` and shell history."
+    ),
+)
+@click.option(
+    "--bearer-token-env",
+    default=None,
+    help=(
+        "Name of the env var holding the Bearer token. Read once at "
+        "startup. Mutually exclusive with --bearer-token."
+    ),
+)
+@click.option(
+    "--allow-no-auth",
+    is_flag=True,
+    default=False,
+    help=(
+        "Escape hatch: bind to a non-loopback host without a bearer "
+        "token. Off by default — the server refuses to bind 0.0.0.0 "
+        "unauthenticated. Only use for short-lived local testing on a "
+        "trusted network."
+    ),
+)
 def main(
     host: str,
     port: int,
@@ -686,9 +795,28 @@ def main(
     cwd: Optional[Path],
     enable_push_notifications: bool,
     allow_local_push_webhooks: bool,
+    bearer_token: Optional[str],
+    bearer_token_env: Optional[str],
+    allow_no_auth: bool,
 ) -> None:
     """Run the Foci Developer A2A server."""
     logging.basicConfig(level=logging.INFO)
+    token = _resolve_bearer_token(bearer_token, bearer_token_env)
+    # Refuse-to-bind: non-loopback without auth is a footgun (anyone on
+    # the network drives the Developer). The escape hatch exists for
+    # CI / local-dev sandboxes; the default is to fail closed.
+    if host != "127.0.0.1" and host != "localhost" and token is None:
+        if not allow_no_auth:
+            raise click.UsageError(
+                f"refusing to bind {host!r} without a bearer token. "
+                f"Set --bearer-token / --bearer-token-env, or pass "
+                f"--allow-no-auth to opt into unauthenticated binding."
+            )
+        logger.warning(
+            "Foci Developer A2A server binding %s WITHOUT auth "
+            "(--allow-no-auth). Anyone reaching the port can drive "
+            "the Developer.", host,
+        )
     developer = DeveloperAgent(data_dir=data_dir)
     default_cwd = str(cwd) if cwd is not None else None
     app = build_app(
@@ -698,6 +826,7 @@ def main(
         default_cwd=default_cwd,
         enable_push_notifications=enable_push_notifications,
         push_allow_local=allow_local_push_webhooks,
+        bearer_token=token,
     )
     if enable_push_notifications:
         # `build_app` allocated a wrapped httpx client for the push
@@ -718,9 +847,11 @@ def main(
     logger.info(
         "Foci Developer A2A server listening on http://%s:%d "
         "(agent card at /.well-known/agent-card.json) "
-        "default_cwd=%s push_notifications=%s allow_local=%s",
+        "default_cwd=%s push_notifications=%s allow_local=%s "
+        "auth=%s",
         host, port, default_cwd or "<inherit>",
         enable_push_notifications, allow_local_push_webhooks,
+        "bearer" if token else "none",
     )
     uvicorn.run(app, host=host, port=port, log_level="info")
 
