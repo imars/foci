@@ -2123,3 +2123,96 @@ def test_popen_filenotfounderror_does_not_leak_inflight(monkeypatch):
     # No phantom Popen registered for the failed session.
     assert sid not in agent._inflight
     assert sid not in agent._cancelled
+
+
+@pytest.mark.asyncio
+async def test_cancel_terminates_streaming_subprocess(tmp_path):
+    """Cancel must also work against the streaming `_run_stream` path,
+    not just sync `_run`. Production A2A flow goes through
+    `executor.execute → developer.send_stream → ClaudeFamilyBackend
+    .send_stream → _run_stream` (asyncio subprocess) — if cancel only
+    interrupted Popen, it would be dead code in production.
+
+    Drives a streaming `sleep` subprocess from a task, calls
+    cancel() from another asyncio task, asserts the stream raises
+    BackendCancelledError within the SIGTERM grace window.
+    """
+    import threading
+
+    class _StreamSleepyBackend:
+        """Streams via `_run_stream` — exercises the asyncio
+        subprocess path, not the sync Popen path the existing
+        cancel test covers."""
+
+        name = "stream_sleepy"
+
+        def send(self, session, prompt, run_argv):
+            return run_argv(["sh", "-c", "sleep 60"], "")
+
+        async def send_stream(
+            self, session, prompt, run_argv, run_argv_stream,
+        ):
+            del run_argv  # streaming path uses run_argv_stream directly
+            async for chunk in run_argv_stream(
+                ["sh", "-c", "sleep 60"], "",
+            ):
+                yield chunk
+
+    agent = DeveloperAgent(
+        backends={"stream_sleepy": _StreamSleepyBackend()},
+        default_backend="stream_sleepy",
+        timeout=30.0,
+        data_dir=tmp_path,
+    )
+    sid = agent.new_session()
+
+    # Drive the stream from one task; fire cancel from another.
+    cancel_done = threading.Event()
+    consumer_done = threading.Event()
+    result_holder: dict = {}
+
+    async def consume():
+        try:
+            async for chunk in agent.send_stream(sid, "ignored"):
+                pass  # sleep produces no output before being killed
+            result_holder["ok"] = True
+        except BackendCancelledError as e:
+            result_holder["cancelled"] = e
+        except Exception as e:  # noqa: BLE001
+            result_holder["other"] = e
+        finally:
+            consumer_done.set()
+
+    consumer_task = asyncio.create_task(consume())
+    # Wait for the streaming proc to register in _inflight.
+    deadline = asyncio.get_event_loop().time() + 5.0
+    while asyncio.get_event_loop().time() < deadline:
+        if sid in agent._inflight:
+            break
+        await asyncio.sleep(0.02)
+    else:
+        consumer_task.cancel()
+        raise AssertionError(
+            f"send_stream never registered an in-flight proc; "
+            f"result={result_holder}"
+        )
+
+    started = asyncio.get_event_loop().time()
+    # cancel() runs sync but is fast (one terminate() call for the
+    # async proc; no sync wait). Calling it directly from the test
+    # task is fine — it doesn't block the event loop.
+    assert agent.cancel(sid) is True
+    cancel_done.set()
+
+    # Consumer wakes up via EOF on readline → loop exits → finally
+    # reaps → BackendCancelledError raises.
+    await asyncio.wait_for(consumer_task, timeout=15.0)
+    elapsed = asyncio.get_event_loop().time() - started
+    assert "cancelled" in result_holder, f"unexpected: {result_holder}"
+    assert result_holder["cancelled"].session_id == sid
+    # Sanity: under load this can take a few seconds, but a hang
+    # would mean cancel didn't propagate. 15s window is generous.
+    assert elapsed < 15.0, f"streaming cancel took too long: {elapsed:.2f}s"
+    # Registry cleaned up.
+    assert sid not in agent._inflight
+    assert sid not in agent._cancelled

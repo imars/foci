@@ -1318,10 +1318,15 @@ async def test_executor_swallows_cancelled_error_no_double_status(tmp_path):
         session_id="aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
     )
 
-    def cancelled_send(sid, prompt):
+    # Phase 4: executor consumes `send_stream`, not `send`. Patch the
+    # async-iterator surface to raise BackendCancelledError when
+    # consumed — same shape the real code path takes when the
+    # underlying Popen receives SIGTERM via cancel().
+    async def cancelled_stream(sid, prompt):
         raise BackendCancelledError(binary="claude", session_id=sid)
+        yield  # unreachable; makes this an async generator
 
-    with patch.object(dev, "send", side_effect=cancelled_send):
+    with patch.object(dev, "send_stream", side_effect=cancelled_stream):
         executor = DeveloperAgentExecutor(dev)
         msg = _user_message(
             "x", task_id="aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
@@ -1374,11 +1379,24 @@ async def test_executor_cancel_mid_turn_thread_safety(tmp_path):
     import threading
     import time as _time
 
+    from src.agents.developer import default_send_stream as _default_stream
+
     class _SleepyBackend:
         name = "sleepy"
 
         def send(self, session, prompt, run_argv):
             return run_argv(["sh", "-c", "sleep 30"], "")
+
+        async def send_stream(
+            self, session, prompt, run_argv, run_argv_stream,
+        ):
+            # Delegate to the Phase-1 fallback so the sync sleep `send`
+            # IS the work — `default_send_stream` calls send() via
+            # `asyncio.to_thread`, which routes through `_run` and
+            # registers the Popen for `cancel()` to find.
+            del run_argv_stream
+            async for s in _default_stream(self, session, prompt, run_argv):
+                yield s
 
     dev = DeveloperAgent(
         backends={"sleepy": _SleepyBackend()},

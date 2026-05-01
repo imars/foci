@@ -1167,58 +1167,79 @@ class DeveloperAgent:
     # -- cancellation ------------------------------------------------------
 
     def cancel(self, session_id: str) -> bool:
-        """Interrupt an in-flight `send()` for `session_id`.
+        """Interrupt an in-flight `send()` or `send_stream()` for
+        `session_id`.
 
-        Returns True if a Popen was found and signalled; False if no
-        send() is currently running for that id. Idempotent — a second
-        cancel against the same finished turn is a no-op.
+        Returns True if a child process was found and signalled; False
+        if no turn is currently running for that id. Idempotent — a
+        second cancel against the same finished turn is a no-op.
 
         Threading: holds `_inflight_lock` only long enough to look up
-        the Popen and set the cancelled-flag. Signalling and the wait
+        the proc and set the cancelled-flag. Signalling and the wait
         happen OUTSIDE the lock — otherwise a long SIGTERM-grace would
         block other sessions' bookkeeping. This method must NOT
         acquire the per-Session `_lock_for(session_id)` lock — that
         lock is held by the very `send()` call we're trying to
         interrupt, so taking it here would deadlock.
 
-        Sequence:
-        1. SIGTERM the child; wait up to `_CHILD_REAP_GRACE_S` for
-           graceful shutdown.
-        2. SIGKILL if still alive; wait up to `_CHILD_REAP_GRACE_S`
-           for the kernel to reap (best-effort; past that we move on).
+        Two child types live in `_inflight`:
+        - `subprocess.Popen` from sync `_run`. We SIGTERM, sync-wait
+          up to `_CHILD_REAP_GRACE_S`, SIGKILL if still alive.
+        - `asyncio.subprocess.Process` from streaming `_run_stream`.
+          We SIGTERM only — the streaming `_run_stream` finally-block
+          handles the actual reap (it's already running on the
+          right event loop). cancel() is sync and called from another
+          thread, so we can't `await proc.wait()` here.
 
-        The killed Popen's `communicate()` in `_run` then returns with
-        a non-zero exit code; `_run` consults `self._cancelled` and
-        raises `BackendCancelledError` instead of
-        `BackendCalledProcessError`.
+        The killed child's exit then surfaces via `_run` /
+        `_run_stream` as `BackendCancelledError` (gated by the
+        `_cancelled` flag we just set), which the A2A executor catches
+        silently — CANCELED was already emitted on the wire by its
+        own cancel() handler.
 
-        Known race: a cancel that arrives between `subprocess.Popen()`
-        returning and `_run` registering the proc in `_inflight`
-        observes no entry and returns False, even though a child was
-        just spawned for that session. The window is microseconds
-        (one Popen-to-dict-assign in Python). Callers that need
-        guaranteed cancellation should retry until True or the task
-        reaches a terminal state via the executor.
+        Known race: a cancel that arrives between subprocess creation
+        and `_inflight` registration observes no entry and returns
+        False, even though a child was just spawned. The window is
+        microseconds. Callers that need guaranteed cancellation
+        should retry until True or the task reaches a terminal state
+        via the executor.
         """
         with self._inflight_lock:
             proc = self._inflight.get(session_id)
             if proc is None:
                 return False
             # Setting the flag here (under the lock) ensures the
-            # `_run` finally-block sees it before returning. Outside
-            # the lock the flag is invariant — only `_run` clears it.
+            # `_run` / `_run_stream` finally-block sees it before
+            # returning. Only the runner that owns the proc clears it.
             self._cancelled[session_id] = True
 
-        # Signal + wait happen outside the lock — see the docstring
-        # for why. `_CHILD_REAP_GRACE_S` for SIGTERM is enough for any
-        # well-behaved CLI to flush stdout and exit; past that we
-        # SIGKILL and the kernel reaps shortly after. ProcessLookupError
-        # can fire if the child raced past terminate (already exited);
-        # that's a benign success — proc is gone.
+        # SIGTERM works the same way on both Popen and
+        # asyncio.subprocess.Process (it's a sync method on each).
+        # ProcessLookupError can fire if the child raced past
+        # terminate (already exited); that's a benign success — proc
+        # is gone.
         try:
             proc.terminate()
         except ProcessLookupError:
             return True
+
+        # Streaming procs (`asyncio.subprocess.Process`) own an event
+        # loop we don't have access to from this thread; the
+        # streaming `_run_stream` finally-block does the actual
+        # `await proc.wait()` reap. All we needed was the SIGTERM
+        # to wake `readline()` with EOF — let the runner clean up.
+        # Detect async procs by their async `wait()` method, not by
+        # `isinstance(proc, subprocess.Popen)` — tests monkey-patch
+        # `subprocess.Popen` itself, so the isinstance check breaks
+        # against fake Popen-shaped objects under test.
+        import inspect as _inspect
+        if _inspect.iscoroutinefunction(type(proc).wait):
+            return True
+
+        # Sync Popen path: we own the wait. `_CHILD_REAP_GRACE_S` for
+        # SIGTERM is enough for any well-behaved CLI to flush stdout
+        # and exit; past that we SIGKILL and the kernel reaps shortly
+        # after.
         try:
             proc.wait(timeout=_CHILD_REAP_GRACE_S)
         except subprocess.TimeoutExpired:
@@ -1285,6 +1306,15 @@ class DeveloperAgent:
             cwd=cwd,
             env=env,
         )
+        # Register in `_inflight` so a concurrent `cancel(session_id)`
+        # call from another thread can SIGTERM the streaming child too,
+        # not just the sync `_run` Popen. Both `subprocess.Popen` and
+        # `asyncio.subprocess.Process` expose a sync `terminate()`, so
+        # cancel() works against either — see `cancel()` for the type
+        # branching that handles the wait/reap differences.
+        if session_id is not None:
+            with self._inflight_lock:
+                self._inflight[session_id] = proc
         # Always close stdin after (optionally) writing — even when
         # `stdin` is empty. Sync `_run` uses `subprocess.run(input=stdin)`
         # which closes stdin via `communicate()` regardless of whether
@@ -1351,11 +1381,30 @@ class DeveloperAgent:
             if proc.returncode is None:
                 proc.terminate()
                 try:
-                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+                    await asyncio.wait_for(
+                        proc.wait(), timeout=_CHILD_REAP_GRACE_S,
+                    )
                 except asyncio.TimeoutError:
                     proc.kill()
                     await proc.wait()
+            # Unregister + check cancelled flag in the same critical
+            # section that pops `_inflight`. Mirrors `_run`'s contract:
+            # if `cancel(session_id)` ran during the stream, surface
+            # `BackendCancelledError` instead of mapping the SIGTERM
+            # exit onto `BackendCalledProcessError`. The executor's
+            # cancel arm catches the cancelled exception silently
+            # (CANCELED was already emitted on the wire by its
+            # cancel() handler).
+            cancelled = False
+            if session_id is not None:
+                with self._inflight_lock:
+                    self._inflight.pop(session_id, None)
+                    cancelled = self._cancelled.pop(session_id, False)
 
+        if cancelled:
+            raise BackendCancelledError(
+                binary=argv[0], session_id=session_id,
+            )
         if timeout_hit:
             raise BackendTimeoutError(
                 binary=argv[0],
