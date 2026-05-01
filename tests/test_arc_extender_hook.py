@@ -365,3 +365,227 @@ class TestHookPersistsOutcome:
         # Proposal in in-memory result; status NOT clobbered to hook_error
         assert result["extender"] == proposal.to_dict.return_value
         assert result["status"] == "wrong"
+
+
+# ---------------------------------------------------------------------------
+# Auto-apply path: opt-in mid-batch source-file mutation
+# ---------------------------------------------------------------------------
+
+class TestAutoApplyViable:
+    """Tests for the in-batch auto-apply feature.
+
+    Default-off: a viable proposal lands only when the caller passes
+    auto_apply_viable=True. Even then, an in-batch sanity sweep against
+    a held-out sample of corpus puzzles must come back clean before the
+    proposal is written to disk and the result flipped to correct.
+    """
+
+    def test_default_off_does_not_call_auto_apply(
+            self, stub_learner, fake_train_examples, fake_test_cases):
+        result = {"status": "wrong", "rule_description": "x"}
+        proposal = _mk_proposal()
+
+        with patch("src.agents.learner_extender.LearnerExtender") as Ext, \
+             patch.object(
+                 stub_learner, "_auto_apply_proposal") as mock_auto:
+            Ext.return_value.propose_primitive.return_value = proposal
+            stub_learner._run_extender_hook(
+                result=result, puzzle_id="abc123",
+                train_examples=fake_train_examples,
+                test_cases=fake_test_cases, llm=stub_learner.llm,
+            )
+
+        mock_auto.assert_not_called()
+
+    def test_opt_in_skipped_when_proposal_not_viable(
+            self, stub_learner, fake_train_examples, fake_test_cases):
+        """Even with auto_apply_viable=True, a partial-match proposal
+        (solves_training=False) does NOT trigger the apply path."""
+        result = {"status": "wrong", "rule_description": "x"}
+        proposal = _mk_proposal(matches=1, total=2)
+        assert proposal.solves_training is False
+
+        with patch("src.agents.learner_extender.LearnerExtender") as Ext, \
+             patch.object(
+                 stub_learner, "_auto_apply_proposal") as mock_auto:
+            Ext.return_value.propose_primitive.return_value = proposal
+            stub_learner._run_extender_hook(
+                result=result, puzzle_id="abc123",
+                train_examples=fake_train_examples,
+                test_cases=fake_test_cases, llm=stub_learner.llm,
+                auto_apply_viable=True,
+            )
+
+        mock_auto.assert_not_called()
+
+    def test_opt_in_invokes_auto_apply_when_viable(
+            self, stub_learner, fake_train_examples, fake_test_cases):
+        result = {"status": "wrong", "rule_description": "x"}
+        proposal = _mk_proposal()
+        assert proposal.solves_training is True
+
+        with patch("src.agents.learner_extender.LearnerExtender") as Ext, \
+             patch.object(
+                 stub_learner, "_auto_apply_proposal") as mock_auto:
+            Ext.return_value.propose_primitive.return_value = proposal
+            stub_learner._run_extender_hook(
+                result=result, puzzle_id="abc123",
+                train_examples=fake_train_examples,
+                test_cases=fake_test_cases, llm=stub_learner.llm,
+                auto_apply_viable=True,
+            )
+
+        mock_auto.assert_called_once()
+
+    def test_auto_apply_exception_does_not_break_batch(
+            self, stub_learner, fake_train_examples, fake_test_cases):
+        """A crash inside _auto_apply_proposal (apply_proposal raises,
+        disk write fails, …) must NOT clobber result["extender"] or
+        re-raise — the batch keeps moving."""
+        result = {"status": "wrong", "rule_description": "x"}
+        proposal = _mk_proposal()
+
+        with patch("src.agents.learner_extender.LearnerExtender") as Ext, \
+             patch.object(
+                 stub_learner, "_auto_apply_proposal",
+                 side_effect=RuntimeError("boom")):
+            Ext.return_value.propose_primitive.return_value = proposal
+            # Must NOT raise.
+            stub_learner._run_extender_hook(
+                result=result, puzzle_id="abc123",
+                train_examples=fake_train_examples,
+                test_cases=fake_test_cases, llm=stub_learner.llm,
+                auto_apply_viable=True,
+            )
+
+        # Proposal still recorded; solver verdict not flipped to error.
+        assert result["extender"] == proposal.to_dict.return_value
+        assert result["status"] == "wrong"
+
+    def test_auto_apply_flips_result_when_test_passes(
+            self, stub_learner, tmp_path, monkeypatch):
+        """Happy path of _auto_apply_proposal:
+          - in-batch sanity sweep is empty (no held-out IDs)
+          - apply_proposal returns applied=True
+          - apply_detector returns applied=True
+          - _run_on_test returns True for the source puzzle
+        Result must flip to correct + model_used + best_score=1.0.
+        """
+        from src.agents.learner_extender import PrimitiveProposal
+
+        # Real PrimitiveProposal so .solves_training works as a property.
+        proposal = PrimitiveProposal(
+            puzzle_id="abc123",
+            name="fake_op",
+            search_space=[{}],
+            code=(
+                "def _op_fake(grid, params):\n"
+                "    return grid\n"
+            ),
+            status="evaluated", train_matches=2, train_total=2,
+        )
+        assert proposal.solves_training
+
+        # Skip the held-out sweep entirely by pointing IDs file at empty.
+        ids_file = tmp_path / "arc_training_ids.json"
+        ids_file.write_text("[]")
+        # Run from tmp_path so the relative `data/arc_training_ids.json`
+        # path inside _auto_apply_proposal resolves to our empty file.
+        data_dir = tmp_path / "data"
+        data_dir.mkdir()
+        (data_dir / "arc_training_ids.json").write_text("[]")
+        monkeypatch.chdir(tmp_path)
+
+        result = {"status": "wrong", "extender": None}
+        test_cases = [{"input": [[1, 0]], "output": [[1, 0]]}]
+
+        # Stub the apply machinery: pretend it succeeded with a no-op
+        # rewrite of dsl.py / arc_learner.py (we don't want to rewrite
+        # the real source files in a unit test).
+        applied_dsl = {
+            "applied": True, "op_name": "fake",
+            "new_content": "# touched by test\n",
+            "original_content": "", "error": "",
+        }
+        applied_det = {
+            "applied": True, "detector_name": "_solve_fake_puzzle",
+            "new_content": "# touched by test\n",
+            "original_content": "", "error": "",
+        }
+        with patch("src.agents.learner_extender.apply_proposal",
+                    return_value=applied_dsl), \
+             patch("src.agents.learner_extender.apply_detector",
+                    return_value=applied_det), \
+             patch("src.agents.learner_extender._run_on_test",
+                    return_value=True):
+            # Need src/transformers and src/agents directories so the
+            # write_text calls don't ENOENT.
+            (tmp_path / "src" / "transformers").mkdir(parents=True)
+            (tmp_path / "src" / "agents").mkdir(parents=True)
+            (tmp_path / "src" / "transformers" / "dsl.py").write_text(
+                "# original\n")
+            (tmp_path / "src" / "agents" / "arc_learner.py").write_text(
+                "# original\n")
+            stub_learner._auto_apply_proposal(
+                proposal=proposal, result=result,
+                puzzle_id="abc123", test_cases=test_cases,
+            )
+
+        assert result["status"] == "correct"
+        assert result["model_used"] == "auto-extender:fake"
+        assert result["best_score"] == 1.0
+        # File writes happened
+        assert (tmp_path / "src" / "transformers"
+                / "dsl.py").read_text() == "# touched by test\n"
+        assert (tmp_path / "src" / "agents"
+                / "arc_learner.py").read_text() == "# touched by test\n"
+
+    def test_auto_apply_blocked_when_sweep_finds_regression(
+            self, stub_learner, tmp_path, monkeypatch):
+        """If the in-batch sanity sweep finds a puzzle where the
+        proposal fires (training_match=True) but produces wrong test
+        output, the apply MUST be blocked — no file writes, result
+        unchanged."""
+        from src.agents.learner_extender import PrimitiveProposal
+
+        proposal = PrimitiveProposal(
+            puzzle_id="abc123", name="fake_op", search_space=[{}],
+            code="def _op_fake(grid, params):\n    return grid\n",
+            status="evaluated", train_matches=2, train_total=2,
+        )
+
+        # Held-out pool with one puzzle ID we'll mark as regression.
+        data_dir = tmp_path / "data"
+        data_dir.mkdir()
+        (data_dir / "arc_training_ids.json").write_text(
+            '["regress_pid"]')
+        monkeypatch.chdir(tmp_path)
+
+        # Stub the store to return a fake puzzle for regress_pid.
+        from src.runtime import arc_data_store
+        fake_store = MagicMock()
+        fake_store.get_puzzle.return_value = {
+            "train": [{"input": [[1]], "output": [[1]]}],
+            "test": [{"input": [[1]], "output": [[2]]}],
+        }
+        monkeypatch.setattr(
+            arc_data_store, "get_store", lambda: fake_store)
+
+        # Sanity sweep: code "fires" (matches training) but test fails.
+        with patch("src.agents.learner_extender._evaluate_code",
+                    return_value=("evaluated", "", 1, 1, "_op_fake", [])), \
+             patch("src.agents.learner_extender._run_on_test",
+                    return_value=False), \
+             patch("src.agents.learner_extender.apply_proposal") as ap, \
+             patch("src.agents.learner_extender.apply_detector") as ad:
+            result = {"status": "wrong", "extender": None}
+            stub_learner._auto_apply_proposal(
+                proposal=proposal, result=result,
+                puzzle_id="abc123",
+                test_cases=[{"input": [[1]], "output": [[1]]}],
+            )
+
+            ap.assert_not_called()
+            ad.assert_not_called()
+
+        assert result["status"] == "wrong"

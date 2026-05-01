@@ -471,7 +471,9 @@ class ARCLearner(LearnerAgent):
                             use_seq2seq_hint: bool = True,
                             test_tool_budget: int = 6,
                             eval_mode: bool = False,
-                            extend_on_failure: bool = False) -> Dict[str, Any]:
+                            extend_on_failure: bool = False,
+                            auto_apply_viable: bool = False
+                            ) -> Dict[str, Any]:
         """Solve an ARC puzzle via an LLM↔transformer conversation loop.
 
         The LLM proposes candidate rules + output grids. The transformer scores
@@ -493,6 +495,13 @@ class ARCLearner(LearnerAgent):
                 Off by default — this spends an additional LLM call. The
                 extender only PROPOSES; it does not write to dsl.py.
                 Phase-0 short-circuits return before this hook fires.
+            auto_apply_viable: requires extend_on_failure=True. When the
+                extender returns a full-match proposal AND a small
+                in-batch sanity sweep is clean, write the proposal to
+                dsl.py + arc_learner.py on disk and flip
+                result["status"] to "correct" if it solves the held-out
+                test for THIS puzzle. Off by default — auto-mutating
+                source files mid-batch needs deliberate user invocation.
         """
         import numpy as np
         from src.runtime.arc_data_store import get_store
@@ -1365,6 +1374,7 @@ class ARCLearner(LearnerAgent):
                 train_examples=train_examples,
                 test_cases=test_cases,
                 llm=llm,
+                auto_apply_viable=auto_apply_viable,
             )
 
         # eval_mode disables in-place feedback writes so a batch run is
@@ -1412,12 +1422,23 @@ class ARCLearner(LearnerAgent):
                            puzzle_id: str,
                            train_examples: List[dict],
                            test_cases: List[dict],
-                           llm: Any) -> None:
+                           llm: Any,
+                           auto_apply_viable: bool = False) -> None:
         """Build a puzzle_entry from the iterative solver's local state
         and ask LearnerExtender to propose a new DSL primitive.
 
         Mutates result["extender"] in place. Never raises — extender
         failures are recorded but do not change the solver's verdict.
+
+        When `auto_apply_viable=True` and the proposer returns a
+        full-match proposal, also runs an in-batch sanity sweep against
+        a small held-out set of corpus puzzles. If the sweep is clean
+        (no false-positive Phase-0 detections), the proposal is applied
+        to dsl.py + arc_learner.py on disk and — if it solves the
+        held-out test for THIS puzzle — the result is flipped to
+        correct in-place. The applied detector becomes available for
+        subsequent puzzles in the same batch via the on-disk
+        _AUTO_APPLIED_DETECTOR_NAMES list (re-read by the next solve).
         """
         try:
             from src.agents.learner_extender import (
@@ -1449,9 +1470,152 @@ class ARCLearner(LearnerAgent):
                 record_proposal_outcome(proposal, puzzle_id=puzzle_id)
             except Exception as log_exc:
                 print(f"  ⚠️ [Extender] outcome log failed: {log_exc}")
+
+            # Optional in-batch auto-apply. Opt-in only — auto-mutating
+            # dsl.py mid-batch needs deliberate user invocation.
+            if auto_apply_viable and proposal.solves_training:
+                try:
+                    self._auto_apply_proposal(
+                        proposal=proposal,
+                        result=result,
+                        puzzle_id=puzzle_id,
+                        test_cases=test_cases,
+                    )
+                except Exception as ap_exc:
+                    # Never let auto-apply failures break the batch —
+                    # log loudly and move on. The proposal still lives
+                    # in result["extender"] and the persistence log.
+                    print(f"  ⚠️ [Extender] auto-apply failed: {ap_exc}")
         except Exception as e:
             result["extender"] = {"status": "hook_error", "error": str(e)}
             print(f"  ⚠️ [Extender] hook failed: {e}")
+
+    def _auto_apply_proposal(self, *,
+                              proposal,
+                              result: Dict[str, Any],
+                              puzzle_id: str,
+                              test_cases: List[dict]) -> None:
+        """Sanity-sweep, apply, and (if test passes) flip result.
+
+        Called only when auto_apply_viable=True and proposal is a
+        full-match. Caller wraps in try/except — any exception here is
+        a log line, not a batch failure.
+
+        The sweep samples up to ~30 random puzzles from the local
+        arc_data_store and rejects the apply if the proposal fires
+        (training_match=True) but the held-out test is wrong on any of
+        them. This is the in-batch analogue of the offline
+        scripts/sanity_sweep_proposals.py — narrower but cheaper.
+        """
+        from pathlib import Path
+        import random
+
+        from src.agents.learner_extender import (
+            apply_proposal, apply_detector,
+            _evaluate_code, _run_on_test,
+        )
+        from src.runtime.arc_data_store import get_store
+
+        # 1) In-batch sanity sweep against a held-out sample. Source of
+        # IDs: data/arc_training_ids.json (the same cache solve-iter-batch
+        # samples from). Falls back to an empty sample if the file is
+        # missing — sanity check just becomes a no-op rather than blocking.
+        ids_file = Path("data/arc_training_ids.json")
+        try:
+            import json as _json
+            all_ids = _json.loads(ids_file.read_text())
+            pool = [pid for pid in all_ids if pid != puzzle_id]
+            sample_ids = random.sample(pool, k=min(30, len(pool)))
+        except Exception:
+            sample_ids = []
+        store = get_store()
+
+        regressions = []
+        for sid in sample_ids:
+            try:
+                pdata = store.get_puzzle(sid)
+                tpairs = pdata.get("train", [])
+                tcases = pdata.get("test", [])
+                if not tpairs or not tcases:
+                    continue
+                status, _err, m, t, _fn, _per = _evaluate_code(
+                    proposal.code, proposal.params_for_puzzle, tpairs)
+                if status != "evaluated" or t == 0 or m != t:
+                    continue
+                # It fires — does it produce the right test output?
+                ti = tcases[0].get("input")
+                te = tcases[0].get("output")
+                if te is None:
+                    continue
+                ok = _run_on_test(
+                    proposal.code, proposal.params_for_puzzle, ti, te)
+                if not ok:
+                    regressions.append(sid)
+                    if len(regressions) >= 1:
+                        break
+            except Exception:
+                continue
+
+        if regressions:
+            print(f"  🛑 [Extender] auto-apply BLOCKED — proposal fires "
+                  f"with wrong test on {regressions[0]}")
+            return
+
+        # 2) Apply to dsl.py + arc_learner.py on disk.
+        ar = apply_proposal(proposal)
+        if not ar.get("applied"):
+            print(f"  ⚠️ [Extender] apply_proposal failed: "
+                  f"{ar.get('error', '?')}")
+            return
+        dsl_path = Path("src/transformers/dsl.py")
+        dsl_path.write_text(ar["new_content"])
+
+        dr = apply_detector(proposal)
+        if dr.get("applied"):
+            learner_path = Path("src/agents/arc_learner.py")
+            learner_path.write_text(dr["new_content"])
+            det_msg = f", detector={dr['detector_name']}"
+        else:
+            det_msg = (f", detector skipped ({dr.get('error', '?')})"
+                       if dr.get("error") else "")
+        print(f"  🚀 [Extender] auto-applied _op_{ar['op_name']}{det_msg}")
+
+        # 3) Verify on held-out test for THIS puzzle. If it solves,
+        # flip the in-memory result so the batch counts it as correct.
+        if not test_cases:
+            return
+        ti = test_cases[0].get("input")
+        te = test_cases[0].get("output")
+        if te is None:
+            return
+        ok = _run_on_test(
+            proposal.code, proposal.params_for_puzzle, ti, te)
+        if not ok:
+            return
+
+        # Recompute the predicted grid for the result payload so the
+        # downstream summary writer sees the same shape it would have
+        # seen via the normal Phase-0 short-circuit path.
+        try:
+            import numpy as np
+            from src.agents.learner_extender import _build_proposal_namespace
+            ns = _build_proposal_namespace()
+            exec(compile(proposal.code, "<auto-applied>", "exec"), ns)
+            fn = next(v for k, v in ns.items()
+                      if callable(v) and k.startswith("_op_"))
+            pred = fn(np.array(ti, dtype=np.int64).copy(),
+                      dict(proposal.params_for_puzzle))
+            pred_list = pred.tolist() if hasattr(pred, "tolist") else pred
+        except Exception:
+            pred_list = None
+
+        result["status"] = "correct"
+        result["model_used"] = f"auto-extender:{ar['op_name']}"
+        result["best_score"] = 1.0
+        if pred_list is not None:
+            result["predicted"] = pred_list
+        print(f"  🎯 [Extender] AUTO-APPLIED & solved {puzzle_id} via "
+              f"_op_{ar['op_name']}")
 
     def _build_iterative_prompt(self,
                                  train_examples: List[dict],

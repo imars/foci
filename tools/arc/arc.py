@@ -1084,6 +1084,8 @@ def cmd_solve_iter_batch(args):
                     eval_mode=eval_mode,
                     extend_on_failure=getattr(
                         args, "extend_on_failure", False),
+                    auto_apply_viable=getattr(
+                        args, "auto_apply_viable", False),
                 )
                 icon = {"correct": "✅", "wrong": "❌",
                         "parse_error": "⚠️", "error": "💥"
@@ -1881,6 +1883,15 @@ def build_parser():
                              "LearnerExtender.propose_primitive per puzzle. "
                              "Proposes only — never writes to dsl.py. "
                              "Costs one extra LLM call per failed puzzle.")
+    p_sib.add_argument("--auto-apply-viable", dest="auto_apply_viable",
+                        action="store_true",
+                        help="When --extend-on-failure produces a viable "
+                             "(full-match) proposal AND a small in-batch "
+                             "sanity sweep is clean, auto-apply it to "
+                             "dsl.py + arc_learner.py and flip this "
+                             "puzzle's verdict to correct. Mutates source "
+                             "files mid-batch — review the diff before "
+                             "committing. Off by default.")
     p_sib.set_defaults(func=cmd_solve_iter_batch)
 
     # solve-iter-remote — GitHub Actions entry point
