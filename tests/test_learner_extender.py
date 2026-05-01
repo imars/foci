@@ -1369,3 +1369,179 @@ def test_propose_primitive_default_max_retries_is_four():
     import inspect
     sig = inspect.signature(LearnerExtender.propose_primitive)
     assert sig.parameters["max_retries"].default == 4
+
+
+# ---------- Cross-batch outcome persistence ----------
+
+
+def _make_proposal(*, status="evaluated", matches=2, total=3, name="op_x",
+                   puzzle_id="p_test", code="def _op_x(g, p): return g",
+                   attempts=1, elapsed=1.0, search_space=None):
+    p = PrimitiveProposal(puzzle_id=puzzle_id)
+    p.status = status
+    p.train_matches = matches
+    p.train_total = total
+    p.name = name
+    p.n_attempts = attempts
+    p.elapsed_s = elapsed
+    p.code = code
+    p.search_space = search_space if search_space is not None else [{"k": 1}]
+    p.params_for_puzzle = {}
+    p.rationale = "test rationale"
+    p.error = ""
+    return p
+
+
+def test_classify_outcome_full():
+    from src.agents.learner_extender import _classify_outcome
+    p = _make_proposal(status="evaluated", matches=3, total=3)
+    assert _classify_outcome(p) == "full"
+
+
+def test_classify_outcome_partial():
+    from src.agents.learner_extender import _classify_outcome
+    p = _make_proposal(status="evaluated", matches=1, total=3)
+    assert _classify_outcome(p) == "partial"
+
+
+def test_classify_outcome_zero():
+    from src.agents.learner_extender import _classify_outcome
+    p = _make_proposal(status="evaluated", matches=0, total=3)
+    assert _classify_outcome(p) == "zero"
+
+
+def test_classify_outcome_banned():
+    from src.agents.learner_extender import _classify_outcome
+    p = _make_proposal(status="banned_code", matches=0, total=0)
+    assert _classify_outcome(p) == "banned"
+
+
+def test_classify_outcome_parse_and_exec_errors():
+    from src.agents.learner_extender import _classify_outcome
+    p1 = _make_proposal(status="parse_error", matches=0, total=0)
+    p2 = _make_proposal(status="exec_error", matches=0, total=0)
+    assert _classify_outcome(p1) == "parse_error"
+    assert _classify_outcome(p2) == "exec_error"
+
+
+def test_classify_outcome_other_for_unknown_status():
+    from src.agents.learner_extender import _classify_outcome
+    p = _make_proposal(status="llm_error", matches=0, total=0)
+    assert _classify_outcome(p) == "other"
+
+
+def test_record_proposal_outcome_writes_jsonl(tmp_path):
+    from src.agents.learner_extender import record_proposal_outcome
+    log = tmp_path / "extender.jsonl"
+    p = _make_proposal()
+    written = record_proposal_outcome(p, log_path=log)
+    assert written.exists()
+    lines = log.read_text().strip().splitlines()
+    assert len(lines) == 1
+    rec = json.loads(lines[0])
+    assert rec["puzzle_id"] == "p_test"
+    assert rec["name"] == "op_x"
+    assert rec["outcome_class"] == "partial"
+    assert rec["status"] == "evaluated"
+    assert rec["train_matches"] == 2
+    assert rec["train_total"] == 3
+    assert "timestamp" in rec
+    assert rec["timestamp"].endswith("Z")
+
+
+def test_record_proposal_outcome_appends_not_overwrites(tmp_path):
+    from src.agents.learner_extender import record_proposal_outcome
+    log = tmp_path / "extender.jsonl"
+    record_proposal_outcome(_make_proposal(name="first"), log_path=log)
+    record_proposal_outcome(_make_proposal(name="second"), log_path=log)
+    lines = log.read_text().strip().splitlines()
+    assert len(lines) == 2
+    assert json.loads(lines[0])["name"] == "first"
+    assert json.loads(lines[1])["name"] == "second"
+
+
+def test_record_proposal_outcome_creates_parent_dir(tmp_path):
+    from src.agents.learner_extender import record_proposal_outcome
+    log = tmp_path / "nested" / "deeper" / "extender.jsonl"
+    record_proposal_outcome(_make_proposal(), log_path=log)
+    assert log.exists()
+
+
+def test_record_proposal_outcome_puzzle_id_override(tmp_path):
+    """Caller-supplied puzzle_id wins over proposal.puzzle_id."""
+    from src.agents.learner_extender import record_proposal_outcome
+    log = tmp_path / "extender.jsonl"
+    record_proposal_outcome(
+        _make_proposal(puzzle_id="from_proposal"),
+        puzzle_id="from_caller",
+        log_path=log)
+    rec = json.loads(log.read_text().strip())
+    assert rec["puzzle_id"] == "from_caller"
+
+
+def test_record_proposal_outcome_includes_full_code_and_search_space(
+        tmp_path):
+    """The persisted record must include enough to re-prompt or
+    re-evaluate the proposal in a future session."""
+    from src.agents.learner_extender import record_proposal_outcome
+    log = tmp_path / "extender.jsonl"
+    p = _make_proposal(
+        code="def _op_x(g, p):\n    return g.copy()",
+        search_space=[{"a": 1}, {"a": 2}, {"a": 3}],
+    )
+    record_proposal_outcome(p, log_path=log)
+    rec = json.loads(log.read_text().strip())
+    assert "g.copy()" in rec["code"]
+    assert rec["search_space"] == [{"a": 1}, {"a": 2}, {"a": 3}]
+
+
+def test_read_proposal_outcomes_empty_when_no_log(tmp_path):
+    from src.agents.learner_extender import read_proposal_outcomes
+    out = read_proposal_outcomes(log_path=tmp_path / "missing.jsonl")
+    assert out == []
+
+
+def test_read_proposal_outcomes_filters_by_puzzle_id(tmp_path):
+    from src.agents.learner_extender import (
+        record_proposal_outcome, read_proposal_outcomes,
+    )
+    log = tmp_path / "extender.jsonl"
+    record_proposal_outcome(_make_proposal(puzzle_id="A"), log_path=log)
+    record_proposal_outcome(_make_proposal(puzzle_id="B"), log_path=log)
+    record_proposal_outcome(_make_proposal(puzzle_id="A"), log_path=log)
+    a_only = read_proposal_outcomes(log_path=log, puzzle_id="A")
+    assert len(a_only) == 2
+    assert all(r["puzzle_id"] == "A" for r in a_only)
+
+
+def test_read_proposal_outcomes_filters_by_outcome_class(tmp_path):
+    from src.agents.learner_extender import (
+        record_proposal_outcome, read_proposal_outcomes,
+    )
+    log = tmp_path / "extender.jsonl"
+    record_proposal_outcome(
+        _make_proposal(status="evaluated", matches=3, total=3), log_path=log)
+    record_proposal_outcome(
+        _make_proposal(status="evaluated", matches=1, total=3), log_path=log)
+    record_proposal_outcome(
+        _make_proposal(status="banned_code", matches=0, total=0),
+        log_path=log)
+    partials = read_proposal_outcomes(
+        log_path=log, outcome_class="partial")
+    assert len(partials) == 1
+    assert partials[0]["outcome_class"] == "partial"
+
+
+def test_read_proposal_outcomes_skips_corrupted_lines(tmp_path):
+    """A corrupted JSON line shouldn't fail the whole read — readers
+    should be resilient to a partial write or manual edit."""
+    from src.agents.learner_extender import read_proposal_outcomes
+    log = tmp_path / "extender.jsonl"
+    log.write_text(
+        '{"puzzle_id": "valid", "outcome_class": "full"}\n'
+        '{not valid json\n'
+        '{"puzzle_id": "also_valid", "outcome_class": "zero"}\n'
+    )
+    out = read_proposal_outcomes(log_path=log)
+    assert len(out) == 2
+    assert {r["puzzle_id"] for r in out} == {"valid", "also_valid"}

@@ -104,6 +104,14 @@ def _mk_proposal(*, status="evaluated", matches=2, total=2,
     p.name = name
     p.n_attempts = attempts
     p.elapsed_s = elapsed
+    # Fields the persistence layer reads — must be JSON-serializable so
+    # record_proposal_outcome doesn't choke on raw MagicMocks.
+    p.puzzle_id = ""
+    p.code = "def _op_fake(g, p): return g"
+    p.params_for_puzzle = {}
+    p.search_space = []
+    p.rationale = ""
+    p.error = ""
     p.to_dict.return_value = {
         "status": status, "train_matches": matches,
         "train_total": total, "name": name,
@@ -234,3 +242,66 @@ class TestDefaultBehavior:
         assert '"extender": None' in src, (
             "solve_arc_iterative result dict must initialize 'extender' "
             "to None so callers can rely on the key existing.")
+
+
+# ---------------------------------------------------------------------------
+# Persistence wired into the hook (cross-batch outcome log)
+# ---------------------------------------------------------------------------
+
+
+class TestHookPersistsOutcome:
+    def test_happy_path_appends_record_to_log(
+            self, stub_learner, fake_train_examples, fake_test_cases,
+            tmp_path, monkeypatch):
+        """A successful proposal lands in result["extender"] AND in the
+        on-disk JSONL log. Cross-batch consumers rely on this."""
+        log = tmp_path / "extender.jsonl"
+        monkeypatch.setattr(
+            "src.agents.learner_extender._DEFAULT_PROPOSAL_LOG", log)
+        result = {"status": "wrong", "rule_description": "tile then flip"}
+        proposal = _mk_proposal()
+
+        with patch("src.agents.learner_extender.LearnerExtender") as Extender:
+            Extender.return_value.propose_primitive.return_value = proposal
+            stub_learner._run_extender_hook(
+                result=result,
+                puzzle_id="abc123",
+                train_examples=fake_train_examples,
+                test_cases=fake_test_cases,
+                llm=stub_learner.llm,
+            )
+
+        # In-memory state still set
+        assert result["extender"] == proposal.to_dict.return_value
+        # Disk state appended
+        assert log.exists()
+        lines = log.read_text().strip().splitlines()
+        assert len(lines) == 1
+        import json as _json
+        rec = _json.loads(lines[0])
+        assert rec["puzzle_id"] == "abc123"
+
+    def test_log_failure_does_not_break_hook_or_overwrite_result(
+            self, stub_learner, fake_train_examples, fake_test_cases):
+        """If record_proposal_outcome raises (disk full, permissions),
+        the hook recovers — the proposal still lives in
+        result["extender"], and the solver's verdict stays intact."""
+        result = {"status": "wrong", "rule_description": "x"}
+        proposal = _mk_proposal()
+
+        with patch("src.agents.learner_extender.LearnerExtender") as Extender, \
+             patch(
+                 "src.agents.learner_extender.record_proposal_outcome",
+                 side_effect=OSError("disk full")):
+            Extender.return_value.propose_primitive.return_value = proposal
+            stub_learner._run_extender_hook(
+                result=result,
+                puzzle_id="abc123",
+                train_examples=fake_train_examples,
+                test_cases=fake_test_cases,
+                llm=stub_learner.llm,
+            )
+
+        # Proposal in in-memory result; status NOT clobbered to hook_error
+        assert result["extender"] == proposal.to_dict.return_value
+        assert result["status"] == "wrong"
