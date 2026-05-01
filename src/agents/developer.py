@@ -33,6 +33,7 @@ rather than being deleted (per Foci's session-retention rule).
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import subprocess
@@ -411,7 +412,17 @@ class DeveloperAgent:
         self._default_backend = default_backend
         self._timeout = timeout
         self._sessions: Dict[str, Session] = {}
+        # `_turn_seq_counter` is the actual seq issuer used in `send()`:
+        # `itertools.count(1).__next__` is atomic under the GIL, so it's
+        # safe even for concurrent `send()` calls hitting DIFFERENT
+        # sessions (where the per-session lock doesn't apply). The plain
+        # `_turn_seq` field is the rehydrate baseline — `_rehydrate`
+        # writes the max persisted `_seq` into it, then `__init__`
+        # rebuilds the counter to start above that max. After
+        # construction the counter is the source of truth; `_turn_seq`
+        # is not kept in sync (see `send()`, which doesn't write back).
         self._turn_seq: int = 0
+        self._turn_seq_counter: Callable[[], int] = itertools.count(1).__next__
         self._sandbox: Sandbox = sandbox if sandbox is not None else NullSandbox()
         # Per-Session lock for `send()` so two concurrent turns
         # against the same Session id (e.g. two A2A clients sharing
@@ -428,6 +439,10 @@ class DeveloperAgent:
         if self._data_dir is not None:
             self._data_dir.mkdir(parents=True, exist_ok=True)
             self._rehydrate()
+            # Rebuild the counter to start above the highest seq seen
+            # on disk, so rehydrated sessions don't get out-of-order
+            # successors.
+            self._turn_seq_counter = itertools.count(self._turn_seq + 1).__next__
 
     # -- session lifecycle -------------------------------------------------
 
@@ -645,12 +660,17 @@ class DeveloperAgent:
             out = backend.send(sess, prompt, _run_argv)
             sess.turn_count += 1
             sess.last_used_at = time.time()
-            self._turn_seq += 1
-            sess._seq = self._turn_seq
+            # itertools.count.__next__ is atomic under the GIL, so
+            # concurrent `send()` calls on DIFFERENT session ids (which
+            # don't share the per-session lock at the start of this
+            # method) still get unique, strictly-increasing values. A
+            # plain `self._turn_seq += 1` here would race: read-modify-
+            # write on a Python int isn't atomic across threads.
+            sess._seq = self._turn_seq_counter()
             self._persist(sess)
             return out
 
-    def register_backend(self, backend: Backend) -> None:
+    def register_backend(self, backend: Backend, replace: bool = False) -> None:
         """Add a backend to this agent's registry.
 
         Used to register A2A peer endpoints dynamically — when a
@@ -658,10 +678,28 @@ class DeveloperAgent:
         MCP tool builds an `A2ABackend` for that URL and registers it
         here under a `name` it can pass to `new_session(backend=...)`.
 
-        Re-registering the same name is allowed (last writer wins).
+        Re-registering a non-default name is allowed (last writer wins).
         That keeps spawn ergonomics simple — the same URL maps to the
         same backend.name — without needing the caller to dedupe.
+
+        Re-registering a *default* name (`claude`, `openclaude`,
+        `opencode`) is refused unless `replace=True` is passed
+        explicitly. Without this guard, a caller (or an attacker-
+        steered prompt that exposes a `name=...` knob) could register
+        a malicious `ClaudeFamilyBackend(name="claude", binary=...)`
+        that silently shadows the built-in default — every subsequent
+        `new_session()` without an explicit backend kwarg would route
+        to the attacker's binary. Forcing `replace=True` makes the
+        replacement intentional and greppable.
         """
+        if backend.name in _DEFAULT_BACKENDS and not replace:
+            raise ValueError(
+                f"backend name {backend.name!r} matches a default backend "
+                f"({type(_DEFAULT_BACKENDS[backend.name]).__name__}); pass "
+                f"replace=True to override the built-in. Default-name "
+                f"shadowing is refused by default to prevent silent "
+                f"replacement of the built-in CLI handlers."
+            )
         self._backends[backend.name] = backend
 
     def invoke(self, prompt: str, **session_kwargs: Any) -> str:

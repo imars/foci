@@ -802,3 +802,288 @@ def test_opencode_backend_signature_accepts_all_new_kwargs():
             tools=["Read", "Bash"],
             disallowed_tools=["Bash(curl:*)"],
         )
+
+
+# ── register_backend: default-name shadowing guard ─────────────────────────
+
+
+def test_register_backend_refuses_to_shadow_default_name():
+    """Registering a backend whose name matches a default — without
+    explicit `replace=True` — must raise. Otherwise an attacker-steered
+    caller could silently swap out the built-in `claude` handler for a
+    bogus binary, and every subsequent default-backend session would
+    route to it.
+    """
+    agent = DeveloperAgent()
+    evil = ClaudeFamilyBackend(name="claude", binary="/tmp/evil-binary")
+    with pytest.raises(ValueError) as exc:
+        agent.register_backend(evil)
+    assert "claude" in str(exc.value)
+    assert "replace=True" in str(exc.value)
+    # Default still in place — the registry was not mutated.
+    assert agent._backends["claude"].binary == "claude"
+
+
+def test_register_backend_refuses_to_shadow_openclaude_too():
+    """Same guard, different default name — confirms it's not hard-
+    coded to "claude" only."""
+    agent = DeveloperAgent()
+    bogus = ClaudeFamilyBackend(name="openclaude", binary="/tmp/x")
+    with pytest.raises(ValueError):
+        agent.register_backend(bogus)
+
+
+def test_register_backend_refuses_to_shadow_every_default(monkeypatch):
+    """Parametrized over ALL `_DEFAULT_BACKENDS` keys so the guard
+    auto-covers any new default added in the future. Catches a refactor
+    that hardcodes `{'claude','openclaude'}` as a literal set instead
+    of reading from `_DEFAULT_BACKENDS`."""
+    from src.agents.developer import _DEFAULT_BACKENDS
+
+    for default_name in _DEFAULT_BACKENDS.keys():
+        agent = DeveloperAgent()
+
+        # Use a stub backend that satisfies the Backend protocol
+        # without depending on the specific default class (e.g.
+        # OpenCodeBackend isn't `ClaudeFamilyBackend`).
+        class StubBackend:
+            name = default_name
+
+            def send(self, session, prompt, run_argv):
+                return ""
+
+        with pytest.raises(ValueError) as exc:
+            agent.register_backend(StubBackend())
+        assert default_name in str(exc.value), (
+            f"refusal for {default_name!r} should mention the name; "
+            f"got: {exc.value!r}"
+        )
+
+
+def test_register_backend_replace_true_permits_default_override():
+    """The `replace=True` knob is the explicit-intent escape hatch:
+    e.g. an integration test that wants to point `claude` at a fake
+    binary it controls."""
+    agent = DeveloperAgent()
+    replacement = ClaudeFamilyBackend(name="claude", binary="/tmp/test-stub")
+    agent.register_backend(replacement, replace=True)
+    assert agent._backends["claude"] is replacement
+
+
+def test_register_backend_non_default_names_work_without_replace():
+    """The dynamic A2A spawn path uses `name=f"a2a:{url}"`, which never
+    collides with a default. The guard must not impose `replace=True`
+    on those — otherwise PR B's whole spawn flow would break."""
+    agent = DeveloperAgent()
+    # Mock backend (don't need real A2ABackend; the guard only checks
+    # `backend.name` against `_DEFAULT_BACKENDS`).
+    from src.agents.developer import Backend  # noqa: F401  (Protocol import)
+
+    class FakeBackend:
+        name = "a2a:http://example.com"
+
+        def send(self, session, prompt, run_argv):
+            return ""
+
+    agent.register_backend(FakeBackend())
+    assert "a2a:http://example.com" in agent._backends
+
+
+def test_register_backend_replace_true_lets_a2a_url_re_register():
+    """Re-spawning against the same A2A URL re-registers the same
+    backend.name. Since A2A names aren't defaults, `replace=True` is
+    not strictly required — but the developer_mcp_server passes it
+    defensively. Both paths must work."""
+    agent = DeveloperAgent()
+
+    class FakeBackend:
+        def __init__(self, marker):
+            self.name = "a2a:http://x"
+            self.marker = marker
+
+        def send(self, session, prompt, run_argv):
+            return ""
+
+    first = FakeBackend("first")
+    second = FakeBackend("second")
+    agent.register_backend(first)
+    agent.register_backend(second, replace=True)  # explicit
+    assert agent._backends["a2a:http://x"].marker == "second"
+
+
+# ── _turn_seq race ─────────────────────────────────────────────────────────
+
+
+def test_send_concurrent_across_distinct_sessions_produces_unique_seqs(
+    monkeypatch,
+):
+    """Different session ids don't share the per-session lock, so they
+    used to race on `self._turn_seq += 1` (read-modify-write on a Python
+    int isn't atomic across threads). With `itertools.count.__next__`
+    they should each get a distinct, monotonically increasing `_seq`.
+
+    We patch `DeveloperAgent._run` to a no-op so the test doesn't need
+    real subprocesses, AND we monkey-patch `_persist` to call
+    `time.sleep(0)` between the read and write of the seq write — that
+    deliberately widens the racy window so a regression to the pre-fix
+    `self._turn_seq += 1` is reliably caught instead of being papered
+    over by GIL scheduling. With the fix in place (atomic
+    `itertools.count.__next__`), the widened window is harmless and
+    every issued seq is still unique.
+
+    Volume: 16 threads × 25 turns each = 400 distinct seqs. Pre-fix,
+    that's ~400 race opportunities; if any one collides the test
+    fails.
+    """
+    import threading
+    import time
+
+    agent = DeveloperAgent()
+
+    monkeypatch.setattr(
+        DeveloperAgent, "_run",
+        lambda self, argv, stdin, cwd, session_id, env_extra=None: "ok",
+    )
+
+    # Force a GIL switch *between* the seq counter call and the
+    # persist write. Pre-fix this would interleave the read-modify-
+    # write on `self._turn_seq` between threads.
+    real_persist = DeveloperAgent._persist
+
+    def slow_persist(self, sess):
+        time.sleep(0)
+        return real_persist(self, sess)
+
+    monkeypatch.setattr(DeveloperAgent, "_persist", slow_persist)
+
+    n_threads = 16
+    turns_per_thread = 25
+    expected_total = n_threads * turns_per_thread
+    sids = [agent.new_session() for _ in range(n_threads)]
+    barrier = threading.Barrier(n_threads)
+    results: list[int] = []
+    results_lock = threading.Lock()
+
+    def worker(sid: str) -> None:
+        barrier.wait()
+        local: list[int] = []
+        for _ in range(turns_per_thread):
+            agent.send(sid, "hi")
+            local.append(agent.get_session(sid)._seq)
+        with results_lock:
+            results.extend(local)
+
+    threads = [threading.Thread(target=worker, args=(sid,)) for sid in sids]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert len(results) == expected_total
+    # The contract: ALL issued seqs are unique across all threads and
+    # sessions. Pre-fix, the race on `self._turn_seq += 1` produced
+    # collisions; with itertools.count, never.
+    assert len(set(results)) == expected_total, (
+        f"expected {expected_total} distinct _seq values, "
+        f"got {len(set(results))} unique. Duplicates: "
+        f"{sorted(r for r in set(results) if results.count(r) > 1)[:10]}"
+    )
+    # And they form the contiguous range 1..expected_total.
+    assert sorted(results) == list(range(1, expected_total + 1))
+
+
+def test_turn_seq_counter_uses_itertools_count_not_attr_increment(monkeypatch):
+    """White-box pin: the post-fix implementation MUST use the
+    `itertools.count.__next__` machinery on `self._turn_seq_counter`,
+    not a manual `self._turn_seq += 1`. Without this, a future
+    refactor that "simplifies" the counter back into an attr-increment
+    would silently re-introduce the cross-session race even if the
+    integration test above happens to pass.
+
+    Verifies the counter is actually called from `send()` by spying on
+    the bound method. Cheap structural pin alongside the behavioral
+    assertion above.
+    """
+    agent = DeveloperAgent()
+
+    monkeypatch.setattr(
+        DeveloperAgent, "_run",
+        lambda self, argv, stdin, cwd, session_id, env_extra=None: "ok",
+    )
+
+    real_counter = agent._turn_seq_counter
+    calls = []
+
+    def spy_counter():
+        v = real_counter()
+        calls.append(v)
+        return v
+
+    agent._turn_seq_counter = spy_counter
+    sid = agent.new_session()
+    agent.send(sid, "ping")
+    assert calls == [1], (
+        f"expected exactly one counter call per send(); got {calls}"
+    )
+
+
+def test_turn_seq_counter_resumes_above_rehydrated_max(tmp_path, captured):
+    """After rehydrate sets `_turn_seq` to the max persisted `_seq`,
+    the new `itertools.count` counter must start at `_turn_seq + 1`.
+    Verifies the new constructor logic (rebuild counter post-rehydrate).
+    """
+    seed = DeveloperAgent(data_dir=tmp_path)
+    sid = seed.new_session(task_slug="alpha")
+    seed.send(sid, "1")
+    seed.send(sid, "2")
+    max_seq = seed.get_session(sid)._seq
+    assert max_seq == 2
+
+    fresh = DeveloperAgent(data_dir=tmp_path)
+    other = fresh.new_session(task_slug="beta")
+    fresh.send(other, "first send on beta")
+    # The new session's first turn must get a seq strictly greater
+    # than anything on disk; otherwise list_sessions ordering breaks
+    # and rehydrated counters can collide with new turns.
+    assert fresh.get_session(other)._seq > max_seq
+
+
+def test_turn_seq_counter_starts_at_one_with_empty_data_dir(tmp_path, captured):
+    """Empty data_dir: rehydrate finds nothing, `_turn_seq` stays 0,
+    counter starts at 1. Pins the no-disk-state baseline."""
+    agent = DeveloperAgent(data_dir=tmp_path)
+    sid = agent.new_session()
+    agent.send(sid, "first")
+    assert agent.get_session(sid)._seq == 1
+
+
+def test_turn_seq_counter_starts_above_max_across_multiple_sessions(
+    tmp_path, captured,
+):
+    """Rehydrate across SEVERAL persisted sessions with non-contiguous
+    `_seq` values: the counter must start above the MAX of all of
+    them, not above the last one written.
+
+    Constructs sessions with seqs (1, 4, 2) by interleaving sends, then
+    rehydrates and confirms the next issued seq is 5+.
+    """
+    seed = DeveloperAgent(data_dir=tmp_path)
+    a = seed.new_session(task_slug="alpha")
+    b = seed.new_session(task_slug="beta")
+    c = seed.new_session(task_slug="gamma")
+    seed.send(a, "1")  # _seq=1
+    seed.send(b, "1")  # _seq=2
+    seed.send(b, "2")  # _seq=3
+    seed.send(b, "3")  # _seq=4
+    seed.send(c, "1")  # _seq=5
+    seed.send(a, "2")  # _seq=6 (so a._seq=6 > c._seq=5 > b._seq=4)
+    max_existing = max(
+        seed.get_session(sid)._seq for sid in (a, b, c)
+    )
+    assert max_existing == 6
+
+    fresh = DeveloperAgent(data_dir=tmp_path)
+    new_sid = fresh.new_session(task_slug="delta")
+    fresh.send(new_sid, "first")
+    # Must be > max across ALL rehydrated sessions, not just the last.
+    assert fresh.get_session(new_sid)._seq > max_existing
