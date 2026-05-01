@@ -197,17 +197,45 @@ entry points are independent until Phase 5 (which is unscheduled — see §5).
 | **B — new** | `task_id` | whole conversation | Negotiation flows, INPUT_REQUIRED-aware peers (LangGraph etc.) |
 
 The brief asks (design Q5): does the new pattern *replace* the current one, or
-sit alongside? **Recommendation: alongside, opt-in.**
+sit alongside? **Recommendation: alongside, opt-in via the A2A spec's
+`AgentExtension` mechanism.**
 
-Dispatch signal: `metadata={"foci.long_lived": True}` on the **first**
-SendMessage of a conversation. Inspected exactly once when the executor
-allocates the Task. Sticky for the Task's lifetime — a follow-up message
-arriving without the flag does NOT downgrade an active long-lived Task to
-one-shot. That keeps the dispatch deterministic and removes the "what if the
-client forgot the flag on turn 3" failure mode.
+Dispatch channel: A2A v1's `Message.extensions` (a `repeated string` of URIs).
+Clients opt in by including
+`"https://foci.dev/a2a/extensions/long-lived/v1"` in their first SendMessage's
+`extensions` field. Inspected exactly once when the executor allocates the
+Task. Sticky for the Task's lifetime — a follow-up message arriving without
+the URI does NOT downgrade an active long-lived Task to one-shot. That keeps
+the dispatch deterministic and removes the "what if the client forgot the
+flag on turn 3" failure mode.
 
-Default off → backwards-compatible with every existing PR A client. No
-opt-in change, no behaviour change.
+Advertised on the agent card via `AgentCapabilities.extensions`:
+
+```python
+extensions=[
+    AgentExtension(
+        uri="https://foci.dev/a2a/extensions/long-lived/v1",
+        description="Long-lived multi-turn Tasks via INPUT_REQUIRED transitions.",
+        required=False,
+    ),
+],
+```
+
+`required=False` is load-bearing: the extension is opt-in, so clients ignoring
+it MUST still get a working agent in one-shot mode. `required=True` would
+break every existing PR #456 client (which doesn't know about extensions),
+and is only appropriate for spec-mandatory extensions a client needs to
+support to interact at all.
+
+**Limitation to flag for v2.** `Message.extensions` is `repeated string` —
+URIs only, no per-extension params. Today's `long-lived/v1` needs no
+configuration, so this is fine. A hypothetical v2 wanting parameters (e.g.
+`max_turns`, `idle_timeout`) couldn't ride in `extensions` and would have to
+co-locate config in `Message.metadata` keyed by the same URI. Surface kept
+out of scope for Phase 4; documenting so a future v2 doesn't relitigate.
+
+Default behaviour (extension absent) is unchanged from PR #456 — every
+existing client keeps working with no opt-in. No behaviour change.
 
 ### 4.2 Executor shape
 
@@ -224,7 +252,9 @@ async def execute(self, context, event_queue):
         session_id=context.task_id,
         cwd=self._default_cwd,
     )
-    long_lived = self._is_long_lived(context)  # checked once, here
+    # Inspected exactly once on the first turn of the Task. Sticky
+    # for the Task's lifetime — see §4.1.
+    long_lived = LONG_LIVED_EXT_URI in context.message.extensions
 
     while True:
         prompt = context.get_user_input() or ""
@@ -401,29 +431,26 @@ Test surface added in Phase 1:
 
 ## 7. Open questions for review
 
-1. **Metadata key for long-lived dispatch.** Proposal:
-   `"foci.long_lived": True` on the first SendMessage. Alternative: a
-   dedicated A2A skill ID (`"foci.developer.long_lived"`) — more discoverable
-   via the agent card, but adds a skill-list entry every client sees.
-   **Lean: metadata key**. Stays out of clients' way until they opt in.
-2. **Agent-card advertisement of long-lived support.** If we go with the
-   metadata key, how does a client *discover* it exists? Options:
-   - Don't — document it externally; clients pass the flag if they know it.
-   - A `capabilities` extension on the agent card (e.g.
-     `capabilities.extensions = ["foci.long_lived"]`).
-   - A skill-level annotation on every skill that supports long-lived mode.
-   **Lean: capabilities extension** — discoverable, doesn't bloat per-skill
-   metadata. Decision punted to Phase 4.
-3. **Should Phase 2 land before Phase 3?** Phase 2's value is small if
+> **Resolved during review** (kept for the decision record): the original
+> draft asked whether to dispatch long-lived via a metadata key, a dedicated
+> skill ID, or a capabilities extension. A2A v1's proto already exposes
+> `AgentCapabilities.extensions` (`repeated AgentExtension`) and
+> `Message.extensions` (`repeated string`) for exactly this purpose, so the
+> answer is **the spec-blessed extension URI mechanism** (§4.1). Two
+> sub-decisions baked in: `required=False` on the AgentExtension (long-lived
+> is opt-in), and a known v2 caveat that per-extension params can't ride in
+> `Message.extensions` (would need `Message.metadata` keyed by URI).
+
+1. **Phasing order — Phase 2 before Phase 3?** Phase 2's value is small if
    Loki-to-Loki is the only consumer (each side already has the full text).
    Phase 3 (CLI streaming) is the bigger UX win. **Lean: ship in order** —
    Phase 2 unblocks external A2A peers we don't control, is strictly smaller,
    and de-risks the executor shape before the subprocess plumbing arrives.
-4. **Sync compat sunset.** Keep sync `send` indefinitely, or schedule its
+2. **Sync compat sunset.** Keep sync `send` indefinitely, or schedule its
    removal? **Lean: keep indefinitely** — sync callers (MCP tool, PARuntime
    node) don't gain anything from forced async migration, and the duplication
    cost is low. Phase 5 is a placeholder, not a commitment.
-5. **Cancellation interaction.** PR #463 added SSRF redirect-bypass guards;
+3. **Cancellation interaction.** PR #463 added SSRF redirect-bypass guards;
    PR #458 added cancel-hook plumbing. Streaming + cancel is an obvious
    pairing — should `send_stream` honour `asyncio.CancelledError` and
    propagate to the subprocess (SIGTERM)? **Lean: yes, but defer to a
@@ -434,6 +461,7 @@ Test surface added in Phase 1:
 ## 8. References
 
 - [A2A spec — Task lifecycle](https://a2aproject.github.io/A2A/specification/v1.0/#task-lifecycle)
+- [A2A v1 proto — `AgentCapabilities.extensions` / `AgentExtension` / `Message.extensions`](https://github.com/a2aproject/A2A/blob/main/specification/grpc/a2a.proto) — the spec slots we use for §4.1's dispatch mechanism
 - [a2a-sdk 1.0.2 — `TaskUpdater.add_artifact`](https://a2aproject.github.io/A2A/sdk/python/api/) — `append=True, last_chunk=False`
 - [LangGraph currency-conversion sample](https://github.com/a2aproject/a2a-samples/tree/main/samples/python/agents/langgraph/app) — canonical long-lived `execute()` pattern
 - PRs in this lineage: #456 (server), #457 (client backend), #458 (cancel hook
