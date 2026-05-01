@@ -1522,7 +1522,10 @@ class ARCLearner(LearnerAgent):
         if history:
             parts.append(f"\nPrevious attempts:")
             for h in history[-3:]:
-                tokens = " ".join(h.get("dsl_tokens", [])[:8])
+                # str() coerce: LLM occasionally emits ints in dsl_tokens,
+                # which crashes " ".join with TypeError.
+                tokens = " ".join(
+                    str(t) for t in (h.get("dsl_tokens") or [])[:8])
                 subs = h.get("sub_scores", {})
                 sub_str = ""
                 if subs:
@@ -1542,6 +1545,7 @@ class ARCLearner(LearnerAgent):
                 named_ops = []
                 for h in history[-5:]:
                     for tok in h.get("dsl_tokens", []) or []:
+                        tok = str(tok)
                         if tok in op_names and tok not in named_ops:
                             named_ops.append(tok)
                 hist_top = max(

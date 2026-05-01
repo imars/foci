@@ -249,6 +249,66 @@ class TestDefaultBehavior:
 # ---------------------------------------------------------------------------
 
 
+class TestBuildIterativePromptTokenCoercion:
+    """Regression: history entries may contain non-string dsl_tokens (the LLM
+    occasionally emits raw ints). _build_iterative_prompt must not raise.
+
+    Crash signature before the fix:
+        TypeError: sequence item N: expected str instance, int found
+    Surfaced as result["status"] = "error" in solve_arc_iterative, masking
+    what would otherwise be a clean "wrong" verdict (regression in failure
+    mode). Seen in n=30 seed=42 batch on puzzle a740d043.
+    """
+
+    def test_int_in_dsl_tokens_does_not_raise(self, stub_learner):
+        history = [{
+            "iteration": 1,
+            "best_score": 0.42,
+            "dsl_tokens": ["op1", 42, "op3"],
+            "sub_scores": {"consistency": 0.5, "structural": 0.6},
+        }]
+        # Should NOT raise TypeError. We don't assert on prompt content —
+        # only that the build completes and produces a non-empty string.
+        prompt = stub_learner._build_iterative_prompt(
+            train_examples=[{"input": [[1]], "output": [[1]]}],
+            test_input=[[1]],
+            history=history,
+            concept_hints=[],
+            parallel_candidates=2,
+        )
+        assert isinstance(prompt, str) and prompt
+        # The int got stringified into the rendered tokens block.
+        assert "42" in prompt
+
+    def test_test_nudge_loop_handles_int_tokens(self, stub_learner):
+        # Second crash site: the test-nudge loop iterates dsl_tokens and
+        # checks membership against DSL OPS. An int short-circuits the
+        # membership check (False), but if a real op name happened to be
+        # passed as an int-looking string it should still be detected after
+        # str() coercion. Use a known DSL op name so we exercise the path.
+        from src.transformers.dsl import OPS as _DSL_OPS
+        op_name = next(iter(_DSL_OPS.keys()))
+        # Mix in an int and the known op as both a string and as a non-str
+        # to confirm neither path raises.
+        history = [{
+            "iteration": 1,
+            "best_score": 0.3,
+            "dsl_tokens": [99, op_name, 7],
+            "sub_scores": {},
+        }]
+        prompt = stub_learner._build_iterative_prompt(
+            train_examples=[{"input": [[0]], "output": [[0]]}],
+            test_input=[[0]],
+            history=history,
+            concept_hints=[],
+            parallel_candidates=1,
+        )
+        assert isinstance(prompt, str)
+        # Test nudge fires because we named a real DSL op and best_score < 0.99.
+        assert "TEST NUDGE" in prompt
+        assert op_name in prompt
+
+
 class TestHookPersistsOutcome:
     def test_happy_path_appends_record_to_log(
             self, stub_learner, fake_train_examples, fake_test_cases,
