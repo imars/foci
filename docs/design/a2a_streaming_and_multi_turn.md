@@ -479,16 +479,11 @@ Test surface added in Phase 1:
 >   integration is the product feature, A2A executor and long-lived follow.
 >   See §5 for the rephased table.
 
-1. **PR #275's streaming integration surface — does Phase 3 reuse it
-   cleanly or refactor it?** PR #275 ships tool-use streaming with live
-   token coalescing in foci's UI. Phase 3 needs to plug
-   `developer.send_stream` chunks into the same event channel. If PR #275's
-   bus is generic enough (e.g., LangGraph's standard `astream_events`),
-   Phase 3 is a clean additive change. If it's hardcoded to specific node
-   types or has a custom event shape, Phase 3 may require refactoring the
-   bus first — bumps the phase's cost meaningfully. **Verification deferred
-   to Phase 3 prerequisite work**; Phases 1-2 are useful regardless of how
-   this resolves and shouldn't block on it.
+1. ~~**PR #275's streaming integration surface — does Phase 3 reuse it
+   cleanly or refactor it?**~~ **Resolved — see §9.** Bus is reusable
+   cleanly with one ~30-line additive helper
+   (`_emit_partial_tokens_async`). Phase 3 scope estimate post-spelunk:
+   ~100 net lines, no PR #275 design refactor.
 2. **Sync compat sunset.** Keep sync `send` indefinitely, or schedule its
    removal? **Lean: keep indefinitely** — after Phase 3 the only sync
    caller is the MCP `developer_send` tool, and the MCP wire doesn't have
@@ -518,4 +513,109 @@ Test surface added in Phase 1:
 - [a2a-sdk 1.0.2 — `TaskUpdater.add_artifact`](https://a2aproject.github.io/A2A/sdk/python/api/) — `append=True, last_chunk=False`
 - [LangGraph currency-conversion sample](https://github.com/a2aproject/a2a-samples/tree/main/samples/python/agents/langgraph/app) — canonical long-lived `execute()` pattern
 - PRs in this lineage: #456 (server), #457 (client backend), #458 (cancel hook
-  prep), #463 (SSRF hardening), this doc (Phase 1).
+  prep), #463 (SSRF hardening), this doc (Phase 1), #471 (Phase 1 stub).
+
+## 9. Phase 3 prerequisite findings — PR #275 streaming bus
+
+Resolves §7 Q1. **The bus is reusable cleanly with one small additive
+change. No refactor of PR #275's design required.** Spelunk results,
+recorded so Phase 3 can scope from facts:
+
+### 9.1 What PR #275 actually shipped
+
+- A sync helper `RuntimeWrapper._emit_partial_tokens(chunk_iter, *,
+  agent, stream_id, chunk_text)` at
+  [src/api/runtime_wrapper.py:1115](../../src/api/runtime_wrapper.py#L1115).
+  Consumes a **sync** chunk iterator; emits one `partial_message`
+  `PipelineEvent` per non-empty chunk (with `stream_id`, ascending
+  `seq`, `done=False`); on iterator exhaustion fires a final
+  `partial_message(done=True)` plus an atomic `agent_message` with
+  `metadata.streamed=True`.
+- UI consumer in
+  [ui/src/components/PipelineLog.svelte](../../ui/src/components/PipelineLog.svelte)
+  coalesces by `stream_id` into one streaming bubble; suppresses the
+  atomic `agent_message` from re-render when `metadata.streamed=True`.
+- Wired in for `loki_planner` only via a `_stream_fn` closure built in
+  `EventEmittingRuntime` and passed into the planner agent
+  ([runtime_wrapper.py:3326](../../src/api/runtime_wrapper.py#L3326)).
+  Phase 3's `developer_node` integration would be the **second**
+  consumer.
+- Opt-in flag: `streaming.enabled` in `config/config.yaml`, default
+  `false`. Phase 3 needs this on (or its own per-agent override).
+
+### 9.2 The impedance mismatch
+
+- `_emit_partial_tokens` consumes a **sync** iterator.
+- `DeveloperAgent.send_stream` returns an `AsyncIterator[Chunk]`.
+- Bridging sync→async by reading the async iterator into a queue on a
+  worker thread is the wrong shape: we'd lose natural `async for`
+  composition and add threading overhead for what's already async.
+
+**Fix**: add a sibling `_emit_partial_tokens_async(async_chunk_iter,
+*, agent, stream_id, chunk_text)` (~30 lines) that mirrors the sync
+helper but consumes an async iterator. Same wire format
+(`partial_message` events, atomic `agent_message`, error semantics)
+so the UI side
+([PipelineLog.svelte](../../ui/src/components/PipelineLog.svelte))
+doesn't change at all. Either add as a fresh method or factor the
+per-chunk emission primitive into a shared private helper that both
+variants call — implementer's choice; both work.
+
+### 9.3 Cross-layer plumbing for `developer_node`
+
+`_emit_partial_tokens` lives on `RuntimeWrapper` (the API layer).
+`developer_node` lives on `PARuntime` (the runtime layer). The
+current loki_planner integration solves this by building the
+`_stream_fn` closure in `EventEmittingRuntime` (the `RuntimeWrapper`
+subclass that extends `PARuntime`) and passing it INTO the agent at
+call time.
+
+Phase 3 reuses the same pattern: `EventEmittingRuntime` builds a
+`_developer_stream_fn` closure and exposes it on `self` (similar to
+`developer_mcp_url` / `developer_mcp_transport`); `PARuntime`'s
+`developer_node` reads it via `getattr(self, "_developer_stream_fn",
+None)` and calls it with the `developer.send_stream(...)` async
+iterator when present. **No PA Runtime API change** beyond the new
+attribute.
+
+### 9.4 Chunk-text extractor
+
+The existing helper defaults to
+`chunk_text=lambda c: getattr(c, "content", None) or str(c)` — works
+for LangChain chunks (`.content`). Our `Chunk` dataclass uses `.text`,
+not `.content`. **Phase 3 passes its own extractor**:
+`chunk_text=lambda c: c.text`. No change to the helper, no compromise
+on `Chunk`'s shape; this is exactly what the kwarg is for.
+
+### 9.5 Phase 3 scope estimate (post-spelunk)
+
+Three concrete changes, all additive:
+
+1. **`runtime_wrapper.py`** — add `_emit_partial_tokens_async`
+   (~30 lines). Keep `_emit_partial_tokens` unchanged.
+2. **`runtime_wrapper.py`** — `EventEmittingRuntime` builds a
+   `_developer_stream_fn` closure (parallel to `_stream_fn` for
+   loki_planner) and stashes it on `self`. ~10 lines.
+3. **`pa_runtime.py`** — `developer_node` becomes `async def`; reads
+   the stream_fn off `self`; consumes `developer.send_stream(...)`
+   and passes the async iterator to the stream_fn when present, else
+   falls back to sync `send` for back-compat (so disabling
+   `streaming.enabled` is a clean kill-switch). LangGraph compile +
+   invoke surface flips to `astream` / `astream_events` so async
+   nodes can emit. ~50-80 lines.
+
+**Total**: ~100 lines of net change, plus integration tests asserting
+`partial_message` events fire per chunk and the atomic
+`agent_message` fires at end. **No refactor of PR #275's design**;
+the bus is genuinely reusable.
+
+### 9.6 What's still unverified
+
+- The exact LangGraph migration shape (`astream` vs `astream_events`
+  vs `ainvoke` with custom event channel). LangGraph supports mixed
+  sync/async nodes, so other PA Runtime nodes don't have to migrate
+  in lockstep — but the graph compile + invoke surface flip needs a
+  short prototype. Cost: a few hours during Phase 3.
+- Whether `streaming.enabled=true` has any unintended side effects on
+  loki_planner (today's only consumer). Unrelated to Phase 3 scope
+  but worth confirming as part of Phase 3's smoke testing.
