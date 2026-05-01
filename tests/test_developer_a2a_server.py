@@ -825,34 +825,67 @@ async def test_executor_first_turn_without_uri_still_completes_normally(
 
 @pytest.mark.asyncio
 async def test_executor_followup_turn_implicit_long_lived(tmp_path):
-    """Stickiness check: a follow-up turn (current_task in
-    INPUT_REQUIRED state) is treated as long-lived REGARDLESS of
-    whether the new Message includes the URI. Per design doc §4.1 the
-    decision is sticky for the Task's lifetime — a client that forgot
-    the URI on turn 3 doesn't downgrade an active long-lived Task.
+    """Stickiness + follow-up context_id source: a follow-up turn
+    (current_task in INPUT_REQUIRED state) is treated as long-lived
+    REGARDLESS of whether the new Message includes the URI, AND the
+    foci Session is resolved via the resumed task's own
+    `context_id` rather than `context.context_id`.
 
-    Asserted by faking a current_task in INPUT_REQUIRED state and
-    sending a follow-up message WITHOUT the URI → executor MUST end
-    in INPUT_REQUIRED again (not COMPLETED).
+    Per design doc §4.1 the long-lived decision is sticky for the
+    Task's lifetime — a client that forgot the URI on turn 3
+    doesn't downgrade an active long-lived Task.
+
+    The context_id-source half pins this: when a follow-up Message
+    omits `context_id`, the SDK's RequestContext auto-generates a
+    fresh UUID for `context.context_id` (see
+    `RequestContext._check_or_generate_context_id`). That UUID is
+    NOT the conversation handle — it's a fresh allocation that has
+    nothing to do with the prior turn. The executor MUST instead
+    read `current_task.context_id`, which is the authoritative
+    handle the prior turn established. Without this, the executor
+    would call `find_or_new(task_slug=<random uuid>, session_id=
+    <existing task_id>)` and raise ValueError on the duplicate id.
+
+    Asserted by:
+    - Pre-seeding a Session with `task_slug="ctx-followup"`,
+      matching the prior task's `context_id`.
+    - Building the follow-up RequestContext with `context_id=""`
+      so the SDK auto-generates a UUID for `context.context_id` —
+      forcing the executor down the `task.context_id` path.
+    - Verifying `dev.send` was driven against the pre-seeded
+      Session, not a fresh one.
     """
     from a2a.types.a2a_pb2 import TaskState as _TS
     dev = _developer_in(tmp_path)
+    # Pre-seed a Session under the slug the prior task carries. The
+    # executor's fallback should find this one rather than allocate
+    # a fresh Session (which would also collide on session_id).
+    pre = dev.new_session(
+        session_id="cccccccc-cccc-cccc-cccc-cccccccccccc",
+        task_slug="ctx-followup",
+    )
     prior_task = A2ATask()
-    prior_task.id = "cccccccc-cccc-cccc-cccc-cccccccccccc"
+    prior_task.id = pre
     prior_task.context_id = "ctx-followup"
     prior_task.status.state = _TS.TASK_STATE_INPUT_REQUIRED
 
-    with _patch_send_stream(dev, return_value="followup reply"):
+    captured: List[tuple[str, str]] = []
+
+    def fake_send(sid, prompt):
+        captured.append((sid, prompt))
+        return "followup reply"
+
+    with _patch_send_stream(dev, side_effect=fake_send):
         executor = DeveloperAgentExecutor(dev)
-        # Follow-up message — note: NO long-lived URI in extensions.
+        # Follow-up message: NO long-lived URI in extensions AND
+        # NO context_id — both fallbacks must engage.
         msg = _user_message(
             "follow-up turn",
             task_id=prior_task.id,
-            context_id="ctx-followup",
         )
         ctx = _make_ctx(
             msg, task_id=prior_task.id,
-            context_id="ctx-followup",
+            context_id="",
             current_task=prior_task,
         )
         events = await _execute_and_drain(executor, ctx)
@@ -863,6 +896,18 @@ async def test_executor_followup_turn_implicit_long_lived(tmp_path):
     assert status_events[-1].status.state == _TS.TASK_STATE_INPUT_REQUIRED, (
         "follow-up turn (current_task=INPUT_REQUIRED) was downgraded "
         "to one-shot — stickiness invariant broken"
+    )
+    # The fallback routed to the pre-seeded Session, not a new one.
+    assert captured == [(pre, "follow-up turn")], (
+        f"executor's context_id fallback did not engage: send was "
+        f"driven with {captured}, expected the pre-seeded session "
+        f"{pre!r}. A follow-up message with empty context_id should "
+        f"resolve via current_task.context_id."
+    )
+    assert len(dev.list_sessions()) == 1, (
+        f"executor allocated a second Session instead of reusing the "
+        f"pre-seeded one ({len(dev.list_sessions())} sessions); "
+        f"context_id fallback regressed"
     )
 
 
