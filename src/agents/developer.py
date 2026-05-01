@@ -51,6 +51,7 @@ from typing import (
     List,
     Optional,
     Protocol,
+    Tuple,
     Union,
 )
 
@@ -64,6 +65,18 @@ from src.runtime.sandbox import NullSandbox, Sandbox
 # into the closure by `DeveloperAgent.send` per turn. Backends that
 # don't run subprocesses (e.g. A2ABackend) simply ignore this argument.
 RunArgvFn = Callable[[List[str], str], str]
+
+
+# Streaming sibling of `RunArgvFn`. Spawns the sandbox-wrapped argv via
+# `asyncio.create_subprocess_exec` and yields stdout chunks as they
+# arrive. Same sandbox/env/cwd contract as `RunArgvFn` — the closure
+# baked by `DeveloperAgent.send_stream` shares its argv-wrap + env-build
+# helper with `_run`, so streaming and sync turns inherit identical
+# sandbox semantics. Raises `BackendCalledProcessError` on rc != 0
+# (with stderr buffered to process exit) and `BackendTimeoutError` on
+# timeout (with explicit child reap). Backends that don't model their
+# work as a subprocess (e.g. `A2ABackend`) ignore this argument.
+RunArgvStreamFn = Callable[[List[str], str], AsyncIterator[str]]
 
 
 # ---------------------------------------------------------------------------
@@ -159,19 +172,27 @@ class Backend(Protocol):
     user prompt, does whatever it needs to do (spawn a CLI, hit an
     HTTP endpoint, …), and returns the response text.
 
-    `send_stream(session, prompt, run_argv) -> AsyncIterator[str]` is
-    the streaming sibling. Phase 1 default impls (on each concrete
-    backend) delegate to `default_send_stream`, yielding the full
-    sync response as one chunk. Phase 2 (CLI) and Phase 4 (A2A)
-    override per-backend with real incremental yield. The agent
-    wraps each backend `str` chunk into a `Chunk` on the way out
-    (see `DeveloperAgent.send_stream`).
+    `send_stream(session, prompt, run_argv, run_argv_stream) ->
+    AsyncIterator[str]` is the streaming sibling. Phase 2:
+    `ClaudeFamilyBackend` overrides to drive `run_argv_stream` for
+    real CLI-stdout streaming. Phase 4: `A2ABackend` overrides to
+    forward `artifact_update` chunks live. Backends that haven't
+    implemented their own streaming yet delegate to
+    `default_send_stream(self, session, prompt, run_argv)` — the
+    sync runner is what the fallback uses, the streaming runner is
+    ignored.
 
-    `run_argv` is a closure provided by `DeveloperAgent.send` /
-    `.send_stream` that encapsulates *its* concerns: sandbox
-    wrapping, cwd, the `FOCI_DEVELOPER_NESTING_DEPTH` env var, and
-    the configured timeout. CLI-shaped backends call it; backends
-    that don't run subprocesses (e.g. `A2ABackend`) ignore it.
+    Both runners are passed to `send_stream` so each backend can pick
+    which to use without renegotiating the agent surface. CLI-shaped
+    backends use `run_argv_stream`; backends that don't model their
+    work as a subprocess (`A2ABackend`) ignore both.
+
+    `run_argv` and `run_argv_stream` are closures provided by
+    `DeveloperAgent.send` / `.send_stream` that encapsulate *its*
+    concerns: sandbox wrapping, cwd, the
+    `FOCI_DEVELOPER_NESTING_DEPTH` env var, and the configured
+    timeout. Both share the same `_wrap_argv_and_env` helper so
+    sandbox parity between sync and streaming is mechanical.
 
     `build_argv` is an *optional* helper carried on CLI-shaped
     backends. It's still public so callers (and tests) can
@@ -206,6 +227,7 @@ class Backend(Protocol):
         session: "Session",
         prompt: str,
         run_argv: RunArgvFn,
+        run_argv_stream: RunArgvStreamFn,
     ) -> AsyncIterator[str]: ...
 
 
@@ -317,12 +339,32 @@ class ClaudeFamilyBackend:
         session: "Session",
         prompt: str,
         run_argv: RunArgvFn,
+        run_argv_stream: RunArgvStreamFn,
     ) -> AsyncIterator[str]:
-        """Phase-1 fallback. Phase 2 replaces this with
-        `asyncio.create_subprocess_exec` + line-by-line stdout iteration
-        for real CLI streaming."""
-        async for s in default_send_stream(self, session, prompt, run_argv):
-            yield s
+        """Build the CLI argv and drive `run_argv_stream` — yielding
+        stdout line-by-line as the subprocess produces it. This is
+        what makes Phase 3's PA Runtime UI streaming and Phase 4's
+        A2A executor chunk forwarding actually streaming.
+
+        Same `build_argv` call as sync `send` — argv shape doesn't
+        differ between the two paths, only how stdout is consumed.
+        Sync `run_argv` is unused at this layer; pass-through
+        compatibility for backends that share the protocol surface
+        but don't stream.
+        """
+        del run_argv  # unused — streaming path drives run_argv_stream
+        argv = self.build_argv(
+            session_id=session.id,
+            is_first_turn=session.turn_count == 0,
+            system_prompt=session.system_prompt,
+            permission_mode=session.permission_mode,
+            allowed_tools=session.allowed_tools,
+            tools=session.tools,
+            disallowed_tools=session.disallowed_tools,
+            mcp_config=session.mcp_config,
+        )
+        async for chunk in run_argv_stream(argv, prompt):
+            yield chunk
 
 
 @dataclass
@@ -376,9 +418,14 @@ class OpenCodeBackend:
         session: "Session",
         prompt: str,
         run_argv: RunArgvFn,
+        run_argv_stream: RunArgvStreamFn,
     ) -> AsyncIterator[str]:
         """Stub matches `send` — the not-implemented signal still surfaces
-        because `default_send_stream` runs `send` on a worker thread."""
+        because `default_send_stream` runs `send` on a worker thread.
+        `run_argv_stream` is unused; if/when this backend is wired,
+        flip to using the streaming runner directly like
+        `ClaudeFamilyBackend.send_stream`."""
+        del run_argv_stream  # not wired yet
         async for s in default_send_stream(self, session, prompt, run_argv):
             yield s
 
@@ -762,10 +809,12 @@ class DeveloperAgent:
         """Streaming variant of `send`. Yields `Chunk`s as the backend
         produces output, then runs the same per-turn bookkeeping as `send`.
 
-        Phase 1: every concrete backend's `send_stream` delegates to
-        `default_send_stream`, so this yields exactly one Chunk carrying
-        the full sync response. Phase 2 (CLI) and Phase 4 (A2A) replace
-        per-backend with real incremental streaming.
+        Phase 2: `ClaudeFamilyBackend.send_stream` drives `run_argv_stream`
+        for real CLI-stdout streaming via `asyncio.create_subprocess_exec`.
+        Phase 4 will replace `A2ABackend.send_stream` to forward
+        `artifact_update` chunks live. Backends that haven't gained their
+        own streaming impl delegate to `default_send_stream` and yield
+        one chunk carrying the full sync response.
 
         Thread-safety: holds the *same* per-Session lock as sync `send` —
         concurrent `send` and `send_stream` calls against the same
@@ -797,10 +846,25 @@ class DeveloperAgent:
                 session_id=sess.id, env_extra=env_extra,
             )
 
+        async def _run_argv_stream(
+            argv: List[str], stdin: str,
+        ) -> AsyncIterator[str]:
+            # Same sandbox-wrap + env-build as `_run_argv` (both runners
+            # share `_wrap_argv_and_env`), so streaming and sync turns
+            # cannot diverge on sandbox config — sandbox parity is
+            # mechanical, not by convention. Design doc §4.3 invariant 5.
+            async for chunk in self._run_stream(
+                argv, stdin, cwd=sess.cwd,
+                session_id=sess.id, env_extra=env_extra,
+            ):
+                yield chunk
+
         lock = self._lock_for(sess.id)
         await asyncio.to_thread(lock.acquire)
         try:
-            async for chunk_text in backend.send_stream(sess, prompt, _run_argv):
+            async for chunk_text in backend.send_stream(
+                sess, prompt, _run_argv, _run_argv_stream,
+            ):
                 yield Chunk(text=chunk_text)
             sess.turn_count += 1
             sess.last_used_at = time.time()
@@ -924,6 +988,38 @@ class DeveloperAgent:
 
     # -- internals ---------------------------------------------------------
 
+    def _wrap_argv_and_env(
+        self,
+        argv: List[str],
+        cwd: Optional[str],
+        env_extra: Optional[Dict[str, str]],
+    ) -> Tuple[List[str], Optional[Dict[str, str]]]:
+        """Sandbox-wrap argv and build the env dict — shared by sync `_run`
+        and async `_run_stream` so sandbox parity between the two paths
+        is mechanical, not by convention.
+
+        Returns (wrapped_argv, env). `env=None` when env_extra is empty,
+        which preserves the historical "inherit parent's env" behaviour
+        that bit-identically matches Phase 1's sync code path.
+
+        Per-Sandbox SIGINT/fd/timeout semantics still need confirmation
+        — argv-wrap shape compatibility is given (both `subprocess.run`
+        and `asyncio.create_subprocess_exec` accept argv lists), but
+        the runtime semantics on signal/fd inheritance differ between
+        sync and async subprocess APIs and need per-impl validation.
+        See design doc §3.3.
+        """
+        # NullSandbox is identity; real sandboxes prepend their runner
+        # (e.g. `sandbox-exec -p ...`). `argv[0]` is preserved separately
+        # so error messages still report the actual CLI binary, not the
+        # sandbox wrapper.
+        wrapped = self._sandbox.wrap_argv(argv, cwd=cwd)
+        env: Optional[Dict[str, str]] = None
+        if env_extra:
+            env = dict(os.environ)
+            env.update(env_extra)
+        return wrapped, env
+
     def _run(
         self,
         argv: List[str],
@@ -932,20 +1028,7 @@ class DeveloperAgent:
         session_id: Optional[str],
         env_extra: Optional[Dict[str, str]] = None,
     ) -> str:
-        # Wrap with the sandbox runner. NullSandbox is identity; real
-        # sandboxes prepend their runner (e.g. `sandbox-exec -p ...`).
-        # `argv[0]` is preserved separately so error messages still
-        # report the actual CLI binary, not the sandbox wrapper.
-        wrapped = self._sandbox.wrap_argv(argv, cwd=cwd)
-        # Build env: inherit the parent process's env so PATH, HOME,
-        # PYTHONPATH, etc. flow through, then layer `env_extra` on top.
-        # Pass env=None when there's no extra to keep the existing
-        # default-inherit behavior bit-identical for callers that don't
-        # need any extras.
-        env: Optional[Dict[str, str]] = None
-        if env_extra:
-            env = dict(os.environ)
-            env.update(env_extra)
+        wrapped, env = self._wrap_argv_and_env(argv, cwd, env_extra)
         try:
             result = subprocess.run(
                 wrapped,
@@ -972,6 +1055,132 @@ class DeveloperAgent:
                 timeout=float(e.timeout) if e.timeout is not None else 0.0,
                 session_id=session_id,
             ) from e
+
+    async def _run_stream(
+        self,
+        argv: List[str],
+        stdin: str,
+        cwd: Optional[str],
+        session_id: Optional[str],
+        env_extra: Optional[Dict[str, str]] = None,
+    ) -> AsyncIterator[str]:
+        """Async streaming sibling of `_run`. Spawns the sandbox-wrapped
+        argv via `asyncio.create_subprocess_exec`, yields stdout
+        line-by-line as the subprocess produces it.
+
+        Three semantics decisions baked in (see design doc §3.3):
+        - **stderr**: buffered until process exit, attached to the
+          `BackendCalledProcessError` raised on `rc != 0`. Never
+          yielded as chunks — keeps the model's visible output free
+          of stderr noise and gives consumers the same error shape
+          as sync `send`.
+        - **timeout cleanup**: `asyncio.wait_for` cancels the coroutine
+          but doesn't kill the child. We `terminate()` → 2s grace →
+          `kill()` to reap explicitly so we don't leak zombies.
+        - **partial-then-error**: chunks already yielded stay yielded;
+          the iterator raises after the last good chunk. A2A artifacts
+          are append-only (the executor consumer's contract), so
+          partial output stays visible to the client and FAILED is a
+          clean state transition.
+        """
+        wrapped, env = self._wrap_argv_and_env(argv, cwd, env_extra)
+        proc = await asyncio.create_subprocess_exec(
+            *wrapped,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            cwd=cwd,
+            env=env,
+        )
+        # Always close stdin after (optionally) writing — even when
+        # `stdin` is empty. Sync `_run` uses `subprocess.run(input=stdin)`
+        # which closes stdin via `communicate()` regardless of whether
+        # input is empty; we mirror that here. Without the close, a
+        # child that reads stdin (e.g. `claude -p` with an empty prompt
+        # passed via stdin) would block forever waiting for input that
+        # never arrives.
+        if proc.stdin is not None:
+            if stdin:
+                proc.stdin.write(stdin.encode())
+                try:
+                    await proc.stdin.drain()
+                except (BrokenPipeError, ConnectionResetError):
+                    # Child died before consuming all stdin; the wait()
+                    # below will surface the actual exit reason. Don't
+                    # mask it here.
+                    pass
+            proc.stdin.close()
+
+        # Compute a single deadline for the whole turn, then bound each
+        # `readline()` by the remaining budget. Bounding only the final
+        # `proc.wait()` would let a child that produces no output sit
+        # forever — the line-read never completes, so the wait_for that
+        # follows never starts.
+        loop = asyncio.get_event_loop()
+        deadline: Optional[float] = (
+            loop.time() + self._timeout if self._timeout is not None else None
+        )
+        timeout_hit = False
+        rc: Optional[int] = None
+        try:
+            try:
+                assert proc.stdout is not None
+                while True:
+                    if deadline is not None:
+                        remaining = deadline - loop.time()
+                        if remaining <= 0:
+                            raise asyncio.TimeoutError
+                        line = await asyncio.wait_for(
+                            proc.stdout.readline(), timeout=remaining,
+                        )
+                    else:
+                        line = await proc.stdout.readline()
+                    if not line:
+                        break
+                    yield line.decode("utf-8", errors="replace")
+                if deadline is not None:
+                    remaining = max(deadline - loop.time(), 0.0)
+                    rc = await asyncio.wait_for(
+                        proc.wait(), timeout=remaining,
+                    )
+                else:
+                    rc = await proc.wait()
+            except asyncio.TimeoutError:
+                timeout_hit = True
+        finally:
+            # Always reap if the child is still alive. Catches three
+            # paths: (a) timeout (timeout_hit=True), (b) the consumer
+            # aclose'd / broke out of the iterator mid-stream
+            # (GeneratorExit propagates through this finally), and
+            # (c) any other exception escaped the inner try without
+            # killing the child. Without this finally, an abandoned
+            # stream would leak the subprocess as a zombie.
+            if proc.returncode is None:
+                proc.terminate()
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+                except asyncio.TimeoutError:
+                    proc.kill()
+                    await proc.wait()
+
+        if timeout_hit:
+            raise BackendTimeoutError(
+                binary=argv[0],
+                timeout=float(self._timeout) if self._timeout is not None else 0.0,
+                session_id=session_id,
+            )
+
+        if rc is not None and rc != 0:
+            stderr_bytes = b""
+            if proc.stderr is not None:
+                stderr_bytes = await proc.stderr.read()
+            raise BackendCalledProcessError(
+                binary=argv[0],
+                returncode=rc,
+                stderr=stderr_bytes.decode("utf-8", errors="replace"),
+                stdout="",  # already streamed; consumer kept what it kept
+                session_id=session_id,
+            )
 
     def __repr__(self) -> str:
         suffix = f" data_dir={self._data_dir}" if self._data_dir else ""

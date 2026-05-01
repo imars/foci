@@ -62,7 +62,12 @@ from typing import (
 )
 from uuid import uuid4
 
-from src.agents.developer import DeveloperError, RunArgvFn, default_send_stream
+from src.agents.developer import (
+    DeveloperError,
+    RunArgvFn,
+    RunArgvStreamFn,
+    default_send_stream,
+)
 from src.runtime._ssrf import (
     _ssrf_check_a2a_url,
     _ssrf_check_and_resolve_a2a_url,
@@ -209,11 +214,14 @@ class A2ABackend:
         session: "Session",
         prompt: str,
         run_argv: RunArgvFn,
+        run_argv_stream: RunArgvStreamFn,
     ) -> AsyncIterator[str]:
         """Phase-1 fallback. Phase 4 replaces this to yield each
         `artifact_update` chunk live as the SDK's streaming response
         produces them, instead of aggregating in `_send_async` and
-        returning the joined string."""
+        returning the joined string. Both runners are unused — A2A
+        talks over HTTP, not subprocesses."""
+        del run_argv_stream  # not applicable to HTTP backends
         async for s in default_send_stream(self, session, prompt, run_argv):
             yield s
 
