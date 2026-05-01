@@ -253,8 +253,10 @@ def test_spawn_mcp_enabled_send_emits_mcp_config_argv(
     assert "--mcp-config" in argv
     idx = argv.index("--mcp-config")
     payload = json.loads(argv[idx + 1])
-    assert "foci" in payload
-    assert payload["foci"]["args"][:2] == [
+    # Claude CLI's --mcp-config schema requires the top-level
+    # mcpServers wrapper.
+    assert "mcpServers" in payload
+    assert payload["mcpServers"]["foci"]["args"][:2] == [
         "-m", "src.runtime.developer_mcp_server",
     ]
 
@@ -460,7 +462,9 @@ def test_mcp_server_subprocess_spawns_mcp_enabled_session(tmp_path):
     persisted = json.loads(archive.read_text())
     assert persisted["nesting_depth"] == 1
     assert persisted["mcp_config"] is not None
-    assert "foci" in persisted["mcp_config"]
-    assert persisted["mcp_config"]["foci"]["args"][:2] == [
+    # Claude CLI's --mcp-config schema requires the top-level
+    # mcpServers wrapper.
+    assert "mcpServers" in persisted["mcp_config"]
+    assert persisted["mcp_config"]["mcpServers"]["foci"]["args"][:2] == [
         "-m", "src.runtime.developer_mcp_server",
     ]

@@ -71,8 +71,10 @@ def test_mcp_config_serialized_as_single_json_arg(captured):
     """Claude Code's --mcp-config takes a JSON string. Each call must
     pass the config as one argv arg, not split per server."""
     cfg = {
-        "foci": {"command": "python", "args": ["-m", "fooci.mcp"]},
-        "other": {"type": "sse", "url": "http://localhost:9999"},
+        "mcpServers": {
+            "foci": {"command": "python", "args": ["-m", "fooci.mcp"]},
+            "other": {"type": "sse", "url": "http://localhost:9999"},
+        },
     }
     agent = DeveloperAgent()
     sid = agent.new_session(mcp_config=cfg)
@@ -89,7 +91,7 @@ def test_mcp_config_serialized_as_single_json_arg(captured):
 def test_mcp_config_emitted_on_resume_too(captured):
     """Like the other Claude Code flags — its session store doesn't
     persist mcp_config between invocations, so we re-emit each turn."""
-    cfg = {"foci": {"command": "python", "args": ["-m", "x"]}}
+    cfg = {"mcpServers": {"foci": {"command": "python", "args": ["-m", "x"]}}}
     agent = DeveloperAgent()
     sid = agent.new_session(mcp_config=cfg)
     agent.send(sid, "first")
@@ -99,7 +101,7 @@ def test_mcp_config_emitted_on_resume_too(captured):
 
 
 def test_mcp_config_persisted_and_rehydrated(tmp_path, captured):
-    cfg = {"foci": {"command": "python", "args": ["-m", "x"]}}
+    cfg = {"mcpServers": {"foci": {"command": "python", "args": ["-m", "x"]}}}
     seed = DeveloperAgent(data_dir=tmp_path)
     sid = seed.find_or_new(task_slug="alpha", mcp_config=cfg)
 
@@ -137,8 +139,8 @@ def test_old_persisted_session_without_mcp_config_rehydrates(tmp_path):
 
 
 def test_find_or_new_warns_on_mcp_config_mismatch(captured, capsys):
-    cfg_a = {"foci": {"command": "python", "args": ["-m", "x"]}}
-    cfg_b = {"foci": {"command": "python", "args": ["-m", "y"]}}
+    cfg_a = {"mcpServers": {"foci": {"command": "python", "args": ["-m", "x"]}}}
+    cfg_b = {"mcpServers": {"foci": {"command": "python", "args": ["-m", "y"]}}}
     agent = DeveloperAgent()
     agent.find_or_new(task_slug="alpha", mcp_config=cfg_a)
     agent.find_or_new(task_slug="alpha", mcp_config=cfg_b)
@@ -153,7 +155,7 @@ def test_opencode_backend_signature_accepts_mcp_config():
     with pytest.raises(NotImplementedError):
         backend.build_argv(
             "sid", True, None,
-            mcp_config={"foci": {"command": "x", "args": []}},
+            mcp_config={"mcpServers": {"foci": {"command": "x", "args": []}}},
         )
 
 
@@ -169,11 +171,15 @@ def test_claude_family_default_argv_has_no_mcp_flag():
 def test_default_policy_includes_foci_mcp_server():
     """The shipped MCP_CONFIG must wire the foci server as a stdio
     subprocess with the same Python interpreter PARuntime is running
-    under (so deps from the venv are visible to the subprocess)."""
+    under (so deps from the venv are visible to the subprocess), and
+    must be wrapped in the top-level `mcpServers` key Claude CLI's
+    schema requires."""
     cfg = developer_policy.MCP_CONFIG
-    assert "foci" in cfg
-    assert cfg["foci"]["command"] == sys.executable
-    assert cfg["foci"]["args"][:2] == ["-m", "src.runtime.developer_mcp_server"]
+    assert "mcpServers" in cfg
+    inner = cfg["mcpServers"]
+    assert "foci" in inner
+    assert inner["foci"]["command"] == sys.executable
+    assert inner["foci"]["args"][:2] == ["-m", "src.runtime.developer_mcp_server"]
 
 
 # ── Server tool registration (Python-level introspection) ──────────────────

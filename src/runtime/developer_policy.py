@@ -140,6 +140,13 @@ def make_mcp_config(
     Streamable HTTP transport, despite FastMCP using
     `"streamable-http"` for its own `mcp.run(transport=...)` arg).
 
+    The returned dict is wrapped in a top-level `mcpServers` key —
+    Claude CLI's `--mcp-config` schema rejects payloads without it
+    ("Invalid MCP configuration: mcpServers: Does not adhere to MCP
+    server configuration schema"). Verified against `claude` 2.1.123:
+    the bare `{"foci": ...}` shape is rejected, the wrapped
+    `{"mcpServers": {"foci": ...}}` shape is accepted.
+
     Args:
         transport: One of "stdio" (default), "sse", or
             "streamable-http". See SUPPORTED_TRANSPORTS.
@@ -150,15 +157,18 @@ def make_mcp_config(
             in-process server.
 
     Returns:
-        The dict that goes under the `foci` key of Claude Code's
-        --mcp-config argument: stdio shape `{command, args}` or
-        network shape `{type, url}`.
+        The full dict accepted by Claude Code's `--mcp-config`
+        argument: `{"mcpServers": {"foci": <inner>}}` where `<inner>`
+        is the stdio shape `{command, args}` or the network shape
+        `{type, url}`.
     """
     if transport == "stdio":
         return {
-            "foci": {
-                "command": sys.executable,
-                "args": ["-m", "src.runtime.developer_mcp_server"],
+            "mcpServers": {
+                "foci": {
+                    "command": sys.executable,
+                    "args": ["-m", "src.runtime.developer_mcp_server"],
+                },
             },
         }
     if transport in ("sse", "streamable-http"):
@@ -172,9 +182,11 @@ def make_mcp_config(
         # HTTP transport).
         type_value = "sse" if transport == "sse" else "http"
         return {
-            "foci": {
-                "type": type_value,
-                "url": url,
+            "mcpServers": {
+                "foci": {
+                    "type": type_value,
+                    "url": url,
+                },
             },
         }
     raise ValueError(
