@@ -1121,7 +1121,11 @@ class _RecordingBackend:
         self.calls.append((session.id, prompt))
         return self.response
 
-    async def send_stream(self, session, prompt, run_argv):
+    async def send_stream(
+        self, session, prompt, run_argv, run_argv_stream,
+    ):
+        # Recording backend doesn't stream — fall back to sync send.
+        del run_argv_stream
         async for s in default_send_stream(self, session, prompt, run_argv):
             yield s
 
@@ -1198,7 +1202,10 @@ async def test_send_stream_serialises_concurrent_calls_on_same_session_id():
                 self.in_flight -= 1
             return "done"
 
-        async def send_stream(self, session, prompt, run_argv):
+        async def send_stream(
+            self, session, prompt, run_argv, run_argv_stream,
+        ):
+            del run_argv_stream
             async for s in default_send_stream(self, session, prompt, run_argv):
                 yield s
 
@@ -1278,3 +1285,291 @@ def test_concrete_backends_implement_send_stream():
 def _is_async_generator_function(fn):
     import inspect
     return inspect.isasyncgenfunction(fn)
+
+
+# ── Phase 2: real CLI streaming via _run_stream ─────────────────────────────
+#
+# Phase 2 replaces ClaudeFamilyBackend.send_stream's Phase-1 fallback with
+# `asyncio.create_subprocess_exec` + line-by-line stdout iteration. These
+# tests use real subprocesses (python -c "...") to exercise the actual
+# streaming code path — mocking asyncio.create_subprocess_exec to fake
+# Process objects is fragile; running real children with deterministic
+# output is more honest and not measurably slower.
+
+import sys
+
+from src.agents.developer import RunArgvStreamFn
+
+
+@pytest.mark.asyncio
+async def test_run_stream_yields_lines_incrementally():
+    """`_run_stream` yields each stdout line as the subprocess produces
+    it, not as one final blob. Pinned via a child that emits N lines
+    with a small flush between each — the iterator must yield exactly N
+    chunks, in order, before process exit."""
+    agent = DeveloperAgent()
+    script = (
+        "import sys, time\n"
+        "for i in range(3):\n"
+        "    print(f'line-{i}', flush=True)\n"
+        "    time.sleep(0.01)\n"
+    )
+    chunks = []
+    async for chunk in agent._run_stream(
+        argv=[sys.executable, "-c", script],
+        stdin="",
+        cwd=None,
+        session_id="test-sid",
+    ):
+        chunks.append(chunk)
+
+    # Each line includes its trailing newline.
+    assert chunks == ["line-0\n", "line-1\n", "line-2\n"]
+
+
+@pytest.mark.asyncio
+async def test_run_stream_raises_called_process_error_with_buffered_stderr():
+    """rc != 0 → BackendCalledProcessError with stderr buffered to
+    process exit. Stderr is NEVER yielded as a chunk — it surfaces only
+    on the error path. This matches the sync `_run` contract; consumers
+    don't have to learn a new error shape."""
+    agent = DeveloperAgent()
+    script = (
+        "import sys\n"
+        "print('partial-stdout')\n"
+        "sys.stderr.write('something broke\\n')\n"
+        "sys.exit(7)\n"
+    )
+
+    chunks = []
+    with pytest.raises(BackendCalledProcessError) as exc_info:
+        async for chunk in agent._run_stream(
+            argv=[sys.executable, "-c", script],
+            stdin="",
+            cwd=None,
+            session_id="test-sid",
+        ):
+            chunks.append(chunk)
+
+    err = exc_info.value
+    assert err.returncode == 7
+    assert "something broke" in err.stderr
+    assert err.session_id == "test-sid"
+    # Partial stdout MUST stay yielded — A2A artifacts are append-only,
+    # consumer keeps what it kept.
+    assert chunks == ["partial-stdout\n"]
+
+
+@pytest.mark.asyncio
+async def test_run_stream_raises_timeout_error_and_reaps_child():
+    """Timeout must (a) raise BackendTimeoutError and (b) actually kill
+    the child. The reap is what prevents zombies under load. We assert
+    by checking the timeout fires within a small grace window — if the
+    child weren't killed, the test would block until the script's
+    natural sleep ended."""
+    agent = DeveloperAgent(timeout=0.1)  # 100ms timeout
+    # Sleep 5 seconds — well past the 100ms timeout. If reap fails the
+    # test would either hang for 5s or leak a zombie.
+    script = "import time; time.sleep(5); print('should-not-print')\n"
+
+    start = time.monotonic()
+    with pytest.raises(BackendTimeoutError) as exc_info:
+        async for chunk in agent._run_stream(
+            argv=[sys.executable, "-c", script],
+            stdin="",
+            cwd=None,
+            session_id="timeout-sid",
+        ):
+            pass  # never yields anything before timeout
+    elapsed = time.monotonic() - start
+
+    assert exc_info.value.timeout == 0.1
+    assert exc_info.value.session_id == "timeout-sid"
+    # Generous upper bound: 100ms timeout + 2s terminate-grace + some
+    # process-startup overhead. If we leaked the child this would hit
+    # the 5s sleep and fail.
+    assert elapsed < 4.0, f"timeout reap took {elapsed}s — child not killed?"
+
+
+@pytest.mark.asyncio
+async def test_run_stream_passes_stdin_to_child():
+    """Stdin written to the child reaches it. Pinned by a child that
+    echoes its stdin — confirms stdin.write + drain + close happens
+    correctly."""
+    agent = DeveloperAgent()
+    script = (
+        "import sys\n"
+        "data = sys.stdin.read()\n"
+        "print(f'got:{data}')\n"
+    )
+    chunks = []
+    async for chunk in agent._run_stream(
+        argv=[sys.executable, "-c", script],
+        stdin="hello-stdin",
+        cwd=None,
+        session_id=None,
+    ):
+        chunks.append(chunk)
+
+    assert "".join(chunks) == "got:hello-stdin\n"
+
+
+@pytest.mark.asyncio
+async def test_run_stream_threads_env_extra_to_child():
+    """`env_extra` (e.g. FOCI_DEVELOPER_NESTING_DEPTH) reaches the
+    subprocess env. Same contract as sync `_run`. Pinned because the
+    sandbox-parity invariant (§4.3 invariant 5) requires identical env
+    handling between sync and streaming paths."""
+    agent = DeveloperAgent()
+    script = (
+        "import os\n"
+        "print(os.environ.get('FOCI_DEVELOPER_NESTING_DEPTH', 'unset'))\n"
+    )
+    chunks = []
+    async for chunk in agent._run_stream(
+        argv=[sys.executable, "-c", script],
+        stdin="",
+        cwd=None,
+        session_id=None,
+        env_extra={"FOCI_DEVELOPER_NESTING_DEPTH": "3"},
+    ):
+        chunks.append(chunk)
+
+    assert chunks == ["3\n"]
+
+
+def test_wrap_argv_and_env_is_shared_between_sync_and_streaming():
+    """Sandbox parity invariant (§4.3 invariant 5): both `_run` (sync) and
+    `_run_stream` (async) call `_wrap_argv_and_env`. If a future refactor
+    accidentally divorces them, sandbox config would silently bypass on
+    streaming turns. This test pins source-level coupling via inspect."""
+    import inspect
+    from src.agents.developer import DeveloperAgent as DA
+
+    run_src = inspect.getsource(DA._run)
+    run_stream_src = inspect.getsource(DA._run_stream)
+    assert "_wrap_argv_and_env" in run_src, (
+        "_run must call _wrap_argv_and_env to keep sandbox parity"
+    )
+    assert "_wrap_argv_and_env" in run_stream_src, (
+        "_run_stream must call _wrap_argv_and_env — divergence would let "
+        "streaming turns silently bypass PA Runtime's sandbox config"
+    )
+
+
+@pytest.mark.asyncio
+async def test_claude_family_backend_send_stream_drives_run_argv_stream():
+    """Phase 2: ClaudeFamilyBackend.send_stream uses `run_argv_stream`,
+    not `run_argv`. Pinned via a recording stream-runner that captures
+    the argv it was handed and yields fixed chunks."""
+    captured_argv = []
+
+    async def fake_run_argv_stream(argv, stdin):
+        captured_argv.append(list(argv))
+        for chunk in ["chunk-1\n", "chunk-2\n", "final\n"]:
+            yield chunk
+
+    def fake_run_argv(argv, stdin):
+        # Sync runner — must NOT be called from send_stream (Phase 2
+        # streaming path uses run_argv_stream exclusively).
+        raise AssertionError(
+            "sync run_argv called from send_stream — Phase 2 should "
+            "drive run_argv_stream instead"
+        )
+
+    backend = ClaudeFamilyBackend(name="claude", binary="claude")
+    # Build a Session by hand; we don't go through the agent here so
+    # we can isolate the backend's behaviour.
+    from src.agents.developer import Session
+    sess = Session(
+        id="test-sid",
+        backend="claude",
+        cwd=None,
+        system_prompt="be terse",
+        turn_count=0,
+    )
+
+    chunks = []
+    async for chunk in backend.send_stream(
+        sess, "hi", fake_run_argv, fake_run_argv_stream,
+    ):
+        chunks.append(chunk)
+
+    assert chunks == ["chunk-1\n", "chunk-2\n", "final\n"]
+    # And the argv it built is the same shape sync `send` would build —
+    # first turn, includes --session-id and --system-prompt.
+    assert captured_argv == [[
+        "claude", "-p",
+        "--session-id", "test-sid",
+        "--system-prompt", "be terse",
+    ]]
+
+
+@pytest.mark.asyncio
+async def test_send_stream_end_to_end_via_real_subprocess():
+    """End-to-end: agent.send_stream → ClaudeFamilyBackend.send_stream
+    → _run_argv_stream closure → _run_stream → real subprocess. Uses
+    a fake binary that mimics Claude Code's `-p` shape: reads stdin,
+    emits N lines to stdout. The full chain produces N Chunks.
+
+    This is what Phase 3 (PA Runtime UI streaming) will actually
+    consume; Phase 2's deliverable is that this works at all."""
+    # Build a backend pointed at python -c "..." instead of `claude`,
+    # so we don't need the real binary. Use the script's stdin to
+    # confirm the prompt makes it through.
+    script = (
+        "import sys\n"
+        "data = sys.stdin.read().strip()\n"
+        "for word in data.split():\n"
+        "    print(word, flush=True)\n"
+    )
+    backend = ClaudeFamilyBackend(name="fake", binary=sys.executable)
+    # Override build_argv so it hands -c <script> instead of -p flags;
+    # we're testing the streaming path, not the flag-building path.
+    backend.build_argv = lambda **kw: [sys.executable, "-c", script]
+
+    agent = DeveloperAgent(
+        backends={"fake": backend}, default_backend="fake",
+    )
+    sid = agent.new_session()
+    chunks = [c async for c in agent.send_stream(sid, "alpha beta gamma")]
+
+    texts = [c.text for c in chunks]
+    assert texts == ["alpha\n", "beta\n", "gamma\n"]
+    # Bookkeeping ran (post-stream).
+    assert agent.get_session(sid).turn_count == 1
+
+
+@pytest.mark.asyncio
+async def test_send_stream_propagates_partial_then_error():
+    """Subprocess emits N chunks then exits non-zero. Consumer keeps
+    the chunks already yielded; the iterator raises after the last
+    good chunk. Bookkeeping does NOT fire (turn_count stays at 0).
+
+    A2A executor consumer (Phase 4) relies on this: chunks already
+    sent as artifact_update events stay visible to the client; the
+    Task transitions to FAILED rather than rolling back."""
+    script = (
+        "import sys\n"
+        "print('chunk-a', flush=True)\n"
+        "print('chunk-b', flush=True)\n"
+        "sys.stderr.write('boom\\n')\n"
+        "sys.exit(1)\n"
+    )
+    backend = ClaudeFamilyBackend(name="fake", binary=sys.executable)
+    backend.build_argv = lambda **kw: [sys.executable, "-c", script]
+    agent = DeveloperAgent(
+        backends={"fake": backend}, default_backend="fake",
+    )
+    sid = agent.new_session()
+
+    chunks = []
+    with pytest.raises(BackendCalledProcessError) as exc_info:
+        async for chunk in agent.send_stream(sid, "irrelevant"):
+            chunks.append(chunk)
+
+    assert [c.text for c in chunks] == ["chunk-a\n", "chunk-b\n"]
+    assert exc_info.value.returncode == 1
+    assert "boom" in exc_info.value.stderr
+    # Bookkeeping skipped on error — same contract as sync `send`.
+    assert agent.get_session(sid).turn_count == 0
