@@ -169,11 +169,15 @@ def test_claude_family_default_argv_has_no_mcp_flag():
 def test_default_policy_includes_foci_mcp_server():
     """The shipped MCP_CONFIG must wire the foci server as a stdio
     subprocess with the same Python interpreter PARuntime is running
-    under (so deps from the venv are visible to the subprocess)."""
+    under (so deps from the venv are visible to the subprocess), and
+    must be wrapped in the top-level `mcpServers` key Claude CLI's
+    schema requires."""
     cfg = developer_policy.MCP_CONFIG
-    assert "foci" in cfg
-    assert cfg["foci"]["command"] == sys.executable
-    assert cfg["foci"]["args"][:2] == ["-m", "src.runtime.developer_mcp_server"]
+    assert "mcpServers" in cfg
+    inner = cfg["mcpServers"]
+    assert "foci" in inner
+    assert inner["foci"]["command"] == sys.executable
+    assert inner["foci"]["args"][:2] == ["-m", "src.runtime.developer_mcp_server"]
 
 
 # ── Server tool registration (Python-level introspection) ──────────────────
