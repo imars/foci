@@ -1198,6 +1198,56 @@ def _parse_op_name(code: str) -> Optional[str]:
     return m.group(1) if m else None
 
 
+def _op_params_used(code: str, op_name: Optional[str] = None) -> bool:
+    """Whether the `_op_<name>` function in `code` reads its `params` arg.
+
+    Conservative: returns True (i.e. "assume used") on parse error, on
+    a missing function, or on any non-trivial AST shape. The point is
+    only to catch the obvious "function ignores params entirely" case
+    that LLM proposers occasionally emit alongside a search_space the
+    detector then dispatches uselessly.
+
+    Skips bodies of nested functions / lambdas — they have their own
+    `params` scope and aren't evidence the outer function reads its.
+    """
+    import ast as _ast
+    try:
+        tree = _ast.parse(code)
+    except Exception:
+        return True
+
+    target_name = f"_op_{op_name}" if op_name else None
+
+    def _used_in_body(node: _ast.AST) -> bool:
+        # Don't descend into nested function/lambda bodies — they have
+        # their own `params` binding.
+        if isinstance(node, (_ast.FunctionDef,
+                              _ast.AsyncFunctionDef,
+                              _ast.Lambda)):
+            return False
+        if isinstance(node, _ast.Name) and node.id == "params":
+            return True
+        return any(_used_in_body(c) for c in _ast.iter_child_nodes(node))
+
+    for node in _ast.walk(tree):
+        if not isinstance(node, (_ast.FunctionDef, _ast.AsyncFunctionDef)):
+            continue
+        if target_name is not None and node.name != target_name:
+            continue
+        if not target_name and not node.name.startswith("_op_"):
+            continue
+        if not any(a.arg == "params" for a in node.args.args):
+            # No params arg → caller has nothing to dispatch through it.
+            # Treat as "used" so we don't prune (the search_space would
+            # be applying to a different signature entirely).
+            return True
+        if any(_used_in_body(stmt) for stmt in node.body):
+            return True
+        return False  # found the target, walked it, no `params` ref
+    # No matching function found → don't prune.
+    return True
+
+
 def apply_proposal(proposal: PrimitiveProposal,
                     dsl_path: str = "src/transformers/dsl.py"
                     ) -> Dict[str, Any]:
@@ -1480,9 +1530,20 @@ def apply_detector(proposal: PrimitiveProposal,
             f"anchor `{_LEARNER_DETECTOR_INSERTION_ANCHOR}`; "
             f"apply_detector's file-shape expectations are stale")
 
+    # If the op ignores its `params` arg, every search_space entry
+    # reaches the same code path. Collapse to a single empty dispatch
+    # so the detector doesn't multiply Phase-0 cost for no signal.
+    effective_search_space = proposal.search_space
+    if (len(effective_search_space) > 1
+            and not _op_params_used(proposal.code, op_name)):
+        print(f"  ✂️  [Extender] params arg unused in _op_{op_name} — "
+              f"collapsing search_space "
+              f"{len(effective_search_space)} → 1")
+        effective_search_space = [{}]
+
     # Build and splice in the detector code.
     detector_block = generate_detector_code(
-        op_name, proposal.search_space,
+        op_name, effective_search_space,
         rationale=proposal.rationale,
         source_puzzle_id=proposal.puzzle_id)
 

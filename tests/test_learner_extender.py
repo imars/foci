@@ -17,6 +17,7 @@ from src.agents.learner_extender import (
     _format_pair_diff,
     _format_per_pair_feedback,
     _format_prior_attempts,
+    _op_params_used,
     _parse_op_name,
     _proposal_exec_timeout,
     _resolve_stagnation_threshold,
@@ -1212,6 +1213,135 @@ def test_apply_detector_survives_complex_search_space(tmp_path):
     result = apply_detector(p, learner_path=str(learner))
     assert result["applied"] is True
     ast.parse(result["new_content"])
+
+
+# ---------- params-unused dead-search-space prune ----------
+
+
+def test_op_params_used_detects_subscript_access():
+    code = ("def _op_foo(grid, params):\n"
+            "    color = params['color']\n"
+            "    return grid * 0 + color\n")
+    assert _op_params_used(code, "foo") is True
+
+
+def test_op_params_used_detects_get_access():
+    code = ("def _op_foo(grid, params):\n"
+            "    return grid * 0 + params.get('c', 1)\n")
+    assert _op_params_used(code, "foo") is True
+
+
+def test_op_params_used_detects_double_star_unpack():
+    code = ("def _op_foo(grid, params):\n"
+            "    helper = dict(default=1, **params)\n"
+            "    return grid\n")
+    assert _op_params_used(code, "foo") is True
+
+
+def test_op_params_used_returns_false_when_unused():
+    # The exact shape of #465's auto-applied primitive: takes params,
+    # never reads it.
+    code = ("def _op_foo(grid, params):\n"
+            "    output = grid * 0\n"
+            "    output[grid != 0] = 1\n"
+            "    return output\n")
+    assert _op_params_used(code, "foo") is False
+
+
+def test_op_params_used_ignores_nested_function_params():
+    # An inner function with its own `params` arg shouldn't fool the
+    # walker into thinking the outer function reads params.
+    code = ("def _op_foo(grid, params):\n"
+            "    def helper(params):\n"
+            "        return params['x']\n"
+            "    return grid\n")
+    assert _op_params_used(code, "foo") is False
+
+
+def test_op_params_used_ignores_lambda_params():
+    code = ("def _op_foo(grid, params):\n"
+            "    f = lambda params: params + 1\n"
+            "    return grid\n")
+    assert _op_params_used(code, "foo") is False
+
+
+def test_op_params_used_handles_unparseable_code():
+    # Conservative: if we can't parse, assume params IS used so we
+    # don't accidentally prune a real search space.
+    assert _op_params_used("def _op_x(grid, params:\n  return grid", "x") is True
+
+
+def test_op_params_used_handles_missing_function():
+    assert _op_params_used("x = 1\n", "foo") is True
+
+
+def test_apply_detector_collapses_search_space_when_params_unused(tmp_path):
+    """The point of the prune: if the op never reads params, the 8
+    search-space entries all hit the same code path. Collapse to [{}]
+    so Phase-0 doesn't dispatch the same call 8 times."""
+    learner = tmp_path / "learner.py"
+    learner.write_text(_MINI_LEARNER)
+    # Code identical in shape to PR #465's auto-applied op.
+    code = ("def _op_blocks(grid, params):\n"
+            "    output = grid * 0\n"
+            "    return output\n")
+    p = _make_solved_proposal_with_search(
+        code, "blocks",
+        search_space=[
+            {}, {"radius": 2}, {"block_color": 1}, {"block_color": 2},
+            {"marker_color": 5}, {"marker_color": 3},
+            {"radius": 1}, {"radius": 3},
+        ])
+    result = apply_detector(p, learner_path=str(learner))
+    assert result["applied"] is True
+    nc = result["new_content"]
+    # The detector's literal search list should now be just one empty
+    # dict, not the original 8.
+    search_marker = "_BLOCKS_SEARCH"
+    assert search_marker in nc
+    block_start = nc.find(search_marker)
+    block_end = nc.find("]", block_start)
+    block = nc[block_start:block_end + 1]
+    # Single empty-dict entry means {} appears once, no other params.
+    assert block.count("{}") == 1
+    assert "radius" not in block
+    assert "block_color" not in block
+    assert "marker_color" not in block
+    # And the proposal object itself is unchanged — we only mutated
+    # the codegen input, not the persisted proposal.
+    assert len(p.search_space) == 8
+
+
+def test_apply_detector_preserves_search_space_when_params_used(tmp_path):
+    """Counter-example: when the op DOES read params, the full search
+    space is rendered — we must not over-prune."""
+    learner = tmp_path / "learner.py"
+    learner.write_text(_MINI_LEARNER)
+    code = ("def _op_uses(grid, params):\n"
+            "    return grid + params.get('shift', 0)\n")
+    p = _make_solved_proposal_with_search(
+        code, "uses",
+        search_space=[{"shift": 1}, {"shift": 2}, {"shift": 3}])
+    result = apply_detector(p, learner_path=str(learner))
+    assert result["applied"] is True
+    nc = result["new_content"]
+    # All three entries survive
+    assert nc.count('"shift"') == 3
+
+
+def test_apply_detector_does_not_collapse_singleton(tmp_path):
+    """If the search space already has only one entry, leave it alone
+    even if params is unused — there's nothing to prune."""
+    learner = tmp_path / "learner.py"
+    learner.write_text(_MINI_LEARNER)
+    code = ("def _op_only(grid, params):\n"
+            "    return grid * 0\n")
+    p = _make_solved_proposal_with_search(
+        code, "only", search_space=[{"only_entry": True}])
+    result = apply_detector(p, learner_path=str(learner))
+    assert result["applied"] is True
+    # The original singleton entry survives
+    assert '"only_entry": true' in result["new_content"]
 
 
 # ---------- JSON parse picks up search_space ----------
