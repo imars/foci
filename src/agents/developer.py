@@ -33,6 +33,7 @@ rather than being deleted (per Foci's session-retention rule).
 
 from __future__ import annotations
 
+import asyncio
 import itertools
 import json
 import os
@@ -42,7 +43,16 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Protocol, Union
+from typing import (
+    Any,
+    AsyncIterator,
+    Callable,
+    Dict,
+    List,
+    Optional,
+    Protocol,
+    Union,
+)
 
 from src.runtime.sandbox import NullSandbox, Sandbox
 
@@ -103,6 +113,44 @@ class BackendTimeoutError(DeveloperError):
 # ---------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class Chunk:
+    """One streaming chunk from a Developer turn.
+
+    Phase 1 (this PR) yields exactly one Chunk per turn — the full sync
+    response, lifted into the Chunk type. Phase 2 (CLI streaming) and
+    Phase 4 (A2A streaming) replace per-backend with real incremental
+    yield. `kind` is a forward-compat hatch for future event types
+    (tool_use, status, …); today every chunk is "text".
+    """
+
+    text: str
+    kind: str = "text"
+
+
+async def default_send_stream(
+    backend: "Backend",
+    session: "Session",
+    prompt: str,
+    run_argv: RunArgvFn,
+) -> AsyncIterator[str]:
+    """Phase-1 fallback shared by every concrete backend's `send_stream`.
+
+    Runs the backend's sync `send` on a worker thread (so the event loop
+    stays free) and yields the full result as one chunk. The point is
+    zero behavioural change between sync `send` and `[c async for c in
+    send_stream(...)]` joined together — Phase 1 just lands the protocol
+    surface so per-backend streaming overrides in later phases are
+    purely additive.
+
+    Phase 2 replaces this for `ClaudeFamilyBackend`; Phase 4 replaces
+    it for `A2ABackend`. Backends that don't implement their own
+    streaming yet (e.g. `OpenCodeBackend`) keep delegating here.
+    """
+    text = await asyncio.to_thread(backend.send, session, prompt, run_argv)
+    yield text
+
+
 class Backend(Protocol):
     """Protocol every Developer backend must satisfy.
 
@@ -111,11 +159,19 @@ class Backend(Protocol):
     user prompt, does whatever it needs to do (spawn a CLI, hit an
     HTTP endpoint, …), and returns the response text.
 
-    `run_argv` is a closure provided by `DeveloperAgent.send` that
-    encapsulates *its* concerns: sandbox wrapping, cwd, the
-    `FOCI_DEVELOPER_NESTING_DEPTH` env var, and the configured
-    timeout. CLI-shaped backends call it; backends that don't run
-    subprocesses (e.g. `A2ABackend`) ignore it.
+    `send_stream(session, prompt, run_argv) -> AsyncIterator[str]` is
+    the streaming sibling. Phase 1 default impls (on each concrete
+    backend) delegate to `default_send_stream`, yielding the full
+    sync response as one chunk. Phase 2 (CLI) and Phase 4 (A2A)
+    override per-backend with real incremental yield. The agent
+    wraps each backend `str` chunk into a `Chunk` on the way out
+    (see `DeveloperAgent.send_stream`).
+
+    `run_argv` is a closure provided by `DeveloperAgent.send` /
+    `.send_stream` that encapsulates *its* concerns: sandbox
+    wrapping, cwd, the `FOCI_DEVELOPER_NESTING_DEPTH` env var, and
+    the configured timeout. CLI-shaped backends call it; backends
+    that don't run subprocesses (e.g. `A2ABackend`) ignore it.
 
     `build_argv` is an *optional* helper carried on CLI-shaped
     backends. It's still public so callers (and tests) can
@@ -144,6 +200,13 @@ class Backend(Protocol):
         prompt: str,
         run_argv: RunArgvFn,
     ) -> str: ...
+
+    def send_stream(
+        self,
+        session: "Session",
+        prompt: str,
+        run_argv: RunArgvFn,
+    ) -> AsyncIterator[str]: ...
 
 
 @dataclass
@@ -249,6 +312,18 @@ class ClaudeFamilyBackend:
         )
         return run_argv(argv, prompt)
 
+    async def send_stream(
+        self,
+        session: "Session",
+        prompt: str,
+        run_argv: RunArgvFn,
+    ) -> AsyncIterator[str]:
+        """Phase-1 fallback. Phase 2 replaces this with
+        `asyncio.create_subprocess_exec` + line-by-line stdout iteration
+        for real CLI streaming."""
+        async for s in default_send_stream(self, session, prompt, run_argv):
+            yield s
+
 
 @dataclass
 class OpenCodeBackend:
@@ -295,6 +370,17 @@ class OpenCodeBackend:
             mcp_config=session.mcp_config,
         )
         return run_argv(argv, prompt)
+
+    async def send_stream(
+        self,
+        session: "Session",
+        prompt: str,
+        run_argv: RunArgvFn,
+    ) -> AsyncIterator[str]:
+        """Stub matches `send` — the not-implemented signal still surfaces
+        because `default_send_stream` runs `send` on a worker thread."""
+        async for s in default_send_stream(self, session, prompt, run_argv):
+            yield s
 
 
 _DEFAULT_BACKENDS: Dict[str, Backend] = {
@@ -669,6 +755,59 @@ class DeveloperAgent:
             sess._seq = self._turn_seq_counter()
             self._persist(sess)
             return out
+
+    async def send_stream(
+        self, session_id: str, prompt: str,
+    ) -> AsyncIterator[Chunk]:
+        """Streaming variant of `send`. Yields `Chunk`s as the backend
+        produces output, then runs the same per-turn bookkeeping as `send`.
+
+        Phase 1: every concrete backend's `send_stream` delegates to
+        `default_send_stream`, so this yields exactly one Chunk carrying
+        the full sync response. Phase 2 (CLI) and Phase 4 (A2A) replace
+        per-backend with real incremental streaming.
+
+        Thread-safety: holds the *same* per-Session lock as sync `send` —
+        concurrent `send` and `send_stream` calls against the same
+        `session_id` serialise, which is what we want (Claude Code's
+        session-store JSONL is single-writer; A2A peers' `context_id`
+        cache is also per-Session). The lock is acquired on a worker
+        thread via `asyncio.to_thread` so a contested acquire doesn't
+        block the event loop. Released in a `finally` so a consumer
+        that abandons the iterator (breaks out, raises) doesn't strand
+        the lock.
+
+        Bookkeeping (`turn_count`, `last_used_at`, `_seq`, `_persist`)
+        runs only after the stream completes successfully — same as
+        sync `send`, where bookkeeping doesn't fire on exception. A
+        partial-then-error stream (e.g. `BackendCalledProcessError`
+        mid-yield) propagates the exception and skips bookkeeping; the
+        chunks already yielded stay yielded (consumer's choice what to
+        do with them).
+        """
+        sess = self.get_session(session_id)
+        backend = self._backends[sess.backend]
+        env_extra = {
+            "FOCI_DEVELOPER_NESTING_DEPTH": str(sess.nesting_depth),
+        }
+
+        def _run_argv(argv: List[str], stdin: str) -> str:
+            return self._run(
+                argv, stdin, cwd=sess.cwd,
+                session_id=sess.id, env_extra=env_extra,
+            )
+
+        lock = self._lock_for(sess.id)
+        await asyncio.to_thread(lock.acquire)
+        try:
+            async for chunk_text in backend.send_stream(sess, prompt, _run_argv):
+                yield Chunk(text=chunk_text)
+            sess.turn_count += 1
+            sess.last_used_at = time.time()
+            sess._seq = self._turn_seq_counter()
+            self._persist(sess)
+        finally:
+            lock.release()
 
     def register_backend(self, backend: Backend, replace: bool = False) -> None:
         """Add a backend to this agent's registry.

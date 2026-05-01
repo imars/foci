@@ -55,13 +55,14 @@ from dataclasses import dataclass, field
 from typing import (
     TYPE_CHECKING,
     Any,
+    AsyncIterator,
     Dict,
     List,
     Optional,
 )
 from uuid import uuid4
 
-from src.agents.developer import DeveloperError, RunArgvFn
+from src.agents.developer import DeveloperError, RunArgvFn, default_send_stream
 from src.runtime._ssrf import (
     _ssrf_check_a2a_url,
     _ssrf_check_and_resolve_a2a_url,
@@ -202,6 +203,19 @@ class A2ABackend:
         """
         del run_argv  # not applicable to HTTP backends; documented above
         return asyncio.run(self._send_async(session, prompt))
+
+    async def send_stream(
+        self,
+        session: "Session",
+        prompt: str,
+        run_argv: RunArgvFn,
+    ) -> AsyncIterator[str]:
+        """Phase-1 fallback. Phase 4 replaces this to yield each
+        `artifact_update` chunk live as the SDK's streaming response
+        produces them, instead of aggregating in `_send_async` and
+        returning the joined string."""
+        async for s in default_send_stream(self, session, prompt, run_argv):
+            yield s
 
     # ------------------------------------------------------------------ async core
 
