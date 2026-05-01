@@ -631,18 +631,13 @@ def cmd_bootstrap_symbolic(args):
         get_screener_fleet, encode_screener_profile,
     )
 
-    class Stub:
-        _candidate_from_program = ARCLearner._candidate_from_program
-        _solve_geometric_puzzle = ARCLearner._solve_geometric_puzzle
-        _solve_color_map_puzzle = ARCLearner._solve_color_map_puzzle
-        _solve_crop_puzzle = ARCLearner._solve_crop_puzzle
-        _solve_gravity_puzzle = ARCLearner._solve_gravity_puzzle
-        _solve_marker_crop_puzzle = ARCLearner._solve_marker_crop_puzzle
-        _solve_split_merge_puzzle = ARCLearner._solve_split_merge_puzzle
-        _solve_periodic_fill_puzzle = ARCLearner._solve_periodic_fill_puzzle
-        _solve_object_level_puzzle = ARCLearner._solve_object_level_puzzle
-        _solve_tiling_puzzle = ARCLearner._solve_tiling_puzzle
-    stub = Stub()
+    # Build an uninitialized ARCLearner — bypass __init__ to skip its
+    # side effects (LLM construction, signal-bus wiring, etc.) but still
+    # get a real instance with the full method MRO. Survives any future
+    # `self.<attr>` access in the executors. The previous hand-curated
+    # Stub class only worked because the listed methods happened not to
+    # touch instance state — fragile.
+    stub = ARCLearner.__new__(ARCLearner)
 
     executors = [
         ARCLearner._solve_tiling_puzzle,
@@ -1018,6 +1013,11 @@ def cmd_experiments(args):
 
 def cmd_solve_iter_batch(args):
     """Run solve-iter on a batch of randomly-selected puzzles."""
+    # Line-buffer stdout so per-puzzle progress shows up live in `tail -f`
+    # instead of appearing in batches as the kernel decides to flush. The
+    # 2026-05-01 wedge sat invisible for 4+ hours behind buffered output —
+    # heartbeat showed the real state, but the log lagged 6 puzzles behind.
+    sys.stdout.reconfigure(line_buffering=True)
     all_ids = _load_all_ids()
     if all_ids is None:
         print("Run './tools/arc/arc.py setup' first.")
