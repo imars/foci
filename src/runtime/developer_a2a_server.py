@@ -80,6 +80,7 @@ from a2a.server.tasks import InMemoryTaskStore, TaskUpdater
 from a2a.types.a2a_pb2 import (
     AgentCapabilities,
     AgentCard,
+    AgentExtension,
     AgentInterface,
     Part,
     TaskState,
@@ -96,6 +97,32 @@ from src.runtime.developer_a2a_skills import DEFAULT_SKILLS
 
 
 logger = logging.getLogger(__name__)
+
+
+#: Phase 5 — A2A extension URI for opt-in long-lived multi-turn Tasks.
+#: Clients include this string in `Message.extensions` on the first
+#: SendMessage of a conversation to request that the executor end
+#: each turn in `INPUT_REQUIRED` (interrupted, not terminal) instead
+#: of `COMPLETED` (terminal). The SDK's ActiveTask keeps an
+#: INPUT_REQUIRED-state task alive and dispatches follow-up messages
+#: with the same `task_id` back into `execute()` — true multi-turn
+#: under one Task, matching the A2A spec's stateful Task model.
+#:
+#: Default off — clients that don't include the URI get the existing
+#: PR #456 / Phase 4 one-shot behaviour: each turn is a fresh Task,
+#: continuity flows through `context_id`. Backwards-compatible.
+#:
+#: Stickiness: inspected once on the first turn; on every subsequent
+#: turn we detect "follow-up" by checking
+#: `context.current_task.status.state == INPUT_REQUIRED` rather than
+#: re-reading `Message.extensions`. A follow-up message that omits
+#: the URI does NOT downgrade an active long-lived Task to one-shot
+#: — design doc §4.1.
+#:
+#: Advertised on the agent card via `AgentCapabilities.extensions`
+#: with `required=False`, so clients ignoring the extension still
+#: get a working agent (one-shot mode).
+LONG_LIVED_EXT_URI = "https://foci.dev/a2a/extensions/long-lived/v1"
 
 
 # ---------------------------------------------------------------------------
@@ -152,18 +179,53 @@ class DeveloperAgentExecutor(AgentExecutor):
         context: RequestContext,
         event_queue: EventQueue,
     ) -> None:
-        # Always enqueue the Task event first — every turn is a fresh
-        # A2A Task. We mint it before any guard rejection so failure
-        # paths can route through `updater.failed()` instead of
-        # raising (raising hands the SDK an opaque exception; FAILED
-        # status gives the client a clean structured signal). Use
-        # the SDK's allocated `task.id`, NOT the Session.id, so the
-        # wire identity matches what the request handler is waiting
-        # for.
-        task = new_task_from_user_message(context.message)
-        if context.context_id:
-            task.context_id = context.context_id
-        await event_queue.enqueue_event(task)
+        # Phase 5 — detect follow-up vs first turn:
+        # - **Follow-up turn** of a long-lived Task: the previous turn
+        #   ended with `INPUT_REQUIRED`, the SDK's ActiveTask kept the
+        #   task alive, and a new message with the same `task_id`
+        #   arrived. `context.current_task` is set to that task with
+        #   its prior status. We reuse it instead of minting a fresh
+        #   Task — re-enqueueing would emit a duplicate Task event
+        #   that confuses streaming clients.
+        # - **First turn**: no current_task or it's in some other state
+        #   (e.g., a fresh Task we'll create now). Mint a new Task,
+        #   enqueue the event, and inspect `Message.extensions` to
+        #   decide if the client opted into long-lived mode.
+        #
+        # Stickiness: once a task ends `INPUT_REQUIRED`, every
+        # subsequent turn is implicitly long-lived. Re-checking
+        # `Message.extensions` per turn would let a client downgrade
+        # by omitting the URI — design doc §4.1 explicitly forbids
+        # that to keep dispatch deterministic.
+        is_followup = (
+            context.current_task is not None
+            and context.current_task.status.state
+            == TaskState.TASK_STATE_INPUT_REQUIRED
+        )
+        if is_followup:
+            task = context.current_task
+            long_lived = True  # implicit — see stickiness above
+        else:
+            # Always enqueue the Task event first — every turn is a fresh
+            # A2A Task in one-shot mode. We mint it before any guard
+            # rejection so failure paths can route through
+            # `updater.failed()` instead of raising (raising hands the
+            # SDK an opaque exception; FAILED status gives the client a
+            # clean structured signal). Use the SDK's allocated
+            # `task.id`, NOT the Session.id, so the wire identity
+            # matches what the request handler is waiting for.
+            task = new_task_from_user_message(context.message)
+            if context.context_id:
+                task.context_id = context.context_id
+            await event_queue.enqueue_event(task)
+            # Long-lived opt-in: client includes the spec-blessed URI
+            # in `Message.extensions` on the first message. Inspected
+            # ONCE on this first turn; the decision is then carried
+            # by the task's `INPUT_REQUIRED` state on subsequent turns
+            # (see `is_followup` above). Default off → backwards-
+            # compatible with PR #456 clients that don't know about
+            # extensions.
+            long_lived = LONG_LIVED_EXT_URI in context.message.extensions
         updater = TaskUpdater(event_queue, task.id, task.context_id)
 
         prompt = context.get_user_input() or ""
@@ -301,11 +363,26 @@ class DeveloperAgentExecutor(AgentExecutor):
             append=True,
             last_chunk=True,
         )
-        # Each A2A Task wraps exactly one Developer turn (see module
-        # docstring on the multi-turn pattern). COMPLETED is correct
-        # here: this Task is terminal; the next user message will
-        # arrive as a fresh Task that finds the same foci Session
-        # via context_id.
+        if long_lived:
+            # Phase 5 — yield to INPUT_REQUIRED instead of COMPLETED.
+            # `INPUT_REQUIRED` is INTERRUPTED, not terminal (see
+            # a2a-sdk's TERMINAL_TASK_STATES vs
+            # INTERRUPTED_TASK_STATES). The SDK's ActiveTask stays
+            # alive, holds onto the request queue, and dispatches the
+            # next message with this `task_id` back into a fresh
+            # `execute()` call. That call detects the `is_followup`
+            # branch above and continues the conversation under the
+            # same Task — true multi-turn, matching the spec's
+            # stateful Task model.
+            await updater.update_status(
+                TaskState.TASK_STATE_INPUT_REQUIRED,
+            )
+            return
+        # One-shot: each A2A Task wraps exactly one Developer turn
+        # (see module docstring on the multi-turn pattern). COMPLETED
+        # is correct here: this Task is terminal; the next user
+        # message will arrive as a fresh Task that finds the same
+        # foci Session via context_id.
         await updater.complete()
 
     async def cancel(
@@ -377,6 +454,28 @@ def make_agent_card(
             streaming=True,
             push_notifications=False,
             extended_agent_card=False,
+            extensions=[
+                # Phase 5 — opt-in long-lived multi-turn Tasks. Clients
+                # include this URI in `Message.extensions` on the
+                # first SendMessage to request the executor end each
+                # turn in `INPUT_REQUIRED` instead of `COMPLETED`,
+                # keeping the Task alive for follow-up messages under
+                # the same `task_id`. `required=False` is load-bearing:
+                # clients ignoring the extension MUST still get a
+                # working agent in one-shot mode (the existing
+                # PR #456 / Phase 4 behaviour). Design doc §4.1.
+                AgentExtension(
+                    uri=LONG_LIVED_EXT_URI,
+                    description=(
+                        "Long-lived multi-turn Tasks. Include this "
+                        "URI in Message.extensions on the first "
+                        "SendMessage to keep the Task alive across "
+                        "turns via INPUT_REQUIRED transitions; "
+                        "follow-up messages reuse the same task_id."
+                    ),
+                    required=False,
+                ),
+            ],
         ),
         supported_interfaces=[
             AgentInterface(

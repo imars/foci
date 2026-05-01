@@ -733,3 +733,203 @@ async def test_executor_partial_then_error_keeps_emitted_chunks_and_fails(
         e for e in events if type(e).__name__ == "TaskStatusUpdateEvent"
     ]
     assert status_events[-1].status.state == _TS.TASK_STATE_FAILED
+
+
+# ── Phase 5: long-lived multi-turn via Message.extensions ───────────────────
+#
+# Phase 5 lets clients opt into stateful multi-turn Tasks by including
+# `https://foci.dev/a2a/extensions/long-lived/v1` in Message.extensions
+# on the first SendMessage. The executor then ends each turn in
+# INPUT_REQUIRED (interrupted, not terminal) instead of COMPLETED. The
+# SDK's ActiveTask keeps the task alive and dispatches follow-up
+# messages with the same task_id back into a new execute() call — true
+# multi-turn under one Task, matching the spec's stateful Task model.
+
+
+from src.runtime.developer_a2a_server import LONG_LIVED_EXT_URI
+
+
+def _user_message_with_long_lived(text: str, *, task_id: str = "",
+                                   context_id: str = "") -> Message:
+    """Same as `_user_message` but adds the long-lived extension URI
+    to opt in. Used by Phase 5 tests to simulate a client that wants
+    multi-turn under one task_id."""
+    msg = _user_message(text, task_id=task_id, context_id=context_id)
+    msg.extensions.append(LONG_LIVED_EXT_URI)
+    return msg
+
+
+@pytest.mark.asyncio
+async def test_executor_first_turn_with_long_lived_uri_ends_input_required(
+    tmp_path,
+):
+    """Phase 5 happy path: client opts into long-lived via
+    Message.extensions on the first turn → executor ends the turn in
+    INPUT_REQUIRED instead of COMPLETED. SDK treats INPUT_REQUIRED as
+    interrupted (not terminal), so the ActiveTask stays alive and
+    accepts follow-up messages on the same task_id.
+    """
+    dev = _developer_in(tmp_path)
+    with _patch_send_stream(dev, return_value="long-lived reply"):
+        executor = DeveloperAgentExecutor(dev)
+        task_id = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+        msg = _user_message_with_long_lived(
+            "first turn", task_id=task_id, context_id="ctx-long",
+        )
+        ctx = _make_ctx(msg, task_id=task_id, context_id="ctx-long")
+        events = await _execute_and_drain(executor, ctx)
+
+    from a2a.types.a2a_pb2 import TaskState as _TS
+    status_events = [
+        e for e in events if type(e).__name__ == "TaskStatusUpdateEvent"
+    ]
+    assert status_events[-1].status.state == _TS.TASK_STATE_INPUT_REQUIRED, (
+        f"expected INPUT_REQUIRED; got {status_events[-1].status.state}. "
+        f"Long-lived dispatch did not engage."
+    )
+    assert _TS.TASK_STATE_COMPLETED not in [
+        s.status.state for s in status_events
+    ], "long-lived task should NOT terminate with COMPLETED"
+
+
+@pytest.mark.asyncio
+async def test_executor_first_turn_without_uri_still_completes_normally(
+    tmp_path,
+):
+    """Backwards-compat: a client that doesn't include the long-lived
+    URI gets the existing one-shot behaviour (COMPLETED). PR #456 /
+    Phase 4 clients keep working as-is. Explicit pin against
+    accidentally making long-lived the default."""
+    dev = _developer_in(tmp_path)
+    with _patch_send_stream(dev, return_value="one-shot reply"):
+        executor = DeveloperAgentExecutor(dev)
+        task_id = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+        msg = _user_message(
+            "first turn", task_id=task_id, context_id="ctx-oneshot",
+        )
+        ctx = _make_ctx(msg, task_id=task_id, context_id="ctx-oneshot")
+        events = await _execute_and_drain(executor, ctx)
+
+    from a2a.types.a2a_pb2 import TaskState as _TS
+    status_events = [
+        e for e in events if type(e).__name__ == "TaskStatusUpdateEvent"
+    ]
+    assert status_events[-1].status.state == _TS.TASK_STATE_COMPLETED
+    assert _TS.TASK_STATE_INPUT_REQUIRED not in [
+        s.status.state for s in status_events
+    ], (
+        "one-shot task accidentally hit INPUT_REQUIRED — long-lived "
+        "is leaking into default-mode dispatch"
+    )
+
+
+@pytest.mark.asyncio
+async def test_executor_followup_turn_implicit_long_lived(tmp_path):
+    """Stickiness check: a follow-up turn (current_task in
+    INPUT_REQUIRED state) is treated as long-lived REGARDLESS of
+    whether the new Message includes the URI. Per design doc §4.1 the
+    decision is sticky for the Task's lifetime — a client that forgot
+    the URI on turn 3 doesn't downgrade an active long-lived Task.
+
+    Asserted by faking a current_task in INPUT_REQUIRED state and
+    sending a follow-up message WITHOUT the URI → executor MUST end
+    in INPUT_REQUIRED again (not COMPLETED).
+    """
+    from a2a.types.a2a_pb2 import TaskState as _TS
+    dev = _developer_in(tmp_path)
+    prior_task = A2ATask()
+    prior_task.id = "cccccccc-cccc-cccc-cccc-cccccccccccc"
+    prior_task.context_id = "ctx-followup"
+    prior_task.status.state = _TS.TASK_STATE_INPUT_REQUIRED
+
+    with _patch_send_stream(dev, return_value="followup reply"):
+        executor = DeveloperAgentExecutor(dev)
+        # Follow-up message — note: NO long-lived URI in extensions.
+        msg = _user_message(
+            "follow-up turn",
+            task_id=prior_task.id,
+            context_id="ctx-followup",
+        )
+        ctx = _make_ctx(
+            msg, task_id=prior_task.id,
+            context_id="ctx-followup",
+            current_task=prior_task,
+        )
+        events = await _execute_and_drain(executor, ctx)
+
+    status_events = [
+        e for e in events if type(e).__name__ == "TaskStatusUpdateEvent"
+    ]
+    assert status_events[-1].status.state == _TS.TASK_STATE_INPUT_REQUIRED, (
+        "follow-up turn (current_task=INPUT_REQUIRED) was downgraded "
+        "to one-shot — stickiness invariant broken"
+    )
+
+
+@pytest.mark.asyncio
+async def test_executor_followup_turn_does_not_re_emit_task_event(tmp_path):
+    """On a follow-up turn, the executor MUST NOT enqueue a fresh
+    `Task` event — the task already exists in the SDK's task store,
+    re-emitting would (a) duplicate the wire-visible task creation
+    and (b) reset history that the SDK's consumer is tracking. Asserts
+    no Task events come from the executor on follow-up.
+
+    Pinned because the natural shape of the executor (mint a task,
+    enqueue, work on it) hides this — the follow-up branch must
+    explicitly skip the enqueue.
+    """
+    from a2a.types.a2a_pb2 import TaskState as _TS
+    dev = _developer_in(tmp_path)
+    prior_task = A2ATask()
+    prior_task.id = "dddddddd-dddd-dddd-dddd-dddddddddddd"
+    prior_task.context_id = "ctx-no-reemit"
+    prior_task.status.state = _TS.TASK_STATE_INPUT_REQUIRED
+
+    with _patch_send_stream(dev, return_value="ok"):
+        executor = DeveloperAgentExecutor(dev)
+        msg = _user_message(
+            "follow-up", task_id=prior_task.id,
+            context_id="ctx-no-reemit",
+        )
+        ctx = _make_ctx(
+            msg, task_id=prior_task.id,
+            context_id="ctx-no-reemit",
+            current_task=prior_task,
+        )
+        events = await _execute_and_drain(executor, ctx)
+
+    type_names = [type(e).__name__ for e in events]
+    task_events = [n for n in type_names if n == "Task"]
+    assert len(task_events) == 0, (
+        f"executor re-emitted a Task event on follow-up turn "
+        f"({len(task_events)} Task events seen). Should be zero — "
+        f"the SDK already has the task in its store."
+    )
+
+
+def test_agent_card_advertises_long_lived_extension():
+    """The agent card MUST advertise the long-lived extension under
+    `capabilities.extensions` with `required=False` so:
+    - Clients introspecting the card programmatically can discover it
+    - Clients that don't know about it still get a working agent
+      (one-shot mode) — `required=True` would break PR #456 clients
+    """
+    card = make_agent_card("127.0.0.1", 10001)
+    extensions = list(card.capabilities.extensions)
+    assert len(extensions) >= 1, (
+        "agent card has no extensions — long-lived dispatch isn't "
+        "discoverable to programmatic clients"
+    )
+    long_lived_ext = next(
+        (e for e in extensions if e.uri == LONG_LIVED_EXT_URI),
+        None,
+    )
+    assert long_lived_ext is not None, (
+        f"long-lived extension {LONG_LIVED_EXT_URI!r} not in agent "
+        f"card extensions: {[e.uri for e in extensions]}"
+    )
+    assert long_lived_ext.required is False, (
+        "long-lived extension must NOT be required — clients ignoring "
+        "it must still get a working agent (one-shot mode). "
+        "required=True breaks every PR #456 client."
+    )
