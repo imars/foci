@@ -40,7 +40,12 @@ Boundaries (what this PR does NOT do; deliberate phase ordering):
 - No bearer/OAuth2 auth on the agent card. Default to 127.0.0.1
   binding until that lands. Anyone reaching this port can drive
   the Developer.
-- No push notifications. `capabilities.push_notifications=False`.
+- Push notifications are opt-in via `--enable-push-notifications`.
+  When the flag is set the agent card advertises
+  `capabilities.push_notifications=True`, the request handler accepts
+  `tasks/pushNotificationConfig/*` JSON-RPC methods, and outbound
+  POSTs are HMAC-SHA256 signed (see `src/runtime/_a2a_push.py`).
+  Default off so existing callers stay bit-identical.
 - No cancel hook. `cancel()` raises UnsupportedOperationError;
   `DeveloperAgent` cannot interrupt its own in-flight CLI subprocess
   yet (separate follow-up).
@@ -64,6 +69,7 @@ from typing import Optional
 from uuid import uuid4
 
 import click
+import httpx
 import uvicorn
 from a2a.helpers import (
     new_task_from_user_message,
@@ -76,7 +82,11 @@ from a2a.server.routes import (
     create_agent_card_routes,
     create_jsonrpc_routes,
 )
-from a2a.server.tasks import InMemoryTaskStore, TaskUpdater
+from a2a.server.tasks import (
+    InMemoryPushNotificationConfigStore,
+    InMemoryTaskStore,
+    TaskUpdater,
+)
 from a2a.types.a2a_pb2 import (
     AgentCapabilities,
     AgentCard,
@@ -93,6 +103,7 @@ from src.agents.developer import (
     DeveloperAgent,
     UnknownSessionError,
 )
+from src.runtime._a2a_push import SignedPushNotificationSender
 from src.runtime.developer_a2a_skills import DEFAULT_SKILLS
 
 
@@ -430,6 +441,7 @@ def make_agent_card(
     *,
     name: str = "Foci Developer",
     description: Optional[str] = None,
+    push_notifications: bool = False,
 ) -> AgentCard:
     """Build the public agent card for this server.
 
@@ -437,8 +449,14 @@ def make_agent_card(
     URL in `supported_interfaces` depends on the host/port the
     operator binds to. Skill list lives in
     `developer_a2a_skills.DEFAULT_SKILLS`; capability flags reflect
-    what this PR actually implements (streaming yes; push and
-    extended-card no — those land in follow-ups).
+    what this PR actually implements (streaming yes; extended-card no).
+
+    `push_notifications` toggles `capabilities.push_notifications` AND
+    has to match whether `build_app` actually wired a sender + config
+    store; the SDK's request handler reads this flag to gate
+    `tasks/pushNotificationConfig/*` JSON-RPC methods, so a True flag
+    without a sender would advertise a feature that doesn't work.
+    Default off keeps existing callers bit-identical.
     """
     return AgentCard(
         name=name,
@@ -452,7 +470,7 @@ def make_agent_card(
         default_output_modes=["text/plain"],
         capabilities=AgentCapabilities(
             streaming=True,
-            push_notifications=False,
+            push_notifications=push_notifications,
             extended_agent_card=False,
             extensions=[
                 # Phase 5 — opt-in long-lived multi-turn Tasks. Clients
@@ -499,6 +517,8 @@ def build_app(
     port: int,
     rpc_url: str = "/",
     default_cwd: Optional[str] = None,
+    enable_push_notifications: bool = False,
+    push_httpx_client: Optional[httpx.AsyncClient] = None,
 ) -> Starlette:
     """Wire `DeveloperAgent` → executor → request handler → routes →
     Starlette. Returned app is what `uvicorn.run` mounts.
@@ -509,14 +529,46 @@ def build_app(
     `default_cwd` is the working directory that newly allocated
     foci Sessions inherit (and therefore the cwd of the spawned
     CLI subprocess). None means "inherit this process's cwd".
+
+    `enable_push_notifications` opts in to webhook-based push
+    notifications: the agent card advertises `push_notifications=True`,
+    the request handler accepts `tasks/pushNotificationConfig/*`
+    JSON-RPC methods (CreateTaskPushNotificationConfig etc.), and a
+    `SignedPushNotificationSender` POSTs HMAC-signed payloads to
+    registered webhooks on every executor event. Default off keeps
+    pre-flag callers bit-identical. Configs are kept in-memory (not
+    durable across restarts — matches `InMemoryTaskStore`'s behaviour;
+    operators wanting persistence can swap stores in a follow-up).
+
+    `push_httpx_client` lets tests inject an `httpx.AsyncClient` whose
+    transport is mounted on a fake-webhook ASGI app, so push deliveries
+    are observable without binding a real port. In production we own
+    the lifetime: `main()` creates one and closes it on shutdown via
+    a Starlette lifespan handler.
     """
-    agent_card = make_agent_card(host, port)
+    agent_card = make_agent_card(
+        host, port, push_notifications=enable_push_notifications,
+    )
+    push_config_store = None
+    push_sender = None
+    if enable_push_notifications:
+        push_config_store = InMemoryPushNotificationConfigStore()
+        # If the caller didn't hand us a client, allocate one. Tests
+        # always pass one in (mounted on a fake-webhook ASGI app);
+        # `main()` allocates + closes via lifespan.
+        client = push_httpx_client or httpx.AsyncClient()
+        push_sender = SignedPushNotificationSender(
+            httpx_client=client,
+            config_store=push_config_store,
+        )
     handler = DefaultRequestHandler(
         agent_executor=DeveloperAgentExecutor(
             developer, default_cwd=default_cwd,
         ),
         task_store=InMemoryTaskStore(),
         agent_card=agent_card,
+        push_config_store=push_config_store,
+        push_sender=push_sender,
     )
     routes = []
     routes.extend(create_agent_card_routes(agent_card))
@@ -572,24 +624,63 @@ def build_app(
         "directory. None inherits this process's cwd."
     ),
 )
+@click.option(
+    "--enable-push-notifications",
+    is_flag=True,
+    default=False,
+    show_default=True,
+    help=(
+        "Advertise + serve A2A push notifications: "
+        "tasks/pushNotificationConfig/* JSON-RPC methods accept "
+        "client-registered webhooks; the executor POSTs HMAC-SHA256 "
+        "signed payloads on every event. Configs are in-memory "
+        "(non-durable across restarts). Default off so existing "
+        "callers see no behaviour change."
+    ),
+)
 def main(
     host: str,
     port: int,
     data_dir: Path,
     cwd: Optional[Path],
+    enable_push_notifications: bool,
 ) -> None:
     """Run the Foci Developer A2A server."""
     logging.basicConfig(level=logging.INFO)
     developer = DeveloperAgent(data_dir=data_dir)
     default_cwd = str(cwd) if cwd is not None else None
+    # Push delivery wants a long-lived `httpx.AsyncClient` that
+    # outlives individual webhook POSTs. We own its lifetime via a
+    # Starlette lifespan handler so the process exits cleanly without
+    # leaking the connection pool. Allocated here only when the flag
+    # is set; otherwise `build_app` skips the sender entirely.
+    push_client: Optional[httpx.AsyncClient] = None
+    if enable_push_notifications:
+        push_client = httpx.AsyncClient()
     app = build_app(
-        developer, host=host, port=port, default_cwd=default_cwd,
+        developer,
+        host=host,
+        port=port,
+        default_cwd=default_cwd,
+        enable_push_notifications=enable_push_notifications,
+        push_httpx_client=push_client,
     )
+    if push_client is not None:
+        # Bolt the close onto the app's lifespan AFTER build_app has
+        # mounted the routes. Starlette's `add_event_handler` is the
+        # legacy-but-stable hook; the newer `lifespan=` arg would
+        # require us to thread the close through `build_app`, which
+        # would couple production lifetime management into the
+        # function tests already mount under ASGITransport.
+        async def _close_push_client() -> None:
+            await push_client.aclose()
+        app.add_event_handler("shutdown", _close_push_client)
     logger.info(
         "Foci Developer A2A server listening on http://%s:%d "
         "(agent card at /.well-known/agent-card.json) "
-        "default_cwd=%s",
+        "default_cwd=%s push_notifications=%s",
         host, port, default_cwd or "<inherit>",
+        enable_push_notifications,
     )
     uvicorn.run(app, host=host, port=port, log_level="info")
 
