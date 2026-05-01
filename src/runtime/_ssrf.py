@@ -23,6 +23,35 @@ _IPAddress = Union[ipaddress.IPv4Address, ipaddress.IPv6Address]
 _ALLOWED_A2A_SCHEMES: tuple = ("http", "https")
 
 
+def _redact_userinfo(a2a_url: str) -> str:
+    """Strip `user:password@` from a URL for safe logging.
+
+    SSRF refusal messages are surfaced through `A2ABackendError` and
+    propagate to logs, agent transcripts, and (potentially) peer
+    responses. Embedding the raw URL — which may carry HTTP basic-auth
+    or token-shaped credentials in the userinfo component — would leak
+    those credentials wherever the error lands. Reformat the URL with
+    a `***@` placeholder when userinfo is present.
+
+    Falls back to the original string if `urlparse` can't break it
+    apart (mirrors the helpers' "best-effort logging, never raise"
+    posture on malformed input).
+    """
+    try:
+        parsed = urlparse(a2a_url)
+    except (ValueError, TypeError):
+        return a2a_url
+    # `parsed.username`/`parsed.password` are the userinfo halves; if
+    # both are None there's no userinfo to scrub.
+    if parsed.username is None and parsed.password is None:
+        return a2a_url
+    host = parsed.hostname or ""
+    netloc = "***@" + host
+    if parsed.port is not None:
+        netloc += f":{parsed.port}"
+    return parsed._replace(netloc=netloc).geturl()
+
+
 def _resolve_to_ips(host: str) -> List[_IPAddress]:
     """Return every IP `host` resolves to, plus the literal if it parses
     as one.
@@ -118,19 +147,24 @@ def _ssrf_check_and_resolve_a2a_url(
     time. Together they close the DNS-rebind TOCTOU that exists
     between the spawn-time guard and the connect.
     """
+    # Always redact userinfo before formatting into error messages —
+    # these messages are surfaced via A2ABackendError into logs,
+    # transcripts, and potentially peer-visible responses, and the raw
+    # URL may carry basic-auth credentials.
+    safe_url = _redact_userinfo(a2a_url)
     try:
         parsed = urlparse(a2a_url)
     except (ValueError, TypeError) as e:
-        return f"could not parse a2a_url={a2a_url!r}: {e}", []
+        return f"could not parse a2a_url={safe_url!r}: {e}", []
     if parsed.scheme not in _ALLOWED_A2A_SCHEMES:
         return (
-            f"refusing a2a_url={a2a_url!r}: scheme {parsed.scheme!r} "
+            f"refusing a2a_url={safe_url!r}: scheme {parsed.scheme!r} "
             f"not in {_ALLOWED_A2A_SCHEMES}. A2A peers must be reached "
             f"over HTTP(S)."
         ), []
     host = parsed.hostname
     if not host:
-        return f"refusing a2a_url={a2a_url!r}: no host component", []
+        return f"refusing a2a_url={safe_url!r}: no host component", []
     # Resolve once. We need the addrs both for the IP-range check
     # below AND for the pinning transport — separating those into two
     # calls would re-open the DNS-rebind window between them.
@@ -145,13 +179,13 @@ def _ssrf_check_and_resolve_a2a_url(
     )
     if not addrs:
         return (
-            f"refusing a2a_url={a2a_url!r}: host {host!r} did not resolve "
+            f"refusing a2a_url={safe_url!r}: host {host!r} did not resolve "
             f"to any IP address. {override_hint}"
         ), []
     bad = [ip for ip in addrs if _is_local_or_private(ip)]
     if bad:
         return (
-            f"refusing a2a_url={a2a_url!r}: host {host!r} resolves to "
+            f"refusing a2a_url={safe_url!r}: host {host!r} resolves to "
             f"private/loopback/link-local address(es) {[str(ip) for ip in bad]}. "
             f"{override_hint}"
         ), addrs

@@ -22,6 +22,9 @@ Two layers:
 
 from __future__ import annotations
 
+import asyncio
+import ipaddress
+import socket
 from pathlib import Path
 from typing import List
 from unittest.mock import patch
@@ -29,7 +32,11 @@ from unittest.mock import patch
 import httpx
 import pytest
 
-from src.agents.a2a_backend import A2ABackend, A2ABackendError
+from src.agents.a2a_backend import (
+    A2ABackend,
+    A2ABackendError,
+    _SSRFGuardedTransport,
+)
 from src.agents.developer import DeveloperAgent
 from src.runtime.developer_a2a_server import build_app
 
@@ -319,16 +326,6 @@ def test_provenance_wrap_short_circuits_pathological_url(tmp_path):
 # ── SSRF defense-in-depth: IP-pin transport + redirect re-check ──────────
 
 
-import asyncio  # noqa: E402  (kept after the test classes that don't need it)
-import ipaddress  # noqa: E402
-import socket  # noqa: E402
-
-from src.agents.a2a_backend import (  # noqa: E402
-    A2ABackendError,
-    _SSRFGuardedTransport,
-)
-
-
 class _RecordingTransport(httpx.AsyncBaseTransport):
     """Records every request the wrapper hands it, returns a static
     200 so we can drive a full request lifecycle in-process. Used as
@@ -603,3 +600,252 @@ def test_developer_spawn_forwards_allow_local_to_a2a_backend(monkeypatch):
         "base_url": "http://127.0.0.1:9999/",
         "allow_local": True,
     }]
+
+
+# ── /review-driven follow-ups (round-2 on PR #463) ───────────────────────
+
+
+def test_userinfo_redacted_from_ssrf_error_messages():
+    """Credentials embedded in `a2a_url` userinfo (`user:pass@host/`)
+    must NOT appear verbatim in the SSRF error messages — those
+    messages get raised as `A2ABackendError`, propagate to logs, agent
+    transcripts, and potentially peer-visible responses. Pin the
+    redaction so a future refactor can't reintroduce the leak.
+    """
+    from src.runtime._ssrf import _ssrf_check_a2a_url
+
+    # Private host so the IP-range gate fires AND the resolved-IP error
+    # path includes the redacted URL.
+    err = _ssrf_check_a2a_url(
+        "http://admin:secret-token@10.0.0.1/api", allow_local=False,
+    )
+    assert err is not None
+    assert "secret-token" not in err, (
+        f"userinfo password leaked into error message: {err!r}"
+    )
+    assert "admin" not in err, (
+        f"userinfo username leaked into error message: {err!r}"
+    )
+    # Redacted form is recognisable.
+    assert "***@" in err, (
+        f"expected '***@' redaction marker in error; got: {err!r}"
+    )
+
+    # Non-http scheme path — same redaction applies.
+    err2 = _ssrf_check_a2a_url(
+        "file://admin:secret-token@example.com/foo", allow_local=False,
+    )
+    assert err2 is not None
+    assert "secret-token" not in err2
+    assert "***@" in err2
+
+
+def test_userinfo_passthrough_when_no_credentials():
+    """The redactor must be a no-op for URLs without userinfo — we
+    don't want a `***@` marker spuriously appearing in messages for
+    plain URLs."""
+    from src.runtime._ssrf import _redact_userinfo
+
+    plain = "https://peer.example.com:8443/foo"
+    assert _redact_userinfo(plain) == plain
+
+
+def test_ip_pin_sets_explicit_host_header_to_original_hostname(monkeypatch):
+    """Defensive contract pin: the transport must set `Host:` to the
+    original hostname AFTER rewriting URL.host to the IP. Today httpx
+    populates `Host` from the URL at Request build time so the rewrite
+    leaves the header alone, but that's an implementation detail. A
+    future httpx that regenerates `Host` from URL.host at send time
+    (now the IP literal) would silently break vhosting on the peer
+    side. Setting the header explicitly makes the contract code-
+    enforced rather than upstream-inherited.
+    """
+    public_ip = "93.184.216.34"
+    monkeypatch.setattr(
+        "src.runtime._ssrf._resolve_to_ips",
+        lambda host: [ipaddress.ip_address(public_ip)],
+    )
+
+    inner = _RecordingTransport()
+    transport = _SSRFGuardedTransport(inner, allow_local=False)
+
+    async def run() -> None:
+        async with httpx.AsyncClient(transport=transport) as client:
+            await client.get("https://peer.example.com:8443/foo")
+
+    asyncio.run(run())
+
+    seen = inner.requests[0]
+    # URL.host got rewritten to the IP literal (existing pin behavior).
+    assert seen.url.host == public_ip
+    # AND the Host: header explicitly carries hostname:port.
+    host_header = seen.headers.get("Host", "")
+    assert host_header == "peer.example.com:8443", (
+        f"Host header must carry original hostname:port; got: "
+        f"{host_header!r}"
+    )
+
+
+def test_ip_pin_handles_ipv6_resolved_address(monkeypatch):
+    """IPv6 path: when `_resolve_to_ips` returns an IPv6 address,
+    `request.url.copy_with(host=...)` must produce a valid URL and
+    the inner transport must see a parseable IPv6 host. The original
+    hostname stays as the SNI override."""
+    monkeypatch.setattr(
+        "src.runtime._ssrf._resolve_to_ips",
+        lambda host: [ipaddress.ip_address("2001:db8::1")],
+    )
+
+    inner = _RecordingTransport()
+    transport = _SSRFGuardedTransport(inner, allow_local=True)
+    # allow_local=True keeps the IPv6 doc-range from being refused
+    # (2001:db8::/32 is documentation-only and falls in the reserved
+    # set per ipaddress.is_reserved on some Pythons; allow_local
+    # short-circuits the range gate for this test).
+
+    async def run() -> None:
+        async with httpx.AsyncClient(transport=transport) as client:
+            await client.get("https://peer-v6.example.com/path")
+
+    asyncio.run(run())
+
+    seen = inner.requests[0]
+    # httpx URL.host returns the IPv6 string without brackets, but
+    # str(URL) wraps with brackets. Either way the rewrite landed.
+    assert seen.url.host == "2001:db8::1"
+    assert "[2001:db8::1]" in str(seen.url)
+    # SNI still pointed at the original hostname for cert validation.
+    assert seen.extensions.get("sni_hostname") == "peer-v6.example.com"
+    # Host header carries the original hostname.
+    assert seen.headers.get("Host") == "peer-v6.example.com"
+
+
+def test_hook_to_transport_handoff_uses_single_dns_resolve(monkeypatch):
+    """The production path is hook-resolves-and-stashes →
+    transport-pops-and-rewrites. The transport's self-validate
+    fallback should NOT fire when the hook is wired (otherwise we'd
+    do TWO DNS resolutions per request, re-opening the rebind window
+    we closed). Pin this by counting `_resolve_to_ips` invocations
+    when both the hook and the wrapping transport are in play.
+
+    Round-trips dev.send → A2ABackend._send_async, which is the
+    production wiring (event_hooks={'request':[hook]} +
+    transport=_SSRFGuardedTransport(...)).
+    """
+    public_ip = "93.184.216.34"
+    resolve_calls: List[str] = []
+
+    def counting_resolve(host: str):
+        resolve_calls.append(host)
+        return [ipaddress.ip_address(public_ip)]
+
+    # Patch in the _ssrf module — both the hook and the transport's
+    # self-validate read the same module-level helper.
+    monkeypatch.setattr(
+        "src.runtime._ssrf._resolve_to_ips", counting_resolve,
+    )
+
+    # Stub the inner network transport so we never actually connect.
+    captured: List[httpx.Request] = []
+
+    real_async_http_transport = httpx.AsyncHTTPTransport
+
+    class _StubInnerTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request):
+            captured.append(request)
+            # A2A SDK expects JSON; return an empty-but-valid agent
+            # card error so we abort cleanly mid-protocol after the
+            # one HTTP request landed.
+            return httpx.Response(
+                500, content=b"{}", request=request,
+            )
+
+        async def aclose(self):
+            return None
+
+    monkeypatch.setattr(httpx, "AsyncHTTPTransport", _StubInnerTransport)
+    try:
+        backend = A2ABackend(
+            name="a2a:handoff",
+            base_url="https://handoff.example.com/",
+        )
+
+        async def run():
+            await backend._send_async(
+                _make_session("handoff-test"), "ping",
+            )
+
+        # The agent-card fetch will fail with the 500 we return, but
+        # we only care about the resolve count up to that point — one
+        # HTTP request → one DNS resolve.
+        with pytest.raises(Exception):
+            asyncio.run(run())
+    finally:
+        monkeypatch.setattr(httpx, "AsyncHTTPTransport", real_async_http_transport)
+
+    # Critical assertion: ONE resolve per HTTP request, not two.
+    # Pre-fix (or with a regression that drops the hook stash), the
+    # transport's self-validate would fire AND resolve again, doubling
+    # the count.
+    assert len(captured) >= 1, "expected at least one HTTP request"
+    requests_made = len(captured)
+    assert len(resolve_calls) == requests_made, (
+        f"expected exactly one DNS resolve per HTTP request; "
+        f"got {len(resolve_calls)} resolves for {requests_made} requests "
+        f"(hosts: {resolve_calls!r})"
+    )
+
+
+def _make_session(task_slug: str):
+    """Minimal Session shim for `_send_async` — only `id` and
+    `task_slug` are read by the backend before the agent-card fetch
+    happens."""
+    from src.agents.developer import Session
+    return Session(id="t-" + task_slug, backend="a2a:test", task_slug=task_slug)
+
+
+def test_async_client_kwargs_pin_does_not_swallow_unrelated_errors(
+    monkeypatch, tmp_path,
+):
+    """Tighten the existing `pytest.raises(Exception)` test: assert
+    the failure path raises a *known* exception type (A2ABackendError
+    from the SSRF hook OR the connect-error chain when the hook is
+    bypassed). Catches a regression where the AsyncClient construction
+    breaks and the test still passes via a swallowed AttributeError.
+    """
+    captured_kwargs: List[dict] = []
+    real_async_client = httpx.AsyncClient
+
+    def capture_init(*args, **kwargs):
+        captured_kwargs.append(kwargs)
+        return real_async_client(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", capture_init)
+
+    backend = A2ABackend(
+        name="a2a:redirect-pin-strict",
+        base_url="http://127.0.0.1:9",
+        allow_local=True,  # SSRF check passes; failure must come
+                            # from the connect path, not the guard.
+    )
+    dev = _client_dev(tmp_path)
+    dev.register_backend(backend)
+    sid = dev.new_session(
+        backend="a2a:redirect-pin-strict", task_slug="redir-pin-strict",
+    )
+
+    # The connect to port 9 fails with a known A2A/HTTP error chain
+    # (the SDK wraps connect errors in its own AgentCardResolutionError).
+    # Accept that surface; reject TypeError/AttributeError/etc., which
+    # would mean the AsyncClient construction broke and the test was
+    # papering over it.
+    from a2a.client.errors import AgentCardResolutionError
+    with pytest.raises(
+        (A2ABackendError, httpx.HTTPError, OSError, AgentCardResolutionError),
+    ):
+        dev.send(sid, "ping")
+
+    assert captured_kwargs, "httpx.AsyncClient was never constructed"
+    kwargs = captured_kwargs[0]
+    assert kwargs.get("follow_redirects") is False
+    assert "request" in kwargs.get("event_hooks", {})

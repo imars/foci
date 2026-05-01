@@ -237,8 +237,19 @@ class A2ABackend:
         allow_local = self.allow_local
 
         async def _ssrf_request_hook(request: "httpx.Request") -> None:
-            err, addrs = _ssrf_check_and_resolve_a2a_url(
-                str(request.url), allow_local=allow_local,
+            # `_ssrf_check_and_resolve_a2a_url` calls `socket.getaddrinfo`
+            # synchronously. Running it directly inside this `async def`
+            # would block the event loop for the duration of DNS
+            # resolution — typically milliseconds, but a slow or
+            # adversarial DNS server could stretch it into seconds and
+            # starve every other coroutine sharing the loop (other
+            # sessions, the MCP server, runtime heartbeats). Dispatch
+            # through asyncio.to_thread so the resolver runs on the
+            # default executor pool and the loop stays responsive.
+            err, addrs = await asyncio.to_thread(
+                _ssrf_check_and_resolve_a2a_url,
+                str(request.url),
+                allow_local=allow_local,
             )
             if err is not None:
                 raise A2ABackendError(
@@ -526,13 +537,25 @@ class _SSRFGuardedTransport:
         # the transport without re-running event_hooks.
         pinned_ip = request.extensions.pop(_SSRF_PINNED_IP_EXT_KEY, None)
         original_host = request.url.host
+        # Capture the port as it appears in the URL so we can rebuild
+        # an explicit Host header (host[:port]) that survives the URL
+        # rewrite. httpx today populates Host from URL.host at Request
+        # build time — before this transport runs — but that's an
+        # internal contract, not a guarantee. Setting the header
+        # ourselves makes the contract explicit and immune to a future
+        # httpx version that regenerates Host at send time.
+        original_port = request.url.port
 
         if pinned_ip is None:
             # Self-validate + resolve in a single DNS lookup so
             # standalone use of the transport still closes the
-            # rebind window inside this method.
-            err, addrs = _ssrf_check_and_resolve_a2a_url(
-                str(request.url), allow_local=self._allow_local,
+            # rebind window inside this method. `getaddrinfo` is sync
+            # — same async-loop concern as the per-request hook —
+            # so dispatch via to_thread to keep the event loop free.
+            err, addrs = await asyncio.to_thread(
+                _ssrf_check_and_resolve_a2a_url,
+                str(request.url),
+                allow_local=self._allow_local,
             )
             if err is not None:
                 raise A2ABackendError(
@@ -553,12 +576,21 @@ class _SSRFGuardedTransport:
             # Override SNI so TLS cert validation uses the original
             # hostname (not the IP literal we just put in the URL).
             # `httpcore` reads `extensions["sni_hostname"]` and falls
-            # back to URL.host if absent. The Host: header is
-            # unchanged because httpx populates it from the URL at
-            # Request build time, before transports run — it already
-            # carries `original_host:port`, so the remote sees the
-            # right vhost.
+            # back to URL.host if absent.
             request.extensions["sni_hostname"] = original_host
+            # Set the Host header explicitly to the original hostname
+            # so the remote sees the correct vhost regardless of
+            # httpx's internal Host-header semantics. Without this
+            # we'd be relying on the implementation detail that httpx
+            # populates Host at Request build time before transports
+            # run; future versions could regenerate it from URL.host
+            # (now the IP literal) and silently break vhosting on the
+            # peer side. Encoded as bytes to match how httpx's
+            # `request.headers` normalises values internally.
+            host_header = original_host
+            if original_port is not None:
+                host_header = f"{original_host}:{original_port}"
+            request.headers["Host"] = host_header
         return await self._inner.handle_async_request(request)
 
     async def aclose(self) -> None:
