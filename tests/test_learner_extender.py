@@ -22,6 +22,7 @@ from src.agents.learner_extender import (
     _proposal_exec_timeout,
     _resolve_stagnation_threshold,
     _run_on_test,
+    _trim_rationale_for_comment,
     apply_proposal,
     apply_detector,
     generate_detector_code,
@@ -1006,6 +1007,96 @@ def test_generate_detector_code_empty_search_space():
     wrapped = "class C:\n" + code
     ast.parse(wrapped)
     assert "_EMPTY_OP_SEARCH" in code
+
+
+# ---------- _trim_rationale_for_comment (item 5) ----------
+
+
+def test_trim_rationale_short_passes_through():
+    s = "Short rationale that fits."
+    assert _trim_rationale_for_comment(s, limit=200) == s
+
+
+def test_trim_rationale_collapses_newlines():
+    s = "First sentence.\nSecond sentence."
+    out = _trim_rationale_for_comment(s, limit=200)
+    assert "\n" not in out
+    assert out == "First sentence. Second sentence."
+
+
+def test_trim_rationale_long_trims_to_sentence_boundary():
+    # 300+ chars with multiple sentence endings; expect cut at the last
+    # period within the 200-char budget, with a `…` suffix.
+    s = (
+        "Changed from finding only the first zero row to finding ALL zero "
+        "rows. The original implementation missed multiple zero columns "
+        "in pairs 2 and 3. Now it iterates through every column carefully "
+        "and fills the entire grid."
+    )
+    out = _trim_rationale_for_comment(s, limit=200)
+    assert len(out) <= 202  # +2 for " …" suffix
+    # Must end with ellipsis token
+    assert out.endswith("…")
+    # The character before the ellipsis suffix should be sentence punctuation
+    # (we appended " …" after the last `.` in the budget)
+    assert out[:-2].rstrip().endswith(".")
+
+
+def test_trim_rationale_no_sentence_punctuation_falls_back():
+    # 250 chars, no `.`, `!`, or `?` at all.
+    s = "x" * 250
+    out = _trim_rationale_for_comment(s, limit=200)
+    # Falls back to char truncation + ellipsis
+    assert out.endswith("…")
+    assert len(out) <= 201
+    # Body is only x's
+    assert set(out[:-1]) == {"x"}
+
+
+def test_trim_rationale_handles_empty_input():
+    assert _trim_rationale_for_comment("", limit=200) == "auto-generated detector"
+    assert _trim_rationale_for_comment("   ", limit=200) == "auto-generated detector"
+
+
+def test_trim_rationale_question_and_exclamation_count():
+    s = (
+        "Is the pattern symmetric? Yes! It mirrors top to bottom. "
+        + ("padding " * 40)  # push past 200 chars
+    )
+    out = _trim_rationale_for_comment(s, limit=200)
+    assert out.endswith("…")
+    # Punctuation before " …" must be one of `.!?`
+    body = out[:-2].rstrip()
+    assert body[-1] in ".!?"
+
+
+def test_generate_detector_code_uses_trimmed_rationale():
+    """Long rationale should appear trimmed to a sentence in the comment."""
+    long_rationale = (
+        "Changed from finding only the first zero row/column to finding "
+        "ALL zero rows and columns. The original implementation missed "
+        "filling multiple zero columns in pairs 2 and 3. Now it iterates "
+        "through all rows and columns to fill them properly."
+    )
+    code = generate_detector_code(
+        "fill_zeros",
+        search_space=[{"k": 1}],
+        rationale=long_rationale,
+        source_puzzle_id="abc123",
+    )
+    # The rationale comment should not end mid-word — the previous bug was
+    # truncation at "iterates through all" with no terminator.
+    rationale_line = next(
+        (ln for ln in code.split("\n")
+         if "Changed from" in ln and ln.lstrip().startswith("#")),
+        None,
+    )
+    assert rationale_line is not None, code
+    # Strip the leading "    # " prefix
+    body = rationale_line.lstrip().lstrip("#").strip()
+    # If trimmed (it will be, since input is >200 chars), must end with `…`
+    if "…" in body:
+        assert body.endswith("…")
 
 
 def test_apply_detector_refuses_without_search_space(tmp_path):

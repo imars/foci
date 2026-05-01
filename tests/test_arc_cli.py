@@ -125,3 +125,74 @@ class TestARCLearnerResidency:
                 f"LearnerAgent unexpectedly carries {name!r} — if this "
                 f"became a base capability, arc.py should be reviewed for "
                 f"the right call site.")
+
+
+# ---------------------------------------------------------------------------
+# Item 9: cmd_bootstrap_symbolic constructs an uninitialized ARCLearner via
+# __new__ instead of a hand-curated Stub class. The Stub failed quietly the
+# moment any executor reached for self.<instance-attr>. With __new__ the
+# instance is real — only __init__'s side effects are skipped.
+# ---------------------------------------------------------------------------
+
+
+class TestBootstrapSymbolicStubReplacement:
+    def test_arclearner_new_skips_init_but_keeps_methods(self):
+        """ARCLearner.__new__ instances should expose the executor methods
+        without running __init__ (which would build LLMs, signal buses, etc).
+        """
+        from src.agents.arc_learner import ARCLearner
+
+        stub = ARCLearner.__new__(ARCLearner)
+        # Bound methods are reachable through the MRO.
+        for name in (
+                "_candidate_from_program",
+                "_solve_geometric_puzzle", "_solve_color_map_puzzle",
+                "_solve_crop_puzzle", "_solve_gravity_puzzle",
+                "_solve_marker_crop_puzzle", "_solve_split_merge_puzzle",
+                "_solve_periodic_fill_puzzle", "_solve_object_level_puzzle",
+                "_solve_tiling_puzzle",
+        ):
+            method = getattr(stub, name)
+            assert callable(method)
+            # And `self` binds correctly (i.e. it's a bound method, not the
+            # raw function — bound methods carry __self__).
+            assert getattr(method, "__self__", None) is stub
+
+    def test_solve_executor_runs_against_uninitialized_instance(self):
+        """The executors don't reach into __init__-only state — confirmed by
+        running one against a trivial training pair on an uninitialized stub.
+        """
+        from src.agents.arc_learner import ARCLearner
+
+        stub = ARCLearner.__new__(ARCLearner)
+        # Identity transform: train pair where input == output. The
+        # geometric executor enumerates rotations/flips and identity is
+        # the canonical first match. We don't care which executor wins;
+        # we care that the call doesn't AttributeError.
+        train = [{"input": [[1, 0], [0, 1]], "output": [[1, 0], [0, 1]]}]
+        test_input = [[1, 0], [0, 1]]
+        # Should run without raising. Result may or may not be a candidate;
+        # the assertion is that no AttributeError leaks from instance state.
+        stub._solve_geometric_puzzle(test_input, train)
+
+    def test_subclass_with_init_assertion_does_not_crash_via_new(self):
+        """If ARCLearner.__init__ ever asserts on instance state, .__new__
+        bypasses it. The previous Stub couldn't bypass __init__ at all
+        because it never ran __init__ in the first place — but it also
+        couldn't survive a method that touched a self.<attr> set up
+        in __init__. __new__ survives both: __init__ is skipped, and
+        any AttributeError from self.<missing-attr> would surface here
+        rather than masquerading as an inscrutable Stub bug.
+        """
+        from src.agents.arc_learner import ARCLearner
+
+        class WithInitAssertion(ARCLearner):
+            def __init__(self):
+                # Would raise if invoked; __new__ skips it.
+                raise AssertionError("__init__ must not be called")
+
+        # __new__ must succeed without firing the assertion.
+        instance = WithInitAssertion.__new__(WithInitAssertion)
+        assert isinstance(instance, ARCLearner)
+        # Methods still resolve through the MRO.
+        assert callable(instance._solve_geometric_puzzle)

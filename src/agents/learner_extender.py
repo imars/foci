@@ -1391,6 +1391,32 @@ _LEARNER_INNER_DETECTORS_ANCHOR = "self._solve_seed_ray_fill_puzzle,"
 _LEARNER_AUTO_APPLIED_END_ANCHOR = "# AUTO-APPLIED-DETECTORS-END"
 
 
+def _trim_rationale_for_comment(rationale: str, limit: int = 200) -> str:
+    """Collapse newlines + trim to the last sentence boundary within limit.
+
+    LLM-emitted rationales are often 300+ chars. We embed them as a
+    single-line `# {rationale}` in the auto-generated detector. Hard
+    truncation at a fixed char count cuts mid-word and looks ugly. This
+    helper walks back from the limit to the last `.`, `!`, or `?` and
+    cuts there, appending `…` so the truncation is visible. If no
+    sentence punctuation is in budget, fall back to char-truncation +
+    `…` so the comment still terminates cleanly instead of cutting
+    a word in half with no marker.
+    """
+    cleaned = (rationale or "").replace("\n", " ").strip()
+    if not cleaned:
+        return "auto-generated detector"
+    if len(cleaned) <= limit:
+        return cleaned
+    # Search the budget window for the last sentence-ending punctuation.
+    window = cleaned[:limit]
+    cut = max(window.rfind("."), window.rfind("!"), window.rfind("?"))
+    if cut > 0:
+        return cleaned[:cut + 1] + " …"
+    # No sentence boundary in budget — fall back to char-truncate + ellipsis.
+    return cleaned[:limit].rstrip() + "…"
+
+
 def generate_detector_code(op_name: str,
                              search_space: List[Dict[str, Any]],
                              rationale: str = "",
@@ -1412,8 +1438,8 @@ def generate_detector_code(op_name: str,
     # Indent the multiline literal so it lands cleanly at class scope.
     search_literal = search_literal.replace("\n", "\n    ")
 
-    rationale_clean = (rationale or "auto-generated detector").replace(
-        "\n", " ").strip()[:200]
+    rationale_clean = _trim_rationale_for_comment(
+        rationale or "auto-generated detector", limit=200)
 
     lines = [
         f"    # Auto-generated Phase-0 detector for the {op_name} op,",
