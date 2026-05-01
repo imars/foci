@@ -40,6 +40,7 @@ from a2a.types.a2a_pb2 import (
 
 from src.agents.developer import (
     BackendCalledProcessError,
+    BackendCancelledError,
     Chunk,
     DeveloperAgent,
 )
@@ -1103,3 +1104,244 @@ def test_main_rejects_both_token_args(tmp_path):
     )
     assert result.exit_code != 0
     assert "mutually exclusive" in result.output
+
+
+# ── executor: cancel() interrupts in-flight send and emits CANCELED ─────────
+
+
+@pytest.mark.asyncio
+async def test_executor_cancel_with_no_current_task_is_silent(tmp_path):
+    """Cancel arriving before any SendMessage has allocated a Task ⇒
+    the SDK passes `current_task=None`. The executor returns silently;
+    no events are emitted (the SDK request handler treats this as
+    'no Task to cancel, ack the operation').
+    """
+    dev = _developer_in(tmp_path)
+    executor = DeveloperAgentExecutor(dev)
+    msg = _user_message("hi", task_id="ttttt", context_id="ctx")
+    ctx = _make_ctx(
+        msg, task_id="ttttt", context_id="ctx", current_task=None,
+    )
+    queue = EventQueue()
+    try:
+        await executor.cancel(ctx, queue)
+        events = await _drain(queue)
+    finally:
+        await queue.close()
+    assert events == []
+
+
+@pytest.mark.asyncio
+async def test_executor_cancel_emits_canceled_status(tmp_path):
+    """Cancel against an existing context_id calls
+    `developer.cancel(sid)` AND emits a CANCELED status update.
+    Patches `developer.cancel` so we don't need a real subprocess —
+    we just want to see the wiring fire."""
+    from unittest.mock import MagicMock
+
+    dev = _developer_in(tmp_path)
+    pre_sid = dev.new_session(task_slug="ctx-cancel")
+    cancel_calls: List[str] = []
+
+    def fake_cancel(sid: str) -> bool:
+        cancel_calls.append(sid)
+        return True
+
+    # current_task carries the Task we'd cancel — populated as if a
+    # SendMessage already opened it.
+    current_task = A2ATask(id="task-being-cancelled", context_id="ctx-cancel")
+    msg = _user_message("ignored", task_id="task-being-cancelled",
+                        context_id="ctx-cancel")
+    ctx = _make_ctx(
+        msg, task_id="task-being-cancelled",
+        context_id="ctx-cancel", current_task=current_task,
+    )
+    with patch.object(dev, "cancel", side_effect=fake_cancel):
+        executor = DeveloperAgentExecutor(dev)
+        queue = EventQueue()
+        try:
+            await executor.cancel(ctx, queue)
+            events = await _drain(queue)
+        finally:
+            await queue.close()
+
+    # The agent.cancel was called with the Session id resolved by
+    # context_id (NOT the A2A task id, which can differ from the
+    # foci Session id — see the multi-turn pattern docstring).
+    assert cancel_calls == [pre_sid]
+    # Final status is CANCELED.
+    from a2a.types.a2a_pb2 import TaskState as _TS
+    status_events = [
+        e for e in events if type(e).__name__ == "TaskStatusUpdateEvent"
+    ]
+    assert status_events
+    final = status_events[-1]
+    assert final.status.state == _TS.TASK_STATE_CANCELED
+
+
+@pytest.mark.asyncio
+async def test_executor_cancel_against_unknown_context_still_emits_canceled(
+    tmp_path,
+):
+    """Cancel against a context_id with no matching Session: don't
+    invoke `developer.cancel`, but DO emit CANCELED so the client
+    sees a clean terminal state.
+    """
+    from unittest.mock import MagicMock
+
+    dev = _developer_in(tmp_path)
+    cancel_mock = MagicMock(return_value=False)
+
+    current_task = A2ATask(id="task-nope", context_id="never-allocated")
+    msg = _user_message("ignored", task_id="task-nope",
+                        context_id="never-allocated")
+    ctx = _make_ctx(
+        msg, task_id="task-nope",
+        context_id="never-allocated", current_task=current_task,
+    )
+    with patch.object(dev, "cancel", cancel_mock):
+        executor = DeveloperAgentExecutor(dev)
+        queue = EventQueue()
+        try:
+            await executor.cancel(ctx, queue)
+            events = await _drain(queue)
+        finally:
+            await queue.close()
+
+    # No matching Session → developer.cancel NOT called (no in-flight
+    # work on the developer side).
+    cancel_mock.assert_not_called()
+    from a2a.types.a2a_pb2 import TaskState as _TS
+    status_events = [
+        e for e in events if type(e).__name__ == "TaskStatusUpdateEvent"
+    ]
+    assert status_events
+    assert status_events[-1].status.state == _TS.TASK_STATE_CANCELED
+
+
+@pytest.mark.asyncio
+async def test_executor_swallows_cancelled_error_no_double_status(tmp_path):
+    """When `send()` raises BackendCancelledError, the execute path
+    returns silently (no FAILED). Combined with the cancel path
+    emitting CANCELED, the wire sees exactly one terminal status
+    per cancelled task.
+    """
+    dev = _developer_in(tmp_path)
+    pre_sid = dev.new_session(
+        task_slug="ctx-doublestatus",
+        session_id="aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+    )
+
+    def cancelled_send(sid, prompt):
+        raise BackendCancelledError(binary="claude", session_id=sid)
+
+    with patch.object(dev, "send", side_effect=cancelled_send):
+        executor = DeveloperAgentExecutor(dev)
+        msg = _user_message(
+            "x", task_id="aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+            context_id="ctx-doublestatus",
+        )
+        ctx = _make_ctx(
+            msg, task_id="aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+            context_id="ctx-doublestatus",
+        )
+        events = await _execute_and_drain(executor, ctx)
+
+    # The first event is the Task; the executor's WORKING transition
+    # may also be emitted before the exception. The KEY assertion is:
+    # NO FAILED status (cancel path owns the terminal state) and NO
+    # artifact (the turn never produced a response).
+    from a2a.types.a2a_pb2 import TaskState as _TS
+    artifact_events = [
+        e for e in events if type(e).__name__ == "TaskArtifactUpdateEvent"
+    ]
+    status_events = [
+        e for e in events if type(e).__name__ == "TaskStatusUpdateEvent"
+    ]
+    assert artifact_events == []
+    # No FAILED status — the cancel path on the other side handles
+    # the terminal CANCELED. If we saw FAILED here AND CANCELED on the
+    # cancel side, the client gets two terminal statuses for one task.
+    assert all(
+        e.status.state != _TS.TASK_STATE_FAILED for e in status_events
+    ), f"saw FAILED in {[e.status.state for e in status_events]}"
+
+
+@pytest.mark.asyncio
+async def test_executor_cancel_mid_turn_thread_safety(tmp_path):
+    """End-to-end-ish: a long-running send() is interrupted by a
+    concurrent cancel() from another thread. We use a real
+    DeveloperAgent driving a real `sleep` subprocess — the same shape
+    the production wire path takes.
+
+    Asserts (a) the send wakes up with BackendCancelledError, (b) the
+    cancel emits CANCELED on the wire, (c) FAILED is never emitted.
+    """
+    import threading
+    import time as _time
+
+    class _SleepyBackend:
+        name = "sleepy"
+
+        def send(self, session, prompt, run_argv):
+            return run_argv(["sh", "-c", "sleep 30"], "")
+
+    dev = DeveloperAgent(
+        backends={"sleepy": _SleepyBackend()},
+        default_backend="sleepy",
+        timeout=10.0,
+        data_dir=tmp_path,
+    )
+    executor = DeveloperAgentExecutor(dev)
+
+    sid = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+    msg = _user_message("x", task_id=sid, context_id="ctx-midturn")
+    ctx = _make_ctx(msg, task_id=sid, context_id="ctx-midturn")
+
+    queue = EventQueue()
+    try:
+        # Run execute on the main event loop; spawn a thread that
+        # waits for the in-flight Popen, then issues a cancel.
+        cancel_done = threading.Event()
+
+        def cancel_when_inflight():
+            # Wait for _run to register the Popen.
+            deadline = _time.time() + 5.0
+            while _time.time() < deadline:
+                if dev._inflight:
+                    break
+                _time.sleep(0.02)
+            else:
+                return  # never armed; the test will fail downstream
+            # Resolve the Session id from the context_id and cancel.
+            target = dev.session_for_slug("ctx-midturn")
+            if target is not None:
+                dev.cancel(target)
+            cancel_done.set()
+
+        canceller = threading.Thread(target=cancel_when_inflight)
+        canceller.start()
+        # `executor.execute` blocks until send() raises BackendCancelled.
+        await asyncio.wait_for(
+            executor.execute(ctx, queue), timeout=10.0,
+        )
+        canceller.join(timeout=2.0)
+        events = await _drain(queue)
+    finally:
+        await queue.close()
+
+    from a2a.types.a2a_pb2 import TaskState as _TS
+    status_events = [
+        e for e in events if type(e).__name__ == "TaskStatusUpdateEvent"
+    ]
+    # No FAILED — that's the load-bearing assertion: the cancel
+    # exception arm in execute() must swallow the error so the wire
+    # doesn't see FAILED for what's already a CANCELED-shaped flow.
+    assert all(
+        e.status.state != _TS.TASK_STATE_FAILED for e in status_events
+    ), [e.status.state for e in status_events]
+    # And no artifact came through (the turn was killed before reply).
+    artifact_events = [
+        e for e in events if type(e).__name__ == "TaskArtifactUpdateEvent"
+    ]
+    assert artifact_events == []

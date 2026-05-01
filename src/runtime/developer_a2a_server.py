@@ -104,6 +104,7 @@ from starlette.middleware import Middleware
 
 from src.agents.developer import (
     BackendCalledProcessError,
+    BackendCancelledError,
     BackendTimeoutError,
     DeveloperAgent,
     UnknownSessionError,
@@ -334,6 +335,17 @@ class DeveloperAgentExecutor(AgentExecutor):
                 ),
             )
             return
+        except BackendCancelledError:
+            # `cancel()` ran during this turn: the cancel path already
+            # emitted CANCELED on the wire, so swallowing the
+            # exception here avoids a double-status (CANCELED + FAILED)
+            # for the same task. Without this branch the catch-all
+            # below would map the cancellation onto FAILED — wrong
+            # terminal state, plus a duplicate update.
+            logger.info(
+                "A2A turn on session %s ended via cancel()", sid,
+            )
+            return
         except (BackendCalledProcessError, BackendTimeoutError) as e:
             logger.warning(
                 "A2A turn failed on session %s: %s", sid, e,
@@ -411,24 +423,53 @@ class DeveloperAgentExecutor(AgentExecutor):
         context: RequestContext,
         event_queue: EventQueue,
     ) -> None:
-        # DeveloperAgent has no in-flight subprocess interrupt today.
-        # Phase-4 follow-up: SIGTERM the subprocess + mark the task
-        # CANCELED. For now, signal "not supported" via FAILED so
-        # the client gets a structured response (raising
-        # `UnsupportedOperationError` would also work but the SDK
-        # serialises it less consistently across versions).
+        """Interrupt an in-flight Developer turn for this Task's
+        conversation and emit CANCELED on the wire.
+
+        Resolves the foci Session by `context_id` (NOT by `task.id` —
+        the Session id and the A2A task id diverge after the first
+        turn; see module docstring) and SIGTERMs the live CLI
+        subprocess via `DeveloperAgent.cancel`. The blocked `send()`
+        call wakes up with `BackendCancelledError`, which the
+        executor's `except` arm above catches WITHOUT re-emitting a
+        terminal status — this method already published CANCELED.
+
+        Edge cases:
+        - cancel() arrived before any send started ⇒ nothing in
+          flight, nothing to kill; emit CANCELED so the client sees
+          a clean terminal state regardless.
+        - cancel() arrived after send completed ⇒ same: emit CANCELED
+          (idempotent against an already-COMPLETED task — the SDK's
+          terminal-state guard will keep the wire consistent).
+        - The session was never allocated (cancel against an unknown
+          context_id) ⇒ same: emit CANCELED, since there's no in-
+          flight work to interrupt and no negative outcome to report.
+        """
         task = context.current_task
         if task is None:
             # No prior task means cancel arrived before the first
-            # SendMessage allocated one; nothing to fail. Return
+            # SendMessage allocated one; nothing to interrupt. Return
             # silently — the SDK request handler treats this as
             # "no Task to cancel, ack the operation".
             return
+        # Read-only lookup: don't allocate a Session as a side effect
+        # of resolving the slug, otherwise a cancel against an unknown
+        # context_id would leave a phantom Session behind.
+        sid: Optional[str] = None
+        if task.context_id:
+            sid = self.developer.session_for_slug(task.context_id)
+        if sid is not None:
+            # `cancel()` is sync but quick (lock + signal); still run
+            # via to_thread so the SIGTERM grace doesn't block the
+            # event loop. Returns True/False — we don't gate the
+            # CANCELED status on it; even a False (nothing in flight)
+            # should still surface CANCELED so the client sees a
+            # terminal state.
+            await asyncio.to_thread(self.developer.cancel, sid)
         updater = TaskUpdater(event_queue, task.id, task.context_id)
-        await updater.failed(
+        await updater.cancel(
             message=new_text_message(
-                "DeveloperAgent cannot interrupt an in-flight CLI "
-                "subprocess yet; cancel is unsupported.",
+                "Developer turn cancelled by client.",
                 context_id=task.context_id,
                 task_id=task.id,
             ),
