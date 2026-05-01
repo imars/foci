@@ -69,17 +69,31 @@ warning on the first call, that's why — it's not a hang.
 from __future__ import annotations
 
 import atexit
-import ipaddress
+import ipaddress  # noqa: F401 — kept so test monkeypatches via this module still bind
 import os
 import signal
-import socket
+import socket  # noqa: F401 — kept so existing test monkeypatches `srv.socket.getaddrinfo` still bind
 import sys
 import threading
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
-from urllib.parse import urlparse
+from typing import Any, Dict, List, Optional
 
 from mcp.server.fastmcp import FastMCP
+
+# Re-export the SSRF helpers from their new home in `src.runtime._ssrf`.
+# They moved out of this module so `src.agents.a2a_backend` can call the
+# same helper at request-time without dragging FastMCP into a2a_backend's
+# import path. Existing tests reach for these names via this module
+# (`developer_mcp_server._ssrf_check_a2a_url`,
+# `developer_mcp_server._resolve_to_ips`, etc.); re-exporting keeps that
+# working without test churn.
+from src.runtime._ssrf import (  # noqa: F401
+    _ALLOWED_A2A_SCHEMES,
+    _IPAddress,
+    _is_local_or_private,
+    _resolve_to_ips,
+    _ssrf_check_a2a_url,
+)
 
 
 # Single-instance server. FastMCP discovers tools from this module's
@@ -747,144 +761,6 @@ def _current_nesting_depth() -> int:
     return max(0, parsed)
 
 
-_IPAddress = Union[ipaddress.IPv4Address, ipaddress.IPv6Address]
-_ALLOWED_A2A_SCHEMES: tuple = ("http", "https")
-
-
-def _resolve_to_ips(host: str) -> List[_IPAddress]:
-    """Return every IP `host` resolves to, plus the literal if it parses
-    as one.
-
-    Returns an empty list if the host can't be resolved AND isn't an IP
-    literal — the caller decides what to do with that ambiguity. We
-    deliberately do NOT swallow the resolution failure into "treat as
-    public" here; the SSRF guard treats unresolvable hosts as suspicious
-    too, since an attacker could rely on resolution failing in our env
-    but succeeding behind the firewall. (DNS-rebinding attacks where
-    a name resolves to mixed public+private records are also caught:
-    we check every record returned and refuse if ANY is private.)
-    """
-    addrs: List[_IPAddress] = []
-    try:
-        addrs.append(ipaddress.ip_address(host))
-        return addrs  # IP literal — no DNS step needed.
-    except ValueError:
-        pass
-    try:
-        infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
-    except socket.gaierror:
-        return addrs
-    for info in infos:
-        sockaddr = info[4]
-        ip_str = sockaddr[0]
-        # IPv6 addresses can come back with a zone id ("fe80::1%en0")
-        # which `ip_address` rejects; strip it before parsing.
-        if "%" in ip_str:
-            ip_str = ip_str.split("%", 1)[0]
-        try:
-            addrs.append(ipaddress.ip_address(ip_str))
-        except ValueError:
-            continue
-    return addrs
-
-
-def _is_local_or_private(ip: _IPAddress) -> bool:
-    """True if `ip` falls in any range an SSRF guard should refuse.
-
-    Covers the user-stated set (127/8, 10/8, 172.16/12, 192.168/16,
-    169.254/16, ::1, fc00::/7, fe80::/10) plus the rest of what
-    `ipaddress` flags as private/unspecified/multicast — those are
-    equally dangerous as exfil vectors (e.g. 0.0.0.0 binds the local
-    machine; 224.0.0.0/4 is multicast).
-    """
-    return (
-        ip.is_private  # RFC1918 + ULA + ip_address's other "internal" set
-        or ip.is_loopback
-        or ip.is_link_local
-        or ip.is_unspecified
-        or ip.is_multicast
-        or ip.is_reserved
-    )
-
-
-def _ssrf_check_a2a_url(a2a_url: str, allow_local: bool) -> Optional[str]:
-    """Return an error string if `a2a_url`'s host should be refused.
-
-    Parses the URL, resolves the host, refuses if any resolved IP falls
-    in a private/loopback/link-local/etc. range. `allow_local=True`
-    relaxes ONLY the IP-range check (so tests + local-dev workflows can
-    target 127.0.0.1) — it does NOT relax the scheme check or the URL-
-    parse check; `file://`, `gopher://`, etc. are refused regardless.
-
-    Order of gates:
-    1. Parse + scheme (always enforced — file:// is never an A2A peer).
-    2. Host present (always enforced).
-    3. DNS resolution + IP-range check (skipped under allow_local).
-
-    Known limitations (defense-in-depth gaps to close in a future PR):
-
-    * **DNS-rebind TOCTOU**: this helper resolves the host once via
-      `socket.getaddrinfo`, but the actual HTTP request inside
-      `A2ABackend.send` re-resolves the same hostname when httpx
-      connects. An attacker controlling a public-facing DNS record can
-      return a public IP for the guard's lookup (passing) and a private
-      IP for the connection (bypass). The mixed-record check inside
-      `_resolve_to_ips` only catches single-resolution rebinds. To
-      close this fully, the guard would need to (a) resolve once here,
-      (b) hand the resolved IP literal to httpx via a custom transport
-      or `connect_to`-style override, and (c) preserve the original
-      `Host:` header so TLS certificate validation still works.
-
-    * **HTTP redirect bypass**: this helper validates the URL handed
-      to it. If the A2A peer at a validated public URL returns a 3xx
-      redirect to `http://169.254.169.254/...`, the SSRF guard is
-      bypassed unless httpx refuses to follow it. The current
-      `A2ABackend` relies on httpx's *default* `follow_redirects=False`
-      — it doesn't pass the kwarg explicitly. A future hardening pass
-      should pin that explicitly on the AsyncClient AND add an
-      `event_hooks` `request` hook that re-runs `_ssrf_check_a2a_url`
-      on every outgoing URL.
-
-    Both gaps live in `src/agents/a2a_backend.py`, not here. Tracked
-    for a follow-up PR; in the meantime, operators running this in an
-    environment with potentially adversarial prompts should pair this
-    application-level guard with an egress firewall that blocks RFC1918
-    + link-local destinations regardless of DNS.
-    """
-    try:
-        parsed = urlparse(a2a_url)
-    except (ValueError, TypeError) as e:
-        return f"could not parse a2a_url={a2a_url!r}: {e}"
-    if parsed.scheme not in _ALLOWED_A2A_SCHEMES:
-        return (
-            f"refusing a2a_url={a2a_url!r}: scheme {parsed.scheme!r} "
-            f"not in {_ALLOWED_A2A_SCHEMES}. A2A peers must be reached "
-            f"over HTTP(S)."
-        )
-    host = parsed.hostname
-    if not host:
-        return f"refusing a2a_url={a2a_url!r}: no host component"
-    if allow_local:
-        return None
-    override_hint = (
-        "Pass allow_local=True to override (e.g. for local development)."
-    )
-    addrs = _resolve_to_ips(host)
-    if not addrs:
-        return (
-            f"refusing a2a_url={a2a_url!r}: host {host!r} did not resolve "
-            f"to any IP address. {override_hint}"
-        )
-    bad = [ip for ip in addrs if _is_local_or_private(ip)]
-    if bad:
-        return (
-            f"refusing a2a_url={a2a_url!r}: host {host!r} resolves to "
-            f"private/loopback/link-local address(es) {[str(ip) for ip in bad]}. "
-            f"{override_hint}"
-        )
-    return None
-
-
 #: DeveloperAgent instance dedicated to peer sub-sessions spawned
 #: through the developer_* MCP tools. Lazy-init on first use; lives for
 #: the MCP subprocess's lifetime. Separate from the parent's
@@ -1048,6 +924,12 @@ def developer_spawn(
             name=f"a2a:{a2a_url}",
             base_url=a2a_url,
             auth_header=a2a_auth_header,
+            # Forward allow_local so the backend's per-request SSRF hook
+            # + IP-pin transport apply the same policy as the spawn-time
+            # check above. Without this, a caller that opted-in to
+            # local with `allow_local=True` would still get blocked at
+            # request time.
+            allow_local=allow_local,
         )
         # `replace=True` because re-spawning against the same URL is a
         # supported flow (last-writer-wins for auth-header refresh,

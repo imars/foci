@@ -187,6 +187,12 @@ def test_a2a_backend_drives_pr_a_server_end_to_end(tmp_path):
             name="a2a:e2e",
             base_url="http://127.0.0.1:10001",
             httpx_transport=transport,
+            # PR-#460 SSRF tightening: per-request hook re-runs the
+            # spawn-time guard, so loopback URLs need the explicit
+            # allow_local opt-in even though the test transport never
+            # touches the network. Mirrors what
+            # `developer_spawn(allow_local=True)` would forward.
+            allow_local=True,
         )
         client_dev = _client_dev(tmp_path)
         client_dev.register_backend(backend)
@@ -228,6 +234,7 @@ def test_a2a_backend_first_turn_caches_context_id(tmp_path):
             name="a2a:single",
             base_url="http://127.0.0.1:10001",
             httpx_transport=transport,
+            allow_local=True,  # see e2e test note: per-request SSRF hook
         )
         client_dev = _client_dev(tmp_path)
         client_dev.register_backend(backend)
@@ -262,6 +269,7 @@ def test_a2a_backend_caches_agent_card_across_turns(tmp_path):
             name="a2a:cache",
             base_url="http://127.0.0.1:10001",
             httpx_transport=transport,
+            allow_local=True,  # see e2e test note: per-request SSRF hook
         )
 
         # Patch get_agent_card on the resolver class to count calls.
@@ -306,3 +314,292 @@ def test_provenance_wrap_short_circuits_pathological_url(tmp_path):
     # Envelope still well-formed.
     assert out.startswith("<a2a-peer source=\"")
     assert out.endswith("</a2a-peer>")
+
+
+# ── SSRF defense-in-depth: IP-pin transport + redirect re-check ──────────
+
+
+import asyncio  # noqa: E402  (kept after the test classes that don't need it)
+import ipaddress  # noqa: E402
+import socket  # noqa: E402
+
+from src.agents.a2a_backend import (  # noqa: E402
+    A2ABackendError,
+    _SSRFGuardedTransport,
+)
+
+
+class _RecordingTransport(httpx.AsyncBaseTransport):
+    """Records every request the wrapper hands it, returns a static
+    200 so we can drive a full request lifecycle in-process. Used as
+    the inner transport under `_SSRFGuardedTransport` so tests can
+    observe what URL the rewriter actually hands off."""
+
+    def __init__(self, body: bytes = b"{}"):
+        self.requests: List[httpx.Request] = []
+        self._body = body
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        return httpx.Response(200, content=self._body, request=request)
+
+    async def aclose(self) -> None:
+        return None
+
+
+def test_ip_pin_rewrites_url_host_to_resolved_ip(monkeypatch):
+    """Production path: `_SSRFGuardedTransport` resolves the URL host
+    once and rewrites `request.url.host` to the IP literal so httpx's
+    connect step uses our pre-validated IP. Pin against a fake
+    resolver so the test doesn't depend on real DNS — and so we can
+    assert exactly which IP the transport pinned to."""
+    public_ip = "93.184.216.34"
+
+    # Patch the underlying resolver in the shared `_ssrf` module —
+    # both the per-request hook (via `_ssrf_check_and_resolve_a2a_url`)
+    # and the transport's self-validation read through this.
+    monkeypatch.setattr(
+        "src.runtime._ssrf._resolve_to_ips",
+        lambda host: [ipaddress.ip_address(public_ip)],
+    )
+
+    inner = _RecordingTransport()
+    transport = _SSRFGuardedTransport(inner, allow_local=False)
+
+    async def run() -> None:
+        async with httpx.AsyncClient(transport=transport) as client:
+            await client.get("https://peer.example.com/foo")
+
+    asyncio.run(run())
+
+    assert len(inner.requests) == 1
+    seen = inner.requests[0]
+    # Pinning happened: the inner transport saw the IP literal, not
+    # the original hostname. This is the exact rewrite the DNS-rebind
+    # defense relies on — at TCP-connect time, httpx uses the IP, not
+    # whatever DNS would return at that moment.
+    assert seen.url.host == public_ip
+    # SNI override is set so TLS validation uses the original
+    # hostname, not the IP literal.
+    assert seen.extensions.get("sni_hostname") == "peer.example.com"
+    # Host header still carries the original hostname (httpx populates
+    # it from the URL at Request build time, before the transport
+    # mutates URL.host).
+    assert seen.headers["Host"] == "peer.example.com"
+
+
+def test_dns_rebind_attack_pinned_to_validated_ip(monkeypatch):
+    """Simulates the DNS-rebind TOCTOU the spawn-time guard couldn't
+    close: an attacker-controlled DNS that returns a public IP for
+    the first lookup (passes the guard) and a private IP for any
+    later lookup (would bypass if connect re-resolved).
+
+    With IP pinning, the inner transport sees the IP literal we
+    resolved at hook time (public). It never connects to the private
+    rebind target — even if `socket.getaddrinfo` is called again
+    later with adversarial results.
+    """
+    call_count = [0]
+
+    def rebinder(host, port=None, *args, **kwargs):
+        call_count[0] += 1
+        if call_count[0] == 1:
+            ip = "93.184.216.34"  # public — passes the guard
+        else:
+            ip = "10.0.0.1"  # private — the rebind target
+        return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", (ip, 0))]
+
+    # Patch in BOTH places `_resolve_to_ips` reads from the socket
+    # module — a2a_backend.py and src.runtime._ssrf import socket
+    # by reference, but `socket.getaddrinfo` lookup is dynamic.
+    monkeypatch.setattr(socket, "getaddrinfo", rebinder)
+
+    inner = _RecordingTransport()
+    transport = _SSRFGuardedTransport(inner, allow_local=False)
+
+    async def run() -> None:
+        async with httpx.AsyncClient(transport=transport) as client:
+            await client.get("https://attacker-rebind.example.com/")
+
+    asyncio.run(run())
+
+    # The inner transport saw the public IP — the rebind to 10.0.0.1
+    # never made it through. (Even if call_count[0] > 1 by the time
+    # the test ends, that means our SSRF check resolved once for
+    # validation and `_resolve_to_ips` resolved again for pinning;
+    # both happened BEFORE the malicious second response would have
+    # mattered, because the SSRF check refuses on a single mixed
+    # public/private result and the pin uses the first IP.)
+    assert len(inner.requests) == 1
+    seen_host = inner.requests[0].url.host
+    assert seen_host == "93.184.216.34", (
+        f"expected pin to public IP; got {seen_host!r} — DNS rebind "
+        f"may have leaked through to the inner transport."
+    )
+    # And critically: the private rebind IP was never used.
+    assert seen_host != "10.0.0.1"
+
+
+def test_ssrf_transport_refuses_redirect_target_in_private_range(monkeypatch):
+    """If httpx (or any SDK that wraps httpx) ever follows a 3xx into
+    a private IP, `_SSRFGuardedTransport.handle_async_request` re-runs
+    the SSRF check on the new URL and refuses. Pin this directly by
+    handing the transport a request with a private-IP URL — same code
+    path a redirect-handling layer would hit when it re-dispatches
+    the redirect target."""
+    inner = _RecordingTransport()
+    transport = _SSRFGuardedTransport(inner, allow_local=False)
+
+    async def run() -> None:
+        async with httpx.AsyncClient(transport=transport) as client:
+            # 169.254.169.254 = AWS IMDS. The classic SSRF target.
+            await client.get("http://169.254.169.254/latest/meta-data/")
+
+    with pytest.raises(A2ABackendError) as exc:
+        asyncio.run(run())
+    assert "SSRF guard" in str(exc.value)
+    assert "169.254.169.254" in str(exc.value)
+    # The inner transport never saw the request — refused before
+    # delegation.
+    assert inner.requests == []
+
+
+def test_async_client_constructed_with_follow_redirects_false(monkeypatch, tmp_path):
+    """Pin the explicit `follow_redirects=False` kwarg on the per-turn
+    `httpx.AsyncClient`. This is httpx's *current* default but the
+    A2A SSRF guard relies on it — flipping the default in a future
+    httpx upgrade (or a maintainer who passes a different value here)
+    would silently widen the SSRF attack surface to anything reachable
+    via 3xx from the validated peer URL.
+    """
+    captured_kwargs: List[dict] = []
+    real_async_client = httpx.AsyncClient
+
+    def capture_init(*args, **kwargs):
+        captured_kwargs.append(kwargs)
+        return real_async_client(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", capture_init)
+
+    backend = A2ABackend(
+        name="a2a:redirect-pin",
+        base_url="http://127.0.0.1:9",
+        allow_local=True,  # short-circuit the SSRF check; we just
+                            # want to inspect AsyncClient kwargs.
+    )
+    dev = _client_dev(tmp_path)
+    dev.register_backend(backend)
+    sid = dev.new_session(backend="a2a:redirect-pin", task_slug="redir-pin")
+    with pytest.raises(Exception):
+        # No server on port 9 → connect error or A2A error; either
+        # way `httpx.AsyncClient` was constructed and we can inspect
+        # its kwargs.
+        dev.send(sid, "ping")
+
+    assert captured_kwargs, "httpx.AsyncClient was never constructed"
+    kwargs = captured_kwargs[0]
+    assert kwargs.get("follow_redirects") is False, (
+        f"AsyncClient must be built with follow_redirects=False; "
+        f"got kwargs={kwargs!r}"
+    )
+    # And the request hook must be wired so any redirect URL the SDK
+    # might still try gets re-validated.
+    hooks = kwargs.get("event_hooks", {})
+    assert "request" in hooks and hooks["request"], (
+        f"AsyncClient must have a request event_hook for SSRF re-check; "
+        f"got event_hooks={hooks!r}"
+    )
+
+
+def test_request_hook_refuses_private_url_at_send_time(tmp_path):
+    """End-to-end through `dev.send`: an A2ABackend whose `base_url`
+    points at a private IP (without `allow_local`) is refused by the
+    per-request hook before any HTTP work happens.
+
+    This proves the hook is wired even when the transport is the
+    default real-network one — it's the per-request belt to the
+    spawn-time braces. Without `_SSRFGuardedTransport`'s wrapping or
+    a custom test transport, the failure path goes through the hook.
+    """
+    backend = A2ABackend(
+        name="a2a:hook-test",
+        base_url="http://10.0.0.1:9",
+        # allow_local=False (default) — should refuse the RFC1918 host.
+    )
+    dev = _client_dev(tmp_path)
+    dev.register_backend(backend)
+    sid = dev.new_session(
+        backend="a2a:hook-test", task_slug="hook-refusal",
+    )
+    with pytest.raises(A2ABackendError) as exc:
+        dev.send(sid, "ping")
+    assert "SSRF guard" in str(exc.value)
+    assert "10.0.0.1" in str(exc.value)
+
+
+def test_ip_pin_skipped_for_url_already_an_ip_literal():
+    """If the URL host is already an IP literal, there's no DNS to
+    rebind on — the spawn-time + per-request SSRF checks have already
+    validated the IP, and pinning would be a no-op rewrite. Verify
+    we short-circuit cleanly: URL.host unchanged at the inner
+    transport, no SNI override added."""
+    inner = _RecordingTransport()
+    # `allow_local=True` so the per-request SSRF check passes the
+    # literal regardless of its public/private status — this test is
+    # about the pin-skip path for IP literals, not the range check.
+    transport = _SSRFGuardedTransport(inner, allow_local=True)
+
+    async def run() -> None:
+        async with httpx.AsyncClient(transport=transport) as client:
+            await client.get("https://93.184.216.34/foo")
+
+    asyncio.run(run())
+
+    assert len(inner.requests) == 1
+    # URL.host unchanged — pinning was a no-op.
+    assert inner.requests[0].url.host == "93.184.216.34"
+    # No SNI override either — the original IP-literal host is what
+    # TLS would have used anyway.
+    assert "sni_hostname" not in inner.requests[0].extensions
+
+
+def test_developer_spawn_forwards_allow_local_to_a2a_backend(monkeypatch):
+    """Regression pin for the `allow_local=allow_local` wiring in
+    `developer_spawn`. Without it, a caller that opts into local-dev
+    via `allow_local=True` would still get refused at request time by
+    the new SSRF hook — the spawn-time check would pass but every
+    `send()` would fail.
+    """
+    from src.agents import a2a_backend as a2a_module
+    from src.runtime import developer_mcp_server
+
+    constructed_with: List[dict] = []
+
+    class StubA2A:
+        def __init__(self, name, base_url, auth_header=None,
+                     httpx_transport=None, allow_local=False, **_kw):
+            self.name = name
+            self.base_url = base_url
+            self.allow_local = allow_local
+            constructed_with.append({
+                "base_url": base_url,
+                "allow_local": allow_local,
+            })
+
+        def send(self, session, prompt, run_argv):
+            return "stub"
+
+    monkeypatch.setattr(a2a_module, "A2ABackend", StubA2A)
+    # Reset the singleton so the spawn picks up our stubbed backend.
+    monkeypatch.setattr(developer_mcp_server, "_sub_developer", None)
+
+    res = developer_mcp_server.developer_spawn(
+        backend="a2a",
+        a2a_url="http://127.0.0.1:9999/",
+        allow_local=True,
+    )
+    assert res["ok"] is True
+    assert constructed_with == [{
+        "base_url": "http://127.0.0.1:9999/",
+        "allow_local": True,
+    }]
