@@ -50,6 +50,7 @@ in environments without `a2a-sdk` doesn't fail at import time.
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 from dataclasses import dataclass, field
 from typing import (
     TYPE_CHECKING,
@@ -61,6 +62,18 @@ from typing import (
 from uuid import uuid4
 
 from src.agents.developer import DeveloperError, RunArgvFn
+from src.runtime._ssrf import (
+    _ssrf_check_a2a_url,
+    _ssrf_check_and_resolve_a2a_url,
+)
+
+#: Key under which the per-request hook stashes the IP literal it
+#: resolved + validated. `_SSRFGuardedTransport` pops the value and
+#: rewrites `request.url.host` to it, so the actual TCP connect uses
+#: the *validated* IP — not whatever DNS happens to return at connect
+#: time. Single-resolve sequencing is what closes the DNS-rebind TOCTOU
+#: between the hook's check and the transport's pin.
+_SSRF_PINNED_IP_EXT_KEY = "_ssrf_pinned_ip"
 
 if TYPE_CHECKING:  # pragma: no cover — type-checking only
     from src.agents.developer import Session
@@ -99,10 +112,22 @@ class A2ABackend:
             JWT-shaped, mTLS-via-header) work without renaming.
         httpx_transport: Optional `httpx.AsyncBaseTransport` injected
             into the per-turn `httpx.AsyncClient`. None ⇒ default
-            real-network transport. Tests pass an `httpx.ASGITransport`
-            wrapping PR A's Starlette app to drive a server in-process
-            without binding a port. Stored as `Any` so this module
-            doesn't pull `httpx` into its top-level imports.
+            real-network transport wrapped with `_SSRFGuardedTransport`
+            (IP-pin + redirect re-check). Tests pass an
+            `httpx.ASGITransport` wrapping PR A's Starlette app to
+            drive a server in-process without binding a port; that
+            path skips the IP-pinning wrapper (the ASGI transport
+            doesn't do real DNS or TCP) but the request hook still
+            re-runs `_ssrf_check_a2a_url` on every URL. Stored as
+            `Any` so this module doesn't pull `httpx` into its
+            top-level imports.
+        allow_local: When False (the default), the request hook +
+            transport refuse any URL whose host resolves to a
+            private/loopback/link-local range. True relaxes the
+            IP-range gate (not the scheme/host gates) for tests +
+            local-dev workflows that intentionally point at
+            127.0.0.1. Mirrors and is forwarded from
+            `developer_spawn(allow_local=…)`.
 
     Limitations to flag at use time:
     - Streaming is requested but the response is fully
@@ -134,8 +159,17 @@ class A2ABackend:
     auth_header: Optional[str] = None
     #: `httpx.AsyncBaseTransport` injected per-turn into the AsyncClient.
     #: Typed as `Any` to keep `httpx` lazy at import time. None ⇒ real
-    #: network. Tests pass `httpx.ASGITransport(app=…)`.
+    #: network wrapped with `_SSRFGuardedTransport`. Tests pass
+    #: `httpx.ASGITransport(app=…)`; that path bypasses the IP-pin
+    #: wrapper (the ASGI transport doesn't do real DNS) but still
+    #: gets the per-request SSRF hook.
     httpx_transport: Optional[Any] = None
+    #: When False, the per-request SSRF hook + the IP-pin transport
+    #: refuse any URL whose host resolves to a private/loopback/link-
+    #: local range. True bypasses the IP-range gate (mirrors
+    #: `developer_spawn(allow_local=…)`'s contract for the spawn-time
+    #: guard). Scheme + host-required gates are always enforced.
+    allow_local: bool = False
     #: Remote-allocated `context_id` per foci Session.id. Seeded from
     #: `session.task_slug` on the first turn, then refreshed from the
     #: remote's response (the remote owns context_id allocation; we
@@ -189,9 +223,86 @@ class A2ABackend:
         )
 
         headers = {"Authorization": self.auth_header} if self.auth_header else None
-        client_kwargs: Dict[str, Any] = {"headers": headers}
+
+        # Per-request SSRF hook: re-runs the spawn-time SSRF check on
+        # every outgoing URL AND stashes the validated IP into
+        # `request.extensions[_SSRF_PINNED_IP_EXT_KEY]` so the IP-pin
+        # transport (if installed) connects to that exact IP — closing
+        # the DNS-rebind TOCTOU between validation and connect. The
+        # hook covers two cases the transport alone can't:
+        # (a) any 3xx the SDK follows itself rather than re-dispatching
+        #     through the transport;
+        # (b) the test path (`httpx_transport=…`), where the IP-pin
+        #     transport is bypassed and the hook is the only SSRF gate.
+        allow_local = self.allow_local
+
+        async def _ssrf_request_hook(request: "httpx.Request") -> None:
+            # `_ssrf_check_and_resolve_a2a_url` calls `socket.getaddrinfo`
+            # synchronously. Running it directly inside this `async def`
+            # would block the event loop for the duration of DNS
+            # resolution — typically milliseconds, but a slow or
+            # adversarial DNS server could stretch it into seconds and
+            # starve every other coroutine sharing the loop (other
+            # sessions, the MCP server, runtime heartbeats). Dispatch
+            # through asyncio.to_thread so the resolver runs on the
+            # default executor pool and the loop stays responsive.
+            err, addrs = await asyncio.to_thread(
+                _ssrf_check_and_resolve_a2a_url,
+                str(request.url),
+                allow_local=allow_local,
+            )
+            if err is not None:
+                raise A2ABackendError(
+                    f"a2a request refused by SSRF guard: {err}"
+                )
+            # Stash the first resolved IP so the pinning transport
+            # rewrites the URL to it — single DNS resolve per request,
+            # so a rebound second lookup at connect time can't substitute
+            # a private IP. Skip the stash for IP-literal hosts (no DNS
+            # to rebind on) and for empty addrs (allow_local'd through
+            # an unresolvable host — let httpx fail naturally).
+            host = request.url.host
+            if not host or not addrs:
+                return
+            try:
+                ipaddress.ip_address(host)
+                return  # IP literal — no pinning needed
+            except ValueError:
+                pass
+            request.extensions[_SSRF_PINNED_IP_EXT_KEY] = str(addrs[0])
+
+        client_kwargs: Dict[str, Any] = {
+            "headers": headers,
+            # `follow_redirects=False` is httpx's *current* default but
+            # not a guaranteed-stable contract. Pin it explicitly so a
+            # future maintainer can't silently widen the SSRF surface
+            # by flipping the default — and so the per-request hook
+            # above stays the single backstop for any redirect
+            # processing that happens elsewhere (some SDK clients
+            # implement their own follow loop).
+            "follow_redirects": False,
+            "event_hooks": {"request": [_ssrf_request_hook]},
+        }
         if self.httpx_transport is not None:
+            # Test path (ASGITransport, mocks, etc.). The injected
+            # transport handles its own routing — wrapping it with the
+            # IP-pin transport would be wrong (no real DNS to pin
+            # against). The request hook above still fires for SSRF
+            # re-validation, so a test transport can't accidentally
+            # widen the surface to private hosts unless `allow_local`
+            # is set.
             client_kwargs["transport"] = self.httpx_transport
+        else:
+            # Production: wrap a fresh real-network httpx transport
+            # with `_SSRFGuardedTransport` so the actual TCP connect
+            # uses the IP literal we resolved + validated, not whatever
+            # DNS happens to return at connect time. Closes the DNS-
+            # rebind TOCTOU window that exists between the spawn-time
+            # `_ssrf_check_a2a_url` and the connect inside httpx.
+            client_kwargs["transport"] = _SSRFGuardedTransport(
+                httpx.AsyncHTTPTransport(),
+                allow_local=self.allow_local,
+            )
         async with httpx.AsyncClient(**client_kwargs) as http:
             # Fetch the agent card on the first turn and cache it for
             # subsequent ones. Avoids re-hitting
@@ -361,3 +472,126 @@ def _wrap_with_provenance(text: str, *, source: str) -> str:
         f"{text}\n"
         f"</a2a-peer>"
     )
+
+
+# ---------------------------------------------------------------------------
+# IP-pinning + SSRF re-validating httpx transport
+# ---------------------------------------------------------------------------
+
+
+class _SSRFGuardedTransport:
+    """Wrap an inner httpx transport with SSRF re-validation + IP
+    pinning, closing two defense-in-depth gaps that a spawn-time-only
+    SSRF check leaves open:
+
+    1. **DNS-rebind TOCTOU**. The spawn-time `_ssrf_check_a2a_url`
+       resolves the host once via `socket.getaddrinfo`. By the time
+       httpx connects, an attacker controlling the host's DNS (with
+       a short TTL) can return a private IP. This transport resolves
+       the host itself (using the same `_resolve_to_ips` helper that
+       the spawn-time gate used), pins `request.url.host` to the
+       first resolved IP literal, and lets httpx connect to that IP
+       directly. The `Host:` header keeps the original hostname for
+       vhosting; the `sni_hostname` extension keeps TLS cert
+       validation pointed at the original hostname.
+
+    2. **Redirect bypass**. Even with `follow_redirects=False` (which
+       `A2ABackend._send_async` now sets explicitly), an SDK that
+       implements its own follow loop could chase a 3xx to
+       `http://169.254.169.254/...`. Re-running `_ssrf_check_a2a_url`
+       here on every outgoing request catches that — the request is
+       refused before the inner transport sees it.
+
+    Subclassing isn't strictly necessary (we only delegate to the
+    inner transport's `handle_async_request` and `aclose`); we just
+    duck-type `httpx.AsyncBaseTransport` so the wrapper itself stays
+    importable when httpx is missing.
+    """
+
+    def __init__(self, inner: Any, *, allow_local: bool):
+        self._inner = inner
+        self._allow_local = allow_local
+
+    # `httpx.AsyncClient.__aenter__` calls `await self._transport.__aenter__()`
+    # — so a transport must support the async context-manager protocol.
+    # `httpx.AsyncBaseTransport`'s default impl just returns self / awaits
+    # `aclose`; we duck-type the same shape here to keep httpx import
+    # lazy (matching the pattern in `_send_async`).
+    async def __aenter__(self) -> "_SSRFGuardedTransport":
+        if hasattr(self._inner, "__aenter__"):
+            await self._inner.__aenter__()
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> None:
+        if hasattr(self._inner, "__aexit__"):
+            await self._inner.__aexit__(exc_type, exc_value, traceback)
+        else:
+            await self.aclose()
+
+    async def handle_async_request(self, request: Any) -> Any:
+        # Prefer a pin already produced by the per-request hook (the
+        # production path). Falling back to a self-resolve covers two
+        # edge cases: (a) the transport is constructed standalone
+        # without the hook (e.g. unit tests of the transport itself);
+        # (b) some SDK layer re-dispatches a redirect target through
+        # the transport without re-running event_hooks.
+        pinned_ip = request.extensions.pop(_SSRF_PINNED_IP_EXT_KEY, None)
+        original_host = request.url.host
+        # Capture the port as it appears in the URL so we can rebuild
+        # an explicit Host header (host[:port]) that survives the URL
+        # rewrite. httpx today populates Host from URL.host at Request
+        # build time — before this transport runs — but that's an
+        # internal contract, not a guarantee. Setting the header
+        # ourselves makes the contract explicit and immune to a future
+        # httpx version that regenerates Host at send time.
+        original_port = request.url.port
+
+        if pinned_ip is None:
+            # Self-validate + resolve in a single DNS lookup so
+            # standalone use of the transport still closes the
+            # rebind window inside this method. `getaddrinfo` is sync
+            # — same async-loop concern as the per-request hook —
+            # so dispatch via to_thread to keep the event loop free.
+            err, addrs = await asyncio.to_thread(
+                _ssrf_check_and_resolve_a2a_url,
+                str(request.url),
+                allow_local=self._allow_local,
+            )
+            if err is not None:
+                raise A2ABackendError(
+                    f"a2a request refused by SSRF guard: {err}"
+                )
+            # Skip pinning for IP-literal hosts (no DNS to rebind on)
+            # and for empty addrs (allow_local'd through an
+            # unresolvable host — let the inner transport's connect-
+            # failure path handle it).
+            if original_host and addrs:
+                try:
+                    ipaddress.ip_address(original_host)
+                except ValueError:
+                    pinned_ip = str(addrs[0])
+
+        if pinned_ip is not None and original_host is not None:
+            request.url = request.url.copy_with(host=pinned_ip)
+            # Override SNI so TLS cert validation uses the original
+            # hostname (not the IP literal we just put in the URL).
+            # `httpcore` reads `extensions["sni_hostname"]` and falls
+            # back to URL.host if absent.
+            request.extensions["sni_hostname"] = original_host
+            # Set the Host header explicitly to the original hostname
+            # so the remote sees the correct vhost regardless of
+            # httpx's internal Host-header semantics. Without this
+            # we'd be relying on the implementation detail that httpx
+            # populates Host at Request build time before transports
+            # run; future versions could regenerate it from URL.host
+            # (now the IP literal) and silently break vhosting on the
+            # peer side. Encoded as bytes to match how httpx's
+            # `request.headers` normalises values internally.
+            host_header = original_host
+            if original_port is not None:
+                host_header = f"{original_host}:{original_port}"
+            request.headers["Host"] = host_header
+        return await self._inner.handle_async_request(request)
+
+    async def aclose(self) -> None:
+        await self._inner.aclose()
