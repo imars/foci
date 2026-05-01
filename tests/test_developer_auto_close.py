@@ -9,12 +9,23 @@ Two layers:
   check inside run(), so we don't need to spin up the full runtime.
 """
 
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from src.agents.developer import DeveloperAgent
 from src.runtime.pa_runtime import PARuntime
+
+
+def _mock_graph(return_value):
+    """Phase 3: `PARuntime.run` switched from `graph.invoke` (sync) to
+    `asyncio.run(graph.ainvoke(...))` because `developer_node` is now
+    async and sync `invoke` rejects async nodes. Tests that mock the
+    graph need to mock `ainvoke` (async) instead of `invoke`. This
+    helper builds the right shape so the diff stays mechanical."""
+    graph = MagicMock()
+    graph.ainvoke = AsyncMock(return_value=return_value)
+    return graph
 
 
 @pytest.fixture
@@ -120,8 +131,7 @@ def test_run_closes_developer_session_on_success(tmp_path):
         "llm_stats": {"calls": 1},
         "output_version": 0,
     }
-    rt.graph = MagicMock()
-    rt.graph.invoke.return_value = final_state
+    rt.graph = _mock_graph(final_state)
 
     initial_state = {"task_slug": "my-task", "task_id": "t1", "messages": []}
     result = rt.run(initial_state)
@@ -141,7 +151,7 @@ def test_run_does_not_close_sessions_for_other_tasks(tmp_path):
         "messages": [],
         "llm_stats": {"calls": 1},
     }
-    rt.graph = MagicMock(invoke=MagicMock(return_value=final_state))
+    rt.graph = _mock_graph(final_state)
 
     rt.run({"task_slug": "target-task", "task_id": "t1", "messages": []})
 
@@ -161,7 +171,7 @@ def test_run_skips_close_when_task_slug_unset(tmp_path):
         "messages": [],
         "llm_stats": {"calls": 1},
     }
-    rt.graph = MagicMock(invoke=MagicMock(return_value=final_state))
+    rt.graph = _mock_graph(final_state)
 
     rt.run({"task_id": "t1", "messages": []})
 
@@ -187,7 +197,7 @@ def test_run_archives_session_to_disk_on_success(tmp_path):
         "messages": [],
         "llm_stats": {"calls": 1},
     }
-    rt.graph = MagicMock(invoke=MagicMock(return_value=final_state))
+    rt.graph = _mock_graph(final_state)
 
     rt.run({"task_slug": "my-task", "task_id": "t1", "messages": []})
 

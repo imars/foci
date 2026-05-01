@@ -7,6 +7,7 @@ Hybrid vector + keyword fallback.
 UPDATED: Added emergency loop-breaker in planner_node and _route_next (precautionary redundancy with planner.py).
 Original line count: 382 → updated line count: 402.
 """
+import asyncio
 import os
 import sys
 import json
@@ -155,6 +156,15 @@ class PARuntime:
         # See `_start_developer_mcp_server` for the lifecycle details.
         self.developer_mcp_url: Optional[str] = None
         self.developer_mcp_transport: Optional[str] = None
+        # Phase 3 streaming hook — when set (by `EventEmittingRuntime`),
+        # this is an async callable taking the `developer.send_stream(...)`
+        # async iterator and emitting per-chunk `partial_message` events
+        # to the UI's PR #275 event channel. Returns the concatenated
+        # full text for the developer_node to surface as the AIMessage.
+        # None on bare PARuntime (no UI surface), in which case
+        # `developer_node` falls back to sync `developer.send` via
+        # `asyncio.to_thread`.
+        self.developer_stream_fn: Optional[Any] = None
         self._start_developer_mcp_server()
         self.vector_memory = get_vector_memory()
         self.graph = self._build_graph()
@@ -1344,7 +1354,7 @@ class PARuntime:
 
     # ── Developer ───────────────────────────────────────────────────
 
-    def developer_node(self, state: AgentState) -> Dict[str, Any]:
+    async def developer_node(self, state: AgentState) -> Dict[str, Any]:
         """Dispatch a turn to the DeveloperAgent (Claude Code / OpenClaude
         / OpenCode CLI harness).
 
@@ -1355,6 +1365,23 @@ class PARuntime:
           this is the first dispatch for the task).
         - When `task_slug` is missing, fall back to ephemeral one-shot
           via `invoke()` — no task identity to scope a sticky session to.
+
+        Streaming (Phase 3): when `self.developer_stream_fn` is set
+        (by `EventEmittingRuntime`) AND `streaming.enabled` is true in
+        config, the sticky-session path drives `developer.send_stream`
+        through the stream_fn — every CLI stdout chunk emits a
+        `partial_message` PipelineEvent to the UI as it arrives,
+        coalesced into one streaming bubble by PR #275's
+        `PipelineLog.svelte`. The atomic `agent_message` still fires
+        at end so non-streaming consumers (session persistence,
+        non-SSE clients) see the complete reply. Falls back to sync
+        `developer.send` via `asyncio.to_thread` when streaming is
+        disabled — the event loop stays responsive across the
+        (potentially minute-long) subprocess turn.
+
+        The ephemeral `invoke()` path stays sync (via to_thread) — it's
+        a one-shot helper without a stable session identity to scope
+        UI streaming to.
 
         Working directory: passes `state["workspace_root"]` when set, or
         `state["self_modify_worktree"]` as fallback, so the Developer
@@ -1389,6 +1416,18 @@ class PARuntime:
         else:
             mcp_config = developer_policy.MCP_CONFIG
 
+        # Phase 3 streaming gate: stream_fn is set by
+        # EventEmittingRuntime; bare PARuntime (and tests built via
+        # __new__) leave it None. `_streaming_enabled()` checks the
+        # `streaming.enabled` flag in config.yaml. Both required.
+        stream_fn = getattr(self, "developer_stream_fn", None)
+        try:
+            from src.api.loki_planner import _streaming_enabled
+            streaming_on = _streaming_enabled()
+        except Exception:
+            streaming_on = False
+        use_streaming = stream_fn is not None and streaming_on
+
         if task_slug:
             sid = self.developer.find_or_new(
                 task_slug=task_slug,
@@ -1399,12 +1438,31 @@ class PARuntime:
                 mcp_config=mcp_config,
             )
             try:
-                response = self.developer.send(sid, prompt)
+                if use_streaming:
+                    # Phase 3: stream chunks live via PR #275's event
+                    # channel. The stream_fn awaits the AsyncIterator,
+                    # emits partial_message events per chunk, and
+                    # returns the concatenated full text.
+                    response = await stream_fn(
+                        self.developer.send_stream(sid, prompt),
+                    )
+                else:
+                    # Sync fallback. `to_thread` keeps the event loop
+                    # responsive across the (potentially minute-long)
+                    # subprocess turn — without it, async siblings on
+                    # the same loop stall until the CLI returns.
+                    response = await asyncio.to_thread(
+                        self.developer.send, sid, prompt,
+                    )
             except DeveloperError as e:
                 print(f"⚠️ Developer error: {e}")
                 response = f"Developer agent failed: {e}"
         else:
-            response = self.developer.invoke(
+            # Ephemeral one-shot. Streaming not applicable (no stable
+            # session identity to scope a UI bubble to). Same to_thread
+            # punt as the sync fallback above.
+            response = await asyncio.to_thread(
+                self.developer.invoke,
                 prompt,
                 cwd=cwd,
                 permission_mode=developer_policy.PERMISSION_MODE,
@@ -1683,7 +1741,19 @@ print("Python version:", sys.version)
             f"slug={initial_state.get('task_slug', '?')!r} "
             f"messages={len(_msgs)} "
             f"target_mode={initial_state.get('target_mode') or 'sandbox'}")
-        result = self.graph.invoke(initial_state, config)
+        # Phase 3: `developer_node` is `async def` so the graph
+        # contains async nodes alongside the sync ones. LangGraph's
+        # sync `graph.invoke` raises `TypeError: No synchronous
+        # function provided` when it encounters an async node — must
+        # use `ainvoke` for any graph with async nodes. We wrap with
+        # `asyncio.run` because `self.run` is a sync function called
+        # from a worker thread (via `asyncio.to_thread` in
+        # `EventEmittingRuntime.run_task`); `asyncio.run` creates a
+        # fresh event loop on that thread, which is exactly what we
+        # need. One loop spin-up per pipeline turn (not per LLM
+        # call) — negligible cost. Mixed sync/async nodes work
+        # natively under `ainvoke`; sync nodes get thread-pooled.
+        result = asyncio.run(self.graph.ainvoke(initial_state, config))
         target_filename = result.get("target_filename") or self._get_target_filename(initial_state.get("focus_manifest"), initial_state.get("user_query", ""))
         task_slug = result.get("task_slug") or initial_state.get("task_slug", "")
         sub_project = result.get("sub_project") or initial_state.get("sub_project") or None

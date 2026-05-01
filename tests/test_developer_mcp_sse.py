@@ -20,6 +20,7 @@ where needed.
 
 from __future__ import annotations
 
+import asyncio
 import socket
 import threading
 import time
@@ -28,6 +29,14 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from src.runtime import developer_policy, developer_mcp_server
+
+
+def _call_dev_node(rt, state):
+    """Phase 3: `developer_node` is now `async def`. Tests written
+    pre-Phase-3 call it synchronously; without this adapter the
+    coroutine is never awaited (RuntimeWarning + the body never
+    runs)."""
+    return asyncio.run(rt.developer_node(state))
 from src.runtime.pa_runtime import PARuntime
 
 
@@ -269,7 +278,7 @@ def test_developer_node_uses_stdio_when_no_runtime_url(monkeypatch):
         "task_slug": "alpha",
         "focus_manifest": "build a thing",
     }
-    rt.developer_node(state)
+    _call_dev_node(rt, state)
 
     call = rt.developer.find_or_new.call_args
     assert call.kwargs["mcp_config"] == developer_policy.MCP_CONFIG
@@ -293,7 +302,7 @@ def test_developer_node_uses_sse_when_url_and_transport_set(monkeypatch):
         "task_slug": "alpha",
         "focus_manifest": "build a thing",
     }
-    rt.developer_node(state)
+    _call_dev_node(rt, state)
 
     call = rt.developer.find_or_new.call_args
     cfg = call.kwargs["mcp_config"]
@@ -323,7 +332,7 @@ def test_developer_node_uses_streamable_http_when_transport_set(monkeypatch):
         "task_slug": "alpha",
         "focus_manifest": "build a thing",
     }
-    rt.developer_node(state)
+    _call_dev_node(rt, state)
 
     call = rt.developer.find_or_new.call_args
     cfg = call.kwargs["mcp_config"]
@@ -354,7 +363,7 @@ def test_developer_node_in_process_transport_also_applies_to_ephemeral_invoke(
         "task_slug": None,  # forces ephemeral path
         "focus_manifest": "x",
     }
-    rt.developer_node(state)
+    _call_dev_node(rt, state)
 
     call = rt.developer.invoke.call_args
     cfg = call.kwargs["mcp_config"]
