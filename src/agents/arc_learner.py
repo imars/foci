@@ -265,6 +265,7 @@ class ARCLearner(LearnerAgent):
         "_solve_block_corner_markers_puzzle",
         "_solve_extract_color_bbox_and_fill_down_puzzle",
         "_solve_vertical_symmetric_tile_puzzle",
+        "_solve_place_3x3_blocks_around_markers_puzzle",
         # AUTO-APPLIED-DETECTORS-END
     ]
 
@@ -3312,6 +3313,66 @@ class ARCLearner(LearnerAgent):
                 return cand
         return None
 
+    # Auto-generated Phase-0 detector for the place_3x3_blocks_around_markers op,
+    # applied by LearnerExtender for puzzle ce22a75a.
+    # Each non-zero cell (color 5) becomes the center of a 3x3 block of 1s, truncated to fit grid boundaries. This captures the pattern of expanding points into local regions without changing grid shape.
+    _PLACE_3X3_BLOCKS_AROUND_MARKERS_SEARCH = [
+            {},
+            {
+                    "radius": 2
+            },
+            {
+                    "block_color": 1
+            },
+            {
+                    "block_color": 2
+            },
+            {
+                    "marker_color": 5
+            },
+            {
+                    "marker_color": 3
+            },
+            {
+                    "radius": 1
+            },
+            {
+                    "radius": 3
+            }
+    ]
+
+    def _solve_place_3x3_blocks_around_markers_puzzle(self,
+                                 test_input: List[List[int]],
+                                 train_examples: List[dict]
+                                 ) -> Optional[Dict[str, Any]]:
+        """Auto-generated detector for the place_3x3_blocks_around_markers primitive.
+
+        Enumerates a small search space of plausible params
+        proposed by the LearnerExtender and delegates to
+        _candidate_from_program for training_match validation.
+        """
+        if not train_examples or not test_input or not test_input[0]:
+            return None
+        # Same-shape contract: bail out on shape change.
+        for ex in train_examples:
+            if (len(ex["input"]) != len(ex["output"])
+                    or len(ex["input"][0])
+                    != len(ex["output"][0])):
+                return None
+        for params in self._PLACE_3X3_BLOCKS_AROUND_MARKERS_SEARCH:
+            program = [{
+                "op": "place_3x3_blocks_around_markers",
+                "params": params,
+            }]
+            cand = self._candidate_from_program(
+                program, test_input, train_examples,
+                source="place_3x3_blocks_around_markers_rule_executor",
+                extras={"_params": params},
+            )
+            if cand and cand.get("_training_match"):
+                return cand
+        return None
+
     def _solve_composition_puzzle(self,
                                    test_input: List[List[int]],
                                    train_examples: List[dict]
@@ -3390,6 +3451,7 @@ class ARCLearner(LearnerAgent):
             self._solve_split_merge_puzzle,
             self._solve_periodic_fill_puzzle,
             self._solve_seed_ray_fill_puzzle,
+            self._solve_place_3x3_blocks_around_markers_puzzle,
             self._solve_vertical_symmetric_tile_puzzle,
             self._solve_extract_color_bbox_and_fill_down_puzzle,
             self._solve_block_corner_markers_puzzle,

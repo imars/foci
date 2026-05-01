@@ -1392,6 +1392,22 @@ def _op_vertical_symmetric_tile(grid, params):
     
     return result.astype(np.int64)
 
+
+
+def _op_place_3x3_blocks_around_markers(grid: np.ndarray, params: dict) -> np.ndarray:
+    import numpy as np
+    output = np.zeros_like(grid)
+    markers = (grid != 0).astype(np.int64)
+    
+    for y, x in zip(*np.where(markers)):
+        y0 = max(0, y - 1)
+        y1 = min(grid.shape[0], y + 2)
+        x0 = max(0, x - 1)
+        x1 = min(grid.shape[1], x + 2)
+        output[y0:y1, x0:x1] = 1
+    
+    return output.astype(np.int64)
+
 # ---------------------------------------------------------------------------
 # Dispatcher
 # ---------------------------------------------------------------------------
@@ -1449,6 +1465,8 @@ OPS: Dict[str, Callable[[np.ndarray, Dict[str, Any]], np.ndarray]] = {
     "extract_color_bbox_and_fill_down": _op_extract_color_bbox_and_fill_down,
     # Auto-applied by LearnerExtender for puzzle f25ffba3
     "vertical_symmetric_tile": _op_vertical_symmetric_tile,
+    # Auto-applied by LearnerExtender for puzzle ce22a75a
+    "place_3x3_blocks_around_markers": _op_place_3x3_blocks_around_markers,
 }
 
 
