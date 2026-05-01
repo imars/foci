@@ -412,13 +412,15 @@ class DeveloperAgent:
         self._default_backend = default_backend
         self._timeout = timeout
         self._sessions: Dict[str, Session] = {}
-        # `_turn_seq` is the highest issued sequence number; updated only
-        # by `_next_turn_seq()` (which uses an atomic itertools.count
-        # under the GIL — no lock needed even when concurrent `send()`
-        # calls hit DIFFERENT sessions, where the per-session lock
-        # doesn't apply). Kept as a plain int field too so `_rehydrate`
-        # can compare against existing on-disk `_seq` values and start
-        # the counter above the max.
+        # `_turn_seq_counter` is the actual seq issuer used in `send()`:
+        # `itertools.count(1).__next__` is atomic under the GIL, so it's
+        # safe even for concurrent `send()` calls hitting DIFFERENT
+        # sessions (where the per-session lock doesn't apply). The plain
+        # `_turn_seq` field is the rehydrate baseline — `_rehydrate`
+        # writes the max persisted `_seq` into it, then `__init__`
+        # rebuilds the counter to start above that max. After
+        # construction the counter is the source of truth; `_turn_seq`
+        # is not kept in sync (see `send()`, which doesn't write back).
         self._turn_seq: int = 0
         self._turn_seq_counter: Callable[[], int] = itertools.count(1).__next__
         self._sandbox: Sandbox = sandbox if sandbox is not None else NullSandbox()

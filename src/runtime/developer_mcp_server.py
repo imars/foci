@@ -76,7 +76,7 @@ import socket
 import sys
 import threading
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Union
 from urllib.parse import urlparse
 
 from mcp.server.fastmcp import FastMCP
@@ -747,7 +747,11 @@ def _current_nesting_depth() -> int:
     return max(0, parsed)
 
 
-def _resolve_to_ips(host: str) -> List[ipaddress._BaseAddress]:
+_IPAddress = Union[ipaddress.IPv4Address, ipaddress.IPv6Address]
+_ALLOWED_A2A_SCHEMES: tuple = ("http", "https")
+
+
+def _resolve_to_ips(host: str) -> List[_IPAddress]:
     """Return every IP `host` resolves to, plus the literal if it parses
     as one.
 
@@ -760,7 +764,7 @@ def _resolve_to_ips(host: str) -> List[ipaddress._BaseAddress]:
     a name resolves to mixed public+private records are also caught:
     we check every record returned and refuse if ANY is private.)
     """
-    addrs: List[ipaddress._BaseAddress] = []
+    addrs: List[_IPAddress] = []
     try:
         addrs.append(ipaddress.ip_address(host))
         return addrs  # IP literal — no DNS step needed.
@@ -784,7 +788,7 @@ def _resolve_to_ips(host: str) -> List[ipaddress._BaseAddress]:
     return addrs
 
 
-def _is_local_or_private(ip: ipaddress._BaseAddress) -> bool:
+def _is_local_or_private(ip: _IPAddress) -> bool:
     """True if `ip` falls in any range an SSRF guard should refuse.
 
     Covers the user-stated set (127/8, 10/8, 172.16/12, 192.168/16,
@@ -808,40 +812,45 @@ def _ssrf_check_a2a_url(a2a_url: str, allow_local: bool) -> Optional[str]:
 
     Parses the URL, resolves the host, refuses if any resolved IP falls
     in a private/loopback/link-local/etc. range. `allow_local=True`
-    bypasses the check (for tests + local-dev workflows that intentionally
-    point at 127.0.0.1).
+    relaxes ONLY the IP-range check (so tests + local-dev workflows can
+    target 127.0.0.1) — it does NOT relax the scheme check or the URL-
+    parse check; `file://`, `gopher://`, etc. are refused regardless.
 
-    Refuses non-http(s) schemes too — `file:`, `gopher:`, `ftp:`, etc.
-    are SSRF-adjacent attack surfaces (the underlying httpx client may
-    or may not honor them, but we don't want to find out the hard way).
+    Order of gates:
+    1. Parse + scheme (always enforced — file:// is never an A2A peer).
+    2. Host present (always enforced).
+    3. DNS resolution + IP-range check (skipped under allow_local).
     """
-    if allow_local:
-        return None
     try:
         parsed = urlparse(a2a_url)
     except (ValueError, TypeError) as e:
         return f"could not parse a2a_url={a2a_url!r}: {e}"
-    if parsed.scheme not in ("http", "https"):
+    if parsed.scheme not in _ALLOWED_A2A_SCHEMES:
         return (
             f"refusing a2a_url={a2a_url!r}: scheme {parsed.scheme!r} "
-            f"not in (http, https). A2A peers must be reached over HTTP(S)."
+            f"not in {_ALLOWED_A2A_SCHEMES}. A2A peers must be reached "
+            f"over HTTP(S)."
         )
     host = parsed.hostname
     if not host:
         return f"refusing a2a_url={a2a_url!r}: no host component"
+    if allow_local:
+        return None
+    override_hint = (
+        "Pass allow_local=True to override (e.g. for local development)."
+    )
     addrs = _resolve_to_ips(host)
     if not addrs:
         return (
             f"refusing a2a_url={a2a_url!r}: host {host!r} did not resolve "
-            f"to any IP address. Pass allow_local=True if this is a "
-            f"deliberate local target."
+            f"to any IP address. {override_hint}"
         )
     bad = [ip for ip in addrs if _is_local_or_private(ip)]
     if bad:
         return (
             f"refusing a2a_url={a2a_url!r}: host {host!r} resolves to "
             f"private/loopback/link-local address(es) {[str(ip) for ip in bad]}. "
-            f"Pass allow_local=True to override (e.g. for local development)."
+            f"{override_hint}"
         )
     return None
 

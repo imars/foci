@@ -1327,3 +1327,41 @@ def test_ssrf_check_helper_categorizes_each_user_named_range():
         assert helper(url, allow_local=True) is None, (
             f"{url} should be permitted under allow_local=True"
         )
+
+
+def test_ssrf_check_allow_local_does_not_relax_scheme_check():
+    """`allow_local=True` is documented as relaxing ONLY the IP-range
+    gate, not the scheme gate. `file://`, `gopher://`, `ftp://` etc.
+    must still be refused even with allow_local=True — those are SSRF-
+    adjacent vectors regardless of network-locality intent.
+
+    Pin this contract explicitly: regression on it would silently widen
+    the attack surface for any caller that's enabled allow_local for
+    legitimate localhost development.
+    """
+    helper = developer_mcp_server._ssrf_check_a2a_url
+    non_http_cases = [
+        "file:///etc/passwd",
+        "gopher://example.com/",
+        "ftp://example.com/",
+        "javascript:alert(1)",
+    ]
+    for url in non_http_cases:
+        err = helper(url, allow_local=True)
+        assert err is not None, (
+            f"{url} should be refused even under allow_local=True "
+            f"(scheme check is unconditional)"
+        )
+        assert "scheme" in err.lower(), (
+            f"refusal for {url} should cite scheme; got: {err!r}"
+        )
+
+
+def test_ssrf_check_allow_local_does_not_relax_host_required_check():
+    """A URL with no host component (`http:///foo`) is malformed and
+    must be refused regardless of allow_local — there's nothing to
+    `allow` if the URL has no target."""
+    helper = developer_mcp_server._ssrf_check_a2a_url
+    err = helper("http:///foo", allow_local=True)
+    assert err is not None
+    assert "no host" in err.lower()
