@@ -9,7 +9,6 @@ import os
 import platform
 import shutil
 import subprocess
-from unittest.mock import Mock
 
 import pytest
 
@@ -131,25 +130,39 @@ def test_factory_case_insensitive(monkeypatch):
 
 @pytest.fixture
 def captured(monkeypatch):
-    """Patch subprocess.run and record the actual argv that subprocess
-    received — i.e. after sandbox wrapping."""
+    """Patch subprocess.Popen and record the actual argv that subprocess
+    received — i.e. after sandbox wrapping. Mocks `Popen` (not
+    `subprocess.run`) because `_run` switched to explicit Popen for
+    cancellation support."""
     calls = []
 
-    def fake_run(cmd, *args, **kwargs):
-        calls.append({"argv": list(cmd), "stdin": kwargs.get("input")})
-        result = Mock()
-        result.stdout = f"reply#{len(calls)}"
-        result.stderr = ""
-        result.returncode = 0
-        return result
+    def fake_popen(cmd, *args, **kwargs):
+        record = {"argv": list(cmd), "stdin": None}
+        calls.append(record)
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+        class _FakePopen:
+            returncode = 0
+
+            def communicate(self, input=None, timeout=None):
+                record["stdin"] = input
+                return f"reply#{len(calls)}", ""
+
+            def kill(self):
+                pass
+
+            def wait(self, timeout=None):
+                return 0
+
+        return _FakePopen()
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
     return calls
 
 
 def test_default_agent_uses_null_sandbox(captured):
     """Default DeveloperAgent constructor → NullSandbox → argv unchanged
-    in subprocess.run. Back-compat with everything pre-#sandbox PR."""
+    when handed to the subprocess. Back-compat with everything
+    pre-#sandbox PR."""
     agent = DeveloperAgent()
     sid = agent.new_session()
     agent.send(sid, "hi")
@@ -160,7 +173,7 @@ def test_default_agent_uses_null_sandbox(captured):
 
 def test_agent_with_sandbox_exec_wraps_subprocess_argv(captured):
     """When constructed with SandboxExecBackend, the argv that reaches
-    subprocess.run must start with sandbox-exec + the profile."""
+    the subprocess must start with sandbox-exec + the profile."""
     agent = DeveloperAgent(sandbox=SandboxExecBackend())
     sid = agent.new_session()
     agent.send(sid, "hi")
@@ -180,12 +193,22 @@ def test_error_messages_report_cli_binary_not_sandbox_wrapper(monkeypatch):
     Makes log triage sane."""
     from src.agents.developer import BackendCalledProcessError
 
-    def boom(cmd, *args, **kwargs):
-        raise subprocess.CalledProcessError(
-            returncode=2, cmd=cmd, output="", stderr="oops"
-        )
+    class _BoomPopen:
+        returncode = 2
 
-    monkeypatch.setattr(subprocess, "run", boom)
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def communicate(self, input=None, timeout=None):
+            return "", "oops"
+
+        def kill(self):
+            pass
+
+        def wait(self, timeout=None):
+            return 2
+
+    monkeypatch.setattr(subprocess, "Popen", _BoomPopen)
     agent = DeveloperAgent(sandbox=SandboxExecBackend())
     sid = agent.new_session()
     with pytest.raises(BackendCalledProcessError) as exc_info:

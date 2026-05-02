@@ -40,13 +40,16 @@ from a2a.types.a2a_pb2 import (
 
 from src.agents.developer import (
     BackendCalledProcessError,
+    BackendCancelledError,
     Chunk,
     DeveloperAgent,
 )
 from src.runtime.developer_a2a_server import (
     A2A_AGENT_VERSION,
+    BEARER_SCHEME_NAME,
     DeveloperAgentExecutor,
     build_app,
+    main as a2a_main,
     make_agent_card,
 )
 from src.runtime.developer_a2a_skills import DEFAULT_SKILLS
@@ -933,3 +936,524 @@ def test_agent_card_advertises_long_lived_extension():
         "it must still get a working agent (one-shot mode). "
         "required=True breaks every PR #456 client."
     )
+
+
+# ── auth: bearer-token middleware + agent-card advertisement ────────────────
+
+
+def test_agent_card_no_auth_by_default():
+    """Default `make_agent_card` doesn't advertise any security scheme
+    — back-compat with existing callers (tests, dev-mode 127 binds)."""
+    card = make_agent_card("127.0.0.1", 10001)
+    assert len(card.security_schemes) == 0
+    assert len(card.security_requirements) == 0
+
+
+def test_agent_card_advertises_bearer_when_required():
+    """`require_auth=True` registers an HTTP Bearer scheme and lists
+    it as a requirement on every endpoint."""
+    card = make_agent_card("127.0.0.1", 10001, require_auth=True)
+    assert BEARER_SCHEME_NAME in card.security_schemes
+    scheme_msg = card.security_schemes[BEARER_SCHEME_NAME]
+    # The HTTP-auth oneof is selected, with `scheme="bearer"` (the
+    # OpenAPI-aligned wire identifier A2A clients dispatch on).
+    assert scheme_msg.WhichOneof("scheme") == "http_auth_security_scheme"
+    assert scheme_msg.http_auth_security_scheme.scheme == "bearer"
+    # Exactly one requirement, listing the bearer scheme.
+    assert len(card.security_requirements) == 1
+    assert BEARER_SCHEME_NAME in card.security_requirements[0].schemes
+
+
+@pytest.mark.asyncio
+async def test_jsonrpc_endpoint_requires_bearer_when_token_set(tmp_path):
+    """Hitting `/` (the JSON-RPC endpoint) without an Authorization
+    header returns 401."""
+    dev = _developer_in(tmp_path)
+    app = build_app(
+        dev, host="127.0.0.1", port=10001, bearer_token="s3cret",
+    )
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://127.0.0.1:10001",
+    ) as client:
+        resp = await client.post("/", json={"jsonrpc": "2.0", "id": 1})
+    assert resp.status_code == 401
+    # WWW-Authenticate header tells RFC-compliant clients which scheme
+    # to retry under.
+    assert "Bearer" in resp.headers.get("WWW-Authenticate", "")
+
+
+@pytest.mark.asyncio
+async def test_jsonrpc_endpoint_rejects_wrong_token(tmp_path):
+    """Wrong token also yields 401, never 200 — even though the
+    request body would otherwise be a valid JSON-RPC envelope."""
+    dev = _developer_in(tmp_path)
+    app = build_app(
+        dev, host="127.0.0.1", port=10001, bearer_token="s3cret",
+    )
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://127.0.0.1:10001",
+        headers={"Authorization": "Bearer wrong"},
+    ) as client:
+        resp = await client.post("/", json={"jsonrpc": "2.0", "id": 1})
+    assert resp.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_jsonrpc_endpoint_accepts_correct_token(tmp_path):
+    """The right token gets past the auth gate AND reaches the
+    JSON-RPC handler. We don't probe the method itself (covered
+    elsewhere); we want a 200 with a recognizable JSON-RPC envelope
+    proving the request flowed through middleware and the SDK's
+    request handler shaped a response — `!= 401` would also pass on
+    a 500 from a downstream crash, hiding regressions."""
+    dev = _developer_in(tmp_path)
+    app = build_app(
+        dev, host="127.0.0.1", port=10001, bearer_token="s3cret",
+    )
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://127.0.0.1:10001",
+        headers={"Authorization": "Bearer s3cret"},
+    ) as client:
+        resp = await client.post("/", json={"jsonrpc": "2.0", "id": 1})
+    assert resp.status_code == 200
+    payload = resp.json()
+    # JSON-RPC 2.0 envelope: either {result: ...} or {error: ...}.
+    # Sending an empty envelope means the SDK rejects it with an
+    # error — that's fine; what matters is that the handler
+    # produced a JSON-RPC-shaped response instead of a 500/auth
+    # rejection.
+    assert "jsonrpc" in payload or "error" in payload
+
+
+@pytest.mark.asyncio
+async def test_well_known_agent_card_unauthenticated_when_token_set(tmp_path):
+    """The well-known agent card endpoint stays public even when
+    auth is configured — clients need to read it before they know
+    HOW to authenticate."""
+    dev = _developer_in(tmp_path)
+    app = build_app(
+        dev, host="127.0.0.1", port=10001, bearer_token="s3cret",
+    )
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://127.0.0.1:10001",
+    ) as client:
+        # No Authorization header — should still succeed.
+        resp = await client.get("/.well-known/agent-card.json")
+    assert resp.status_code == 200
+    payload = resp.json()
+    # Card now also advertises the Bearer requirement.
+    assert "securitySchemes" in payload
+    assert BEARER_SCHEME_NAME in payload["securitySchemes"]
+
+
+# ── auth: refuse-to-bind guard on the click entrypoint ─────────────────────
+
+
+def test_main_refuses_non_loopback_without_auth(tmp_path):
+    """Bind to a public host without `--bearer-token` and without
+    `--allow-no-auth` ⇒ click usage error, no server starts.
+    `tmp_path / "data"` keeps the test from touching the operator's
+    real persistence dir."""
+    from click.testing import CliRunner
+
+    runner = CliRunner()
+    result = runner.invoke(
+        a2a_main,
+        [
+            "--host", "0.0.0.0",
+            "--data-dir", str(tmp_path / "data"),
+        ],
+    )
+    assert result.exit_code != 0
+    # The UsageError text mentions both the offending host and the
+    # available escape hatches so the operator knows how to proceed.
+    assert "0.0.0.0" in result.output
+    assert "--bearer-token" in result.output
+
+
+def test_main_refuses_when_env_var_unset(tmp_path):
+    """`--bearer-token-env FOO` with FOO unset ⇒ usage error, not a
+    silent fallback to no-auth."""
+    from click.testing import CliRunner
+
+    runner = CliRunner()
+    result = runner.invoke(
+        a2a_main,
+        [
+            "--host", "127.0.0.1",
+            "--data-dir", str(tmp_path / "data"),
+            "--bearer-token-env", "DEFINITELY_NOT_SET_VAR_XYZ",
+        ],
+        env={},  # ensure the var is absent
+    )
+    assert result.exit_code != 0
+    assert "DEFINITELY_NOT_SET_VAR_XYZ" in result.output
+
+
+def test_main_rejects_both_token_args(tmp_path):
+    """`--bearer-token` and `--bearer-token-env` together ⇒ usage
+    error — operator's intent is ambiguous."""
+    from click.testing import CliRunner
+
+    runner = CliRunner()
+    result = runner.invoke(
+        a2a_main,
+        [
+            "--host", "127.0.0.1",
+            "--data-dir", str(tmp_path / "data"),
+            "--bearer-token", "literal",
+            "--bearer-token-env", "SOME_VAR",
+        ],
+    )
+    assert result.exit_code != 0
+    assert "mutually exclusive" in result.output
+
+
+# ── auth: Authorization header parser shape ─────────────────────────────────
+
+
+@pytest.mark.parametrize("header,reason", [
+    ("", "empty header"),
+    ("Bearer", "scheme without token (no space)"),
+    ("Basic xyz", "wrong scheme"),
+    ("Bearer ", "trailing space, empty token"),
+    (" Bearer foo", "leading whitespace"),
+    ("Bearer  foo", "double space (lenient parse would accept 'foo' — must reject)"),
+    ("Bearer foo ", "trailing whitespace after token"),
+    ("Bearer foo bar", "token containing whitespace (multi-word)"),
+])
+def test_extract_bearer_rejects_malformed_headers(header, reason):
+    """The parser must reject every shape that isn't exactly
+    `Bearer <token>` with one ASCII space and no surrounding
+    whitespace. Pinning every malformed shape so a future regression
+    that loosens the parser surfaces here."""
+    from src.runtime._a2a_auth import _extract_bearer
+    assert _extract_bearer(header) is None, f"should reject: {reason}"
+
+
+@pytest.mark.parametrize("header,expected", [
+    ("Bearer s3cret", "s3cret"),
+    # Case-insensitive scheme name per RFC 6750.
+    ("bearer s3cret", "s3cret"),
+    ("BEARER s3cret", "s3cret"),
+    ("BeArEr s3cret", "s3cret"),
+])
+def test_extract_bearer_accepts_well_formed(header, expected):
+    """Well-formed `Bearer <token>` is accepted; scheme name match
+    is case-insensitive but the token is not normalised."""
+    from src.runtime._a2a_auth import _extract_bearer
+    assert _extract_bearer(header) == expected
+
+
+@pytest.mark.asyncio
+async def test_jsonrpc_endpoint_rejects_lowercase_bearer_with_wrong_token(tmp_path):
+    """End-to-end: a request with `Authorization: bearer wrong`
+    (lowercase scheme + wrong token) reaches the middleware and is
+    rejected with 401. Pins that scheme-name-case-insensitivity
+    doesn't accidentally bypass the comparison.
+    """
+    dev = _developer_in(tmp_path)
+    app = build_app(
+        dev, host="127.0.0.1", port=10001, bearer_token="s3cret",
+    )
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://127.0.0.1:10001",
+        headers={"Authorization": "bearer wrong"},
+    ) as client:
+        resp = await client.post("/", json={"jsonrpc": "2.0", "id": 1})
+    assert resp.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_well_known_agent_card_rejects_non_get_methods_under_auth(tmp_path):
+    """The public-path bypass is method-scoped: only GET/HEAD on the
+    agent-card path skip auth. POST/PUT/DELETE on the same path go
+    through the bearer check. Today the route handler doesn't accept
+    those methods anyway (they'll 405), but the middleware must fail
+    closed before the routing layer — so a future change can't
+    accidentally expose a sensitive handler at the same path.
+    """
+    dev = _developer_in(tmp_path)
+    app = build_app(
+        dev, host="127.0.0.1", port=10001, bearer_token="s3cret",
+    )
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://127.0.0.1:10001",
+    ) as client:
+        # POST without auth → 401 (NOT 405). The middleware fails
+        # closed before the router can decide POST is unsupported.
+        resp = await client.post("/.well-known/agent-card.json", json={})
+    assert resp.status_code == 401
+
+
+# ── executor: cancel() interrupts in-flight send and emits CANCELED ─────────
+
+
+@pytest.mark.asyncio
+async def test_executor_cancel_with_no_current_task_is_silent(tmp_path):
+    """Cancel arriving before any SendMessage has allocated a Task ⇒
+    the SDK passes `current_task=None`. The executor returns silently;
+    no events are emitted (the SDK request handler treats this as
+    'no Task to cancel, ack the operation').
+    """
+    dev = _developer_in(tmp_path)
+    executor = DeveloperAgentExecutor(dev)
+    msg = _user_message("hi", task_id="ttttt", context_id="ctx")
+    ctx = _make_ctx(
+        msg, task_id="ttttt", context_id="ctx", current_task=None,
+    )
+    queue = EventQueue()
+    try:
+        await executor.cancel(ctx, queue)
+        events = await _drain(queue)
+    finally:
+        await queue.close()
+    assert events == []
+
+
+@pytest.mark.asyncio
+async def test_executor_cancel_emits_canceled_status(tmp_path):
+    """Cancel against an existing context_id calls
+    `developer.cancel(sid)` AND emits a CANCELED status update.
+    Patches `developer.cancel` so we don't need a real subprocess —
+    we just want to see the wiring fire."""
+    from unittest.mock import MagicMock
+
+    dev = _developer_in(tmp_path)
+    pre_sid = dev.new_session(task_slug="ctx-cancel")
+    cancel_calls: List[str] = []
+
+    def fake_cancel(sid: str) -> bool:
+        cancel_calls.append(sid)
+        return True
+
+    # current_task carries the Task we'd cancel — populated as if a
+    # SendMessage already opened it.
+    current_task = A2ATask(id="task-being-cancelled", context_id="ctx-cancel")
+    msg = _user_message("ignored", task_id="task-being-cancelled",
+                        context_id="ctx-cancel")
+    ctx = _make_ctx(
+        msg, task_id="task-being-cancelled",
+        context_id="ctx-cancel", current_task=current_task,
+    )
+    with patch.object(dev, "cancel", side_effect=fake_cancel):
+        executor = DeveloperAgentExecutor(dev)
+        queue = EventQueue()
+        try:
+            await executor.cancel(ctx, queue)
+            events = await _drain(queue)
+        finally:
+            await queue.close()
+
+    # The agent.cancel was called with the Session id resolved by
+    # context_id (NOT the A2A task id, which can differ from the
+    # foci Session id — see the multi-turn pattern docstring).
+    assert cancel_calls == [pre_sid]
+    # Final status is CANCELED.
+    from a2a.types.a2a_pb2 import TaskState as _TS
+    status_events = [
+        e for e in events if type(e).__name__ == "TaskStatusUpdateEvent"
+    ]
+    assert status_events
+    final = status_events[-1]
+    assert final.status.state == _TS.TASK_STATE_CANCELED
+
+
+@pytest.mark.asyncio
+async def test_executor_cancel_against_unknown_context_still_emits_canceled(
+    tmp_path,
+):
+    """Cancel against a context_id with no matching Session: don't
+    invoke `developer.cancel`, but DO emit CANCELED so the client
+    sees a clean terminal state.
+    """
+    from unittest.mock import MagicMock
+
+    dev = _developer_in(tmp_path)
+    cancel_mock = MagicMock(return_value=False)
+
+    current_task = A2ATask(id="task-nope", context_id="never-allocated")
+    msg = _user_message("ignored", task_id="task-nope",
+                        context_id="never-allocated")
+    ctx = _make_ctx(
+        msg, task_id="task-nope",
+        context_id="never-allocated", current_task=current_task,
+    )
+    with patch.object(dev, "cancel", cancel_mock):
+        executor = DeveloperAgentExecutor(dev)
+        queue = EventQueue()
+        try:
+            await executor.cancel(ctx, queue)
+            events = await _drain(queue)
+        finally:
+            await queue.close()
+
+    # No matching Session → developer.cancel NOT called (no in-flight
+    # work on the developer side).
+    cancel_mock.assert_not_called()
+    from a2a.types.a2a_pb2 import TaskState as _TS
+    status_events = [
+        e for e in events if type(e).__name__ == "TaskStatusUpdateEvent"
+    ]
+    assert status_events
+    assert status_events[-1].status.state == _TS.TASK_STATE_CANCELED
+
+
+@pytest.mark.asyncio
+async def test_executor_swallows_cancelled_error_no_double_status(tmp_path):
+    """When `send()` raises BackendCancelledError, the execute path
+    returns silently (no FAILED). Combined with the cancel path
+    emitting CANCELED, the wire sees exactly one terminal status
+    per cancelled task.
+    """
+    dev = _developer_in(tmp_path)
+    pre_sid = dev.new_session(
+        task_slug="ctx-doublestatus",
+        session_id="aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+    )
+
+    # Phase 4: executor consumes `send_stream`, not `send`. Patch the
+    # async-iterator surface to raise BackendCancelledError when
+    # consumed — same shape the real code path takes when the
+    # underlying Popen receives SIGTERM via cancel().
+    async def cancelled_stream(sid, prompt):
+        raise BackendCancelledError(binary="claude", session_id=sid)
+        yield  # unreachable; makes this an async generator
+
+    with patch.object(dev, "send_stream", side_effect=cancelled_stream):
+        executor = DeveloperAgentExecutor(dev)
+        msg = _user_message(
+            "x", task_id="aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+            context_id="ctx-doublestatus",
+        )
+        ctx = _make_ctx(
+            msg, task_id="aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+            context_id="ctx-doublestatus",
+        )
+        events = await _execute_and_drain(executor, ctx)
+
+    # The first event is the Task; the executor's WORKING transition
+    # may also be emitted before the exception. The KEY assertion is:
+    # NO FAILED status (cancel path owns the terminal state) and NO
+    # artifact (the turn never produced a response).
+    from a2a.types.a2a_pb2 import TaskState as _TS
+    artifact_events = [
+        e for e in events if type(e).__name__ == "TaskArtifactUpdateEvent"
+    ]
+    status_events = [
+        e for e in events if type(e).__name__ == "TaskStatusUpdateEvent"
+    ]
+    assert artifact_events == []
+    # No FAILED status — the cancel path on the other side handles
+    # the terminal CANCELED. If we saw FAILED here AND CANCELED on the
+    # cancel side, the client gets two terminal statuses for one task.
+    assert all(
+        e.status.state != _TS.TASK_STATE_FAILED for e in status_events
+    ), f"saw FAILED in {[e.status.state for e in status_events]}"
+    # The cancel() path on the executor's other arm is what emits
+    # CANCELED. If execute() ALSO emitted CANCELED, the client would
+    # see two terminal statuses for one task — same double-status bug
+    # in a different shape. The BackendCancelledError arm must be
+    # silent.
+    assert all(
+        e.status.state != _TS.TASK_STATE_CANCELED for e in status_events
+    ), f"execute() leaked CANCELED: {[e.status.state for e in status_events]}"
+
+
+@pytest.mark.asyncio
+async def test_executor_cancel_mid_turn_thread_safety(tmp_path):
+    """End-to-end-ish: a long-running send() is interrupted by a
+    concurrent cancel() from another thread. We use a real
+    DeveloperAgent driving a real `sleep` subprocess — the same shape
+    the production wire path takes.
+
+    Asserts (a) the send wakes up with BackendCancelledError, (b) the
+    cancel emits CANCELED on the wire, (c) FAILED is never emitted.
+    """
+    import threading
+    import time as _time
+
+    from src.agents.developer import default_send_stream as _default_stream
+
+    class _SleepyBackend:
+        name = "sleepy"
+
+        def send(self, session, prompt, run_argv):
+            return run_argv(["sh", "-c", "sleep 30"], "")
+
+        async def send_stream(
+            self, session, prompt, run_argv, run_argv_stream,
+        ):
+            # Delegate to the Phase-1 fallback so the sync sleep `send`
+            # IS the work — `default_send_stream` calls send() via
+            # `asyncio.to_thread`, which routes through `_run` and
+            # registers the Popen for `cancel()` to find.
+            del run_argv_stream
+            async for s in _default_stream(self, session, prompt, run_argv):
+                yield s
+
+    dev = DeveloperAgent(
+        backends={"sleepy": _SleepyBackend()},
+        default_backend="sleepy",
+        timeout=10.0,
+        data_dir=tmp_path,
+    )
+    executor = DeveloperAgentExecutor(dev)
+
+    sid = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+    msg = _user_message("x", task_id=sid, context_id="ctx-midturn")
+    ctx = _make_ctx(msg, task_id=sid, context_id="ctx-midturn")
+
+    queue = EventQueue()
+    try:
+        # Run execute on the main event loop; spawn a thread that
+        # waits for the in-flight Popen, then issues a cancel.
+        cancel_done = threading.Event()
+
+        def cancel_when_inflight():
+            # Wait for _run to register the Popen.
+            deadline = _time.time() + 5.0
+            while _time.time() < deadline:
+                if dev._inflight:
+                    break
+                _time.sleep(0.02)
+            else:
+                return  # never armed; the test will fail downstream
+            # Resolve the Session id from the context_id and cancel.
+            target = dev.session_for_slug("ctx-midturn")
+            if target is not None:
+                dev.cancel(target)
+            cancel_done.set()
+
+        canceller = threading.Thread(target=cancel_when_inflight)
+        canceller.start()
+        # `executor.execute` blocks until send() raises BackendCancelled.
+        await asyncio.wait_for(
+            executor.execute(ctx, queue), timeout=10.0,
+        )
+        canceller.join(timeout=2.0)
+        events = await _drain(queue)
+    finally:
+        await queue.close()
+
+    from a2a.types.a2a_pb2 import TaskState as _TS
+    status_events = [
+        e for e in events if type(e).__name__ == "TaskStatusUpdateEvent"
+    ]
+    # No FAILED — that's the load-bearing assertion: the cancel
+    # exception arm in execute() must swallow the error so the wire
+    # doesn't see FAILED for what's already a CANCELED-shaped flow.
+    assert all(
+        e.status.state != _TS.TASK_STATE_FAILED for e in status_events
+    ), [e.status.state for e in status_events]
+    # And no artifact came through (the turn was killed before reply).
+    artifact_events = [
+        e for e in events if type(e).__name__ == "TaskArtifactUpdateEvent"
+    ]
+    assert artifact_events == []

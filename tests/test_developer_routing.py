@@ -6,7 +6,7 @@ with PARuntime.__new__ and stub the bits the developer_node touches.
 
 import asyncio
 import subprocess
-from unittest.mock import MagicMock, Mock
+from unittest.mock import MagicMock
 
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage
@@ -29,6 +29,33 @@ def _call_dev_node(rt, state):
     boundaries.
     """
     return asyncio.run(rt.developer_node(state))
+
+
+def _make_fake_popen(calls, stdout_factory):
+    """Build a fake `subprocess.Popen` factory that records argv on each
+    call and returns a Popen-shaped object whose `communicate` yields
+    `stdout_factory(call_count)` and a zero exit. `_run` switched from
+    `subprocess.run` to explicit Popen for cancellation support, so
+    these tests mock at the Popen layer."""
+
+    def fake_popen(cmd, *args, **kwargs):
+        calls.append(list(cmd))
+
+        class _FakePopen:
+            returncode = 0
+
+            def communicate(self, input=None, timeout=None):
+                return stdout_factory(len(calls)), ""
+
+            def kill(self):
+                pass
+
+            def wait(self, timeout=None):
+                return 0
+
+        return _FakePopen()
+
+    return fake_popen
 
 
 def _policy_kwargs(**overrides):
@@ -218,16 +245,10 @@ def test_two_ticks_for_same_task_share_one_sticky_session(monkeypatch):
     (turn_count = 2), and the second CLI invocation must use --resume,
     not --session-id."""
     calls = []
-
-    def fake_run(cmd, *args, **kwargs):
-        calls.append(list(cmd))
-        result = Mock()
-        result.stdout = f"reply#{len(calls)}"
-        result.stderr = ""
-        result.returncode = 0
-        return result
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(
+        subprocess, "Popen",
+        _make_fake_popen(calls, lambda n: f"reply#{n}"),
+    )
 
     rt = PARuntime.__new__(PARuntime)
     rt.developer = DeveloperAgent()  # real agent, mocked subprocess
@@ -256,16 +277,10 @@ def test_two_ticks_for_same_task_share_one_sticky_session(monkeypatch):
 def test_two_ticks_for_different_tasks_keep_separate_sessions(monkeypatch):
     """Sanity: different task_slugs must not collide on one session."""
     calls = []
-
-    def fake_run(cmd, *args, **kwargs):
-        calls.append(list(cmd))
-        result = Mock()
-        result.stdout = f"reply#{len(calls)}"
-        result.stderr = ""
-        result.returncode = 0
-        return result
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(
+        subprocess, "Popen",
+        _make_fake_popen(calls, lambda n: f"reply#{n}"),
+    )
 
     rt = PARuntime.__new__(PARuntime)
     rt.developer = DeveloperAgent()
@@ -294,16 +309,9 @@ def test_default_policy_lands_in_cli_argv(monkeypatch):
     --tools, and --disallowedTools — proving the policy actually fires
     against the binary, not just at the Python boundary."""
     calls = []
-
-    def fake_run(cmd, *args, **kwargs):
-        calls.append(list(cmd))
-        result = Mock()
-        result.stdout = "ok"
-        result.stderr = ""
-        result.returncode = 0
-        return result
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(
+        subprocess, "Popen", _make_fake_popen(calls, lambda n: "ok"),
+    )
 
     rt = PARuntime.__new__(PARuntime)
     rt.developer = DeveloperAgent()
@@ -337,16 +345,9 @@ def test_default_policy_lands_in_cli_argv(monkeypatch):
 def test_default_policy_applies_to_ephemeral_path_too(monkeypatch):
     """No task_slug → invoke() path → policy must still apply."""
     calls = []
-
-    def fake_run(cmd, *args, **kwargs):
-        calls.append(list(cmd))
-        result = Mock()
-        result.stdout = "ok"
-        result.stderr = ""
-        result.returncode = 0
-        return result
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(
+        subprocess, "Popen", _make_fake_popen(calls, lambda n: "ok"),
+    )
 
     rt = PARuntime.__new__(PARuntime)
     rt.developer = DeveloperAgent()

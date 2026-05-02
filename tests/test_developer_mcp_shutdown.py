@@ -21,7 +21,6 @@ import os
 import signal
 import subprocess
 import sys
-from unittest.mock import Mock
 
 import pytest
 
@@ -33,23 +32,41 @@ from src.runtime import developer_mcp_server
 
 @pytest.fixture
 def captured(monkeypatch):
-    """Patch subprocess.run so spawn/send don't try to invoke a real CLI.
+    """Patch subprocess.Popen so spawn/send don't try to invoke a real CLI.
 
     Same shape as the fixture in test_developer_mcp.py — duplicated here
     rather than imported because pytest doesn't make fixtures from one
-    test module visible to another by default.
+    test module visible to another by default. Mocks `Popen` because
+    `_run` switched to explicit Popen for cancellation support.
     """
     calls = []
 
-    def fake_run(cmd, *args, **kwargs):
-        calls.append({"argv": list(cmd), "stdin": kwargs.get("input")})
-        result = Mock()
-        result.stdout = f"reply#{len(calls)}"
-        result.stderr = ""
-        result.returncode = 0
-        return result
+    def fake_popen(cmd, *args, **kwargs):
+        record = {"argv": list(cmd), "stdin": None}
+        calls.append(record)
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+        class _FakePopen:
+            returncode = 0
+
+            def communicate(self, input=None, timeout=None):
+                record["stdin"] = input
+                return f"reply#{len(calls)}", ""
+
+            def poll(self):
+                return 0
+
+            def terminate(self):
+                pass
+
+            def kill(self):
+                pass
+
+            def wait(self, timeout=None):
+                return 0
+
+        return _FakePopen()
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
     return calls
 
 

@@ -33,27 +33,46 @@ from src.runtime import developer_mcp_server, developer_policy
 
 @pytest.fixture
 def captured(monkeypatch):
-    """Patch subprocess.run and record every invocation's argv + env.
+    """Patch subprocess.Popen and record every invocation's argv + env.
 
     `env` is captured because the nesting-depth contract (set by
     `DeveloperAgent.send` for sub-sessions) is verified by inspecting
-    the env that reached subprocess.run, not the argv.
+    the env that reached the subprocess, not the argv. Mocks `Popen`
+    rather than `subprocess.run` because `_run` switched to explicit
+    Popen for cancellation support.
     """
     calls = []
 
-    def fake_run(cmd, *args, **kwargs):
-        calls.append({
+    def fake_popen(cmd, *args, **kwargs):
+        record = {
             "argv": list(cmd),
-            "stdin": kwargs.get("input"),
+            "stdin": None,
             "env": kwargs.get("env"),
-        })
-        result = Mock()
-        result.stdout = f"reply#{len(calls)}"
-        result.stderr = ""
-        result.returncode = 0
-        return result
+        }
+        calls.append(record)
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+        class _FakePopen:
+            returncode = 0
+
+            def communicate(self, input=None, timeout=None):
+                record["stdin"] = input
+                return f"reply#{len(calls)}", ""
+
+            def poll(self):
+                return 0
+
+            def terminate(self):
+                pass
+
+            def kill(self):
+                pass
+
+            def wait(self, timeout=None):
+                return 0
+
+        return _FakePopen()
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
     return calls
 
 
@@ -793,14 +812,26 @@ def test_developer_send_surfaces_backend_error_cleanly(
     the MCP tool surfaces it as ok=False without crashing the server."""
     spawn = developer_mcp_server.developer_spawn(task_slug="alpha")
 
-    # Re-patch subprocess.run for THIS call only — the captured
-    # fixture set it earlier; we're overriding to raise.
-    def boom(cmd, *args, **kwargs):
-        raise subprocess.CalledProcessError(
-            returncode=2, cmd=cmd, output="", stderr="bad turn",
-        )
+    # Re-patch subprocess.Popen for THIS call only — the captured
+    # fixture set a happy-path Popen earlier; we override to a Popen
+    # whose communicate returns a non-zero exit (the post-refactor
+    # equivalent of CalledProcessError).
+    class _BoomPopen:
+        returncode = 2
 
-    monkeypatch.setattr(subprocess, "run", boom)
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def communicate(self, input=None, timeout=None):
+            return "", "bad turn"
+
+        def kill(self):
+            pass
+
+        def wait(self, timeout=None):
+            return 2
+
+    monkeypatch.setattr(subprocess, "Popen", _BoomPopen)
     res = developer_mcp_server.developer_send(
         session_id=spawn["session_id"], prompt="x",
     )
@@ -817,10 +848,22 @@ def test_developer_send_surfaces_backend_timeout_cleanly(
     must surface as ok=False without crashing the server."""
     spawn = developer_mcp_server.developer_spawn(task_slug="alpha")
 
-    def slow(cmd, *args, **kwargs):
-        raise subprocess.TimeoutExpired(cmd=cmd, timeout=1.0)
+    class _TimeoutPopen:
+        returncode = None
 
-    monkeypatch.setattr(subprocess, "run", slow)
+        def __init__(self, cmd, *args, **kwargs):
+            self._cmd = cmd
+
+        def communicate(self, input=None, timeout=None):
+            raise subprocess.TimeoutExpired(cmd=self._cmd, timeout=timeout)
+
+        def kill(self):
+            pass
+
+        def wait(self, timeout=None):
+            return -9
+
+    monkeypatch.setattr(subprocess, "Popen", _TimeoutPopen)
     res = developer_mcp_server.developer_send(
         session_id=spawn["session_id"], prompt="x",
     )
