@@ -1502,3 +1502,159 @@ async def test_executor_cancel_mid_turn_thread_safety(tmp_path):
         e for e in events if type(e).__name__ == "TaskArtifactUpdateEvent"
     ]
     assert artifact_events == []
+
+
+# ── Phase 5: end-to-end multi-turn through the SDK's wire surface ──────────
+#
+# The unit tests above pin the executor's per-turn behaviour on synthetic
+# `current_task` state — they prove that GIVEN an INPUT_REQUIRED follow-up
+# context, the executor does the right thing. This e2e test pins the
+# external dependency: that the SDK's request handler + ActiveTask actually
+# assemble that follow-up context on its own when the client reuses
+# `Message.task_id` after a prior turn ended INPUT_REQUIRED.
+#
+# Specifically caught here that the unit tests do NOT cover:
+# - The SDK's `DefaultRequestHandler` finds the existing task in its store
+#   on turn 2 and does NOT reject it (INPUT_REQUIRED ∉ TERMINAL_TASK_STATES).
+# - The SDK's `SimpleRequestContextBuilder` populates `context.current_task`
+#   with the prior INPUT_REQUIRED task on turn 2, which is the signal our
+#   executor reads to enter the `is_followup` branch.
+# - Both turns route to the SAME foci Session (context_id continuity).
+#
+# Driven through the SDK client (`a2a.client.create_client`) rather than
+# `A2ABackend` — A2ABackend deliberately allocates a fresh task_id per turn
+# (see module docstring on `a2a_backend.py`) and never sets
+# `Message.extensions`, so it can't exercise this code path. We use the
+# JSON-RPC transport directly, just over `httpx.ASGITransport` rather than
+# a real port.
+
+
+@pytest.mark.asyncio
+async def test_long_lived_multi_turn_e2e_via_sdk_wire_surface(tmp_path):
+    """Two `SendMessage` requests carrying the same `task_id`, the first
+    opting into long-lived dispatch via `Message.extensions`. Both must
+    reach `execute()` and route to the same foci Session, and each turn
+    must end in INPUT_REQUIRED (sticky on turn 2 even though the second
+    Message omits the URI).
+    """
+    from uuid import uuid4
+
+    from a2a.client import (
+        A2ACardResolver,
+        ClientConfig,
+        create_client,
+    )
+
+    dev = _developer_in(tmp_path)
+    server_send_calls: List[tuple[str, str]] = []
+
+    async def fake_server_stream(sid, prompt):
+        server_send_calls.append((sid, prompt))
+        yield Chunk(text=f"reply-to-{prompt}")
+
+    base_url = "http://127.0.0.1:10001"
+
+    with patch.object(dev, "send_stream", side_effect=fake_server_stream):
+        app = build_app(dev, host="127.0.0.1", port=10001)
+        transport = httpx.ASGITransport(app=app)
+
+        async with httpx.AsyncClient(
+            transport=transport,
+            base_url=base_url,
+            follow_redirects=False,
+        ) as http:
+            resolver = A2ACardResolver(httpx_client=http, base_url=base_url)
+            agent_card = await resolver.get_agent_card()
+            client = await create_client(
+                agent=agent_card,
+                client_config=ClientConfig(streaming=True, httpx_client=http),
+            )
+            try:
+                # ── Turn 1: opt in via Message.extensions ──────────────
+                msg1 = Message(
+                    message_id=uuid4().hex,
+                    role=Role.ROLE_USER,
+                    parts=[Part(text="first turn")],
+                    context_id="ctx-e2e-long-lived",
+                )
+                msg1.extensions.append(LONG_LIVED_EXT_URI)
+
+                turn1_task_id: str | None = None
+                turn1_states: List[int] = []
+                async for chunk in client.send_message(
+                    SendMessageRequest(message=msg1),
+                ):
+                    kind = chunk.WhichOneof("payload")
+                    if kind == "task" and chunk.task.id:
+                        turn1_task_id = chunk.task.id
+                    elif kind == "status_update":
+                        turn1_states.append(chunk.status_update.status.state)
+
+                assert turn1_task_id, (
+                    "no Task event seen on turn 1 — handler didn't allocate a "
+                    "task (or our executor never enqueued one)"
+                )
+                assert turn1_states[-1] == TaskState.TASK_STATE_INPUT_REQUIRED, (
+                    f"turn 1 final status was {turn1_states[-1]} "
+                    f"(history: {turn1_states}); expected INPUT_REQUIRED. "
+                    f"Long-lived opt-in did not engage end-to-end."
+                )
+
+                # ── Turn 2: same task_id, NO extension URI ─────────────
+                # The SDK must look up the existing task by task_id, see
+                # it's interrupted (not terminal), and dispatch a fresh
+                # execute() call with `context.current_task` set to the
+                # prior INPUT_REQUIRED task. Our executor reads that and
+                # stays long-lived. Stickiness is what's pinned here.
+                #
+                # `context_id` carried forward to mirror real long-lived
+                # clients (cf. A2ABackend which sets it on every turn).
+                # The SDK doesn't auto-populate it from the existing
+                # task, so omitting it here would steer the executor's
+                # `find_or_new(task_slug=None, session_id=task_id)` into
+                # the new-session path with a duplicate id — orthogonal
+                # to what this test is pinning.
+                msg2 = Message(
+                    message_id=uuid4().hex,
+                    role=Role.ROLE_USER,
+                    parts=[Part(text="second turn")],
+                    task_id=turn1_task_id,
+                    context_id="ctx-e2e-long-lived",
+                )
+
+                turn2_states: List[int] = []
+                async for chunk in client.send_message(
+                    SendMessageRequest(message=msg2),
+                ):
+                    kind = chunk.WhichOneof("payload")
+                    if kind == "status_update":
+                        turn2_states.append(chunk.status_update.status.state)
+
+                assert turn2_states, (
+                    "turn 2 produced no status updates — the SDK most likely "
+                    "rejected the reused task_id (regression: did "
+                    "INPUT_REQUIRED slip into TERMINAL_TASK_STATES, or did "
+                    "the executor end turn 1 in COMPLETED?)"
+                )
+                assert turn2_states[-1] == TaskState.TASK_STATE_INPUT_REQUIRED, (
+                    f"turn 2 final status was {turn2_states[-1]}; expected "
+                    f"INPUT_REQUIRED. Stickiness invariant broken: a "
+                    f"follow-up message without the URI got downgraded to "
+                    f"one-shot."
+                )
+            finally:
+                await client.close()
+
+    # Both prompts reached the developer in order.
+    assert [p for _, p in server_send_calls] == ["first turn", "second turn"], (
+        f"server saw {server_send_calls}; expected both turns to reach "
+        f"execute() in order"
+    )
+    # Same foci Session for both turns — context_id continuity through the
+    # SDK's task-store lookup, not just task_id pass-through. This is the
+    # property that makes long-lived "one Task = one conversation".
+    server_sids = {sid for sid, _ in server_send_calls}
+    assert len(server_sids) == 1, (
+        f"expected one server-side foci Session for the multi-turn flow, "
+        f"got {server_sids}"
+    )
