@@ -149,6 +149,30 @@ class BackendCancelledError(DeveloperError):
 _CHILD_REAP_GRACE_S: float = 2.0
 
 
+class _SpawningSentinel:
+    """Placeholder registered in `_inflight[session_id]` while a
+    subprocess is being spawned (between `_run`/`_run_stream`'s
+    `_inflight[sid] = SENTINEL` and the actual `Popen()` /
+    `await create_subprocess_exec(...)` returning). A `cancel()` call
+    arriving during the spawn window finds the sentinel rather than a
+    bare `None`, sets `_cancelled[sid]=True`, and returns True. The
+    runner re-checks the flag immediately after spawn completes and
+    SIGTERMs the just-spawned proc instead of running it to
+    completion. Closes the soundness gap where pre-streaming
+    `cancel(sid) is False` meant "no work in flight" but post-
+    streaming could mean "child PID exists but isn't visible to me
+    yet" — a 10-100ms window during `create_subprocess_exec` on
+    macOS.
+    """
+
+    __slots__ = ()
+
+
+#: Singleton sentinel — no per-call allocation, identity comparison
+#: works (`proc is _SPAWNING`).
+_SPAWNING: _SpawningSentinel = _SpawningSentinel()
+
+
 # ---------------------------------------------------------------------------
 # Backends
 # ---------------------------------------------------------------------------
@@ -1092,25 +1116,59 @@ class DeveloperAgent:
         """
         wrapped, env = self._wrap_argv_and_env(argv, cwd, env_extra)
 
-        proc = subprocess.Popen(
-            wrapped,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            cwd=cwd,
-            env=env,
-        )
-        # Register under `_inflight_lock` so a concurrent `cancel()`
-        # either sees the proc and signals it, or runs entirely before
-        # registration and returns False. Critically, only ONE turn per
-        # session_id can be live at any moment (the per-Session lock in
-        # `send()` enforces that), so an existing entry under the same
-        # key would be a bug; we don't guard against it explicitly
-        # because the invariant comes from upstream serialisation.
+        # Eager-flag protocol: register a `_SPAWNING` sentinel BEFORE
+        # spawning so a concurrent `cancel()` arriving during the
+        # Popen() call observes the sentinel rather than nothing. It
+        # sets `_cancelled[sid]=True` and returns True; we re-check
+        # the flag right after Popen returns and SIGTERM the just-
+        # spawned proc instead of running it to completion. Only ONE
+        # turn per session_id can be live at any moment (per-Session
+        # lock in `send()` enforces that), so an existing entry under
+        # the same key would be a bug.
+        if session_id is not None:
+            with self._inflight_lock:
+                self._inflight[session_id] = _SPAWNING
+
+        try:
+            proc = subprocess.Popen(
+                wrapped,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                cwd=cwd,
+                env=env,
+            )
+        except BaseException:
+            # Spawn failed (FileNotFoundError, OSError, ...). Drop
+            # the sentinel and any cancel flag so a stale entry
+            # doesn't poison the next turn for this session. The
+            # original exception still propagates.
+            if session_id is not None:
+                with self._inflight_lock:
+                    self._inflight.pop(session_id, None)
+                    self._cancelled.pop(session_id, None)
+            raise
+
+        # Replace the sentinel with the real Popen and capture any
+        # cancel flag that landed during the spawn window in the same
+        # critical section.
+        cancelled_during_spawn = False
         if session_id is not None:
             with self._inflight_lock:
                 self._inflight[session_id] = proc
+                cancelled_during_spawn = self._cancelled.get(
+                    session_id, False,
+                )
+        if cancelled_during_spawn:
+            # cancel() landed during Popen() — terminate the proc
+            # immediately. The communicate() below will return
+            # quickly with a SIGTERM exit, the finally pops the flag,
+            # and `_run` raises BackendCancelledError as usual.
+            try:
+                proc.terminate()
+            except ProcessLookupError:
+                pass
         try:
             try:
                 stdout, stderr = proc.communicate(
@@ -1198,30 +1256,35 @@ class DeveloperAgent:
         silently — CANCELED was already emitted on the wire by its
         own cancel() handler.
 
-        Known race — wider on the streaming path: a cancel that
-        arrives between subprocess creation and `_inflight`
-        registration observes no entry and returns False, even
-        though a child was just spawned.
-        - For sync `_run` (Popen): the window is microseconds (one
-          dict-assign in Python).
-        - For async `_run_stream`: the window includes
-          `await asyncio.create_subprocess_exec(...)` — typically
-          10-100ms on macOS, can stretch under load. The executor
-          calls cancel() once and emits CANCELED unconditionally;
-          a missed cancel here means the streaming proc continues
-          producing chunks that the executor's already-cancelled
-          state guard discards. Live with the race for now;
-          closing it requires either an eager-flag protocol
-          (set _cancelled before _inflight check) plus stale-
-          flag GC, or moving registration before the await
-          (which precludes Popen-style argv wrapping).
-        Callers that need guaranteed cancellation should retry
-        until True or the task reaches a terminal state.
+        Spawn-window race (closed via `_SPAWNING` sentinel):
+        previously a cancel arriving between subprocess creation and
+        `_inflight` registration observed no entry and returned False
+        — soundness regression on the streaming path where the
+        creation `await asyncio.create_subprocess_exec(...)` is
+        10-100ms wide. Now the runner registers a `_SPAWNING`
+        sentinel BEFORE the spawn await; cancel() sees the sentinel,
+        sets `_cancelled[sid]=True`, and returns True. After the
+        spawn completes the runner re-checks the flag and terminates
+        the just-spawned proc immediately. No stale-flag risk: the
+        runner's finally block always pops `_cancelled[sid]`, and
+        the spawn-failure path (FileNotFoundError, EAGAIN, etc.) has
+        explicit cleanup to drop both `_inflight` and `_cancelled`.
         """
         with self._inflight_lock:
             proc = self._inflight.get(session_id)
             if proc is None:
                 return False
+            # Spawn-in-progress: the runner has registered the
+            # sentinel but the underlying Popen / asyncio Process
+            # hasn't been created yet. Set the cancelled flag and
+            # return True; the runner re-checks the flag right after
+            # spawn completes and terminates the just-spawned proc.
+            # This closes the cancel-before-registration race that
+            # was wider on the streaming path (10-100ms during
+            # `create_subprocess_exec`).
+            if proc is _SPAWNING:
+                self._cancelled[session_id] = True
+                return True
             # Short-circuit: proc already exited but the runner's
             # finally hasn't taken the lock yet to unregister.
             # Without this check, cancel() would set _cancelled=True,
@@ -1332,23 +1395,61 @@ class DeveloperAgent:
           clean state transition.
         """
         wrapped, env = self._wrap_argv_and_env(argv, cwd, env_extra)
-        proc = await asyncio.create_subprocess_exec(
-            *wrapped,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            cwd=cwd,
-            env=env,
-        )
-        # Register in `_inflight` so a concurrent `cancel(session_id)`
-        # call from another thread can SIGTERM the streaming child too,
-        # not just the sync `_run` Popen. Both `subprocess.Popen` and
-        # `asyncio.subprocess.Process` expose a sync `terminate()`, so
-        # cancel() works against either — see `cancel()` for the type
-        # branching that handles the wait/reap differences.
+
+        # Eager-flag protocol — see `_SpawningSentinel` docstring.
+        # Register the sentinel BEFORE the spawn await so a cancel
+        # arriving in the 10-100ms `create_subprocess_exec` window
+        # finds something to set the cancel flag on, instead of
+        # observing nothing and returning False (which would let the
+        # streaming proc run to completion past the user's cancel
+        # intent).
+        if session_id is not None:
+            with self._inflight_lock:
+                self._inflight[session_id] = _SPAWNING
+
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *wrapped,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                cwd=cwd,
+                env=env,
+            )
+        except BaseException:
+            # Spawn failed (FileNotFoundError, OSError, ...). Drop
+            # the sentinel and any cancel flag so a stale entry
+            # doesn't poison the next streaming turn for this
+            # session. Original exception still propagates.
+            if session_id is not None:
+                with self._inflight_lock:
+                    self._inflight.pop(session_id, None)
+                    self._cancelled.pop(session_id, None)
+            raise
+
+        # Replace the sentinel with the real Process and capture any
+        # cancel flag that landed during the spawn window. Both
+        # `subprocess.Popen` and `asyncio.subprocess.Process` expose
+        # a sync `terminate()`, so `cancel()` works against either
+        # — see `cancel()` for the type branching that handles the
+        # wait/reap differences.
+        cancelled_during_spawn = False
         if session_id is not None:
             with self._inflight_lock:
                 self._inflight[session_id] = proc
+                cancelled_during_spawn = self._cancelled.get(
+                    session_id, False,
+                )
+        if cancelled_during_spawn:
+            # cancel() landed during the spawn await — terminate the
+            # just-spawned proc immediately. The yield loop's first
+            # `readline()` will see EOF, the loop exits, the finally
+            # block reads the flag, and `_run_stream` raises
+            # BackendCancelledError as usual.
+            try:
+                proc.terminate()
+            except ProcessLookupError:
+                pass
         # Always close stdin after (optionally) writing — even when
         # `stdin` is empty. Sync `_run` uses `subprocess.run(input=stdin)`
         # which closes stdin via `communicate()` regardless of whether

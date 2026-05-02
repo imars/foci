@@ -2057,56 +2057,71 @@ def test_cancel_after_successful_send_is_noop_with_no_orphaned_state(captured):
     assert out == "reply#2"
 
 
-def test_cancel_during_popen_pre_registration_returns_false(monkeypatch):
-    """Race: cancel arrives while subprocess.Popen() is executing,
-    BEFORE `_inflight[sid] = proc` has registered the new child.
-    Documented as a known race in cancel()'s docstring — the
-    expected behaviour is that cancel() returns False (it can't
-    see the unregistered proc) and `_run` continues to completion.
+def test_cancel_during_popen_pre_registration_now_terminates(monkeypatch):
+    """Eager-flag protocol: cancel arriving while Popen() is in
+    progress (BEFORE `_inflight[sid] = proc`) lands on the
+    `_SPAWNING` sentinel, sets `_cancelled=True`, and returns True.
+    `_run` re-checks the flag after Popen returns and terminates
+    the just-spawned proc — BackendCancelledError, not "ran to
+    completion uninterrupted."
 
-    We exercise the race by having the fake Popen call cancel()
-    DURING `__init__`, BEFORE `_run` writes to `_inflight`.
+    Pre-fix this returned False (no entry in _inflight at the
+    moment of the cancel), proc would run to completion. The fix
+    closes that soundness gap by registering a sentinel before
+    the spawn so cancel always has something to set the flag on.
     """
+    from src.agents.developer import _SPAWNING
+
     cancel_results: list = []
     agent_box: dict = {}
 
     class _RacingPopen:
         def __init__(self, *args, **kwargs):
-            # cancel() runs while the real `_run` body is between
-            # `subprocess.Popen(...)` returning and the `_inflight[sid]
-            # = proc` line. Since we fire from inside __init__, the
-            # registration definitionally hasn't happened yet.
+            # cancel() during Popen() now sees the _SPAWNING sentinel
+            # registered by `_run` BEFORE the spawn. The eager-flag
+            # protocol means cancel returns True (intent recorded);
+            # `_run` re-checks after Popen returns and terminates.
             sid_in_flight = next(
                 iter(agent_box["agent"]._sessions.keys()), None,
             )
             if sid_in_flight is not None:
+                # At this moment the sentinel must be registered.
+                assert (
+                    agent_box["agent"]._inflight.get(sid_in_flight)
+                    is _SPAWNING
+                )
                 cancel_results.append(
                     agent_box["agent"].cancel(sid_in_flight),
                 )
-            self.returncode = 0
+            self.returncode = None  # alive — communicate() flips it
 
         def communicate(self, input=None, timeout=None):
-            return "ok", ""
+            self.returncode = -15  # simulate SIGTERM exit
+            return "", ""
+
+        def terminate(self):
+            self.returncode = -15
 
         def kill(self):
-            pass
+            self.returncode = -9
 
         def wait(self, timeout=None):
-            return 0
+            return self.returncode
 
     monkeypatch.setattr(subprocess, "Popen", _RacingPopen)
     agent = DeveloperAgent()
     agent_box["agent"] = agent
     sid = agent.new_session()
 
-    # send() should still complete successfully — the cancel arrived
-    # too early to interrupt anything.
-    out = agent.send(sid, "x")
-    assert out == "ok"
-    # cancel() saw an empty `_inflight` and returned False.
-    assert cancel_results == [False]
-    # Critically: no stale flag in `_cancelled` from the early cancel.
+    with pytest.raises(BackendCancelledError):
+        agent.send(sid, "x")
+
+    # cancel() landed on the sentinel and returned True (intent
+    # recorded). Pre-fix this would have been False.
+    assert cancel_results == [True]
+    # Registry cleaned up by the runner's finally.
     assert sid not in agent._cancelled
+    assert sid not in agent._inflight
 
 
 def test_popen_filenotfounderror_does_not_leak_inflight(monkeypatch):
@@ -2488,3 +2503,219 @@ async def test_streaming_cancel_after_partial_chunks_yielded(tmp_path):
     assert sid not in agent._inflight
     assert sid not in agent._cancelled
 
+
+
+# ── eager-flag protocol: cancel-during-spawn ────────────────────────────────
+
+
+def test_cancel_during_sync_popen_spawn_terminates_immediately(monkeypatch):
+    """Sync `_run` registers a `_SPAWNING` sentinel BEFORE calling
+    Popen. A cancel that fires DURING Popen() (inside the fake)
+    sees the sentinel, sets `_cancelled=True`, returns True. After
+    Popen returns we re-check the flag and terminate the just-
+    spawned proc immediately, raising BackendCancelledError instead
+    of running it to completion.
+
+    Pre-fix this returned False (no entry in _inflight at the
+    moment of the cancel), proc would run to completion uninterrupted.
+    """
+    from src.agents.developer import _SPAWNING
+
+    agent_box: dict = {}
+    sentinel_was_seen = False
+    terminate_called = False
+
+    class _DuringSpawnPopen:
+        """Fake Popen whose __init__ fires cancel(), letting us
+        observe the eager-flag handshake."""
+        def __init__(self, *args, **kwargs):
+            nonlocal sentinel_was_seen
+            agent = agent_box["agent"]
+            sid = next(iter(agent._sessions))
+            # At this exact moment, _inflight[sid] should be the
+            # spawning sentinel — that's the contract being tested.
+            sentinel_was_seen = (
+                agent._inflight.get(sid) is _SPAWNING
+            )
+            cancel_returned = agent.cancel(sid)
+            agent_box["cancel_returned"] = cancel_returned
+            self.returncode = None  # alive
+
+        def communicate(self, input=None, timeout=None):
+            # _run will call terminate() between Popen returning and
+            # communicate(); after terminate the proc is "killed".
+            self.returncode = -15
+            return "", ""
+
+        def terminate(self):
+            nonlocal terminate_called
+            terminate_called = True
+            self.returncode = -15
+
+        def kill(self):
+            self.returncode = -9
+
+        def wait(self, timeout=None):
+            return self.returncode
+
+    monkeypatch.setattr(subprocess, "Popen", _DuringSpawnPopen)
+    agent = DeveloperAgent()
+    agent_box["agent"] = agent
+    sid = agent.new_session()
+
+    with pytest.raises(BackendCancelledError) as exc_info:
+        agent.send(sid, "x")
+    assert exc_info.value.session_id == sid
+    assert sentinel_was_seen, (
+        "cancel() during Popen() should have observed the _SPAWNING "
+        "sentinel — eager-flag protocol regression"
+    )
+    assert agent_box["cancel_returned"] is True, (
+        "cancel() landing on the sentinel must return True (signalling "
+        "intent), not False"
+    )
+    assert terminate_called, (
+        "_run should re-check the cancel flag after Popen returns and "
+        "terminate the just-spawned proc"
+    )
+    # Registry cleaned up by the runner's finally.
+    assert sid not in agent._inflight
+    assert sid not in agent._cancelled
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_async_spawn_terminates_immediately(
+    monkeypatch, tmp_path,
+):
+    """Async `_run_stream` registers a `_SPAWNING` sentinel BEFORE
+    `await create_subprocess_exec(...)`. A cancel that lands during
+    that await sets `_cancelled=True`; after the spawn we terminate
+    immediately and raise BackendCancelledError.
+
+    This was the headline race the rebase deferred — now closed.
+    """
+    from src.agents.developer import _SPAWNING
+
+    agent_box: dict = {}
+    sentinel_was_seen = False
+    real_exec = asyncio.create_subprocess_exec
+
+    async def slow_exec(*args, **kwargs):
+        nonlocal sentinel_was_seen
+        agent = agent_box["agent"]
+        sid = next(iter(agent._sessions))
+        sentinel_was_seen = agent._inflight.get(sid) is _SPAWNING
+        # Fire cancel from a worker thread (matches production).
+        cancel_returned = await asyncio.to_thread(agent.cancel, sid)
+        agent_box["cancel_returned"] = cancel_returned
+        # Now actually spawn the child. Use a long-sleep so it would
+        # hang if the post-spawn flag check failed.
+        return await real_exec(*args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", slow_exec)
+
+    class _StreamSleepyBackend:
+        name = "stream_sleepy"
+
+        def send(self, session, prompt, run_argv):
+            return run_argv(["sh", "-c", "exec sleep 60"], "")
+
+        async def send_stream(
+            self, session, prompt, run_argv, run_argv_stream,
+        ):
+            del run_argv
+            async for chunk in run_argv_stream(
+                ["sh", "-c", "exec sleep 60"], "",
+            ):
+                yield chunk
+
+    agent = DeveloperAgent(
+        backends={"stream_sleepy": _StreamSleepyBackend()},
+        default_backend="stream_sleepy",
+        timeout=30.0,
+        data_dir=tmp_path,
+    )
+    agent_box["agent"] = agent
+    sid = agent.new_session()
+
+    raised: dict = {}
+    try:
+        async for chunk in agent.send_stream(sid, "x"):
+            raised["chunks_seen"] = raised.get("chunks_seen", 0) + 1
+    except BackendCancelledError as e:
+        raised["err"] = e
+
+    assert sentinel_was_seen, (
+        "cancel() during create_subprocess_exec should have observed "
+        "the _SPAWNING sentinel"
+    )
+    assert agent_box["cancel_returned"] is True, (
+        "cancel() landing on the sentinel must return True"
+    )
+    assert "err" in raised, (
+        f"streaming should raise BackendCancelledError after spawn-"
+        f"window cancel, not run to completion. raised={raised!r}"
+    )
+    assert raised["err"].session_id == sid
+    assert sid not in agent._inflight
+    assert sid not in agent._cancelled
+
+
+def test_spawn_failure_after_eager_cancel_cleans_up(monkeypatch):
+    """If Popen() raises AFTER cancel() set the eager flag (fake
+    spawn fires cancel and then raises), both `_inflight` and
+    `_cancelled` are cleaned up. Otherwise a stale `_cancelled[sid]`
+    would surface as spurious BackendCancelledError on the next
+    legitimate turn for this session."""
+    from src.agents.developer import _SPAWNING
+
+    agent_box: dict = {}
+
+    class _CancelThenRaisePopen:
+        def __init__(self, *args, **kwargs):
+            agent = agent_box["agent"]
+            sid = next(iter(agent._sessions))
+            assert agent._inflight.get(sid) is _SPAWNING
+            agent.cancel(sid)  # sets _cancelled[sid] = True
+            # Now simulate a spawn failure — sync `_run` should
+            # clean up both the sentinel and the flag.
+            raise FileNotFoundError("[Errno 2] not found")
+
+    monkeypatch.setattr(subprocess, "Popen", _CancelThenRaisePopen)
+    agent = DeveloperAgent()
+    agent_box["agent"] = agent
+    sid = agent.new_session()
+
+    with pytest.raises(FileNotFoundError):
+        agent.send(sid, "x")
+    # No phantom Popen registered.
+    assert sid not in agent._inflight
+    # No stale flag — critical: a stale True here would poison
+    # the next legitimate send() for this session.
+    assert sid not in agent._cancelled
+
+    # Sanity: a follow-up turn under a fresh fake Popen runs
+    # cleanly and does NOT see the stale flag.
+    captured_calls = []
+
+    class _NormalPopen:
+        returncode = 0
+
+        def __init__(self, *args, **kwargs):
+            captured_calls.append(args[0] if args else None)
+
+        def communicate(self, input=None, timeout=None):
+            return "ok", ""
+
+        def kill(self):
+            pass
+
+        def wait(self, timeout=None):
+            return 0
+
+    monkeypatch.setattr(subprocess, "Popen", _NormalPopen)
+    out = agent.send(sid, "follow-up")
+    assert out == "ok", (
+        "follow-up turn must not surface BackendCancelledError from a "
+        "stale flag left by the failed spawn"
+    )
