@@ -47,6 +47,8 @@ from src.agents.developer import (
 from src.runtime.developer_a2a_server import (
     A2A_AGENT_VERSION,
     BEARER_SCHEME_NAME,
+    OAUTH2_SCHEME_NAME,
+    OIDC_SCHEME_NAME,
     DeveloperAgentExecutor,
     build_app,
     main as a2a_main,
@@ -1658,3 +1660,596 @@ async def test_long_lived_multi_turn_e2e_via_sdk_wire_surface(tmp_path):
         f"expected one server-side foci Session for the multi-turn flow, "
         f"got {server_sids}"
     )
+
+
+# ── auth: OAuth2 / OIDC agent-card advertisement ────────────────────────────
+
+
+def _oauth2_advertised_only() -> "OAuth2Config":  # type: ignore[name-defined]
+    """An OAuth2 config we can advertise on the card without the
+    validator actually trying to fetch keys. `jwks_path=` pointing at
+    a path that may not exist is fine for advertisement-only tests
+    that never invoke the validator. Test functions using this for
+    middleware also pass a static path the test wrote first.
+    """
+    from pathlib import Path
+
+    from src.runtime._a2a_oauth import OAuth2Config
+
+    return OAuth2Config(
+        issuer="https://idp.example.com/",
+        audience="foci-developer-test",
+        jwks_path=Path("/tmp/fake-jwks-not-loaded.json"),
+        token_url="https://idp.example.com/oauth/token",
+        authorization_url="https://idp.example.com/oauth/authorize",
+        scopes={"a2a:invoke": "Drive the Foci Developer over A2A"},
+    )
+
+
+def test_agent_card_advertises_oauth2_when_configured():
+    """`oauth2_config` registers an OAuth2 scheme with the configured
+    flow URLs + scopes, and adds an "any-of" requirement entry."""
+    cfg = _oauth2_advertised_only()
+    card = make_agent_card("127.0.0.1", 10001, oauth2_config=cfg)
+    # Scheme registered as oauth2_security_scheme in the oneof.
+    assert OAUTH2_SCHEME_NAME in card.security_schemes
+    scheme_msg = card.security_schemes[OAUTH2_SCHEME_NAME]
+    assert scheme_msg.WhichOneof("scheme") == "oauth2_security_scheme"
+    # `authorization_url` is set ⇒ authorization_code flow advertised.
+    ac = scheme_msg.oauth2_security_scheme.flows.authorization_code
+    assert ac.authorization_url == cfg.authorization_url
+    assert ac.token_url == cfg.token_url
+    assert dict(ac.scopes) == cfg.scopes
+    # The requirement entry lists this scheme; scopes appear in the
+    # requirement so a client knows what it must request.
+    assert len(card.security_requirements) == 1
+    req = card.security_requirements[0]
+    assert OAUTH2_SCHEME_NAME in req.schemes
+    assert list(req.schemes[OAUTH2_SCHEME_NAME].list) == ["a2a:invoke"]
+
+
+def test_agent_card_advertises_oauth2_client_credentials_when_no_authz_url():
+    """Token-URL only (no authorization_url) ⇒ client_credentials flow.
+    The most common shape for service-to-service A2A — no human
+    in the loop, just two services swapping a token for an
+    access_token.
+    """
+    from pathlib import Path
+
+    from src.runtime._a2a_oauth import OAuth2Config
+
+    cfg = OAuth2Config(
+        issuer="https://idp.example.com/",
+        audience="foci-developer-test",
+        jwks_path=Path("/tmp/fake-jwks-not-loaded.json"),
+        token_url="https://idp.example.com/oauth/token",
+        scopes={"a2a:invoke": "Drive the Foci Developer over A2A"},
+    )
+    card = make_agent_card("127.0.0.1", 10001, oauth2_config=cfg)
+    scheme = card.security_schemes[OAUTH2_SCHEME_NAME].oauth2_security_scheme
+    cc = scheme.flows.client_credentials
+    assert cc.token_url == cfg.token_url
+    assert dict(cc.scopes) == cfg.scopes
+    # authorization_code flow not populated.
+    assert scheme.flows.authorization_code.token_url == ""
+
+
+def test_agent_card_advertises_openid_connect_when_configured():
+    """`oidc_config` registers an OpenIdConnect scheme whose
+    `open_id_connect_url` echoes the discovery URL the operator
+    advertised — clients then fetch that URL to learn the rest
+    (jwks_uri, token_endpoint, …) themselves.
+    """
+    from src.runtime._a2a_oauth import OIDCConfig
+
+    cfg = OIDCConfig(
+        discovery_url=(
+            "https://idp.example.com/.well-known/openid-configuration"
+        ),
+        audience="foci-developer-test",
+    )
+    card = make_agent_card("127.0.0.1", 10001, oidc_config=cfg)
+    assert OIDC_SCHEME_NAME in card.security_schemes
+    scheme_msg = card.security_schemes[OIDC_SCHEME_NAME]
+    assert scheme_msg.WhichOneof("scheme") == "open_id_connect_security_scheme"
+    assert (
+        scheme_msg.open_id_connect_security_scheme.open_id_connect_url
+        == cfg.discovery_url
+    )
+    # One any-of requirement listing the OIDC scheme.
+    assert len(card.security_requirements) == 1
+    assert OIDC_SCHEME_NAME in card.security_requirements[0].schemes
+
+
+def test_agent_card_bearer_and_oauth2_coexist_as_alternatives():
+    """A server with both static-bearer AND OAuth2 advertises both
+    schemes as separate any-of requirement entries — clients pick
+    whichever one they support.
+    """
+    cfg = _oauth2_advertised_only()
+    card = make_agent_card(
+        "127.0.0.1", 10001, require_auth=True, oauth2_config=cfg,
+    )
+    assert BEARER_SCHEME_NAME in card.security_schemes
+    assert OAUTH2_SCHEME_NAME in card.security_schemes
+    # Two separate requirement entries (any-of), each with one scheme.
+    assert len(card.security_requirements) == 2
+    schemes_in_reqs = [
+        set(r.schemes.keys()) for r in card.security_requirements
+    ]
+    assert {BEARER_SCHEME_NAME} in schemes_in_reqs
+    assert {OAUTH2_SCHEME_NAME} in schemes_in_reqs
+
+
+# ── auth: JWT generation helpers for middleware tests ───────────────────────
+
+
+def _generate_rsa_keypair(kid: str = "test-key-1"):
+    """Return (private_pem_str, jwk_dict) for an RSA test key.
+
+    Spawning a real RSA key per test is slower than a static fixture
+    but keeps the tests self-contained — no checked-in secrets, no
+    coupling to a global fixture's lifetime, no risk of two tests
+    accidentally signing with the same key and shadowing a bug.
+    """
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from jwt.algorithms import RSAAlgorithm
+
+    priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    priv_pem = priv.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    ).decode()
+    jwk = json.loads(RSAAlgorithm.to_jwk(priv.public_key()))
+    jwk["kid"] = kid
+    jwk["alg"] = "RS256"
+    jwk["use"] = "sig"
+    return priv_pem, jwk
+
+
+def _make_jwt(
+    *,
+    private_pem: str,
+    issuer: str,
+    audience: str,
+    kid: str = "test-key-1",
+    expires_in: int = 60,
+    not_before: int = -5,
+    extra_claims: dict | None = None,
+):
+    """Mint a JWT signed with `private_pem` for testing."""
+    import time as _time
+
+    import jwt as _jwt
+
+    now = int(_time.time())
+    payload = {
+        "iss": issuer,
+        "aud": audience,
+        "iat": now,
+        "nbf": now + not_before,
+        "exp": now + expires_in,
+        "sub": "test-user",
+    }
+    if extra_claims:
+        payload.update(extra_claims)
+    return _jwt.encode(
+        payload, private_pem, algorithm="RS256", headers={"kid": kid},
+    )
+
+
+def _jwks_app(jwks_keys, *, issuer: str | None = None, jwks_path: str = "/jwks"):
+    """Build a Starlette app that serves a JWKS document at `jwks_path`
+    and (optionally) an OIDC discovery doc at
+    `/.well-known/openid-configuration`. Used as the ASGI peer for
+    `httpx.ASGITransport` injection in middleware tests.
+
+    Tracks fetch counts so cache-hit assertions can verify the
+    validator only re-fetches on TTL expiry.
+    """
+    from starlette.applications import Starlette
+    from starlette.responses import JSONResponse
+    from starlette.routing import Route
+
+    counts = {"jwks": 0, "discovery": 0}
+
+    async def jwks_endpoint(request):
+        counts["jwks"] += 1
+        return JSONResponse({"keys": jwks_keys})
+
+    routes = [Route(jwks_path, jwks_endpoint)]
+
+    if issuer is not None:
+        async def discovery_endpoint(request):
+            counts["discovery"] += 1
+            # Build the absolute jwks URL the way the SDK / clients
+            # would — same scheme + host as the discovery URL.
+            base = str(request.base_url).rstrip("/")
+            return JSONResponse({
+                "issuer": issuer,
+                "jwks_uri": f"{base}{jwks_path}",
+            })
+        routes.append(Route(
+            "/.well-known/openid-configuration", discovery_endpoint,
+        ))
+
+    return Starlette(routes=routes), counts
+
+
+@pytest.mark.asyncio
+async def test_oauth2_middleware_accepts_valid_jwt(tmp_path):
+    """A request with a valid signed JWT (right issuer, audience,
+    signed by a key in the JWKS) gets past the middleware and
+    reaches the JSON-RPC handler with a 200."""
+    from src.runtime._a2a_oauth import OAuth2Config
+
+    private_pem, jwk = _generate_rsa_keypair()
+    jwks_app, _ = _jwks_app([jwk])
+    issuer = "https://idp.example.com/"
+    audience = "foci-developer-test"
+
+    # Static JWKS file: write the keys to disk so the validator
+    # doesn't need an httpx client. Tests for the HTTP path live
+    # in test_oauth2_oidc_module below.
+    jwks_file = tmp_path / "jwks.json"
+    jwks_file.write_text(json.dumps({"keys": [jwk]}))
+
+    cfg = OAuth2Config(
+        issuer=issuer,
+        audience=audience,
+        jwks_path=jwks_file,
+    )
+    dev = _developer_in(tmp_path)
+    app = build_app(
+        dev, host="127.0.0.1", port=10001, oauth2_config=cfg,
+    )
+    token = _make_jwt(
+        private_pem=private_pem, issuer=issuer, audience=audience,
+    )
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://127.0.0.1:10001",
+        headers={"Authorization": f"Bearer {token}"},
+    ) as client:
+        resp = await client.post("/", json={"jsonrpc": "2.0", "id": 1})
+    assert resp.status_code == 200, resp.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("token_kwargs,reason", [
+    # `expires_in=-300` puts `exp` well outside the 60s clock-skew
+    # leeway PyJWT applies — a smaller negative would be inside the
+    # leeway and silently accepted.
+    ({"expires_in": -300}, "expired token"),
+    ({"audience": "wrong-audience"}, "wrong audience"),
+    ({"issuer": "https://attacker.example.com/"}, "wrong issuer"),
+])
+async def test_oauth2_middleware_rejects_bad_jwts(tmp_path, token_kwargs, reason):
+    """Expired / wrong-audience / wrong-issuer JWTs must each yield
+    401 — never silently accepted, never confused for a different
+    failure shape."""
+    from src.runtime._a2a_oauth import OAuth2Config
+
+    private_pem, jwk = _generate_rsa_keypair()
+    issuer = "https://idp.example.com/"
+    audience = "foci-developer-test"
+    jwks_file = tmp_path / "jwks.json"
+    jwks_file.write_text(json.dumps({"keys": [jwk]}))
+
+    cfg = OAuth2Config(
+        issuer=issuer, audience=audience, jwks_path=jwks_file,
+    )
+    dev = _developer_in(tmp_path)
+    app = build_app(
+        dev, host="127.0.0.1", port=10001, oauth2_config=cfg,
+    )
+    # Build the bad token with overrides on top of the valid baseline.
+    overrides = dict(token_kwargs)
+    bad_token = _make_jwt(
+        private_pem=private_pem,
+        issuer=overrides.pop("issuer", issuer),
+        audience=overrides.pop("audience", audience),
+        **overrides,
+    )
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://127.0.0.1:10001",
+        headers={"Authorization": f"Bearer {bad_token}"},
+    ) as client:
+        resp = await client.post("/", json={"jsonrpc": "2.0", "id": 1})
+    assert resp.status_code == 401, f"{reason}: {resp.text}"
+
+
+@pytest.mark.asyncio
+async def test_oauth2_middleware_rejects_invalid_signature(tmp_path):
+    """A JWT signed with a key NOT in our JWKS must be rejected.
+    Generates two keypairs, advertises only the first in the JWKS,
+    signs the token with the second."""
+    from src.runtime._a2a_oauth import OAuth2Config
+
+    private_pem_real, jwk_real = _generate_rsa_keypair()
+    private_pem_attacker, jwk_attacker = _generate_rsa_keypair()
+    issuer = "https://idp.example.com/"
+    audience = "foci-developer-test"
+
+    # JWKS contains only the real key — but the attacker's JWT is
+    # signed using their own private key. Same `kid` so key lookup
+    # succeeds; signature check fails.
+    jwks_file = tmp_path / "jwks.json"
+    jwks_file.write_text(json.dumps({"keys": [jwk_real]}))
+
+    cfg = OAuth2Config(
+        issuer=issuer, audience=audience, jwks_path=jwks_file,
+    )
+    dev = _developer_in(tmp_path)
+    app = build_app(
+        dev, host="127.0.0.1", port=10001, oauth2_config=cfg,
+    )
+    forged = _make_jwt(
+        private_pem=private_pem_attacker,
+        issuer=issuer,
+        audience=audience,
+    )
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://127.0.0.1:10001",
+        headers={"Authorization": f"Bearer {forged}"},
+    ) as client:
+        resp = await client.post("/", json={"jsonrpc": "2.0", "id": 1})
+    assert resp.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_oidc_middleware_fetches_jwks_from_discovery(tmp_path):
+    """Operator advertises only the OIDC discovery URL. The validator
+    fetches the discovery doc → reads `jwks_uri` → fetches the JWKS,
+    THEN validates a JWT signed with that key."""
+    from src.runtime._a2a_oauth import OIDCConfig
+
+    private_pem, jwk = _generate_rsa_keypair()
+    issuer = "https://idp.example.com/"
+    audience = "foci-developer-test"
+    jwks_app, counts = _jwks_app([jwk], issuer=issuer)
+
+    # Discovery URL points at the fake IdP via ASGI transport.
+    # `httpx.AsyncClient` with the same transport is what we inject
+    # into the validator.
+    idp_client = httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=jwks_app),
+        base_url="http://idp.example.com",
+    )
+
+    cfg = OIDCConfig(
+        discovery_url=(
+            "http://idp.example.com/.well-known/openid-configuration"
+        ),
+        audience=audience,
+    )
+    dev = _developer_in(tmp_path)
+    try:
+        app = build_app(
+            dev,
+            host="127.0.0.1",
+            port=10001,
+            oidc_config=cfg,
+            oauth_httpx_client=idp_client,
+        )
+        token = _make_jwt(
+            private_pem=private_pem, issuer=issuer, audience=audience,
+        )
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://127.0.0.1:10001",
+            headers={"Authorization": f"Bearer {token}"},
+        ) as client:
+            resp = await client.post(
+                "/", json={"jsonrpc": "2.0", "id": 1},
+            )
+        assert resp.status_code == 200, resp.text
+        # The discovery + JWKS endpoints were each hit at least once.
+        assert counts["discovery"] >= 1
+        assert counts["jwks"] >= 1
+    finally:
+        await idp_client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_oidc_jwks_cached_across_requests(tmp_path):
+    """Two consecutive requests must NOT cause two JWKS fetches.
+    The validator's cache holds the keys for 5 min by default."""
+    from src.runtime._a2a_oauth import OIDCConfig
+
+    private_pem, jwk = _generate_rsa_keypair()
+    issuer = "https://idp.example.com/"
+    audience = "foci-developer-test"
+    jwks_app, counts = _jwks_app([jwk], issuer=issuer)
+
+    idp_client = httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=jwks_app),
+        base_url="http://idp.example.com",
+    )
+
+    cfg = OIDCConfig(
+        discovery_url=(
+            "http://idp.example.com/.well-known/openid-configuration"
+        ),
+        audience=audience,
+    )
+    dev = _developer_in(tmp_path)
+    try:
+        app = build_app(
+            dev,
+            host="127.0.0.1",
+            port=10001,
+            oidc_config=cfg,
+            oauth_httpx_client=idp_client,
+        )
+        token = _make_jwt(
+            private_pem=private_pem, issuer=issuer, audience=audience,
+        )
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://127.0.0.1:10001",
+            headers={"Authorization": f"Bearer {token}"},
+        ) as client:
+            r1 = await client.post("/", json={"jsonrpc": "2.0", "id": 1})
+            r2 = await client.post("/", json={"jsonrpc": "2.0", "id": 2})
+        assert r1.status_code == 200
+        assert r2.status_code == 200
+        # Exactly one JWKS fetch + one discovery fetch — cached on
+        # the second call.
+        assert counts["jwks"] == 1, (
+            f"expected exactly one JWKS fetch across two requests, "
+            f"got {counts['jwks']}"
+        )
+        assert counts["discovery"] == 1, (
+            f"expected exactly one discovery fetch, got {counts['discovery']}"
+        )
+    finally:
+        await idp_client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_bearer_and_oauth2_middleware_coexist(tmp_path):
+    """When both static-bearer and OAuth2 are configured, EITHER
+    auth scheme passes the gate. A static token request → 200. A
+    valid JWT request → 200. A neither request → 401."""
+    from src.runtime._a2a_oauth import OAuth2Config
+
+    private_pem, jwk = _generate_rsa_keypair()
+    issuer = "https://idp.example.com/"
+    audience = "foci-developer-test"
+    jwks_file = tmp_path / "jwks.json"
+    jwks_file.write_text(json.dumps({"keys": [jwk]}))
+
+    cfg = OAuth2Config(
+        issuer=issuer, audience=audience, jwks_path=jwks_file,
+    )
+    dev = _developer_in(tmp_path)
+    app = build_app(
+        dev, host="127.0.0.1", port=10001,
+        bearer_token="ops-token", oauth2_config=cfg,
+    )
+    transport = httpx.ASGITransport(app=app)
+
+    # Static bearer path.
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://127.0.0.1:10001",
+        headers={"Authorization": "Bearer ops-token"},
+    ) as client:
+        resp = await client.post("/", json={"jsonrpc": "2.0", "id": 1})
+    assert resp.status_code == 200
+
+    # JWT path.
+    token = _make_jwt(
+        private_pem=private_pem, issuer=issuer, audience=audience,
+    )
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://127.0.0.1:10001",
+        headers={"Authorization": f"Bearer {token}"},
+    ) as client:
+        resp = await client.post("/", json={"jsonrpc": "2.0", "id": 2})
+    assert resp.status_code == 200
+
+    # Neither.
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://127.0.0.1:10001",
+        headers={"Authorization": "Bearer wrong-and-not-a-jwt"},
+    ) as client:
+        resp = await client.post("/", json={"jsonrpc": "2.0", "id": 3})
+    assert resp.status_code == 401
+
+
+# ── auth: refuse-to-bind generalises to any auth scheme ─────────────────────
+
+
+def test_main_refuses_non_loopback_with_no_auth_scheme(tmp_path):
+    """Same fail-closed behaviour as the bearer-only test, but
+    without ANY auth flag set. The refuse-to-bind logic checks
+    "is some auth configured", not "is the bearer-token flag set"
+    so OAuth2 / OIDC count as configured auth.
+    """
+    from click.testing import CliRunner
+
+    runner = CliRunner()
+    result = runner.invoke(
+        a2a_main,
+        [
+            "--host", "0.0.0.0",
+            "--data-dir", str(tmp_path / "data"),
+        ],
+    )
+    assert result.exit_code != 0
+    assert "0.0.0.0" in result.output
+
+
+def test_main_accepts_non_loopback_with_oidc_auth(tmp_path):
+    """Non-loopback bind WITH OIDC configured (no bearer) doesn't
+    trigger the refuse-to-bind. We don't actually start the server
+    (uvicorn would block); patch `uvicorn.run` to a no-op so the
+    click invocation finishes cleanly."""
+    from click.testing import CliRunner
+
+    runner = CliRunner()
+    with patch(
+        "src.runtime.developer_a2a_server.uvicorn.run",
+        return_value=None,
+    ):
+        result = runner.invoke(
+            a2a_main,
+            [
+                "--host", "0.0.0.0",
+                "--data-dir", str(tmp_path / "data"),
+                "--oidc-discovery-url",
+                "https://idp.example.com/.well-known/openid-configuration",
+                "--oidc-audience", "foci-developer-test",
+            ],
+        )
+    assert result.exit_code == 0, result.output
+
+
+def test_main_oauth2_requires_issuer_and_audience(tmp_path):
+    """`--oauth2-jwks-url` without `--oauth2-issuer` / `--oauth2-audience`
+    is a usage error — without them every JWT validates against the
+    empty string."""
+    from click.testing import CliRunner
+
+    runner = CliRunner()
+    result = runner.invoke(
+        a2a_main,
+        [
+            "--host", "127.0.0.1",
+            "--data-dir", str(tmp_path / "data"),
+            "--oauth2-jwks-url", "https://idp.example.com/jwks",
+        ],
+    )
+    assert result.exit_code != 0
+    assert "issuer" in result.output.lower() or "audience" in result.output.lower()
+
+
+def test_main_oauth2_jwks_url_and_path_mutually_exclusive(tmp_path):
+    """`--oauth2-jwks-url` + `--oauth2-jwks-path` together ⇒ usage
+    error (operator's intent is ambiguous)."""
+    from click.testing import CliRunner
+
+    runner = CliRunner()
+    fake_jwks = tmp_path / "jwks.json"
+    fake_jwks.write_text("{\"keys\": []}")
+    result = runner.invoke(
+        a2a_main,
+        [
+            "--host", "127.0.0.1",
+            "--data-dir", str(tmp_path / "data"),
+            "--oauth2-issuer", "https://idp.example.com/",
+            "--oauth2-audience", "foci-developer-test",
+            "--oauth2-jwks-url", "https://idp.example.com/jwks",
+            "--oauth2-jwks-path", str(fake_jwks),
+        ],
+    )
+    assert result.exit_code != 0
+    assert "mutually exclusive" in result.output.lower()

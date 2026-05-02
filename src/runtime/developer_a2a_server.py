@@ -66,10 +66,11 @@ at a glance which sessions came from where.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 from pathlib import Path
-from typing import Optional
+from typing import AsyncIterator, List, Optional
 from uuid import uuid4
 
 import click
@@ -110,6 +111,12 @@ from src.agents.developer import (
     UnknownSessionError,
 )
 from src.runtime._a2a_auth import BearerAuthMiddleware
+from src.runtime._a2a_oauth import (
+    JWTValidator,
+    OAuth2Config,
+    OIDCConfig,
+    build_validator,
+)
 from src.runtime._a2a_push import (
     PushNotificationSSRFError,
     SignedPushNotificationSender,
@@ -506,6 +513,17 @@ A2A_AGENT_VERSION: str = "0.1.0"
 #: tests refer to one canonical name without typos drifting them apart.
 BEARER_SCHEME_NAME: str = "bearer"
 
+#: Key for the OAuth2 scheme under `security_schemes`. Same role as
+#: BEARER_SCHEME_NAME — kept canonical for cross-reference between
+#: server, client, and tests.
+OAUTH2_SCHEME_NAME: str = "oauth2"
+
+#: Key for the OpenID Connect scheme under `security_schemes`. The
+#: spec key is camelCase; we keep the canonical name camelCase so the
+#: agent card's serialized JSON matches what conformant clients
+#: expect under `securitySchemes.openIdConnect`.
+OIDC_SCHEME_NAME: str = "openIdConnect"
+
 
 def make_agent_card(
     host: str,
@@ -515,6 +533,8 @@ def make_agent_card(
     description: Optional[str] = None,
     push_notifications: bool = False,
     require_auth: bool = False,
+    oauth2_config: Optional[OAuth2Config] = None,
+    oidc_config: Optional[OIDCConfig] = None,
 ) -> AgentCard:
     """Build the public agent card for this server.
 
@@ -537,6 +557,13 @@ def make_agent_card(
     HOW to authenticate); the JSON-RPC endpoint is what becomes
     gated. Off by default so existing callers (tests, dev-mode 127
     binds) keep their zero-friction setup.
+
+    `oauth2_config` / `oidc_config` add OAuth2 + OpenID Connect to
+    the advertisement. Multiple schemes coexist as separate entries
+    in `security_requirements` (any-of acceptance — clients pick
+    whichever they support). Wiring more than one is the typical
+    deployment shape: a static bearer token for ops scripts plus
+    OAuth2/OIDC for human users.
     """
     card = AgentCard(
         name=name,
@@ -597,6 +624,39 @@ def make_agent_card(
         # one scheme = "every endpoint requires a Bearer token".
         sr = card.security_requirements.add()
         sr.schemes[BEARER_SCHEME_NAME].list.extend([])
+    if oauth2_config is not None:
+        oauth2 = card.security_schemes[OAUTH2_SCHEME_NAME].oauth2_security_scheme
+        # Each operator-configured flow URL surfaces as one entry
+        # under `flows`. We don't try to advertise every possible
+        # flow — only what the operator actually exposes. A client
+        # reads the flow it knows how to drive; missing flows mean
+        # "not supported here, try another scheme".
+        if oauth2_config.authorization_url:
+            ac = oauth2.flows.authorization_code
+            ac.authorization_url = oauth2_config.authorization_url
+            if oauth2_config.token_url:
+                ac.token_url = oauth2_config.token_url
+            for scope_name, scope_desc in oauth2_config.scopes.items():
+                ac.scopes[scope_name] = scope_desc
+        elif oauth2_config.token_url:
+            # Token-URL only ⇒ client_credentials. The two-leg flow
+            # for service-to-service callers — the most common shape
+            # for agent-to-agent calls (no human in the loop).
+            cc = oauth2.flows.client_credentials
+            cc.token_url = oauth2_config.token_url
+            for scope_name, scope_desc in oauth2_config.scopes.items():
+                cc.scopes[scope_name] = scope_desc
+        sr = card.security_requirements.add()
+        sr.schemes[OAUTH2_SCHEME_NAME].list.extend(
+            sorted(oauth2_config.scopes.keys()),
+        )
+    if oidc_config is not None:
+        oidc = card.security_schemes[OIDC_SCHEME_NAME].open_id_connect_security_scheme
+        # The discovery URL goes on the wire verbatim; the client
+        # reads it to fetch jwks_uri / token_endpoint / etc.
+        oidc.open_id_connect_url = oidc_config.discovery_url
+        sr = card.security_requirements.add()
+        sr.schemes[OIDC_SCHEME_NAME].list.extend([])
     return card
 
 
@@ -616,6 +676,9 @@ def build_app(
     push_httpx_client: Optional[httpx.AsyncClient] = None,
     push_allow_local: bool = False,
     bearer_token: Optional[str] = None,
+    oauth2_config: Optional[OAuth2Config] = None,
+    oidc_config: Optional[OIDCConfig] = None,
+    oauth_httpx_client: Optional[httpx.AsyncClient] = None,
 ) -> Starlette:
     """Wire `DeveloperAgent` → executor → request handler → routes →
     Starlette. Returned app is what `uvicorn.run` mounts.
@@ -656,11 +719,28 @@ def build_app(
     requirement. None ⇒ no middleware is wired and the card stays
     unauthenticated — back-compat for tests and operators who keep
     the server bound to 127.0.0.1.
+
+    `oauth2_config` / `oidc_config` add OAuth2 / OpenID Connect JWT
+    validation alongside (or instead of) the static bearer. The
+    middleware tries each configured validator in turn so a server
+    can accept BOTH a static token (ops scripts) and JWTs (human
+    users) at once.
+
+    `oauth_httpx_client` lets tests inject an `httpx.AsyncClient`
+    whose ASGI transport routes JWKS / OIDC discovery fetches to a
+    fake IdP. Production allocates one wrapped with
+    `_SSRFGuardedTransport` (DNS-rebind defense + IP pinning) so
+    a misconfigured discovery URL pointing at RFC1918 / cloud-metadata
+    is refused. Closed on Starlette lifespan shutdown so the
+    connection pool doesn't leak; injected (test) clients are caller-
+    managed and NOT closed by the lifespan.
     """
     agent_card = make_agent_card(
         host, port,
         push_notifications=enable_push_notifications,
         require_auth=bearer_token is not None,
+        oauth2_config=oauth2_config,
+        oidc_config=oidc_config,
     )
     push_config_store = None
     push_sender = None
@@ -698,15 +778,109 @@ def build_app(
         push_config_store=push_config_store,
         push_sender=push_sender,
     )
+    # OAuth2 / OIDC validator wiring. Allocate the httpx client for
+    # JWKS / discovery fetches alongside the validator so the
+    # validator and its transport share a lifetime — closed via the
+    # lifespan handler below. When `oauth_httpx_client` is injected
+    # (test path), reuse it as-is and do NOT close it; the caller
+    # owns its lifetime.
+    oauth_client_owned: Optional[httpx.AsyncClient] = None
+    jwt_validator: Optional[JWTValidator] = None
+    oauth_client_for_validator: Optional[httpx.AsyncClient] = None
+    needs_oauth_http = (
+        (oauth2_config is not None and oauth2_config.jwks_url is not None)
+        or oidc_config is not None
+    )
+    if oauth2_config is not None or oidc_config is not None:
+        if needs_oauth_http:
+            if oauth_httpx_client is not None:
+                oauth_client_for_validator = oauth_httpx_client
+            else:
+                oauth_client_owned = httpx.AsyncClient(
+                    transport=_SSRFGuardedTransport(
+                        httpx.AsyncHTTPTransport(),
+                        # JWKS / discovery URLs must NOT live in
+                        # private ranges in production — that's a
+                        # cloud-metadata SSRF / mis-config footgun.
+                        # No `--allow-local-oauth-jwks` escape hatch
+                        # in this PR (out of scope; tests inject the
+                        # client directly).
+                        allow_local=False,
+                        error_factory=_OAuthHTTPSSRFError,
+                    ),
+                )
+                oauth_client_for_validator = oauth_client_owned
+        jwt_validator = build_validator(
+            oauth2=oauth2_config,
+            oidc=oidc_config,
+            http_client=oauth_client_for_validator,
+        )
+
+    # Track every httpx client we OWN so the lifespan handler can
+    # close them on shutdown. Injected clients (push_httpx_client,
+    # oauth_httpx_client) are caller-managed and stay out of this
+    # list. Push sender's allocated client is recovered after the
+    # `DefaultRequestHandler` is built — the `_find_push_sender`
+    # walk happens below.
+    owned_httpx_clients: List[httpx.AsyncClient] = []
+    if oauth_client_owned is not None:
+        owned_httpx_clients.append(oauth_client_owned)
+
     routes = []
     routes.extend(create_agent_card_routes(agent_card))
     routes.extend(create_jsonrpc_routes(handler, rpc_url))
     middleware = []
-    if bearer_token is not None:
+    if bearer_token is not None or jwt_validator is not None:
         middleware.append(
-            Middleware(BearerAuthMiddleware, token=bearer_token),
+            Middleware(
+                BearerAuthMiddleware,
+                static_token=bearer_token,
+                jwt_validator=jwt_validator,
+            ),
         )
-    return Starlette(routes=routes, middleware=middleware)
+
+    @contextlib.asynccontextmanager
+    async def lifespan(app_: Starlette) -> AsyncIterator[None]:
+        # Starlette 1.0 dropped `add_event_handler`; lifespan is the
+        # current pattern. Yield once after startup work (none here),
+        # then run shutdown cleanup before returning. Closing each
+        # owned httpx client releases its connection pool — important
+        # under uvicorn graceful-shutdown so the process doesn't
+        # warn about unclosed sockets, and important under tests
+        # using ASGITransport so the next test's transport doesn't
+        # see a dangling connection.
+        try:
+            yield
+        finally:
+            for client in owned_httpx_clients:
+                with contextlib.suppress(Exception):
+                    await client.aclose()
+
+    app = Starlette(
+        routes=routes, middleware=middleware, lifespan=lifespan,
+    )
+    # Push sender's httpx client (when it allocated one — i.e.,
+    # `push_httpx_client` was None) is owned by us too. Reach back
+    # into the request handler to find it and add to the cleanup
+    # list. This mirrors `_find_push_sender`'s post-build pattern
+    # but at the build_app level so `main()` doesn't need its own
+    # shutdown wiring.
+    if enable_push_notifications and push_httpx_client is None:
+        sender = _find_push_sender(app)
+        if sender is not None:
+            owned_httpx_clients.append(sender._client)
+    # Stash the OAuth httpx client on the app for tests that want to
+    # assert against it. Naming with an underscore signals internal.
+    app.state._foci_oauth_http_client = oauth_client_for_validator
+    return app
+
+
+class _OAuthHTTPSSRFError(RuntimeError):
+    """Raised by the SSRF-guarded transport when the OAuth2/OIDC
+    httpx client tries to reach a refused URL (RFC1918, loopback,
+    cloud-metadata). Surfaces inside the validator as a JWKS-fetch
+    failure → 401.
+    """
 
 
 # ---------------------------------------------------------------------------
@@ -741,6 +915,86 @@ def _resolve_bearer_token(
             )
         return token
     return None
+
+
+def _resolve_oauth2_config(
+    *,
+    issuer: Optional[str],
+    audience: Optional[str],
+    jwks_url: Optional[str],
+    jwks_path: Optional[Path],
+    token_url: Optional[str],
+    authorization_url: Optional[str],
+) -> Optional[OAuth2Config]:
+    """Build an `OAuth2Config` from CLI flags.
+
+    Returns None when no OAuth2 flag is set. Raises a click.UsageError
+    on inconsistent combinations (jwks-url + jwks-path; missing
+    issuer/audience).
+    """
+    any_oauth_flag = any(
+        v is not None
+        for v in (
+            issuer, audience, jwks_url, jwks_path,
+            token_url, authorization_url,
+        )
+    )
+    if not any_oauth_flag:
+        return None
+    if jwks_url is not None and jwks_path is not None:
+        raise click.UsageError(
+            "--oauth2-jwks-url and --oauth2-jwks-path are mutually "
+            "exclusive; pick one."
+        )
+    if jwks_url is None and jwks_path is None:
+        raise click.UsageError(
+            "OAuth2 validation requires --oauth2-jwks-url or "
+            "--oauth2-jwks-path."
+        )
+    if not issuer:
+        raise click.UsageError(
+            "--oauth2-issuer is required when OAuth2 flags are set."
+        )
+    if not audience:
+        raise click.UsageError(
+            "--oauth2-audience is required when OAuth2 flags are set."
+        )
+    return OAuth2Config(
+        issuer=issuer,
+        audience=audience,
+        jwks_url=jwks_url,
+        jwks_path=jwks_path,
+        token_url=token_url,
+        authorization_url=authorization_url,
+    )
+
+
+def _resolve_oidc_config(
+    *,
+    discovery_url: Optional[str],
+    audience: Optional[str],
+) -> Optional[OIDCConfig]:
+    """Build an `OIDCConfig` from CLI flags.
+
+    Returns None when no OIDC flag is set. Refuses
+    `--oidc-discovery-url` without `--oidc-audience` (the discovery
+    doc doesn't carry audience info; we'd validate every JWT against
+    the empty string otherwise).
+    """
+    if discovery_url is None and audience is None:
+        return None
+    if discovery_url is None:
+        raise click.UsageError(
+            "--oidc-audience requires --oidc-discovery-url."
+        )
+    if not audience:
+        raise click.UsageError(
+            "--oidc-discovery-url requires --oidc-audience."
+        )
+    return OIDCConfig(
+        discovery_url=discovery_url,
+        audience=audience,
+    )
 
 
 @click.command()
@@ -837,10 +1091,86 @@ def _resolve_bearer_token(
     is_flag=True,
     default=False,
     help=(
-        "Escape hatch: bind to a non-loopback host without a bearer "
-        "token. Off by default — the server refuses to bind 0.0.0.0 "
-        "unauthenticated. Only use for short-lived local testing on a "
-        "trusted network."
+        "Escape hatch: bind to a non-loopback host without any auth "
+        "scheme configured. Off by default — the server refuses to "
+        "bind 0.0.0.0 with no bearer/OAuth2/OIDC. Only use for "
+        "short-lived local testing on a trusted network."
+    ),
+)
+@click.option(
+    "--oauth2-issuer",
+    default=None,
+    help=(
+        "OAuth2 token issuer URL (the `iss` claim the validator "
+        "checks every JWT against). Required when --oauth2-jwks-url "
+        "or --oauth2-jwks-path is set; comes from --oidc-discovery-url "
+        "automatically otherwise."
+    ),
+)
+@click.option(
+    "--oauth2-audience",
+    default=None,
+    help=(
+        "OAuth2 audience (`aud` claim) the validator requires on "
+        "every JWT. Required when any OAuth2 / OIDC flag is set."
+    ),
+)
+@click.option(
+    "--oauth2-jwks-url",
+    default=None,
+    help=(
+        "URL of the OAuth2 issuer's JWKS endpoint. The validator "
+        "fetches signing keys from here on demand and caches them "
+        "with a 5-min TTL. Mutually exclusive with --oauth2-jwks-path "
+        "and --oidc-discovery-url."
+    ),
+)
+@click.option(
+    "--oauth2-jwks-path",
+    default=None,
+    type=click.Path(path_type=Path),
+    help=(
+        "Path to a static JWKS JSON file (air-gapped / test mode). "
+        "Mutually exclusive with --oauth2-jwks-url and "
+        "--oidc-discovery-url."
+    ),
+)
+@click.option(
+    "--oauth2-token-url",
+    default=None,
+    help=(
+        "OAuth2 token endpoint URL. Advertised on the agent card so "
+        "clients know where to obtain a token; not used for "
+        "validation. Optional."
+    ),
+)
+@click.option(
+    "--oauth2-authorization-url",
+    default=None,
+    help=(
+        "OAuth2 authorization endpoint URL (authorization-code flow). "
+        "Advertised on the agent card. Optional — without it the "
+        "card advertises the client-credentials flow shape if "
+        "--oauth2-token-url is set."
+    ),
+)
+@click.option(
+    "--oidc-discovery-url",
+    default=None,
+    help=(
+        "Full URL of an OpenID Connect discovery document (e.g. "
+        "https://idp.example.com/.well-known/openid-configuration). "
+        "Issuer and JWKS URI are read from the doc. Mutually "
+        "exclusive with --oauth2-jwks-url / --oauth2-jwks-path."
+    ),
+)
+@click.option(
+    "--oidc-audience",
+    default=None,
+    help=(
+        "Audience the OIDC validator requires on every JWT. Required "
+        "when --oidc-discovery-url is set (the discovery doc doesn't "
+        "carry audience info)."
     ),
 )
 def main(
@@ -853,21 +1183,50 @@ def main(
     bearer_token: Optional[str],
     bearer_token_env: Optional[str],
     allow_no_auth: bool,
+    oauth2_issuer: Optional[str],
+    oauth2_audience: Optional[str],
+    oauth2_jwks_url: Optional[str],
+    oauth2_jwks_path: Optional[Path],
+    oauth2_token_url: Optional[str],
+    oauth2_authorization_url: Optional[str],
+    oidc_discovery_url: Optional[str],
+    oidc_audience: Optional[str],
 ) -> None:
     """Run the Foci Developer A2A server."""
     logging.basicConfig(level=logging.INFO)
     token = _resolve_bearer_token(bearer_token, bearer_token_env)
-    # Refuse-to-bind: non-loopback without auth is a footgun (anyone on
-    # the network drives the Developer). The escape hatch exists for
-    # CI / local-dev sandboxes; the default is to fail closed.
-    # `::1` is IPv6 loopback. `localhost` is allowed as a convenience
-    # for IPv4/IPv6-dual-stack dev workflows; operators with a
-    # hostile /etc/hosts have already lost the machine.
-    if host not in {"127.0.0.1", "::1", "localhost"} and token is None:
+    oauth2_cfg = _resolve_oauth2_config(
+        issuer=oauth2_issuer,
+        audience=oauth2_audience,
+        jwks_url=oauth2_jwks_url,
+        jwks_path=oauth2_jwks_path,
+        token_url=oauth2_token_url,
+        authorization_url=oauth2_authorization_url,
+    )
+    oidc_cfg = _resolve_oidc_config(
+        discovery_url=oidc_discovery_url,
+        audience=oidc_audience,
+    )
+    if oauth2_cfg is not None and oidc_cfg is not None:
+        raise click.UsageError(
+            "OAuth2 and OIDC flags are mutually exclusive — use "
+            "OIDC's discovery URL OR explicit OAuth2 flags, not both."
+        )
+    auth_configured = (
+        token is not None or oauth2_cfg is not None or oidc_cfg is not None
+    )
+    # Refuse-to-bind: non-loopback without ANY auth scheme is a footgun
+    # (anyone on the network drives the Developer). The escape hatch
+    # exists for CI / local-dev sandboxes; the default is to fail
+    # closed. `::1` is IPv6 loopback. `localhost` is allowed as a
+    # convenience for IPv4/IPv6-dual-stack dev workflows; operators
+    # with a hostile /etc/hosts have already lost the machine.
+    if host not in {"127.0.0.1", "::1", "localhost"} and not auth_configured:
         if not allow_no_auth:
             raise click.UsageError(
-                f"refusing to bind {host!r} without a bearer token. "
-                f"Set --bearer-token / --bearer-token-env, or pass "
+                f"refusing to bind {host!r} without an auth scheme. "
+                f"Set --bearer-token / --bearer-token-env, or "
+                f"--oauth2-* / --oidc-discovery-url, or pass "
                 f"--allow-no-auth to opt into unauthenticated binding."
             )
         logger.warning(
@@ -877,6 +1236,9 @@ def main(
         )
     developer = DeveloperAgent(data_dir=data_dir)
     default_cwd = str(cwd) if cwd is not None else None
+    # `build_app` now owns the lifespan wiring for any httpx clients
+    # it allocates (OAuth2 JWKS / OIDC discovery + push-notification
+    # sender). `main()` just runs the resulting app.
     app = build_app(
         developer,
         host=host,
@@ -885,23 +1247,16 @@ def main(
         enable_push_notifications=enable_push_notifications,
         push_allow_local=allow_local_push_webhooks,
         bearer_token=token,
+        oauth2_config=oauth2_cfg,
+        oidc_config=oidc_cfg,
     )
-    if enable_push_notifications:
-        # `build_app` allocated a wrapped httpx client for the push
-        # sender. Reach into the request handler to find it so we can
-        # close it on Starlette shutdown without leaking the
-        # connection pool. Starlette's `add_event_handler("shutdown")`
-        # is the stable lifecycle hook; the newer `lifespan=` arg
-        # would require threading lifecycle through `build_app`,
-        # which would couple production-only concerns into a function
-        # tests already mount under ASGITransport.
-        push_sender = _find_push_sender(app)
-        if push_sender is not None:
-            push_client = push_sender._client
-
-            async def _close_push_client() -> None:
-                await push_client.aclose()
-            app.add_event_handler("shutdown", _close_push_client)
+    auth_modes = []
+    if token is not None:
+        auth_modes.append("bearer")
+    if oauth2_cfg is not None:
+        auth_modes.append("oauth2")
+    if oidc_cfg is not None:
+        auth_modes.append("oidc")
     logger.info(
         "Foci Developer A2A server listening on http://%s:%d "
         "(agent card at /.well-known/agent-card.json) "
@@ -909,7 +1264,7 @@ def main(
         "auth=%s",
         host, port, default_cwd or "<inherit>",
         enable_push_notifications, allow_local_push_webhooks,
-        "bearer" if token else "none",
+        "+".join(auth_modes) if auth_modes else "none",
     )
     uvicorn.run(app, host=host, port=port, log_level="info")
 
