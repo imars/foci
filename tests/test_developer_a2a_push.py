@@ -55,9 +55,11 @@ from src.agents.developer import DeveloperAgent
 from src.runtime._a2a_push import (
     SIGNATURE_HEADER,
     TIMESTAMP_HEADER,
+    PushNotificationSSRFError,
     SignedPushNotificationSender,
     compute_signature,
 )
+from src.runtime._a2a_ssrf_transport import _SSRFGuardedTransport
 from src.runtime.developer_a2a_server import build_app, make_agent_card
 
 
@@ -251,8 +253,13 @@ async def test_signed_sender_emits_signature_and_timestamp_headers():
     )
     try:
         store = InMemoryPushNotificationConfigStore()
+        # `allow_local=True` so the SSRF guard accepts the
+        # `webhook.test` host (which doesn't resolve under the test
+        # harness). The signing path is what we're exercising here;
+        # SSRF rejection has dedicated tests below.
         sender = SignedPushNotificationSender(
             httpx_client=push_client, config_store=store,
+            allow_local=True,
         )
         # Build a `Task` event the SDK would normally emit.
         from a2a.types.a2a_pb2 import Task as A2ATask
@@ -304,6 +311,7 @@ async def test_signed_sender_no_token_dispatches_unsigned():
         sender = SignedPushNotificationSender(
             httpx_client=push_client,
             config_store=InMemoryPushNotificationConfigStore(),
+            allow_local=True,
         )
         from a2a.types.a2a_pb2 import Task as A2ATask
         evt = A2ATask()
@@ -359,6 +367,7 @@ async def test_push_notification_delivered_on_task_completion(tmp_path):
                 dev, host="127.0.0.1", port=10001,
                 enable_push_notifications=True,
                 push_httpx_client=push_client,
+                push_allow_local=True,
             )
             payload = _send_message_jsonrpc_payload(
                 text="hi",
@@ -433,6 +442,7 @@ async def test_push_notification_delivered_on_failure(tmp_path):
                 dev, host="127.0.0.1", port=10001,
                 enable_push_notifications=True,
                 push_httpx_client=push_client,
+                push_allow_local=True,
             )
             payload = _send_message_jsonrpc_payload(
                 text="boom",
@@ -513,3 +523,159 @@ async def test_push_disabled_means_capability_off_and_crud_rejected(tmp_path):
     # are not supported by the agent" wording or its constant.
     msg = (body["error"].get("message") or "").lower()
     assert "push" in msg, body
+
+
+# ── SSRF defense ────────────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_signed_sender_refuses_loopback_url_by_default():
+    """Default `allow_local=False` MUST refuse a loopback webhook URL
+    inline (before any connect attempt). The dispatch returns False
+    so the SDK's caller treats it as a delivery failure, and a
+    WARNING log line names the URL — operators can spot misconfigured
+    or adversarial registrations without grovelling through transport
+    exceptions.
+
+    Loopback is a stand-in for the broader SSRF surface
+    (RFC1918, link-local, cloud-metadata `169.254.169.254`) — they
+    all flow through the same `_is_local_or_private` gate in
+    `_ssrf.py`, so verifying loopback rejection covers the rest.
+    """
+    # Use a recording httpx client so we can ALSO assert the POST
+    # never went out — a passing SSRF check would let the request
+    # through and fail loudly here.
+    posted: list = []
+
+    async def hook(request) -> Response:
+        posted.append(request.url)
+        return Response(status_code=200)
+
+    fake = Starlette(routes=[Route("/hook", hook, methods=["POST"])])
+    client = httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=fake),
+        base_url="http://127.0.0.1",
+    )
+    try:
+        sender = SignedPushNotificationSender(
+            httpx_client=client,
+            config_store=InMemoryPushNotificationConfigStore(),
+            # default allow_local=False
+        )
+        from a2a.types.a2a_pb2 import Task as A2ATask
+        evt = A2ATask()
+        evt.id = "task-loopback"
+        evt.status.state = TaskState.TASK_STATE_COMPLETED
+        cfg = TaskPushNotificationConfig(
+            url="http://127.0.0.1:1/hook",
+            token="secret",
+            id="cfg-loop",
+            task_id="task-loopback",
+        )
+        ok = await sender._dispatch_notification(evt, cfg, "task-loopback")
+    finally:
+        await client.aclose()
+
+    assert ok is False, (
+        "loopback URL must be refused under default allow_local=False"
+    )
+    assert posted == [], (
+        f"refused dispatch must not POST anywhere; saw {posted}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_signed_sender_allow_local_permits_loopback_url():
+    """`allow_local=True` (set via `--allow-local-push-webhooks`)
+    relaxes the SSRF check so local-development webhooks against
+    `localhost:port` work. Pin the override is honored — without
+    this test, the default-deny behavior could silently break local
+    iteration."""
+    captured: dict = {}
+
+    async def hook(request) -> Response:
+        captured["body"] = await request.body()
+        return Response(status_code=200)
+
+    fake = Starlette(routes=[Route("/hook", hook, methods=["POST"])])
+    client = httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=fake),
+        base_url="http://127.0.0.1",
+    )
+    try:
+        sender = SignedPushNotificationSender(
+            httpx_client=client,
+            config_store=InMemoryPushNotificationConfigStore(),
+            allow_local=True,
+        )
+        from a2a.types.a2a_pb2 import Task as A2ATask
+        evt = A2ATask()
+        evt.id = "task-localdev"
+        evt.status.state = TaskState.TASK_STATE_COMPLETED
+        cfg = TaskPushNotificationConfig(
+            url="http://127.0.0.1/hook",
+            token="secret",
+            id="cfg-local",
+            task_id="task-localdev",
+        )
+        ok = await sender._dispatch_notification(evt, cfg, "task-localdev")
+    finally:
+        await client.aclose()
+
+    assert ok is True
+    assert "body" in captured, "allow_local=True should let the POST through"
+
+
+@pytest.mark.asyncio
+async def test_signed_sender_refuses_cloud_metadata_url_by_default():
+    """The cloud-metadata IP (169.254.169.254) is the canonical SSRF
+    target — link-local, returns instance credentials on AWS/GCP/Azure.
+    Pin it as a separate test so a future refactor that breaks
+    `_is_local_or_private`'s link-local handling fails loudly here
+    rather than just in the loopback test."""
+    client = httpx.AsyncClient()
+    try:
+        sender = SignedPushNotificationSender(
+            httpx_client=client,
+            config_store=InMemoryPushNotificationConfigStore(),
+        )
+        from a2a.types.a2a_pb2 import Task as A2ATask
+        evt = A2ATask()
+        evt.id = "task-imds"
+        cfg = TaskPushNotificationConfig(
+            url="http://169.254.169.254/computeMetadata/v1/",
+            token="secret",
+            id="cfg-imds",
+            task_id="task-imds",
+        )
+        ok = await sender._dispatch_notification(evt, cfg, "task-imds")
+    finally:
+        await client.aclose()
+
+    assert ok is False, "cloud-metadata IP must be refused"
+
+
+@pytest.mark.asyncio
+async def test_ssrf_transport_wraps_production_push_client(tmp_path):
+    """Production path (`push_httpx_client=None`): `build_app` MUST
+    construct an httpx client whose transport is `_SSRFGuardedTransport`
+    — that's the DNS-rebind defense layer. Without it, a host that
+    passes the in-line SSRF check could rebind DNS to a private IP
+    between the check and the connect, slipping past the inline gate.
+    Test path (injected client): the wrap is skipped (asserted in the
+    existing tests by their use of an injected client).
+    """
+    dev = _developer_in(tmp_path)
+    app = build_app(
+        dev, host="127.0.0.1", port=10001,
+        enable_push_notifications=True,
+        # push_httpx_client=None ⇒ production allocation path
+    )
+    handler = _extract_request_handler(app)
+    sender = handler._push_sender
+    assert sender is not None
+    transport = sender._client._transport
+    assert isinstance(transport, _SSRFGuardedTransport), (
+        f"production push client must wrap transport with "
+        f"_SSRFGuardedTransport; got {type(transport).__name__}"
+    )

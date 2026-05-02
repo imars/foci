@@ -103,7 +103,11 @@ from src.agents.developer import (
     DeveloperAgent,
     UnknownSessionError,
 )
-from src.runtime._a2a_push import SignedPushNotificationSender
+from src.runtime._a2a_push import (
+    PushNotificationSSRFError,
+    SignedPushNotificationSender,
+)
+from src.runtime._a2a_ssrf_transport import _SSRFGuardedTransport
 from src.runtime.developer_a2a_skills import DEFAULT_SKILLS
 
 
@@ -519,6 +523,7 @@ def build_app(
     default_cwd: Optional[str] = None,
     enable_push_notifications: bool = False,
     push_httpx_client: Optional[httpx.AsyncClient] = None,
+    push_allow_local: bool = False,
 ) -> Starlette:
     """Wire `DeveloperAgent` → executor → request handler → routes →
     Starlette. Returned app is what `uvicorn.run` mounts.
@@ -544,7 +549,15 @@ def build_app(
     transport is mounted on a fake-webhook ASGI app, so push deliveries
     are observable without binding a real port. In production we own
     the lifetime: `main()` creates one and closes it on shutdown via
-    a Starlette lifespan handler.
+    a Starlette lifespan handler. The production client's transport is
+    wrapped with `_SSRFGuardedTransport` (DNS-rebind defense + IP
+    pinning); injected clients are used as-is so test-mounted
+    `httpx.ASGITransport` keeps routing to the fake webhook.
+
+    `push_allow_local=False` (the default) refuses webhook URLs
+    pointing at RFC1918, loopback, link-local, multicast, or
+    cloud-metadata IPs. Set True for local development against
+    `localhost:port` webhooks.
     """
     agent_card = make_agent_card(
         host, port, push_notifications=enable_push_notifications,
@@ -553,13 +566,28 @@ def build_app(
     push_sender = None
     if enable_push_notifications:
         push_config_store = InMemoryPushNotificationConfigStore()
-        # If the caller didn't hand us a client, allocate one. Tests
-        # always pass one in (mounted on a fake-webhook ASGI app);
-        # `main()` allocates + closes via lifespan.
-        client = push_httpx_client or httpx.AsyncClient()
+        # Production path: allocate an httpx client whose transport
+        # is wrapped with `_SSRFGuardedTransport`. Test path
+        # (`push_httpx_client` injected): use as-is, since the
+        # injected ASGITransport routes to a fake webhook with no
+        # real DNS to defend against. The in-line SSRF check inside
+        # `SignedPushNotificationSender._dispatch_notification` runs
+        # in BOTH paths, so test coverage of the rejection path is
+        # not lost.
+        if push_httpx_client is not None:
+            client = push_httpx_client
+        else:
+            client = httpx.AsyncClient(
+                transport=_SSRFGuardedTransport(
+                    httpx.AsyncHTTPTransport(),
+                    allow_local=push_allow_local,
+                    error_factory=PushNotificationSSRFError,
+                ),
+            )
         push_sender = SignedPushNotificationSender(
             httpx_client=client,
             config_store=push_config_store,
+            allow_local=push_allow_local,
         )
     handler = DefaultRequestHandler(
         agent_executor=DeveloperAgentExecutor(
@@ -638,51 +666,88 @@ def build_app(
         "callers see no behaviour change."
     ),
 )
+@click.option(
+    "--allow-local-push-webhooks",
+    is_flag=True,
+    default=False,
+    show_default=True,
+    help=(
+        "Relax the SSRF check on registered webhook URLs to allow "
+        "loopback / RFC1918 / link-local hosts. Default off — "
+        "production should refuse those (cloud-metadata IPs, "
+        "internal services). Set for local development against "
+        "`localhost:port` webhooks."
+    ),
+)
 def main(
     host: str,
     port: int,
     data_dir: Path,
     cwd: Optional[Path],
     enable_push_notifications: bool,
+    allow_local_push_webhooks: bool,
 ) -> None:
     """Run the Foci Developer A2A server."""
     logging.basicConfig(level=logging.INFO)
     developer = DeveloperAgent(data_dir=data_dir)
     default_cwd = str(cwd) if cwd is not None else None
-    # Push delivery wants a long-lived `httpx.AsyncClient` that
-    # outlives individual webhook POSTs. We own its lifetime via a
-    # Starlette lifespan handler so the process exits cleanly without
-    # leaking the connection pool. Allocated here only when the flag
-    # is set; otherwise `build_app` skips the sender entirely.
-    push_client: Optional[httpx.AsyncClient] = None
-    if enable_push_notifications:
-        push_client = httpx.AsyncClient()
     app = build_app(
         developer,
         host=host,
         port=port,
         default_cwd=default_cwd,
         enable_push_notifications=enable_push_notifications,
-        push_httpx_client=push_client,
+        push_allow_local=allow_local_push_webhooks,
     )
-    if push_client is not None:
-        # Bolt the close onto the app's lifespan AFTER build_app has
-        # mounted the routes. Starlette's `add_event_handler` is the
-        # legacy-but-stable hook; the newer `lifespan=` arg would
-        # require us to thread the close through `build_app`, which
-        # would couple production lifetime management into the
-        # function tests already mount under ASGITransport.
-        async def _close_push_client() -> None:
-            await push_client.aclose()
-        app.add_event_handler("shutdown", _close_push_client)
+    if enable_push_notifications:
+        # `build_app` allocated a wrapped httpx client for the push
+        # sender. Reach into the request handler to find it so we can
+        # close it on Starlette shutdown without leaking the
+        # connection pool. Starlette's `add_event_handler("shutdown")`
+        # is the stable lifecycle hook; the newer `lifespan=` arg
+        # would require threading lifecycle through `build_app`,
+        # which would couple production-only concerns into a function
+        # tests already mount under ASGITransport.
+        push_sender = _find_push_sender(app)
+        if push_sender is not None:
+            push_client = push_sender._client
+
+            async def _close_push_client() -> None:
+                await push_client.aclose()
+            app.add_event_handler("shutdown", _close_push_client)
     logger.info(
         "Foci Developer A2A server listening on http://%s:%d "
         "(agent card at /.well-known/agent-card.json) "
-        "default_cwd=%s push_notifications=%s",
+        "default_cwd=%s push_notifications=%s allow_local=%s",
         host, port, default_cwd or "<inherit>",
-        enable_push_notifications,
+        enable_push_notifications, allow_local_push_webhooks,
     )
     uvicorn.run(app, host=host, port=port, log_level="info")
+
+
+def _find_push_sender(
+    app: Starlette,
+) -> Optional[SignedPushNotificationSender]:
+    """Reach back into the SDK's request handler via the JSON-RPC
+    dispatcher to recover the push sender we allocated inside
+    `build_app`. Used by `main()` to bind the production httpx
+    client's `aclose` to Starlette's shutdown event without
+    refactoring `build_app`'s signature.
+    """
+    for route in app.routes:
+        endpoint = getattr(route, "endpoint", None)
+        if endpoint is None:
+            continue
+        dispatcher = getattr(endpoint, "__self__", None)
+        if dispatcher is None:
+            continue
+        handler = getattr(dispatcher, "request_handler", None)
+        if handler is None:
+            continue
+        sender = getattr(handler, "_push_sender", None)
+        if isinstance(sender, SignedPushNotificationSender):
+            return sender
+    return None
 
 
 if __name__ == "__main__":
