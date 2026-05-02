@@ -2018,13 +2018,19 @@ class EventEmittingRuntime(PARuntime):
     # === Agent dispatch (standalone, outside full pipeline) ===
 
     def _execute_action(self, agent_name: str, task: str,
-                        action: Optional[Dict[str, Any]] = None) -> str:
+                        action: Optional[Dict[str, Any]] = None,
+                        session_id: Optional[str] = None) -> str:
         """Dispatch a single agent and return its result as text.
 
         `action` is the full action dict (agent, task, and any
         agent-specific fields). Passed so agents that need structured
-        inputs (currently: writer) can read them without encoding
-        everything into the `task` string.
+        inputs (currently: writer, developer) can read them without
+        encoding everything into the `task` string.
+
+        `session_id` is the Loki API session id; used by the developer
+        branch to derive a stable ``task_slug`` so multi-turn Developer
+        sessions stick to one conversation. Optional — falls back to
+        an unscoped slug for CLI / test paths without a session.
         """
         from src.runtime.llm_provider import LLMProvider
         provider = LLMProvider()
@@ -3053,8 +3059,82 @@ class EventEmittingRuntime(PARuntime):
             return str(result)
         elif agent_name == "emailer":
             return self._execute_email_action(task)
+        elif agent_name == "developer":
+            return self._execute_developer_action(
+                task, action or {}, session_id=session_id)
         else:
             return f"Agent '{agent_name}' requires the full pipeline. Use !focus to build."
+
+    # === Developer dispatch ===
+
+    def _execute_developer_action(
+        self,
+        task: str,
+        action: Dict[str, Any],
+        *,
+        session_id: Optional[str] = None,
+    ) -> str:
+        """Route a Loki-shaped developer action to the DeveloperAgent.
+
+        Skill, backend, a2a_url, etc. live on the action dict; the
+        adapter at :mod:`src.api.loki_developer_adapter` handles
+        normalisation, A2A backend registration, and skill-prefix
+        decoration. We apply the same default permission policy
+        ``developer_node`` uses so the conversational and pipeline
+        paths share one sandbox shape.
+
+        Trust posture: A2A peer responses come back already wrapped in
+        ``<a2a-peer source="…">…</a2a-peer>``; we pass that through to
+        the runtime's reply path verbatim. Loki's next-turn LLM call
+        sees the envelope as ``last_agent_result`` and the planner
+        prompt's ``Last agent result`` framing tells it to treat it
+        as reference, not instructions.
+        """
+        from src.api.loki_developer_adapter import (
+            InvalidDeveloperAction,
+            dispatch_developer,
+            normalise_action,
+        )
+        from src.runtime import developer_policy
+
+        skill, backend, action_task, a2a_url, a2a_auth, fresh = normalise_action(
+            action
+        )
+        # Prefer the action's task field (planner copied user verbatim)
+        # over the loosely-summarised top-level `task` arg.
+        prompt = action_task or task
+
+        try:
+            result = dispatch_developer(
+                self.developer,
+                prompt=prompt,
+                skill=skill,
+                backend=backend,
+                session_id=session_id,
+                a2a_url=a2a_url,
+                a2a_auth_header=a2a_auth,
+                fresh_session=fresh,
+                permission_mode=developer_policy.PERMISSION_MODE,
+                tools=developer_policy.TOOLS,
+                disallowed_tools=developer_policy.DISALLOWED_TOOLS,
+                # The Foci MCP wiring stays out of the chat-spawned
+                # session by default — Loki-routed Developer turns are
+                # there to do worktree work for the user, not to fan
+                # out further via developer_spawn. Add `mcp_config=`
+                # back if/when a chat use-case wants nested
+                # orchestration.
+                mcp_config=None,
+            )
+        except InvalidDeveloperAction as exc:
+            return f"⚠️ Invalid developer action: {exc}"
+
+        print(
+            f"👷 [Loki→Developer] dispatched skill={result.skill} "
+            f"backend={result.backend} slug={result.task_slug} "
+            f"sid={result.session_id[:8]}… "
+            f"chars={len(result.response)}"
+        )
+        return result.response
 
     # === Email dispatch ===
 
@@ -4122,7 +4202,7 @@ class EventEmittingRuntime(PARuntime):
                 # Pipeline decision
                 # Analyst/triage/researcher are standalone agents — if Loki only
                 # dispatched standalone agents, never force the build pipeline.
-                _standalone_agents = {"analyst", "triage", "researcher", "emailer", "writer"}
+                _standalone_agents = {"analyst", "triage", "researcher", "emailer", "writer", "developer"}
                 _only_standalone = (
                     action_plan.actions
                     and all(a.get("agent") in _standalone_agents for a in action_plan.actions)
@@ -4576,7 +4656,8 @@ class EventEmittingRuntime(PARuntime):
                                       content=f"{agent_name.title()} working on: {agent_task[:80]}...")
                     try:
                         result = await asyncio.to_thread(
-                            self._execute_action, agent_name, agent_task, action)
+                            self._execute_action, agent_name, agent_task, action,
+                            session_id)
                         self._emit_to_ctx(ctx, "agent_message", agent=agent_name, content=result)
                         last_action_result = result
                     except Exception as e:
