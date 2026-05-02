@@ -94,6 +94,15 @@ PUSH_PATH_PREFIX = "/_a2a/push"
 #: clock-skew daylight is left for replay attacks.
 REPLAY_WINDOW_SECONDS = 300
 
+#: Default maximum number of concurrent in-flight receptors. A backend
+#: that leaks `allocate()` calls without matching `deallocate()` would
+#: otherwise grow `PushReceiver._receptors` without bound — a slow
+#: memory leak under heavy load. Hitting the cap raises
+#: `PushReceiverFull` so the leak surfaces as a clean failure rather
+#: than OOM. Override at construction time when an operator's
+#: workload demands more concurrent turns than this bound covers.
+DEFAULT_MAX_RECEPTORS = 1024
+
 
 # ---------------------------------------------------------------------------
 # Receptor — per-turn handle
@@ -164,7 +173,18 @@ class PushReceptor:
         defensive concession to senders that use
         `preserving_proto_field_name=True`) so the receiver works
         against any conformant peer.
+
+        Late-delivery guard: deliveries arriving after the terminal
+        event is already set are dropped silently. Without this, an
+        event could race the awaiter — `wait_for_terminal()` does
+        `await event.wait(); "\\n".join(self._artifacts)`, and a
+        delivery slipping in between those two steps would mutate the
+        join string non-deterministically. Also bounds memory: a
+        peer that keeps POSTing past terminal can't make
+        `self._artifacts` grow without bound.
         """
+        if self._terminal_event.is_set():
+            return
         task = payload.get("task")
         au = payload.get("artifactUpdate") or payload.get("artifact_update")
         su = payload.get("statusUpdate") or payload.get("status_update")
@@ -191,6 +211,14 @@ class PushReceptor:
                 self._terminal_event.set()
         # `message` payloads exist for non-task interactions; the
         # Developer doesn't use them today, so we ignore.
+
+
+class PushReceiverFull(RuntimeError):
+    """Raised by `PushReceiver.allocate` when the in-flight registry
+    is at capacity. The cap (`max_receptors`) is documented at
+    construction time; callers hitting it should investigate a
+    paired-deallocate leak before raising the cap.
+    """
 
 
 def _is_terminal_state(state: Any) -> bool:
@@ -251,9 +279,11 @@ class PushReceiver:
         *,
         base_url: Optional[str] = None,
         allow_unsigned: bool = False,
+        max_receptors: int = DEFAULT_MAX_RECEPTORS,
     ) -> None:
         self._base_url = base_url
         self._allow_unsigned = allow_unsigned
+        self._max_receptors = max_receptors
         self._receptors: Dict[str, PushReceptor] = {}
         self._app = self._build_app()
         # Set when start_real_server() is called.
@@ -288,7 +318,18 @@ class PushReceiver:
         `secret` is the HMAC secret the peer will sign deliveries
         with — pass it in here so the caller (the backend) controls
         secret generation (typically `secrets.token_urlsafe(32)`).
+
+        Raises `PushReceiverFull` when the in-flight registry is at
+        capacity. A correctly-paired allocate/deallocate cycle never
+        hits this; the cap exists so a leaking caller surfaces as a
+        clean error rather than unbounded memory growth.
         """
+        if len(self._receptors) >= self._max_receptors:
+            raise PushReceiverFull(
+                f"PushReceiver at capacity ({self._max_receptors} "
+                f"in-flight receptors). Caller has likely leaked "
+                f"allocate() calls without matching deallocate()."
+            )
         receiver_id = uuid4().hex
         receptor = PushReceptor(
             receiver_id=receiver_id,

@@ -1468,3 +1468,135 @@ async def test_send_via_push_cleans_up_config_on_completion(tmp_path):
         f"no Delete call after terminal delivery; saw methods: "
         f"{methods_seen}"
     )
+
+
+# ── push receiver: review-feedback fixes ────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_receiver_drops_late_deliveries_after_terminal():
+    """A delivery arriving AFTER the terminal event is set must be
+    dropped, NOT appended to `_artifacts`. Otherwise a slow peer that
+    keeps POSTing past terminal could mutate the join string between
+    `event.wait()` returning and `\\n.join` running on the awaiter
+    (race) AND grow `_artifacts` unboundedly (memory leak)."""
+    from src.runtime._a2a_push_receiver import PushReceiver
+
+    receiver = PushReceiver(base_url="http://test-recv")
+    receptor = receiver.allocate(secret="shh")
+
+    transport = httpx.ASGITransport(app=receiver.app)
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://test-recv",
+    ) as client:
+        # Terminal first.
+        headers, body = _push_envelope("shh", {
+            "task": {
+                "id": "task-X",
+                "status": {"state": "TASK_STATE_COMPLETED"},
+            },
+        })
+        r = await client.post(
+            f"/_a2a/push/{receptor.receiver_id}",
+            content=body, headers=headers,
+        )
+        assert r.status_code == 202
+
+        # Late artifact_update — must NOT be aggregated.
+        headers, body = _push_envelope("shh", {
+            "artifactUpdate": {
+                "artifact": {"parts": [{"text": "LATE"}]},
+            },
+        })
+        r = await client.post(
+            f"/_a2a/push/{receptor.receiver_id}",
+            content=body, headers=headers,
+        )
+        # The receiver still ACKs (so the peer's retry logic doesn't
+        # spin), but the receptor doesn't consume the chunk.
+        assert r.status_code == 202
+
+    text = await asyncio.wait_for(
+        receptor.wait_for_terminal(timeout=1.0), timeout=2.0,
+    )
+    assert "LATE" not in text
+
+
+@pytest.mark.asyncio
+async def test_receiver_caps_concurrent_receptors():
+    """`max_receptors` bounds the in-flight registry. Allocating
+    one past the cap raises `PushReceiverFull` so a leaking caller
+    surfaces as a clean error rather than unbounded memory growth."""
+    from src.runtime._a2a_push_receiver import PushReceiver, PushReceiverFull
+
+    receiver = PushReceiver(base_url="http://test-recv", max_receptors=2)
+    a = receiver.allocate(secret="s1")
+    b = receiver.allocate(secret="s2")
+    with pytest.raises(PushReceiverFull):
+        receiver.allocate(secret="s3")
+    # Deallocating frees a slot; new allocate succeeds.
+    receiver.deallocate(a.receiver_id)
+    c = receiver.allocate(secret="s4")
+    assert c.receiver_id != a.receiver_id
+
+
+@pytest.mark.asyncio
+async def test_send_via_push_raises_on_terminal_timeout(tmp_path):
+    """If the peer never delivers a terminal push, the backend's
+    `wait_for_terminal` times out and `_send_via_push` raises
+    `A2ABackendError` rather than blocking forever or silently
+    returning empty text. Operators can flip `force_synchronous=True`
+    to recover."""
+    from src.runtime._a2a_push_receiver import PushReceiver
+
+    # Receiver that never receives any deliveries: we mount the
+    # receiver app on the peer's push httpx client, but the peer's
+    # executor never gets to fire (we make `send_stream` block
+    # forever). Force a short timeout so the test runs in <2s.
+    receiver = PushReceiver(base_url="http://test-recv")
+    push_client = httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=receiver.app),
+        base_url="http://test-recv",
+    )
+
+    server_dev = _server_dev(tmp_path)
+
+    async def hang_stream(sid, prompt):
+        # Block forever — no events emitted, no push deliveries.
+        await asyncio.Event().wait()
+        yield  # unreachable; makes this an async generator
+
+    try:
+        with patch.object(
+            server_dev, "send_stream", side_effect=hang_stream,
+        ):
+            app = build_app(
+                server_dev,
+                host="127.0.0.1", port=10001,
+                enable_push_notifications=True,
+                push_httpx_client=push_client,
+                push_allow_local=True,
+            )
+            transport = httpx.ASGITransport(app=app)
+            backend = A2ABackend(
+                name="a2a:push-timeout",
+                base_url="http://127.0.0.1:10001",
+                httpx_transport=transport,
+                allow_local=True,
+                push_receiver=receiver,
+                push_terminal_timeout_seconds=1.0,
+            )
+            client_dev = _client_dev(tmp_path)
+            client_dev.register_backend(backend)
+            sid = client_dev.new_session(
+                backend="a2a:push-timeout", task_slug="push-timeout",
+            )
+            with pytest.raises(A2ABackendError) as exc_info:
+                await asyncio.to_thread(client_dev.send, sid, "p")
+    finally:
+        await push_client.aclose()
+    # Error message names the configured timeout so an operator
+    # tracing a failed turn knows which dial to twist.
+    assert "1.0s" in str(exc_info.value) or "1s" in str(exc_info.value).lower()
+    # Receptor was deallocated even on timeout.
+    assert receiver._receptors == {}
