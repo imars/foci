@@ -35,6 +35,7 @@ rather than being deleted (per Foci's session-retention rule).
 from __future__ import annotations
 
 import asyncio
+import inspect as _inspect
 import itertools
 import json
 import os
@@ -1197,16 +1198,41 @@ class DeveloperAgent:
         silently — CANCELED was already emitted on the wire by its
         own cancel() handler.
 
-        Known race: a cancel that arrives between subprocess creation
-        and `_inflight` registration observes no entry and returns
-        False, even though a child was just spawned. The window is
-        microseconds. Callers that need guaranteed cancellation
-        should retry until True or the task reaches a terminal state
-        via the executor.
+        Known race — wider on the streaming path: a cancel that
+        arrives between subprocess creation and `_inflight`
+        registration observes no entry and returns False, even
+        though a child was just spawned.
+        - For sync `_run` (Popen): the window is microseconds (one
+          dict-assign in Python).
+        - For async `_run_stream`: the window includes
+          `await asyncio.create_subprocess_exec(...)` — typically
+          10-100ms on macOS, can stretch under load. The executor
+          calls cancel() once and emits CANCELED unconditionally;
+          a missed cancel here means the streaming proc continues
+          producing chunks that the executor's already-cancelled
+          state guard discards. Live with the race for now;
+          closing it requires either an eager-flag protocol
+          (set _cancelled before _inflight check) plus stale-
+          flag GC, or moving registration before the await
+          (which precludes Popen-style argv wrapping).
+        Callers that need guaranteed cancellation should retry
+        until True or the task reaches a terminal state.
         """
         with self._inflight_lock:
             proc = self._inflight.get(session_id)
             if proc is None:
+                return False
+            # Short-circuit: proc already exited but the runner's
+            # finally hasn't taken the lock yet to unregister.
+            # Without this check, cancel() would set _cancelled=True,
+            # the finally would read it, and BackendCancelledError
+            # would surface OVER A COMPLETED TURN — the consumer
+            # already received the full output but sees a spurious
+            # cancellation exception. `proc.returncode is not None`
+            # is reliable here: we hold `_inflight_lock` so the
+            # finally hasn't unregistered yet, and returncode is
+            # write-once.
+            if proc.returncode is not None:
                 return False
             # Setting the flag here (under the lock) ensures the
             # `_run` / `_run_stream` finally-block sees it before
@@ -1228,12 +1254,20 @@ class DeveloperAgent:
         # streaming `_run_stream` finally-block does the actual
         # `await proc.wait()` reap. All we needed was the SIGTERM
         # to wake `readline()` with EOF — let the runner clean up.
-        # Detect async procs by their async `wait()` method, not by
-        # `isinstance(proc, subprocess.Popen)` — tests monkey-patch
-        # `subprocess.Popen` itself, so the isinstance check breaks
-        # against fake Popen-shaped objects under test.
-        import inspect as _inspect
-        if _inspect.iscoroutinefunction(type(proc).wait):
+        #
+        # Two-step type check: isinstance covers the production case
+        # cleanly (fast, no introspection edge cases), and
+        # iscoroutinefunction is the fallback for tests that monkey-
+        # patch `subprocess.Popen` to a fake (where isinstance would
+        # match against the patched fake-class but the production
+        # code still wants Popen semantics). `getattr(type(proc),
+        # "wait", None)` instead of `type(proc).wait` so a proxy
+        # object without a real `.wait` doesn't crash cancel() with
+        # AttributeError.
+        if isinstance(proc, asyncio.subprocess.Process):
+            return True
+        wait_fn = getattr(type(proc), "wait", None)
+        if wait_fn is not None and _inspect.iscoroutinefunction(wait_fn):
             return True
 
         # Sync Popen path: we own the wait. `_CHILD_REAP_GRACE_S` for
@@ -1379,14 +1413,32 @@ class DeveloperAgent:
             # killing the child. Without this finally, an abandoned
             # stream would leak the subprocess as a zombie.
             if proc.returncode is None:
-                proc.terminate()
+                # `returncode is None` is racy: the SIGCHLD watcher may
+                # not have fired yet even though the proc exited. The
+                # subsequent `terminate()` then raises
+                # `ProcessLookupError` (asyncio's Process.terminate
+                # propagates it, unlike subprocess.Popen which swallows
+                # it on POSIX). Without this guard the finally crashes,
+                # leaking the cancelled-flag check below and causing
+                # spurious BackendCalledProcessError instead of
+                # BackendCancelledError on the cancelled-during-cleanup
+                # race.
                 try:
-                    await asyncio.wait_for(
-                        proc.wait(), timeout=_CHILD_REAP_GRACE_S,
-                    )
-                except asyncio.TimeoutError:
-                    proc.kill()
-                    await proc.wait()
+                    proc.terminate()
+                except ProcessLookupError:
+                    pass
+                else:
+                    try:
+                        await asyncio.wait_for(
+                            proc.wait(), timeout=_CHILD_REAP_GRACE_S,
+                        )
+                    except asyncio.TimeoutError:
+                        try:
+                            proc.kill()
+                        except ProcessLookupError:
+                            pass
+                        else:
+                            await proc.wait()
             # Unregister + check cancelled flag in the same critical
             # section that pops `_inflight`. Mirrors `_run`'s contract:
             # if `cancel(session_id)` ran during the stream, surface

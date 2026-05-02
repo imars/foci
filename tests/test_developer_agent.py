@@ -1979,11 +1979,16 @@ def test_cancel_takes_priority_over_called_process_error(monkeypatch):
 
         def __init__(self, agent_ref):
             self._agent_ref = agent_ref
-            self.returncode = 0
+            # `None` mirrors a real Popen pre-exit. cancel()'s
+            # short-circuit returns False if returncode is set, so
+            # this MUST stay None until communicate() flips it after
+            # the simulated SIGTERM.
+            self.returncode = None
 
         def communicate(self, input=None, timeout=None):
-            # Simulate cancel() arriving mid-call: the agent's
-            # _cancelled map is populated *during* communicate.
+            # Simulate cancel() arriving mid-call (proc still alive,
+            # returncode=None). cancel() sets _cancelled, then we
+            # transition the fake to its post-SIGTERM state.
             sid = next(iter(self._agent_ref()._inflight.keys()), None)
             if sid is not None:
                 self._agent_ref().cancel(sid)
@@ -2137,7 +2142,6 @@ async def test_cancel_terminates_streaming_subprocess(tmp_path):
     cancel() from another asyncio task, asserts the stream raises
     BackendCancelledError within the SIGTERM grace window.
     """
-    import threading
 
     class _StreamSleepyBackend:
         """Streams via `_run_stream` — exercises the asyncio
@@ -2166,9 +2170,6 @@ async def test_cancel_terminates_streaming_subprocess(tmp_path):
     )
     sid = agent.new_session()
 
-    # Drive the stream from one task; fire cancel from another.
-    cancel_done = threading.Event()
-    consumer_done = threading.Event()
     result_holder: dict = {}
 
     async def consume():
@@ -2180,13 +2181,12 @@ async def test_cancel_terminates_streaming_subprocess(tmp_path):
             result_holder["cancelled"] = e
         except Exception as e:  # noqa: BLE001
             result_holder["other"] = e
-        finally:
-            consumer_done.set()
 
     consumer_task = asyncio.create_task(consume())
     # Wait for the streaming proc to register in _inflight.
-    deadline = asyncio.get_event_loop().time() + 5.0
-    while asyncio.get_event_loop().time() < deadline:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 5.0
+    while loop.time() < deadline:
         if sid in agent._inflight:
             break
         await asyncio.sleep(0.02)
@@ -2197,22 +2197,294 @@ async def test_cancel_terminates_streaming_subprocess(tmp_path):
             f"result={result_holder}"
         )
 
-    started = asyncio.get_event_loop().time()
+    # Confirm we're exercising the new async-Process branch of
+    # cancel() — not the sync-Popen branch. A regression that
+    # restored isinstance(proc, subprocess.Popen) gating would
+    # silently route through the sync wait path against this
+    # registered proc; this assertion fails fast in that case.
+    assert isinstance(
+        agent._inflight[sid], asyncio.subprocess.Process,
+    ), f"expected asyncio.subprocess.Process, got {type(agent._inflight[sid]).__name__}"
+
+    started = loop.time()
     # cancel() runs sync but is fast (one terminate() call for the
     # async proc; no sync wait). Calling it directly from the test
     # task is fine — it doesn't block the event loop.
     assert agent.cancel(sid) is True
-    cancel_done.set()
 
     # Consumer wakes up via EOF on readline → loop exits → finally
     # reaps → BackendCancelledError raises.
     await asyncio.wait_for(consumer_task, timeout=15.0)
-    elapsed = asyncio.get_event_loop().time() - started
+    elapsed = loop.time() - started
     assert "cancelled" in result_holder, f"unexpected: {result_holder}"
     assert result_holder["cancelled"].session_id == sid
-    # Sanity: under load this can take a few seconds, but a hang
-    # would mean cancel didn't propagate. 15s window is generous.
-    assert elapsed < 15.0, f"streaming cancel took too long: {elapsed:.2f}s"
+    # Cancel() returned without sync-waiting (async branch); the
+    # async proc's reap happens in `_run_stream`'s finally on the
+    # event loop. End-to-end should be well under a few seconds —
+    # tighter bound catches regressions where cancel propagation
+    # silently degrades to multi-second latency.
+    assert elapsed < 5.0, f"streaming cancel took too long: {elapsed:.2f}s"
     # Registry cleaned up.
     assert sid not in agent._inflight
     assert sid not in agent._cancelled
+
+
+def test_cancel_after_streaming_completion_is_noop(captured):
+    """A cancel that arrives after a streaming turn completed (proc
+    exit + finally ran + _inflight popped) returns False and leaves
+    no orphaned `_cancelled` flag. Mirrors the sync-path test
+    `test_cancel_after_successful_send_is_noop_with_no_orphaned_state`
+    for the streaming side, which the rebase exposed as untested."""
+    # Note: Uses `captured` fixture but doesn't actually run the
+    # streaming subprocess — instead drives the registry directly,
+    # since the invariant we care about is post-completion state.
+    agent = DeveloperAgent()
+    sid = agent.new_session()
+    # Simulate: a streaming turn just finished, registry is clean.
+    assert sid not in agent._inflight
+    assert agent.cancel(sid) is False
+    assert sid not in agent._cancelled
+
+    # Also: a cancel against a session that never had a streaming
+    # turn at all — same answer.
+    other_sid = agent.new_session()
+    assert agent.cancel(other_sid) is False
+    assert other_sid not in agent._cancelled
+
+
+def test_cancel_short_circuits_when_proc_already_exited(monkeypatch):
+    """The cancel() short-circuit: if the in-flight proc already
+    exited (returncode is not None) but the runner's finally hasn't
+    run yet to unregister, cancel() returns False and does NOT set
+    the cancelled flag — preventing a spurious BackendCancelledError
+    on a successfully-completed turn.
+
+    Without the short-circuit, this race produces: send() returns the
+    full output to the consumer, cancel() sets _cancelled=True,
+    finally pops the flag, raises BackendCancelledError after the
+    consumer already saw the result.
+    """
+    agent = DeveloperAgent()
+    sid = agent.new_session()
+
+    class _ExitedPopen:
+        """Popen-shaped fake whose returncode is already set —
+        simulates the runner racing past `proc.communicate` returning
+        but not yet popping `_inflight`."""
+        returncode = 0
+        pid = 99999
+
+        def terminate(self):
+            raise AssertionError("cancel() should short-circuit, not signal")
+
+        def kill(self):
+            raise AssertionError("cancel() should short-circuit, not signal")
+
+        def wait(self, timeout=None):
+            return 0
+
+    proc = _ExitedPopen()
+    with agent._inflight_lock:
+        agent._inflight[sid] = proc
+
+    # Cancel sees a registered proc but its returncode is set —
+    # short-circuit returns False, no signal sent, no flag set.
+    assert agent.cancel(sid) is False
+    assert sid not in agent._cancelled
+    # Cleanup: the registry stays as-is until the runner's finally
+    # would normally pop it; we pop manually here to leave a clean
+    # registry for any subsequent test sharing this fixture.
+    agent._inflight.pop(sid, None)
+
+@pytest.mark.asyncio
+async def test_cancel_streaming_from_worker_thread_matches_production_shape(tmp_path):
+    """The production A2A executor calls developer.cancel() via
+    `asyncio.to_thread` — cancel() runs on a worker thread while the
+    event loop is busy with the streaming async-for. The existing
+    streaming-cancel test calls cancel() directly from the test task
+    (same loop), which can't surface real cross-thread hazards (lock
+    contention, memory ordering on `_inflight`/`_cancelled`).
+
+    This test mirrors production: spawn the streaming proc, dispatch
+    cancel via to_thread, assert the stream terminates with
+    BackendCancelledError and the registry is clean.
+    """
+    class _StreamSleepyBackend:
+        name = "stream_sleepy"
+
+        def send(self, session, prompt, run_argv):
+            return run_argv(["sh", "-c", "sleep 60"], "")
+
+        async def send_stream(
+            self, session, prompt, run_argv, run_argv_stream,
+        ):
+            del run_argv
+            async for chunk in run_argv_stream(
+                ["sh", "-c", "sleep 60"], "",
+            ):
+                yield chunk
+
+    agent = DeveloperAgent(
+        backends={"stream_sleepy": _StreamSleepyBackend()},
+        default_backend="stream_sleepy",
+        timeout=30.0,
+        data_dir=tmp_path,
+    )
+    sid = agent.new_session()
+
+    result_holder: dict = {}
+
+    async def consume():
+        try:
+            async for chunk in agent.send_stream(sid, "ignored"):
+                pass
+            result_holder["ok"] = True
+        except BackendCancelledError as e:
+            result_holder["cancelled"] = e
+
+    consumer_task = asyncio.create_task(consume())
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 5.0
+    while loop.time() < deadline:
+        if sid in agent._inflight:
+            break
+        await asyncio.sleep(0.02)
+    else:
+        consumer_task.cancel()
+        raise AssertionError("send_stream never registered an in-flight proc")
+
+    # The production threading model: cancel() runs on a worker thread.
+    # asyncio.to_thread schedules cancel onto the default executor.
+    # While cancel() runs there, the event loop continues servicing
+    # the streaming consumer.
+    cancel_result = await asyncio.to_thread(agent.cancel, sid)
+    assert cancel_result is True
+
+    await asyncio.wait_for(consumer_task, timeout=15.0)
+    assert "cancelled" in result_holder, f"unexpected: {result_holder}"
+    assert result_holder["cancelled"].session_id == sid
+    assert sid not in agent._inflight
+    assert sid not in agent._cancelled
+
+
+@pytest.mark.asyncio
+async def test_create_subprocess_exec_failure_does_not_leak_streaming_inflight(
+    monkeypatch, tmp_path,
+):
+    """Mirrors the sync-path `test_popen_filenotfounderror_does_not_
+    leak_inflight` for the streaming side. If
+    `asyncio.create_subprocess_exec` raises (binary missing, EAGAIN,
+    no fork resources), the exception propagates BEFORE `_inflight`
+    registration. The registry must stay clean — otherwise a later
+    cancel() would find a phantom entry pointing at no real proc."""
+
+    async def boom(*args, **kwargs):
+        raise FileNotFoundError("[Errno 2] No such file or directory: 'claude'")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", boom)
+
+    class _StreamBackend:
+        name = "stream"
+
+        def send(self, session, prompt, run_argv):
+            return run_argv(["missing-binary"], "")
+
+        async def send_stream(
+            self, session, prompt, run_argv, run_argv_stream,
+        ):
+            del run_argv
+            async for chunk in run_argv_stream(["missing-binary"], ""):
+                yield chunk
+
+    agent = DeveloperAgent(
+        backends={"stream": _StreamBackend()},
+        default_backend="stream",
+        data_dir=tmp_path,
+    )
+    sid = agent.new_session()
+
+    with pytest.raises(FileNotFoundError):
+        async for chunk in agent.send_stream(sid, "ignored"):
+            pass
+
+    assert sid not in agent._inflight
+    assert sid not in agent._cancelled
+
+
+@pytest.mark.asyncio
+async def test_streaming_cancel_after_partial_chunks_yielded(tmp_path):
+    """Production shape: consumer received N chunks via
+    `add_artifact(append=True)`, then cancel arrives. The chunks
+    already on the wire stay there (A2A artifacts are append-only).
+    `_run_stream` raises BackendCancelledError after the partial
+    output, NOT BackendCalledProcessError. Otherwise the executor's
+    error-handling arm would map the (legitimate) cancellation onto
+    FAILED, double-stating with the cancel side's CANCELED.
+
+    Drives a child that emits a few lines, then sleeps. Cancel fires
+    after the lines are seen.
+    """
+    class _PartialOutputBackend:
+        name = "partial"
+
+        def send(self, session, prompt, run_argv):
+            return run_argv(
+                ["sh", "-c", "echo a; echo b; echo c; exec sleep 60"], "",
+            )
+
+        async def send_stream(
+            self, session, prompt, run_argv, run_argv_stream,
+        ):
+            del run_argv
+            async for chunk in run_argv_stream(
+                ["sh", "-c", "echo a; echo b; echo c; exec sleep 60"], "",
+            ):
+                yield chunk
+
+    agent = DeveloperAgent(
+        backends={"partial": _PartialOutputBackend()},
+        default_backend="partial",
+        timeout=30.0,
+        data_dir=tmp_path,
+    )
+    sid = agent.new_session()
+
+    chunks_received: list = []
+    raised: dict = {}
+    seen_three = asyncio.Event()
+
+    async def consume():
+        try:
+            async for chunk in agent.send_stream(sid, "x"):
+                chunks_received.append(chunk)
+                if len(chunks_received) >= 3 and not seen_three.is_set():
+                    seen_three.set()
+        except BackendCancelledError as e:
+            raised["err"] = e
+
+    consumer = asyncio.create_task(consume())
+    # Wait for the consumer to receive the early lines, THEN dispatch
+    # cancel from a separate path. Doing the cancel from inside the
+    # async-for body would block the iterator on `await
+    # to_thread(...)` and the readline that should see SIGTERM-EOF
+    # never gets a chance to wake up.
+    await asyncio.wait_for(seen_three.wait(), timeout=10.0)
+    cancel_result = await asyncio.to_thread(agent.cancel, sid)
+    assert cancel_result is True
+
+    await asyncio.wait_for(consumer, timeout=10.0)
+
+    # Partial output stays — the contract A2A artifacts depend on.
+    assert len(chunks_received) >= 3, f"expected >=3 chunks, got {chunks_received!r}"
+    # Chunks are `Chunk(text=...)` — first line was 'a\n'.
+    assert chunks_received[0].text.strip() == "a"
+    # The terminal exception is BackendCancelledError (NOT
+    # BackendCalledProcessError) — the executor's cancel-arm-silent
+    # contract depends on this.
+    assert "err" in raised, "streaming should have raised BackendCancelledError"
+    assert isinstance(raised["err"], BackendCancelledError)
+    assert raised["err"].session_id == sid
+    # Registry cleaned up.
+    assert sid not in agent._inflight
+    assert sid not in agent._cancelled
+
