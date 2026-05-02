@@ -744,6 +744,7 @@ def build_app(
     )
     push_config_store = None
     push_sender = None
+    push_client_owned: Optional[httpx.AsyncClient] = None
     if enable_push_notifications:
         push_config_store = InMemoryPushNotificationConfigStore()
         # Production path: allocate an httpx client whose transport
@@ -764,6 +765,12 @@ def build_app(
                     error_factory=PushNotificationSSRFError,
                 ),
             )
+            # Track the client we allocated NOW, at allocation time
+            # — a post-build walk into the SDK's request handler was
+            # the previous shape but it would silently leak the pool
+            # if the SDK's route shape changed and the walk returned
+            # None.
+            push_client_owned = client
         push_sender = SignedPushNotificationSender(
             httpx_client=client,
             config_store=push_config_store,
@@ -819,10 +826,10 @@ def build_app(
     # Track every httpx client we OWN so the lifespan handler can
     # close them on shutdown. Injected clients (push_httpx_client,
     # oauth_httpx_client) are caller-managed and stay out of this
-    # list. Push sender's allocated client is recovered after the
-    # `DefaultRequestHandler` is built — the `_find_push_sender`
-    # walk happens below.
+    # list — the caller's `aclose` runs at their lifecycle.
     owned_httpx_clients: List[httpx.AsyncClient] = []
+    if push_client_owned is not None:
+        owned_httpx_clients.append(push_client_owned)
     if oauth_client_owned is not None:
         owned_httpx_clients.append(oauth_client_owned)
 
@@ -859,19 +866,6 @@ def build_app(
     app = Starlette(
         routes=routes, middleware=middleware, lifespan=lifespan,
     )
-    # Push sender's httpx client (when it allocated one — i.e.,
-    # `push_httpx_client` was None) is owned by us too. Reach back
-    # into the request handler to find it and add to the cleanup
-    # list. This mirrors `_find_push_sender`'s post-build pattern
-    # but at the build_app level so `main()` doesn't need its own
-    # shutdown wiring.
-    if enable_push_notifications and push_httpx_client is None:
-        sender = _find_push_sender(app)
-        if sender is not None:
-            owned_httpx_clients.append(sender._client)
-    # Stash the OAuth httpx client on the app for tests that want to
-    # assert against it. Naming with an underscore signals internal.
-    app.state._foci_oauth_http_client = oauth_client_for_validator
     return app
 
 
@@ -1267,31 +1261,6 @@ def main(
         "+".join(auth_modes) if auth_modes else "none",
     )
     uvicorn.run(app, host=host, port=port, log_level="info")
-
-
-def _find_push_sender(
-    app: Starlette,
-) -> Optional[SignedPushNotificationSender]:
-    """Reach back into the SDK's request handler via the JSON-RPC
-    dispatcher to recover the push sender we allocated inside
-    `build_app`. Used by `main()` to bind the production httpx
-    client's `aclose` to Starlette's shutdown event without
-    refactoring `build_app`'s signature.
-    """
-    for route in app.routes:
-        endpoint = getattr(route, "endpoint", None)
-        if endpoint is None:
-            continue
-        dispatcher = getattr(endpoint, "__self__", None)
-        if dispatcher is None:
-            continue
-        handler = getattr(dispatcher, "request_handler", None)
-        if handler is None:
-            continue
-        sender = getattr(handler, "_push_sender", None)
-        if isinstance(sender, SignedPushNotificationSender):
-            return sender
-    return None
 
 
 if __name__ == "__main__":

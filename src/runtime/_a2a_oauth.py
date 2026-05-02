@@ -51,7 +51,7 @@ import logging
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 import httpx
 import jwt
@@ -441,13 +441,33 @@ class JWTValidator:
         if key is None:
             return f"no JWK matches kid={kid!r}"
 
+        # Asymmetric-only JWK whitelist. The algorithm-list at decode
+        # time refuses HS256/etc., but `PyJWK` will happily build an
+        # HMAC key from a malformed `oct` JWK. Refusing at JWK
+        # ingestion gives operators a clean "your JWKS contains a key
+        # shape we don't accept" signal AND keeps the symmetric-key
+        # class out of the validation flow even if a future
+        # maintainer widens `algorithms`.
+        kty = key.get("kty")
+        if kty not in {"RSA", "EC"}:
+            return f"unsupported JWK kty={kty!r} (only RSA/EC accepted)"
+
         # OIDC sources carry the canonical issuer in the discovery
         # doc; prefer it over our (possibly None) startup-time value
         # so an operator who provides only an OIDC discovery URL
         # doesn't have to also pass `--oauth2-issuer`.
         issuer = self._issuer
         if issuer is None:
-            issuer = await self._jwks_source.get_issuer()
+            try:
+                issuer = await self._jwks_source.get_issuer()
+            except JWKSFetchError as e:
+                # `get_issuer` may re-fetch the OIDC discovery doc on
+                # cache miss and raise on transport failure. Mirror
+                # `get_jwks()`'s error path: log + return a clean
+                # error string so `validate()` keeps its
+                # "Never raises" contract.
+                logger.warning("OIDC discovery fetch failed: %s", e)
+                return "jwks unavailable"
             if issuer is None:
                 return "issuer unconfigured and not in jwks source"
 
@@ -459,7 +479,12 @@ class JWTValidator:
                 audience=self._audience,
                 issuer=issuer,
                 leeway=self._clock_skew,
-                options={"require": ["exp", "iat"]},
+                # `nbf` verified by PyJWT only when the claim is
+                # present; we don't *require* it because some IdPs
+                # emit only `iat`. `iss` and `aud` ARE required —
+                # without them the validator wouldn't be doing its
+                # job (a token missing `iss` would skip issuer-check).
+                options={"require": ["exp", "iat", "iss", "aud"]},
             )
         except jwt.ExpiredSignatureError:
             return "token expired"
@@ -503,9 +528,6 @@ class JWTValidator:
 # ---------------------------------------------------------------------------
 # Factory: config → validator
 # ---------------------------------------------------------------------------
-
-
-HttpClientFactory = Callable[[], httpx.AsyncClient]
 
 
 def build_validator(
