@@ -389,7 +389,7 @@ def test_ip_pin_rewrites_url_host_to_resolved_ip(monkeypatch):
     )
 
     inner = _RecordingTransport()
-    transport = _SSRFGuardedTransport(inner, allow_local=False)
+    transport = _SSRFGuardedTransport(inner, allow_local=False, error_factory=A2ABackendError)
 
     async def run() -> None:
         async with httpx.AsyncClient(transport=transport) as client:
@@ -440,7 +440,7 @@ def test_dns_rebind_attack_pinned_to_validated_ip(monkeypatch):
     monkeypatch.setattr(socket, "getaddrinfo", rebinder)
 
     inner = _RecordingTransport()
-    transport = _SSRFGuardedTransport(inner, allow_local=False)
+    transport = _SSRFGuardedTransport(inner, allow_local=False, error_factory=A2ABackendError)
 
     async def run() -> None:
         async with httpx.AsyncClient(transport=transport) as client:
@@ -473,7 +473,7 @@ def test_ssrf_transport_refuses_redirect_target_in_private_range(monkeypatch):
     path a redirect-handling layer would hit when it re-dispatches
     the redirect target."""
     inner = _RecordingTransport()
-    transport = _SSRFGuardedTransport(inner, allow_local=False)
+    transport = _SSRFGuardedTransport(inner, allow_local=False, error_factory=A2ABackendError)
 
     async def run() -> None:
         async with httpx.AsyncClient(transport=transport) as client:
@@ -572,7 +572,7 @@ def test_ip_pin_skipped_for_url_already_an_ip_literal():
     # `allow_local=True` so the per-request SSRF check passes the
     # literal regardless of its public/private status — this test is
     # about the pin-skip path for IP literals, not the range check.
-    transport = _SSRFGuardedTransport(inner, allow_local=True)
+    transport = _SSRFGuardedTransport(inner, allow_local=True, error_factory=A2ABackendError)
 
     async def run() -> None:
         async with httpx.AsyncClient(transport=transport) as client:
@@ -695,7 +695,7 @@ def test_ip_pin_sets_explicit_host_header_to_original_hostname(monkeypatch):
     )
 
     inner = _RecordingTransport()
-    transport = _SSRFGuardedTransport(inner, allow_local=False)
+    transport = _SSRFGuardedTransport(inner, allow_local=False, error_factory=A2ABackendError)
 
     async def run() -> None:
         async with httpx.AsyncClient(transport=transport) as client:
@@ -725,7 +725,7 @@ def test_ip_pin_handles_ipv6_resolved_address(monkeypatch):
     )
 
     inner = _RecordingTransport()
-    transport = _SSRFGuardedTransport(inner, allow_local=True)
+    transport = _SSRFGuardedTransport(inner, allow_local=True, error_factory=A2ABackendError)
     # allow_local=True keeps the IPv6 doc-range from being refused
     # (2001:db8::/32 is documentation-only and falls in the reserved
     # set per ipaddress.is_reserved on some Pythons; allow_local
