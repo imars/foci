@@ -3065,6 +3065,35 @@ class EventEmittingRuntime(PARuntime):
         else:
             return f"Agent '{agent_name}' requires the full pipeline. Use !focus to build."
 
+    # === Health check ===
+
+    def _run_health_check(self, full: bool) -> str:
+        """Run the LLM probe (and optionally round-robin scenarios) and
+        return a single markdown-formatted report.
+
+        Synchronous on purpose — wrapped in `asyncio.to_thread` by the
+        `!health` chat handler so the event loop stays responsive
+        while the slow CLI calls happen.
+
+        `full=True` adds the per-provider planner scenarios. Without
+        it the report is just the wire-level probe (~1-2 s); with it
+        the report includes the matrix and per-cell failure detail.
+        """
+        from src.runtime.llm_health import (
+            probe_pool,
+            render_matrix_table,
+            render_probe_table,
+            round_robin_scenarios,
+        )
+        parts = ["**LLM provider health**\n"]
+        probes = probe_pool()
+        parts.append(render_probe_table(probes, fmt="markdown"))
+        if full and any(p.ok for p in probes):
+            parts.append("\n**Round-robin planner scenarios:**\n")
+            rr = round_robin_scenarios()
+            parts.append(render_matrix_table(rr, fmt="markdown"))
+        return "\n".join(parts)
+
     # === Developer dispatch ===
 
     def _execute_developer_action(
@@ -3960,6 +3989,52 @@ class EventEmittingRuntime(PARuntime):
                 session_id=session_id,
                 escape_hatch="focus",
             )
+
+        # ── !health: LLM provider health check ──
+        # Bypasses the planner entirely — health checks must work even
+        # when Loki's own LLM is part of what's broken. `!health` does
+        # the fast probe; `!health full` adds the round-robin planner
+        # scenarios across every healthy provider. Output is rendered
+        # as markdown so chat clients show a clean table.
+        if stripped == "!health" or stripped.startswith("!health "):
+            arg = stripped[len("!health"):].strip().lower()
+            full = arg in ("full", "all", "scenarios")
+            task_id = self._make_task_id(user_query)
+            ctx = self._setup_bus(task_id, session_id=session_id)
+            try:
+                self._emit_to_ctx(
+                    ctx, "agent_start", agent="loki",
+                    content=(
+                        "🩺 Probing LLM providers"
+                        + (" + running round-robin scenarios"
+                           if full else "")
+                        + "...")
+                )
+                # Run synchronously off the event loop so we don't
+                # block other websocket frames during the probe.
+                report = await asyncio.to_thread(
+                    self._run_health_check, full,
+                )
+                self._emit_to_ctx(
+                    ctx, "agent_message", agent="loki", content=report,
+                )
+                self._emit_to_ctx(
+                    ctx, "task_complete", agent="system",
+                    content="health check complete",
+                    success=True, task_id=task_id,
+                )
+                self._record_task(task_id, stripped, "complete",
+                                  "loki", time.time())
+            except Exception as e:
+                self._emit_to_ctx(
+                    ctx, "error", agent="loki",
+                    content=f"health check failed: {e}",
+                )
+                self._record_task(task_id, stripped, "failed",
+                                  "loki", time.time())
+            finally:
+                self._teardown_bus(task_id, ctx)
+            return task_id
 
         # ── Workspace FILES suffix ──
         # When a session is bound to a registered workspace, a trailing
