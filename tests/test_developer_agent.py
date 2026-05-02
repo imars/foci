@@ -2661,12 +2661,17 @@ async def test_cancel_during_async_spawn_terminates_immediately(
     assert sid not in agent._cancelled
 
 
-def test_spawn_failure_after_eager_cancel_cleans_up(monkeypatch):
-    """If Popen() raises AFTER cancel() set the eager flag (fake
-    spawn fires cancel and then raises), both `_inflight` and
-    `_cancelled` are cleaned up. Otherwise a stale `_cancelled[sid]`
-    would surface as spurious BackendCancelledError on the next
-    legitimate turn for this session."""
+def test_spawn_failure_after_eager_cancel_surfaces_cancelled(monkeypatch):
+    """When cancel() set the eager flag DURING spawn AND the spawn
+    then raises (e.g., FileNotFoundError), the user's cancel intent
+    takes precedence: `BackendCancelledError` raises instead of the
+    underlying spawn error. Keeps the executor's CANCELED-on-the-
+    wire consistent (the alternative would surface FAILED + CANCELED
+    for one cancelled task).
+
+    Cleanup invariant still holds: both `_inflight` and `_cancelled`
+    are dropped so a stale flag can't poison the next turn.
+    """
     from src.agents.developer import _SPAWNING
 
     agent_box: dict = {}
@@ -2677,8 +2682,9 @@ def test_spawn_failure_after_eager_cancel_cleans_up(monkeypatch):
             sid = next(iter(agent._sessions))
             assert agent._inflight.get(sid) is _SPAWNING
             agent.cancel(sid)  # sets _cancelled[sid] = True
-            # Now simulate a spawn failure — sync `_run` should
-            # clean up both the sentinel and the flag.
+            # Simulate a spawn failure — `_run` should swallow the
+            # FNF and surface as cancelled because the user already
+            # pressed cancel.
             raise FileNotFoundError("[Errno 2] not found")
 
     monkeypatch.setattr(subprocess, "Popen", _CancelThenRaisePopen)
@@ -2686,16 +2692,16 @@ def test_spawn_failure_after_eager_cancel_cleans_up(monkeypatch):
     agent_box["agent"] = agent
     sid = agent.new_session()
 
-    with pytest.raises(FileNotFoundError):
+    with pytest.raises(BackendCancelledError) as exc_info:
         agent.send(sid, "x")
-    # No phantom Popen registered.
+    assert exc_info.value.session_id == sid
+    # No phantom Popen registered, no stale flag.
     assert sid not in agent._inflight
-    # No stale flag — critical: a stale True here would poison
-    # the next legitimate send() for this session.
     assert sid not in agent._cancelled
 
-    # Sanity: a follow-up turn under a fresh fake Popen runs
-    # cleanly and does NOT see the stale flag.
+    # Sanity: a follow-up turn under a fresh fake Popen runs cleanly
+    # — the cancelled-during-failed-spawn surface didn't leave any
+    # stale state behind.
     captured_calls = []
 
     class _NormalPopen:
@@ -2715,7 +2721,22 @@ def test_spawn_failure_after_eager_cancel_cleans_up(monkeypatch):
 
     monkeypatch.setattr(subprocess, "Popen", _NormalPopen)
     out = agent.send(sid, "follow-up")
-    assert out == "ok", (
-        "follow-up turn must not surface BackendCancelledError from a "
-        "stale flag left by the failed spawn"
-    )
+    assert out == "ok"
+
+
+def test_spawn_failure_without_cancel_still_propagates(monkeypatch):
+    """Spawn failure WITHOUT a concurrent cancel still surfaces the
+    underlying error (FileNotFoundError, OSError, ...). Pins the
+    other half of the cancel-takes-precedence contract: only the
+    cancel-WAS-pressed case rewrites the exception."""
+    def boom(*args, **kwargs):
+        raise FileNotFoundError("[Errno 2] not found")
+
+    monkeypatch.setattr(subprocess, "Popen", boom)
+    agent = DeveloperAgent()
+    sid = agent.new_session()
+
+    with pytest.raises(FileNotFoundError):
+        agent.send(sid, "x")
+    assert sid not in agent._inflight
+    assert sid not in agent._cancelled
