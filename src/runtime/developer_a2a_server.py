@@ -280,8 +280,22 @@ class DeveloperAgentExecutor(AgentExecutor):
         # Session — a cross-tenant transcript leak. The SDK
         # normally allocates a UUID, but defensive coding here is
         # cheap and covers hand-crafted JSON-RPC bypass paths.
+        #
+        # Long-lived follow-up: use the resumed task's own
+        # `context_id` as the conversation handle, NOT
+        # `context.context_id`. When the client's Message omits
+        # `context_id` on a follow-up turn, the SDK doesn't fall
+        # back to the looked-up task — it auto-generates a fresh
+        # UUID (RequestContext._check_or_generate_context_id),
+        # which has nothing to do with the actual conversation.
+        # `task.context_id` is the authoritative source: the SDK
+        # enforces `task.context_id == context.context_id` when
+        # context.context_id was explicitly provided (so they can't
+        # disagree on the supplied path), and is the only correct
+        # value on the auto-generated path.
+        slug = task.context_id if is_followup else context.context_id
         sid = self.developer.find_or_new(
-            task_slug=context.context_id or None,
+            task_slug=slug or None,
             session_id=context.task_id,
             cwd=self._default_cwd,
         )
