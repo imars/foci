@@ -1004,3 +1004,467 @@ def test_a2a_backend_send_stream_concat_matches_sync_send(tmp_path):
         f"send / send_stream divergence: sync produced {sync_out!r}, "
         f"streaming produced {stream_out!r}"
     )
+
+
+# ── client-side push receiver ──────────────────────────────────────────────
+
+# Tests for `PushReceiver` (HMAC verification, replay-window guard,
+# routing by receiver_id) plus the `A2ABackend.push_receiver` wiring
+# that drives a peer's webhook delivery and unblocks on the terminal
+# notification — without holding the SendMessage HTTP connection
+# open for the duration of the turn.
+
+
+def _push_envelope(secret: str, body_dict: dict) -> tuple[dict, bytes]:
+    """Build (headers, body) for a signed push delivery to the receiver.
+    Mirrors the production `_a2a_push.SignedPushNotificationSender`
+    serialisation byte-for-byte (sort_keys + comma separator) so the
+    HMAC signs exactly what the receiver hashes.
+    """
+    import json as _json
+    import time as _time
+
+    from src.runtime._a2a_push import compute_signature
+
+    body = _json.dumps(
+        body_dict, separators=(",", ":"), sort_keys=True,
+    ).encode("utf-8")
+    ts = str(int(_time.time()))
+    sig = compute_signature(secret, ts, body)
+    return {
+        "X-A2A-Notification-Timestamp": ts,
+        "X-A2A-Notification-Signature": sig,
+        "Content-Type": "application/json",
+    }, body
+
+
+@pytest.mark.asyncio
+async def test_receiver_validates_hmac_and_rejects_unsigned():
+    """A POST without the signature headers gets a 401 — receivers
+    must never accept unsigned deliveries by default. Otherwise any
+    host that knows the receiver URL could poison the conversation."""
+    from src.runtime._a2a_push_receiver import PushReceiver
+
+    receiver = PushReceiver(base_url="http://test-recv")
+    receptor = receiver.allocate(secret="shh")
+
+    transport = httpx.ASGITransport(app=receiver.app)
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://test-recv",
+    ) as client:
+        # No signature headers → 401.
+        resp = await client.post(
+            f"/_a2a/push/{receptor.receiver_id}", content=b"{}",
+        )
+    assert resp.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_receiver_rejects_replayed_notification():
+    """A timestamp outside the replay window is rejected even with a
+    valid signature. Stale POSTs (e.g. a captured delivery replayed
+    days later) must not be accepted — the timestamp is bound into
+    the MAC precisely so this gate works."""
+    import json as _json
+    import time as _time
+
+    from src.runtime._a2a_push import compute_signature
+    from src.runtime._a2a_push_receiver import PushReceiver
+
+    receiver = PushReceiver(base_url="http://test-recv")
+    receptor = receiver.allocate(secret="shh")
+
+    # Sign a payload with a stale timestamp (1 hour ago).
+    body = _json.dumps({"task": {"id": "x"}}, separators=(",", ":"),
+                        sort_keys=True).encode("utf-8")
+    stale_ts = str(int(_time.time()) - 3600)
+    sig = compute_signature("shh", stale_ts, body)
+
+    transport = httpx.ASGITransport(app=receiver.app)
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://test-recv",
+    ) as client:
+        resp = await client.post(
+            f"/_a2a/push/{receptor.receiver_id}",
+            content=body,
+            headers={
+                "X-A2A-Notification-Timestamp": stale_ts,
+                "X-A2A-Notification-Signature": sig,
+                "Content-Type": "application/json",
+            },
+        )
+    assert resp.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_receiver_unknown_id_returns_404():
+    """A POST to a receiver_id we never allocated (or one we already
+    deallocated) is a 404, not a 401. The id is part of the URL —
+    leaking timing info on whether an id "would" be valid is OK; the
+    HMAC is the actual gate."""
+    from src.runtime._a2a_push_receiver import PushReceiver
+
+    receiver = PushReceiver(base_url="http://test-recv")
+
+    transport = httpx.ASGITransport(app=receiver.app)
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://test-recv",
+    ) as client:
+        resp = await client.post(
+            "/_a2a/push/never-allocated",
+            content=b"{}",
+            headers={
+                "X-A2A-Notification-Timestamp": "1700000000",
+                "X-A2A-Notification-Signature": "sha256=" + "0" * 64,
+            },
+        )
+    assert resp.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_receiver_aggregates_artifacts_and_fires_terminal():
+    """Happy path: a sequence of artifact_update events followed by a
+    terminal Task event fires the terminal_event and the aggregated
+    artifact text matches what the streaming path would have collected."""
+    from src.runtime._a2a_push_receiver import PushReceiver
+
+    receiver = PushReceiver(base_url="http://test-recv")
+    receptor = receiver.allocate(secret="shh")
+
+    transport = httpx.ASGITransport(app=receiver.app)
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://test-recv",
+    ) as client:
+        # Two artifact_update chunks.
+        for chunk in ("hello ", "world"):
+            headers, body = _push_envelope("shh", {
+                "artifact_update": {
+                    "artifact": {"parts": [{"text": chunk}]},
+                },
+            })
+            r = await client.post(
+                f"/_a2a/push/{receptor.receiver_id}",
+                content=body, headers=headers,
+            )
+            assert r.status_code == 202
+
+        # Terminal Task event.
+        headers, body = _push_envelope("shh", {
+            "task": {
+                "id": "task-abc",
+                "status": {"state": "TASK_STATE_COMPLETED"},
+            },
+        })
+        r = await client.post(
+            f"/_a2a/push/{receptor.receiver_id}",
+            content=body, headers=headers,
+        )
+        assert r.status_code == 202
+
+    # Terminal event fires; aggregated text matches.
+    text = await asyncio.wait_for(
+        receptor.wait_for_terminal(timeout=1.0), timeout=2.0,
+    )
+    assert text == "hello \nworld"
+    assert receptor.observed_task_id == "task-abc"
+
+
+# ── A2ABackend push integration ────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_send_falls_back_to_synchronous_when_peer_lacks_capability(tmp_path):
+    """When the peer's agent card has `push_notifications=False`, the
+    backend uses the existing streaming path even if a `push_receiver`
+    is wired. The receiver stays unused; the response is identical to
+    the no-receiver case."""
+    from src.runtime._a2a_push_receiver import PushReceiver
+
+    server_dev = _server_dev(tmp_path)
+    with _patch_server_send_stream(server_dev, return_value="hi-sync"):
+        # Default build_app: push_notifications=False.
+        app = build_app(server_dev, host="127.0.0.1", port=10001)
+        transport = httpx.ASGITransport(app=app)
+
+        receiver = PushReceiver(base_url="http://test-recv")
+        backend = A2ABackend(
+            name="a2a:nopush",
+            base_url="http://127.0.0.1:10001",
+            httpx_transport=transport,
+            allow_local=True,
+            push_receiver=receiver,
+        )
+        client_dev = _client_dev(tmp_path)
+        client_dev.register_backend(backend)
+        sid = client_dev.new_session(
+            backend="a2a:nopush", task_slug="nopush-test",
+        )
+        # `client_dev.send` is sync and uses asyncio.run() internally;
+        # `to_thread` keeps it off the running event loop this test
+        # is dispatched on.
+        out = await asyncio.to_thread(client_dev.send, sid, "p")
+    # Streaming path + provenance wrap. Receiver allocated zero
+    # receptors — push code never ran.
+    assert "hi-sync" in out
+    assert receiver._receptors == {}
+
+
+@pytest.mark.asyncio
+async def test_send_force_synchronous_overrides_capability(tmp_path):
+    """Even with peer capability AND a receiver, `force_synchronous=True`
+    routes through the streaming path. Operator escape hatch for
+    cases where push has surfaced a regression in production."""
+    from src.runtime._a2a_push_receiver import PushReceiver
+
+    server_dev = _server_dev(tmp_path)
+    receiver = PushReceiver(base_url="http://test-recv")
+    push_client = httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=receiver.app),
+        base_url="http://test-recv",
+    )
+    try:
+        with _patch_server_send_stream(server_dev, return_value="hi-forced"):
+            app = build_app(
+                server_dev,
+                host="127.0.0.1", port=10001,
+                enable_push_notifications=True,
+                push_httpx_client=push_client,
+                push_allow_local=True,
+            )
+            transport = httpx.ASGITransport(app=app)
+
+            backend = A2ABackend(
+                name="a2a:forced",
+                base_url="http://127.0.0.1:10001",
+                httpx_transport=transport,
+                allow_local=True,
+                push_receiver=receiver,
+                force_synchronous=True,
+            )
+            client_dev = _client_dev(tmp_path)
+            client_dev.register_backend(backend)
+            sid = client_dev.new_session(
+                backend="a2a:forced", task_slug="forced-test",
+            )
+            out = await asyncio.to_thread(client_dev.send, sid, "p")
+    finally:
+        await push_client.aclose()
+    assert "hi-forced" in out
+    # No receptors allocated under force_synchronous.
+    assert receiver._receptors == {}
+
+
+@pytest.mark.asyncio
+async def test_send_via_push_round_trips_response(tmp_path):
+    """End-to-end: the peer advertises push, the backend has a
+    receiver, the backend dispatches with `return_immediately=True`,
+    the peer's executor fires push deliveries against our receiver,
+    the backend unblocks and returns the aggregated text wrapped in
+    provenance — matching what the streaming path would have produced."""
+    from src.runtime._a2a_push_receiver import PushReceiver
+
+    receiver = PushReceiver(base_url="http://test-client-recv")
+
+    # The server's push httpx client routes POSTs to `<receiver-base>/...`
+    # into the receiver's Starlette app via ASGITransport. Hostname
+    # doesn't matter — ASGITransport ignores it and routes everything
+    # to the mounted app.
+    push_client = httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=receiver.app),
+        base_url="http://test-client-recv",
+    )
+
+    server_dev = _server_dev(tmp_path)
+    with _patch_server_send_stream(server_dev, return_value="hello via push"):
+        try:
+            app = build_app(
+                server_dev,
+                host="127.0.0.1", port=10001,
+                enable_push_notifications=True,
+                push_httpx_client=push_client,
+                push_allow_local=True,
+            )
+            transport = httpx.ASGITransport(app=app)
+
+            backend = A2ABackend(
+                name="a2a:push",
+                base_url="http://127.0.0.1:10001",
+                httpx_transport=transport,
+                allow_local=True,
+                push_receiver=receiver,
+                push_terminal_timeout_seconds=10.0,
+            )
+            client_dev = _client_dev(tmp_path)
+            client_dev.register_backend(backend)
+            sid = client_dev.new_session(
+                backend="a2a:push", task_slug="push-roundtrip",
+            )
+            out = await asyncio.to_thread(client_dev.send, sid, "p")
+        finally:
+            await push_client.aclose()
+
+    assert "hello via push" in out
+    # Provenance envelope marks it as untrusted peer output.
+    assert "<a2a-peer source=" in out
+    # Receptor was allocated AND deallocated by the cleanup branch.
+    assert receiver._receptors == {}
+
+
+@pytest.mark.asyncio
+async def test_send_via_push_registers_webhook_with_peer(tmp_path):
+    """Capture the `taskPushNotificationConfig` the backend sends in
+    the SendMessage params — assert URL points at our receiver and
+    a non-empty token was generated. We snoop the configs that
+    actually got persisted in the SDK's in-memory store; that's what
+    drives the SignedPushNotificationSender's lookup."""
+    from src.runtime._a2a_push_receiver import PushReceiver
+
+    receiver = PushReceiver(base_url="http://test-client-recv")
+    push_client = httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=receiver.app),
+        base_url="http://test-client-recv",
+    )
+
+    server_dev = _server_dev(tmp_path)
+    captured_configs: List[dict] = []
+
+    # Patch the SDK's in-memory store so we observe what the backend
+    # registered. The store is exposed on the request handler —
+    # `_extract_request_handler` from the push test file.
+    try:
+        with _patch_server_send_stream(server_dev, return_value="hi"):
+            app = build_app(
+                server_dev,
+                host="127.0.0.1", port=10001,
+                enable_push_notifications=True,
+                push_httpx_client=push_client,
+                push_allow_local=True,
+            )
+
+            # Reach into the push config store and wrap its set() to
+            # capture every registration.
+            from tests.test_developer_a2a_push import (
+                _extract_request_handler,
+            )
+            handler = _extract_request_handler(app)
+            store = handler._push_config_store
+            real_set = store.set_info
+
+            async def capturing_set(*args, **kwargs):
+                # SDK signature: set_info(self, task_id,
+                # notification_config, context). `notification_config`
+                # IS the TaskPushNotificationConfig — its fields (url,
+                # token, id) are at the top level, not nested under
+                # `push_notification_config`.
+                if len(args) >= 2:
+                    task_id_arg, info_arg = args[0], args[1]
+                else:
+                    task_id_arg = kwargs.get("task_id")
+                    info_arg = (
+                        kwargs.get("notification_config")
+                        or kwargs.get("info")
+                    )
+                captured_configs.append({
+                    "task_id": task_id_arg,
+                    "url": info_arg.url,
+                    "token": info_arg.token,
+                    "id": info_arg.id,
+                })
+                return await real_set(*args, **kwargs)
+
+            store.set_info = capturing_set
+
+            transport = httpx.ASGITransport(app=app)
+            backend = A2ABackend(
+                name="a2a:push-cap",
+                base_url="http://127.0.0.1:10001",
+                httpx_transport=transport,
+                allow_local=True,
+                push_receiver=receiver,
+                push_terminal_timeout_seconds=10.0,
+            )
+            client_dev = _client_dev(tmp_path)
+            client_dev.register_backend(backend)
+            sid = client_dev.new_session(
+                backend="a2a:push-cap", task_slug="push-register",
+            )
+            await asyncio.to_thread(client_dev.send, sid, "p")
+    finally:
+        await push_client.aclose()
+
+    assert captured_configs, (
+        "no push configs captured — backend did not register a webhook"
+    )
+    cfg = captured_configs[0]
+    # URL points at our receiver, with an `_a2a/push/<id>` suffix.
+    assert cfg["url"].startswith("http://test-client-recv")
+    assert "/_a2a/push/" in cfg["url"]
+    # Token is the per-receptor secret — non-empty, URL-safe.
+    assert cfg["token"] and len(cfg["token"]) >= 32
+    # Config id matches the URL-tail receiver_id (1:1 mapping by
+    # design — saves us tracking two separate ids).
+    assert cfg["url"].endswith(cfg["id"])
+
+
+@pytest.mark.asyncio
+async def test_send_via_push_cleans_up_config_on_completion(tmp_path):
+    """After the terminal delivery, the backend issues
+    `DeleteTaskPushNotificationConfig` so the peer doesn't keep the
+    registration on file. Capture the JSON-RPC method on the wire
+    by intercepting the http client's POSTs."""
+    from src.runtime._a2a_push_receiver import PushReceiver
+
+    receiver = PushReceiver(base_url="http://test-client-recv")
+    push_client = httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=receiver.app),
+        base_url="http://test-client-recv",
+    )
+
+    server_dev = _server_dev(tmp_path)
+    methods_seen: List[str] = []
+    try:
+        with _patch_server_send_stream(server_dev, return_value="hi"):
+            app = build_app(
+                server_dev,
+                host="127.0.0.1", port=10001,
+                enable_push_notifications=True,
+                push_httpx_client=push_client,
+                push_allow_local=True,
+            )
+
+            class _CaptureTransport(httpx.ASGITransport):
+                async def handle_async_request(self, request):
+                    if request.method == "POST":
+                        try:
+                            body = await request.aread()
+                            if body:
+                                import json as _json
+                                doc = _json.loads(body)
+                                if isinstance(doc, dict) and "method" in doc:
+                                    methods_seen.append(doc["method"])
+                        except Exception:
+                            pass
+                    return await super().handle_async_request(request)
+
+            transport = _CaptureTransport(app=app)
+            backend = A2ABackend(
+                name="a2a:push-cleanup",
+                base_url="http://127.0.0.1:10001",
+                httpx_transport=transport,
+                allow_local=True,
+                push_receiver=receiver,
+                push_terminal_timeout_seconds=10.0,
+            )
+            client_dev = _client_dev(tmp_path)
+            client_dev.register_backend(backend)
+            sid = client_dev.new_session(
+                backend="a2a:push-cleanup", task_slug="push-cleanup",
+            )
+            await asyncio.to_thread(client_dev.send, sid, "p")
+    finally:
+        await push_client.aclose()
+
+    assert "DeleteTaskPushNotificationConfig" in methods_seen, (
+        f"no Delete call after terminal delivery; saw methods: "
+        f"{methods_seen}"
+    )
