@@ -81,7 +81,7 @@ def _estimate_tokens(messages) -> int:
 # (name, env_key, base_url, config_key, default_model, extra_env_key_or_None)
 _REMOTE_PROVIDERS = [
     ("openrouter",  "OPENROUTER_API_KEY",  "https://openrouter.ai/api/v1",                                    "priority_openrouter",  "nvidia/nemotron-nano-9b-v2:free",    None),
-    ("cerebras",    "CEREBRAS_API_KEY",     "https://api.cerebras.ai/v1",                                      "priority_cerebras",    "llama-3.3-70b",                      None),
+    ("cerebras",    "CEREBRAS_API_KEY",     "https://api.cerebras.ai/v1",                                      "priority_cerebras",    "llama3.1-8b",                        None),
     ("mistral",     "MISTRAL_API_KEY",      "https://api.mistral.ai/v1",                                       "priority_mistral",     "mistral-small-latest",               None),
     ("google",      "GOOGLE_API_KEY",       "https://generativelanguage.googleapis.com/v1beta/openai/",        "priority_google",      "gemini-2.5-flash",                   None),
     ("nvidia",      "NVIDIA_API_KEY",       "https://integrate.api.nvidia.com/v1",                             "priority_nvidia",      "nvidia/llama-3.3-70b-instruct",      None),
