@@ -244,19 +244,20 @@ CORPUS: List[IntentCase] = [
                "prose", p_writer=True),
     IntentCase("prose-002", "write a release note for v3",
                "prose",
-               note="DIVERGENCE: 'write' is in runtime _BUILD_KEYWORDS but "
-                    "NOT in planner _BUILD_RE. So planner WRITER fires "
-                    "alone (correct) while runtime force-dispatches the "
-                    "code pipeline (BUG-CANDIDATE — clobbers WRITER "
-                    "routing).",
-               p_writer=True, r_build=True),
+               note="FIXED (PR-after-490): prose-only veto in runtime "
+                    "_wants_build returns False when planner sees writer "
+                    "intent without build intent. 'write' still matches "
+                    "runtime keyword regex but the veto trumps it.",
+               p_writer=True),
     IntentCase("prose-003", "compose an email to the team",
                "prose", p_writer=True),
     IntentCase("prose-004", "rewrite the README",
                "prose",
-               note="BUG-CANDIDATE: substring match on 'write' inside "
-                    "'rewrite' triggers runtime BUILD on a prose request",
-               p_writer=True, r_build=True),
+               note="FIXED (PR-after-490): word-boundary regex no longer "
+                    "substring-matches 'rewrite' to 'write'. Iterative "
+                    "kw 'now/also/...' don't fire either on a fresh "
+                    "session.",
+               p_writer=True),
     IntentCase("prose-005", "publish a blog post tonight",
                "prose",
                note="'tonight' triggers schedule too — both fire",
@@ -265,10 +266,10 @@ CORPUS: List[IntentCase] = [
     # ── Audit: explicit verbs and audit-shape phrases ─────────────────────
     IntentCase("audit-001", "audit the writer drafts",
                "audit",
-               note="BUG-CANDIDATE: 'writer' substring-matches 'write' in "
-                    "runtime _BUILD_KEYWORDS — audit prompt force-dispatches "
-                    "the code pipeline",
-               p_audit=True, r_build=True),
+               note="FIXED (PR-after-490): word-boundary regex no longer "
+                    "substring-matches 'writer' to 'write'. Audit veto in "
+                    "_wants_build also catches it as a backstop.",
+               p_audit=True),
     IntentCase("audit-002", "scan recent reports for drift",
                "audit", p_audit=True),
     IntentCase("audit-003", "are these reports hallucinated",
@@ -287,10 +288,11 @@ CORPUS: List[IntentCase] = [
     IntentCase("audit-006",
                "what did the researcher produce last time",
                "audit",
-               note="BUG-CANDIDATE: 'produce' is both a planner BUILD verb "
-                    "and a runtime build keyword — audit phrasing "
-                    "force-dispatches the pipeline",
-               p_audit=True, p_build=True, r_build=True),
+               note="FIXED (PR-after-490): audit veto in runtime "
+                    "_wants_build catches this. Planner _BUILD_RE still "
+                    "matches 'produce' (over-include is fine — the LLM "
+                    "follows AUDIT_GUIDANCE which forbids dispatch).",
+               p_audit=True, p_build=True),
 
     # ── Audit-negative: file-read prompts that USED to over-fire ──────────
     # Tightened 2026-04-29: dropped `look at`, `check`, `examine`, `review`,
@@ -335,10 +337,31 @@ CORPUS: List[IntentCase] = [
                "schedule", p_schedule=True),
     IntentCase("schedule-008", "let me know when the build goes green",
                "schedule",
-               note="BUG-CANDIDATE: 'build' force-dispatches the runtime "
-                    "pipeline on what is actually a notification-style "
-                    "schedule request",
-               p_build=True, p_schedule=True, r_build=True),
+               note="FIXED (PR-after-490): _NOTIFICATION_RE veto in "
+                    "runtime _wants_build matches 'let me know when' "
+                    "and returns False — notification request, not "
+                    "code dispatch",
+               p_build=True, p_schedule=True),
+    IntentCase("schedule-009", "page me if the build fails",
+               "schedule",
+               note="positive notification coverage — `page me if` "
+                    "matches _NOTIFICATION_RE; veto fires on top of "
+                    "the build-keyword match. p_schedule=False because "
+                    "_TEMPORAL_RE doesn't include `if` constructs.",
+               p_build=True),
+    IntentCase("schedule-010", "ping us when production is green",
+               "schedule",
+               note="positive notification coverage — `ping us when` "
+                    "matches _NOTIFICATION_RE"),
+    IntentCase("schedule-011", "send me an email about the build outcome",
+               "schedule",
+               note="negative notification coverage: `send` is NOT in "
+                    "_NOTIFICATION_RE's verb alternation, so the "
+                    "notification veto does NOT fire here. Documents "
+                    "the regex's intentional narrow scope. Runtime "
+                    "still dispatches via the `build` keyword — fine "
+                    "if the user wants the build done before the email.",
+               p_build=True, r_build=True),
 
     # ── Diagnostic / observability ─────────────────────────────────────────
     IntentCase("diag-001", "how is the system?",
@@ -353,14 +376,22 @@ CORPUS: List[IntentCase] = [
                "diagnostic", p_diagnostic=True),
     IntentCase("diag-005", "show me the metrics",
                "diagnostic",
-               note="GAP: _DIAGNOSTIC_RE matches \\bmetric\\b (singular) "
-                    "but not the plural 'metrics' due to the trailing "
-                    "word boundary"),
+               note="FIXED (PR-after-490): _DIAGNOSTIC_RE now matches "
+                    "\\bmetrics?\\b — plurals 'metrics', 'reflections', "
+                    "'monitors', 'signals' all match",
+               p_diagnostic=True),
     IntentCase("diag-006", "system metric for last hour",
                "diagnostic",
-               note="singular 'metric' (with surrounding spaces) does "
-                    "match _DIAGNOSTIC_RE",
+               note="singular 'metric' has always matched",
                p_diagnostic=True),
+    IntentCase("diag-007", "show me the reflections",
+               "diagnostic",
+               note="plural 'reflections' (added with the PR-after-490 "
+                    "fix) — guards against the same word-boundary class "
+                    "of bug for sibling diagnostic nouns",
+               p_diagnostic=True),
+    IntentCase("diag-008", "any active monitors",
+               "diagnostic", p_diagnostic=True),
 
     # ── Mixed intent: multiple detectors fire ─────────────────────────────
     IntentCase("mixed-001",
@@ -378,6 +409,16 @@ CORPUS: List[IntentCase] = [
                "mixed",
                note="greeting opener + concrete target → both fire",
                p_build=True, r_build=True),
+    IntentCase("mixed-004",
+               "draft a script that writes a poem",
+               "mixed",
+               note="prose-only veto guard: planner writer fires "
+                    "(`draft`, `writes`) AND planner build fires "
+                    "(`script`). The runtime prose-only veto checks "
+                    "`writer && !build` — both fire so the veto does "
+                    "NOT trigger, and runtime dispatches the code "
+                    "pipeline (correct: deliverable is a script).",
+               p_writer=True, p_build=True, r_build=True),
 ]
 
 

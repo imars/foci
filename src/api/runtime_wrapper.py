@@ -19,10 +19,18 @@ import re as _re
 
 from src.runtime.pa_runtime import PARuntime
 from src.api.events import PipelineEvent, TaskEventBus, create_bus, remove_bus, _buses
+# Underscored privates from src.api.loki_planner are imported here
+# deliberately — the runtime's force-dispatch decision needs the planner's
+# intent classifiers to keep both sides aligned. A future consolidation
+# refactor will expose these via a public `intent` module (recommendation
+# #3 in PR #490's plan); for now, treat this import block as the seam.
 from src.api.loki_planner import (
     plan as loki_plan,
     LokiActionPlan,
     _wants_build as _planner_wants_build,
+    _wants_audit as _planner_wants_audit,
+    _wants_schedule as _planner_wants_schedule,
+    _wants_writer as _planner_wants_writer,
     AFFIRMATION_PHRASES as _PLANNER_AFFIRMATION_PHRASES,
 )
 from src.scheduler.engine import SchedulerEngine
@@ -46,21 +54,46 @@ def _extract_uid(task: str) -> str | None:
 # Used by the proactivity override to decide whether a user message should
 # force run_pipeline=true. Kept at module scope so tests can exercise it
 # without spinning up an EventEmittingRuntime.
+#
+# Word-boundary regex (not substring `kw in lower`): the substring form
+# matched `write` inside `writer` and `rewrite`, force-dispatching the code
+# pipeline on prose/audit prompts. Surfaced by the L1 intent corpus
+# (PR #490). Word boundaries also let `train\s+model` work as a phrase
+# without needing a separate code path.
 
-_BUILD_KEYWORDS = (
-    "build", "create", "produce", "make", "implement",
-    "generate", "write", "develop", "code", "output",
-    "pdf", "script", "app", "program", "file",
-    "upgrade", "integrate", "hot-swap", "train model",
-    "transformer",
+_BUILD_KEYWORD_RE = _re.compile(
+    r"\b(?:"
+    r"build|create|produce|make|implement|generate|write|develop|"
+    r"code|output|pdf|script|app|program|file|upgrade|integrate|"
+    r"hot-swap|train\s+model|transformer"
+    r")\b",
+    _re.IGNORECASE,
 )
 
 # Only meaningful when the session already has prior build output — a bare
 # "fix" or "update" on a fresh session is usually conversational.
-_ITERATIVE_KEYWORDS = (
-    "add", "change", "update", "modify", "refactor",
-    "fix", "improve", "redesign", "restyle", "remove",
-    "now ", "also ", "instead", "swap", "replace",
+_ITERATIVE_KEYWORD_RE = _re.compile(
+    r"\b(?:"
+    r"add|change|update|modify|refactor|"
+    r"fix|improve|redesign|restyle|remove|"
+    r"now|also|instead|swap|replace"
+    r")\b",
+    _re.IGNORECASE,
+)
+
+# Notification-style prompts ("let me know when X is done", "ping me
+# when build goes green", "remind me when the test fails") look temporal
+# but the user wants a notification, not an immediate code build. The
+# planner _wants_schedule fires correctly here; the runtime force-
+# dispatch should NOT, even when a build keyword appears in the
+# notification target ("the build", "the test"). Surfaced by the L1
+# intent corpus (PR #490) on "let me know when the build goes green".
+_NOTIFICATION_RE = _re.compile(
+    # `(?:know\s+)?` covers "let me know when X" — the most common form;
+    # without it the regex matched "let me when" (broken English) only.
+    r"\b(?:let|tell|notify|ping|alert|message|email|page)\s+"
+    r"(?:me|us)\s+(?:know\s+)?(?:when|once|after|if)\b",
+    _re.IGNORECASE,
 )
 
 # Suggestion-seeking phrasing: the user is asking what to build, not
@@ -125,6 +158,11 @@ def _wants_build(text: str, has_prior_build: bool = False) -> bool:
       - suggestion-seeking phrasing ("what's a fun app to build?",
         "got any ideas?", "what should we build today?")
       - vague targets ("make something fun")
+      - audit prompts ("audit the writer drafts" — flow stays in chat)
+      - notification requests ("let me know when X is done")
+      - prose-only prompts ("write a release note" — planner routes to
+        the writer agent; runtime should not also dispatch the code
+        pipeline)
 
     Accepts:
       - "build me a tetris clone"
@@ -137,11 +175,19 @@ def _wants_build(text: str, has_prior_build: bool = False) -> bool:
         return False
     lower = text.lower().strip()
 
-    has_kw = any(kw in lower for kw in _BUILD_KEYWORDS)
+    has_kw = bool(_BUILD_KEYWORD_RE.search(lower))
     if not has_kw and has_prior_build:
-        has_kw = any(kw in lower for kw in _ITERATIVE_KEYWORDS)
+        has_kw = bool(_ITERATIVE_KEYWORD_RE.search(lower))
     if not has_kw:
         return False
+
+    # Veto order below is short-circuit-by-first-match. Each veto returns
+    # False immediately; later vetoes never run for a prompt the earlier
+    # ones caught. The order doesn't affect the result (any one match
+    # vetoes), but it controls which veto a debugger sees first when
+    # tracing a False return. Cheapest-and-most-common-first ordering:
+    # suggestion / vague phrasing → greeting → discussion-question →
+    # planner-intent vetoes (audit, notification, prose-only).
 
     # Suggestion-seeking phrasing wins over any keyword match. The user
     # is asking what to build, not telling us to build something.
@@ -163,6 +209,22 @@ def _wants_build(text: str, has_prior_build: bool = False) -> bool:
     # a build keyword — the user is explicitly deferring the build. See
     # _is_discussion_question for the signals.
     if _is_discussion_question(lower):
+        return False
+
+    # Planner-intent vetoes (PR #490 corpus surfaced these false
+    # positives). The runtime force-dispatch is for code-build intents
+    # only — audit / schedule-notification / pure-prose prompts have
+    # their own routing through the planner LLM and should not get the
+    # code pipeline force-dispatched on top.
+    #
+    # We pass the original ``text`` (not ``lower``) because the planner
+    # detectors do their own case-folding and some patterns expect the
+    # raw text shape.
+    if _planner_wants_audit(text):
+        return False
+    if _NOTIFICATION_RE.search(lower):
+        return False
+    if _planner_wants_writer(text) and not _planner_wants_build(text):
         return False
 
     return True
@@ -4302,9 +4364,7 @@ class EventEmittingRuntime(PARuntime):
                 # substring-only keyword check. An 11-turn E2E run was repeatedly
                 # pulled into build mode by casual chat before this tightening.
                 _has_build_kw = _wants_build(stripped, has_prior_build=_has_prior_build)
-                if _has_build_kw and _has_prior_build and not any(
-                    kw in _lower for kw in _BUILD_KEYWORDS
-                ):
+                if _has_build_kw and _has_prior_build and not _BUILD_KEYWORD_RE.search(_lower):
                     print(f"🔄 [Loki] Iterative keyword detected with prior build in session → treating as build request")
 
                 # ── Writing-intent detection + writer-routing enforcement ──
