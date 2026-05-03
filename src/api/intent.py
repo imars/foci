@@ -525,6 +525,27 @@ Return JSON only, no prose: \
 """
 
 
+def llm_escalation_enabled() -> bool:
+    """Read ``runtime.intent_llm_escalation`` from config.yaml.
+
+    Default False — Path A is an opt-in enhancement until cross-model
+    benchmark data lands. Mirrors the pattern in
+    ``loki_planner._streaming_enabled``: failure to load config falls
+    back to the safe disabled state.
+    """
+    try:
+        import yaml
+        from pathlib import Path
+        p = Path(__file__).resolve().parents[2] / "config" / "config.yaml"
+        if not p.exists():
+            return False
+        data = yaml.safe_load(p.read_text()) or {}
+        runtime_cfg = data.get("runtime") or {}
+        return bool(runtime_cfg.get("intent_llm_escalation", False))
+    except Exception:
+        return False
+
+
 def _is_ambiguous(intent: IntentResult) -> bool:
     """Decide whether the regex's verdict on this prompt is uncertain
     enough to escalate to the LLM.

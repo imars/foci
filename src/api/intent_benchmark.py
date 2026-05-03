@@ -45,6 +45,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from src.api.intent import (
     LLM_DISPATCH_PROMPT,
     IntentResult,
+    _is_ambiguous,
     classify,
 )
 
@@ -505,6 +506,13 @@ class BenchmarkRow:
     llm_reason: Optional[str]
     llm_raw: Optional[str]        # raw LLM response for debugging
     llm_ms: float                 # latency for the LLM call
+    # Path A — third classifier alongside regex and pure LLM.
+    # The hybrid: use LLM verdict if `_is_ambiguous(intent)` AND the
+    # LLM call returned a parseable answer; otherwise use the regex.
+    # Computed without a second LLM call — reuses the LLM result we
+    # already invoked for the LLM-only column.
+    is_ambiguous: bool            # would Path A escalate this row?
+    hybrid_verdict: bool          # Path A's effective output
 
 
 @dataclass(frozen=True)
@@ -526,6 +534,12 @@ class BenchmarkReport:
     disagree_both_wrong: int     # they differ AND both differ from truth
     # Latency — total wall-clock for all LLM calls in this run.
     total_llm_ms: float
+    # Path A aggregates — hybrid classifier that escalates only on
+    # `_is_ambiguous` rows. Computed against the SAME LLM responses
+    # already in `rows`, no extra calls.
+    hybrid_right: int            # truth-matching count for hybrid
+    hybrid_escalations: int      # rows where Path A would call the LLM
+    hybrid_llm_skipped: int      # rows where Path A would skip the LLM
 
     def as_json(self) -> str:
         return json.dumps(asdict(self), indent=2, default=str)
@@ -537,7 +551,14 @@ class BenchmarkReport:
         regex_pct = 100.0 * self.regex_right / n
         llm_pct = (100.0 * self.llm_right / n) if self.llm_right else 0.0
         agree_pct = 100.0 * self.agree / n
+        hybrid_pct = 100.0 * self.hybrid_right / n
         avg_llm_ms = self.total_llm_ms / n if n else 0.0
+        # Estimated hybrid latency: only ambiguous rows pay the LLM
+        # round-trip; the rest run at regex speed (microseconds).
+        hybrid_avg_ms = (
+            (self.total_llm_ms * self.hybrid_escalations / n) / n
+            if n else 0.0
+        )
         lines = [
             f"# Intent benchmark — {self.model} "
             f"({self.prompt_variant} prompt) @ {self.timestamp}",
@@ -547,16 +568,22 @@ class BenchmarkReport:
             f"({regex_pct:.1f}%)",
             f"- LLM right: **{self.llm_right}/{self.total}** ({llm_pct:.1f}%) "
             f"— {self.llm_parse_failures} parse failures",
-            f"- Agreement: **{self.agree}/{self.total}** "
+            f"- Hybrid right (Path A): **{self.hybrid_right}/{self.total}** "
+            f"({hybrid_pct:.1f}%) — "
+            f"{self.hybrid_escalations} escalations, "
+            f"{self.hybrid_llm_skipped} regex-only",
+            f"- Agreement (regex == LLM): **{self.agree}/{self.total}** "
             f"({agree_pct:.1f}%)",
             "",
-            "## When they disagree",
+            "## When regex and LLM disagree",
             f"- Regex right, LLM wrong: **{self.disagree_regex_right}**",
             f"- LLM right, regex wrong: **{self.disagree_llm_right}**",
             f"- Both wrong (different errors): **{self.disagree_both_wrong}**",
             "",
             f"Total LLM latency: {self.total_llm_ms:.0f}ms "
-            f"(avg {avg_llm_ms:.0f}ms/call)",
+            f"(avg {avg_llm_ms:.0f}ms/call). Estimated hybrid latency: "
+            f"~{hybrid_avg_ms:.0f}ms/turn avg "
+            f"(LLM only on {self.hybrid_escalations}/{self.total} ambiguous turns).",
             "",
             "See JSON sibling file for per-row details.",
         ]
@@ -660,11 +687,19 @@ def run_benchmark(llm, *, model_label: str,
     cases = corpus if corpus is not None else BENCHMARK_CORPUS
     total_llm_ms = 0.0
     for case in cases:
-        regex_result = classify(case.prompt).runtime_wants_build(
+        intent = classify(case.prompt)
+        regex_result = intent.runtime_wants_build(
             has_prior_build=case.has_prior_build)
+        ambiguous = _is_ambiguous(intent)
         llm_v, llm_c, llm_r, llm_raw, llm_ms = _classify_with_llm(
             case, llm, template)
         total_llm_ms += llm_ms
+        # Hybrid: escalate to LLM verdict only when ambiguous AND the
+        # LLM produced a parseable answer. Otherwise stick with regex.
+        if ambiguous and llm_v is not None:
+            hybrid = llm_v
+        else:
+            hybrid = regex_result
         row = BenchmarkRow(
             case_id=case.id,
             prompt=case.prompt,
@@ -678,6 +713,8 @@ def run_benchmark(llm, *, model_label: str,
             llm_reason=llm_r,
             llm_raw=llm_raw,
             llm_ms=llm_ms,
+            is_ambiguous=ambiguous,
+            hybrid_verdict=hybrid,
         )
         rows.append(row)
         if on_row is not None:
@@ -707,6 +744,9 @@ def run_benchmark(llm, *, model_label: str,
                               and r.regex_verdict != r.llm_verdict
                               and r.regex_verdict != r.truth
                               and r.llm_verdict != r.truth)
+    hybrid_right = sum(1 for r in rows if r.hybrid_verdict == r.truth)
+    hybrid_escalations = sum(1 for r in rows if r.is_ambiguous)
+    hybrid_llm_skipped = total - hybrid_escalations
 
     return BenchmarkReport(
         model=model_label,
@@ -722,4 +762,7 @@ def run_benchmark(llm, *, model_label: str,
         disagree_llm_right=disagree_llm_right,
         disagree_both_wrong=disagree_both_wrong,
         total_llm_ms=total_llm_ms,
+        hybrid_right=hybrid_right,
+        hybrid_escalations=hybrid_escalations,
+        hybrid_llm_skipped=hybrid_llm_skipped,
     )
