@@ -2719,3 +2719,60 @@ def test_agent_card_does_not_advertise_mtls(tmp_path):
                 f"agent card under {name!r} advertises mTLS scheme "
                 f"{scheme_name!r} but mTLS is out of scope for this PR"
             )
+
+
+# ── StaticJWKSSource: mtime cache ───────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_static_jwks_source_caches_until_mtime_changes(tmp_path):
+    """`StaticJWKSSource.get_jwks()` previously re-read + re-parsed
+    the file on every call. Under load that compounds to a noticeable
+    fraction of a thread's time on the same kilobyte. Cache by mtime:
+    only re-read when the file actually changed.
+
+    Asserts:
+    1. Two consecutive calls do exactly one `read_text`.
+    2. After bumping the file's mtime forward, the next call re-reads.
+    3. The returned keys reflect the new file contents.
+    """
+    import os
+    from unittest.mock import patch
+
+    from src.runtime._a2a_oauth import StaticJWKSSource
+
+    jwks_file = tmp_path / "jwks.json"
+    jwks_file.write_text(json.dumps({"keys": [{"kid": "v1", "kty": "RSA"}]}))
+
+    source = StaticJWKSSource(jwks_file)
+    real_read_text = Path.read_text
+    with patch.object(
+        Path, "read_text", autospec=True, side_effect=real_read_text,
+    ) as read_spy:
+        first = await source.get_jwks()
+        second = await source.get_jwks()
+        assert first == [{"kid": "v1", "kty": "RSA"}]
+        assert second == [{"kid": "v1", "kty": "RSA"}]
+        # Cache hit on the second call — the only way to get there is
+        # if the first read populated the cache and the second
+        # short-circuited before reading.
+        assert read_spy.call_count == 1, (
+            f"expected one file read across two calls, "
+            f"got {read_spy.call_count}"
+        )
+
+        # Rotate: rewrite the file and bump its mtime forward (the
+        # rewrite alone bumps mtime in practice but `os.utime` makes
+        # the test deterministic regardless of filesystem mtime
+        # resolution).
+        jwks_file.write_text(json.dumps({"keys": [{"kid": "v2", "kty": "RSA"}]}))
+        future = jwks_file.stat().st_mtime + 5
+        os.utime(jwks_file, (future, future))
+
+        third = await source.get_jwks()
+        assert third == [{"kid": "v2", "kty": "RSA"}]
+        # mtime moved → one additional read.
+        assert read_spy.call_count == 2, (
+            f"expected a fresh read after mtime bump, "
+            f"got total {read_spy.call_count}"
+        )
