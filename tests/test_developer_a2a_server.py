@@ -2003,6 +2003,62 @@ async def test_oauth2_middleware_rejects_invalid_signature(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("algorithm", ["PS256", "PS384", "PS512"])
+async def test_oauth2_middleware_accepts_rsa_pss_signed_jwt(tmp_path, algorithm):
+    """Auth0 and Okta default to RSA-PSS for new tenants. A token
+    signed with PS256/PS384/PS512 against an RSA JWK must validate
+    just like RS256 — without PSS in the algorithm allow-list, the
+    validator returned `invalid token: The specified alg value is
+    not allowed` on every PSS request and broke those operators.
+    """
+    from src.runtime._a2a_oauth import OAuth2Config
+
+    private_pem, jwk = _generate_rsa_keypair(kid=f"pss-{algorithm}")
+    # JWK `alg` is advisory; PyJWT picks the algorithm at decode time
+    # from the token header. Setting it to the PSS variant matches
+    # what real PSS-only JWKS endpoints publish.
+    jwk["alg"] = algorithm
+    issuer = "https://idp.example.com/"
+    audience = "foci-developer-test"
+    jwks_file = tmp_path / "jwks.json"
+    jwks_file.write_text(json.dumps({"keys": [jwk]}))
+
+    cfg = OAuth2Config(
+        issuer=issuer, audience=audience, jwks_path=jwks_file,
+    )
+    dev = _developer_in(tmp_path)
+    app = build_app(
+        dev, host="127.0.0.1", port=10001, oauth2_config=cfg,
+    )
+
+    import time as _time
+
+    import jwt as _jwt
+    now = int(_time.time())
+    token = _jwt.encode(
+        {
+            "iss": issuer,
+            "aud": audience,
+            "iat": now,
+            "nbf": now - 5,
+            "exp": now + 60,
+            "sub": "test-user",
+        },
+        private_pem,
+        algorithm=algorithm,
+        headers={"kid": f"pss-{algorithm}"},
+    )
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://127.0.0.1:10001",
+        headers={"Authorization": f"Bearer {token}"},
+    ) as client:
+        resp = await client.post("/", json={"jsonrpc": "2.0", "id": 1})
+    assert resp.status_code == 200, resp.text
+
+
+@pytest.mark.asyncio
 async def test_oidc_middleware_fetches_jwks_from_discovery(tmp_path):
     """Operator advertises only the OIDC discovery URL. The validator
     fetches the discovery doc → reads `jwks_uri` → fetches the JWKS,
