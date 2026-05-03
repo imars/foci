@@ -456,7 +456,14 @@ _PHANTOM_COMPLETION_REPLY = (
 # time the accumulated signals become input for regex tightening — same
 # pattern the ARC self-sustainment loop uses.
 
-def _intent_signals_breakdown(text: str, has_prior_build: bool) -> Dict[str, bool]:
+# Per-signal prompt-length cap. The signal bus retains AgentSignals in
+# memory until triage drains them; a multi-MB user prompt × thousands of
+# disagreements would grow that list unboundedly. 2000 chars is well past
+# the practical readability ceiling for triage and the atomic intent
+# breakdown carries the load-bearing payload anyway.
+_DISAGREEMENT_PROMPT_CAP = 2000
+
+def _intent_signals_breakdown(text: str) -> Dict[str, bool]:
     """Compute a structured breakdown of every L1 intent atomic feature.
 
     Reuses the existing module-level detectors / regexes (here and in
@@ -464,6 +471,12 @@ def _intent_signals_breakdown(text: str, has_prior_build: bool) -> Dict[str, boo
     actually checks. Pure observability — no behavioral coupling. Defensive
     against missing imports so a refactor in loki_planner can never break
     the chat path through this helper.
+
+    `has_prior_build` is NOT a parameter here on purpose: the runtime
+    regex's gating on prior-build is already captured separately in
+    the signal's `context.has_prior_build` field. This helper records
+    raw atomic signals so triage can decide whether the gating made
+    sense in retrospect.
     """
     if text is None:
         text = ""
@@ -546,7 +559,14 @@ def _emit_regex_intent_disagreement(prompt: str,
     try:
         from src.runtime.signal_bus import get_signal_bus
         from src.types.signals import AgentSignal
-        intent_signals = _intent_signals_breakdown(prompt, has_prior_build)
+        intent_signals = _intent_signals_breakdown(prompt)
+        # Cap stored prompt to keep the in-memory signal bus bounded
+        # under prolonged disagreement traffic. The atomic intent
+        # breakdown is the load-bearing payload; the prompt is for
+        # human-readable triage, where 2000 chars is well past the
+        # practical readability ceiling.
+        prompt_for_storage = (prompt or "")[:_DISAGREEMENT_PROMPT_CAP]
+        truncated = bool(prompt) and len(prompt) > _DISAGREEMENT_PROMPT_CAP
         get_signal_bus().emit(AgentSignal(
             signal_type="regex_intent_disagreement",
             severity="low",
@@ -558,10 +578,12 @@ def _emit_regex_intent_disagreement(prompt: str,
             description=(
                 f"Runtime regex would force_dispatch={regex_verdict}; "
                 f"planner LLM chose run_pipeline={llm_verdict}. "
-                f"Prompt: {prompt!r}"
+                f"Prompt: {prompt_for_storage!r}"
+                f"{' [truncated]' if truncated else ''}"
             ),
             context={
-                "prompt": prompt,
+                "prompt": prompt_for_storage,
+                "prompt_truncated": truncated,
                 "has_prior_build": bool(has_prior_build),
                 "regex_verdict": bool(regex_verdict),
                 "llm_verdict": bool(llm_verdict),

@@ -216,7 +216,7 @@ def test_intent_breakdown_concrete_build_request():
     """A canonical concrete build request lights up build keyword + phrase
     AND nothing else that contradicts the intent."""
     fields = _intent_signals_breakdown(
-        "build me a tetris clone", has_prior_build=False)
+        "build me a tetris clone")
     assert fields["has_build_keyword"] is True
     assert fields["has_build_phrase"] is True
     assert fields["is_lone_greeting"] is False
@@ -228,7 +228,7 @@ def test_intent_breakdown_concrete_build_request():
 def test_intent_breakdown_lone_greeting():
     """A bare greeting with no concrete target lights `is_lone_greeting`
     and nothing else load-bearing."""
-    fields = _intent_signals_breakdown("hi loki", has_prior_build=False)
+    fields = _intent_signals_breakdown("hi loki")
     assert fields["is_lone_greeting"] is True
     assert fields["has_build_keyword"] is False
     assert fields["is_polite_imperative"] is False
@@ -238,7 +238,7 @@ def test_intent_breakdown_suggestion_seeking():
     """The canonical 'what's a fun X?' opener trips the suggestion
     detector — the regex's primary false-positive defence."""
     fields = _intent_signals_breakdown(
-        "what's a fun web app to build?", has_prior_build=False)
+        "what's a fun web app to build?")
     assert fields["is_suggestion_seeking"] is True
     # Build keyword is present (the substring "app" / "build" matches)
     # but the suggestion detector is what blocks the build verdict in
@@ -248,71 +248,62 @@ def test_intent_breakdown_suggestion_seeking():
 
 def test_intent_breakdown_polite_imperative_build():
     fields = _intent_signals_breakdown(
-        "can you build me a tetris clone?", has_prior_build=False)
+        "can you build me a tetris clone?")
     assert fields["is_polite_imperative"] is True
     assert fields["is_discussion_question"] is False
 
 
 def test_intent_breakdown_discussion_question():
     fields = _intent_signals_breakdown(
-        "Let's build a todo app. Before we start, what features should v1 have?",
-        has_prior_build=False)
+        "Let's build a todo app. Before we start, what features should v1 have?")
     assert fields["is_discussion_question"] is True
 
 
 def test_intent_breakdown_writer_request():
     fields = _intent_signals_breakdown(
-        "draft a short op-ed about climate policy",
-        has_prior_build=False)
+        "draft a short op-ed about climate policy")
     assert fields["has_writer_verb"] is True
 
 
 def test_intent_breakdown_schedule_phrase():
     fields = _intent_signals_breakdown(
-        "every morning at 9am, run the daily build",
-        has_prior_build=False)
+        "every morning at 9am, run the daily build")
     assert fields["has_schedule_phrase"] is True
 
 
 def test_intent_breakdown_notification_phrase():
     fields = _intent_signals_breakdown(
-        "remind me to check the deploy in 10 minutes",
-        has_prior_build=False)
+        "remind me to check the deploy in 10 minutes")
     assert fields["has_notification_phrase"] is True
 
 
 def test_intent_breakdown_audit_phrase():
     fields = _intent_signals_breakdown(
-        "audit the recent researcher reports",
-        has_prior_build=False)
+        "audit the recent researcher reports")
     assert fields["has_audit_phrase"] is True
 
 
 def test_intent_breakdown_diagnostic_phrase():
     fields = _intent_signals_breakdown(
-        "what's the system health right now?",
-        has_prior_build=False)
+        "what's the system health right now?")
     assert fields["has_diagnostic_phrase"] is True
 
 
 def test_intent_breakdown_affirmation():
     fields = _intent_signals_breakdown(
-        "yes",
-        has_prior_build=False)
+        "yes")
     assert fields["has_affirmation"] is True
 
 
 def test_intent_breakdown_iterative_keyword():
     fields = _intent_signals_breakdown(
-        "fix the bug in the login form",
-        has_prior_build=True)
+        "fix the bug in the login form")
     assert fields["has_iterative_keyword"] is True
 
 
 def test_intent_breakdown_vague_target():
     fields = _intent_signals_breakdown(
-        "make something fun",
-        has_prior_build=False)
+        "make something fun")
     assert fields["is_vague_target"] is True
 
 
@@ -320,7 +311,7 @@ def test_intent_breakdown_handles_empty_and_none():
     """Helper must be defensive against the degenerate inputs that can
     reach it through the chat path — observability never blocks chat."""
     for prompt in ("", "   ", None):
-        fields = _intent_signals_breakdown(prompt, has_prior_build=False)
+        fields = _intent_signals_breakdown(prompt)
         assert set(fields.keys()) == set(EXPECTED_INTENT_FIELDS)
         for v in fields.values():
             assert v is False
@@ -367,3 +358,84 @@ def test_parse_plan_default_llm_raw_is_none_for_synthetic_plan():
     from src.api.loki_planner import LokiActionPlan
     p = LokiActionPlan(reply="hi", run_pipeline=False)
     assert p._llm_run_pipeline_raw is None
+
+
+# ── Signal payload bounded — prompt cap ────────────────────────────────────
+
+def test_disagreement_signal_caps_oversized_prompt():
+    """Long prompts must be truncated in the signal context so the
+    in-memory signal bus stays bounded under prolonged disagreement
+    traffic. Triage gets a 2000-char prefix; the truncation flag tells
+    consumers the original was longer."""
+    import src.api.runtime_wrapper as rw
+    bus = get_signal_bus()
+    before = len(bus.get_signals())
+    huge = "build " + ("x" * 10_000)
+    rw._emit_regex_intent_disagreement(
+        prompt=huge,
+        has_prior_build=False,
+        regex_verdict=True,
+        llm_verdict=False,
+    )
+    sig = next(
+        s for s in _new_signals_after(before)
+        if s.signal_type == "regex_intent_disagreement"
+    )
+    cap = rw._DISAGREEMENT_PROMPT_CAP
+    assert len(sig.context["prompt"]) == cap
+    assert sig.context["prompt_truncated"] is True
+    # Atomic intent breakdown still derives from the original (uncapped)
+    # prompt — caller passes `prompt`, not the stored slice.
+    assert sig.context["intent_signals"]["has_build_keyword"] is True
+    # Description carries the truncation marker so a human reading the
+    # raw signal knows they're seeing a prefix.
+    assert "[truncated]" in sig.description
+
+
+def test_disagreement_signal_short_prompt_not_marked_truncated():
+    """Sanity: prompts under the cap don't get the truncation flag."""
+    bus = get_signal_bus()
+    before = len(bus.get_signals())
+    _emit_regex_intent_disagreement(
+        prompt="build me a tetris clone",
+        has_prior_build=False,
+        regex_verdict=True,
+        llm_verdict=False,
+    )
+    sig = next(
+        s for s in _new_signals_after(before)
+        if s.signal_type == "regex_intent_disagreement"
+    )
+    assert sig.context["prompt_truncated"] is False
+    assert "[truncated]" not in sig.description
+
+
+# ── Static call-site wiring ────────────────────────────────────────────────
+
+def test_runtime_wrapper_invokes_disagreement_emitter_in_chat_path():
+    """Pin the call-site so a future refactor that drops the wiring can't
+    silently disable the L1 disagreement-logger observability.
+
+    Helper-level tests cover the contract; this test covers the
+    integration boundary — that the helper is actually called from the
+    chat-path code that runs every turn. A grep is intentional: the
+    full async run_task chain is heavy to mock, and the only invariant
+    we need to pin is "the call site exists."
+    """
+    from pathlib import Path
+    src = Path(__file__).resolve().parents[1] / "src" / "api" / "runtime_wrapper.py"
+    text = src.read_text()
+    # Search for the call AND that it's called with the
+    # `_llm_run_pipeline_raw` (the field whose presence is the entire
+    # point of the wiring). A bare `_emit_regex_intent_disagreement(`
+    # call could otherwise be a leftover stub that never sees the
+    # planner's verdict.
+    assert "_emit_regex_intent_disagreement(" in text, (
+        "L1 disagreement-logger call site is missing from "
+        "runtime_wrapper.py — the chat path must invoke "
+        "_emit_regex_intent_disagreement once per turn."
+    )
+    assert "_llm_run_pipeline_raw" in text, (
+        "L1 disagreement-logger lost its connection to the planner's "
+        "raw run_pipeline choice — the wiring is broken."
+    )
