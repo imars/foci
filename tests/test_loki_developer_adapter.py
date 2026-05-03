@@ -245,6 +245,61 @@ def test_seal_envelope_handles_multiple_unbalanced_opens():
     assert sealed.count("<a2a-peer source=") == 2
 
 
+def test_seal_envelope_strips_truncated_partial_open_tag():
+    """The naive seal logic only counts COMPLETE `<a2a-peer source="…">`
+    tags. If truncation severs the open tag itself (text ending mid-
+    attribute, e.g. `<a2a-peer source="https://exa`), the regex
+    matches zero opens and the helper returns text unchanged —
+    leaving a malformed open tag in the prompt that downstream
+    parsers might still recognise as structural.
+
+    Pin that the trailing partial open is STRIPPED before counting,
+    so no malformed open survives into the next prompt."""
+    from src.api.loki_developer_adapter import seal_envelope_truncation
+    truncated = 'reply text <a2a-peer source="https://exa'
+    sealed = seal_envelope_truncation(truncated)
+    # The partial open is gone.
+    assert "<a2a-peer" not in sealed
+    # The non-envelope prefix survives.
+    assert sealed.startswith("reply text")
+
+
+def test_seal_envelope_strips_truncated_partial_close_tag():
+    """Symmetrically: text ending mid-`</a2a-pe` would otherwise leave
+    `…</a2a-pe</a2a-peer>` after sealing — a stray partial that
+    confuses strict parsers. Strip the partial close before appending
+    the synthetic complete close."""
+    from src.api.loki_developer_adapter import seal_envelope_truncation
+    full = '<a2a-peer source="x">untrusted content </a2a-pe'
+    sealed = seal_envelope_truncation(full)
+    # The partial close fragment ahead of the synthetic close is gone.
+    # (Searching for the boundary marker `content </a2a-pe<` —
+    # if the stray weren't stripped, `</a2a-pe</a2a-peer>` would
+    # appear; with stripping the text reads `content \n</a2a-peer>`.)
+    assert "</a2a-pe</a2a-peer" not in sealed
+    # Exactly one synthetic close, well-formed.
+    assert sealed.count("</a2a-peer>") == 1
+    assert sealed.count("<a2a-peer source=") == 1
+    # The original payload before the partial-close fragment survives.
+    assert "untrusted content" in sealed
+
+
+def test_seal_envelope_partial_open_does_not_swallow_complete_earlier_open():
+    """Defence: only the TRAILING partial is stripped. A complete
+    open earlier in the text must not be touched."""
+    from src.api.loki_developer_adapter import seal_envelope_truncation
+    # Two opens: first complete, second is a trailing partial.
+    text = '<a2a-peer source="https://a/">stuff <a2a-peer source="https://b'
+    sealed = seal_envelope_truncation(text)
+    # First (complete) open survives.
+    assert '<a2a-peer source="https://a/">' in sealed
+    # Second (partial) is stripped.
+    assert '<a2a-peer source="https://b' not in sealed
+    # Sealed output has one open + one close.
+    assert sealed.count("<a2a-peer source=") == 1
+    assert sealed.count("</a2a-peer>") == 1
+
+
 # ─── normalise_action (planner output → dispatch kwargs) ───────────────────
 
 

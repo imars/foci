@@ -448,6 +448,53 @@ def test_round_robin_restores_reflection_engine_on_exception(
     assert eng.format_reflections is saved_format
 
 
+def test_stubbed_reflections_thread_safe_under_concurrent_runs(
+    stub_pool, stub_planner,
+):
+    """The stub mutates `src.reflection.engine.analyze` /
+    `format_reflections` globally. Two concurrent
+    `round_robin_scenarios` runs (e.g. two `!health full` chat
+    commands across sessions) would otherwise interleave save/restore
+    and leave the engine permanently stubbed — exactly the bug the
+    fix tried to close, just behind a concurrency window.
+
+    Pin: serialised via `_REFLECTION_STUB_LOCK`. After both threads
+    complete, the engine is back to its original state.
+    """
+    import threading
+    import src.reflection.engine as eng
+    saved_analyze = eng.analyze
+    saved_format = eng.format_reflections
+
+    stub_pool["pool"] = {"cerebras": _OkLLM()}
+
+    errors: List[BaseException] = []
+    barrier = threading.Barrier(2)
+
+    def _runner():
+        try:
+            barrier.wait(timeout=5)
+            round_robin_scenarios()
+        except BaseException as exc:
+            errors.append(exc)
+
+    t1 = threading.Thread(target=_runner)
+    t2 = threading.Thread(target=_runner)
+    t1.start(); t2.start()
+    t1.join(timeout=15); t2.join(timeout=15)
+
+    assert not errors, f"runner threads raised: {errors}"
+    # Both threads completed; reflection engine must be back to
+    # original. Without the lock, the second thread's restore would
+    # write the FIRST thread's stub back as "saved" → originals lost.
+    assert eng.analyze is saved_analyze, (
+        "concurrent round_robin_scenarios runs corrupted the "
+        "reflection engine — `_REFLECTION_STUB_LOCK` should serialise "
+        "the stub/restore window"
+    )
+    assert eng.format_reflections is saved_format
+
+
 # ─── Markdown sanitisation ─────────────────────────────────────────────────
 
 

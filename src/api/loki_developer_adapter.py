@@ -140,6 +140,33 @@ def extract_peer_source(text: str) -> Optional[str]:
 
 _PEER_CLOSE_TAG = "</a2a-peer>"
 
+#: Match any partial `<a2a-peer …>` opening that has been truncated
+#: BEFORE the closing `>` (e.g. text ending mid-attribute,
+#: `<a2a-peer source="https://exa`). The complete-form `_PEER_OPEN_RE`
+#: would not catch these — its regex requires the closing `">`. We
+#: strip these partial opens before counting opens/closes; without the
+#: strip, a truncated open tag leaves no detectable open (regex 0,
+#: count 0) and the seal logic returns the text unchanged, leaking
+#: the malformed open into downstream context.
+_PEER_PARTIAL_OPEN_RE = re.compile(
+    # `<a2a-peer` followed by anything that does NOT contain a `>`
+    # all the way to end-of-string. Anchored at end with `\Z` so we
+    # only strip the trailing partial, not a complete open earlier
+    # in the text.
+    r"<a2a-peer\b[^>]*\Z",
+    re.IGNORECASE,
+)
+
+#: Match any partial close tag (e.g. text ending `</a2a-pe`). Same
+#: anchor logic — only catch trailing fragments.
+_PEER_PARTIAL_CLOSE_RE = re.compile(
+    # Match any prefix of `</a2a-peer>` of length ≥ 2 anchored at
+    # end-of-text, but NOT the complete form. Order matters in the
+    # alternation so longer prefixes are tried first.
+    r"</a2a-peer[^>]*\Z|</a2a-pee?r?\Z|</a2a-pe?\Z|</a2a-?\Z|</a2\Z|</a\Z|</\Z",
+    re.IGNORECASE,
+)
+
 
 def seal_envelope_truncation(text: str) -> str:
     """Ensure every ``<a2a-peer source=…>`` opening tag has a matching
@@ -156,16 +183,33 @@ def seal_envelope_truncation(text: str) -> str:
     envelope, leaving the LLM with no signal where untrusted region
     ends.
 
-    This helper detects unbalanced opening tags and appends synthetic
-    closes so the structural property survives truncation. The
-    enclosed content stays partial (which is fine — the trust hint
-    already says peer bytes are untrusted regardless of completeness;
-    structural integrity is what matters).
+    This helper:
+      1. Strips any TRAILING partial open tag (e.g. text ending
+         mid-attribute, ``<a2a-peer source="https://exa``) so the
+         malformed open is not surfaced to downstream parsers — a
+         partial open looks structural to a naive regex but the
+         attribute is incomplete and the LLM sees a broken marker.
+      2. Strips any TRAILING partial close tag (e.g. ``</a2a-pe``)
+         so we don't leave stray bytes after appending a synthetic
+         close.
+      3. Counts complete open vs close tags. If opens > closes,
+         appends one synthetic ``</a2a-peer>`` per stranded opening.
 
-    Idempotent: balanced text returns unchanged. No-op when no
-    envelope is present. Cheap — O(text length).
+    Idempotent on balanced input. No-op when no envelope is present.
+    Cheap — O(text length).
     """
-    if not text or "<a2a-peer source=" not in text:
+    if not text:
+        return text
+    # Step 1: strip a trailing partial open. Run BEFORE counting so
+    # the count reflects only complete tags.
+    text = _PEER_PARTIAL_OPEN_RE.sub("", text)
+    # Step 2: strip a trailing partial close (e.g. text ended mid-
+    # `</a2a-pe`). Without this, after we append the synthetic close
+    # the result reads `…</a2a-pe</a2a-peer>` and a strict parser
+    # sees a broken tag prefix.
+    text = _PEER_PARTIAL_CLOSE_RE.sub("", text)
+    # Step 3: count and balance.
+    if "<a2a-peer source=" not in text:
         return text
     opens = len(_PEER_OPEN_RE.findall(text))
     closes = text.count(_PEER_CLOSE_TAG)

@@ -5130,10 +5130,20 @@ class EventEmittingRuntime(PARuntime):
                 if prior_version:
                     init_state["output_version"] = prior_version
 
-            # Inject prior research context so the planner can skip re-researching
+            # Inject prior research context so the planner can skip re-researching.
+            # Truncation may sever an `<a2a-peer source="…">…</a2a-peer>` envelope
+            # mid-content (peer replies > ~770 chars). `seal_envelope_truncation`
+            # re-balances the structural marker so subsequent pipeline messages
+            # don't render INSIDE a still-open envelope from any parser's
+            # perspective. Same fix as the other two truncation sites
+            # (loki_planner.py:994, runtime_wrapper.py:3440).
             last_result = mem.get(self._ctx_key("loki_last_result", ctx.session_id), None)
             if last_result and len(last_result) > 50 and not prior_source:
-                research_note = f"PRIOR RESEARCH (already gathered — use this, skip re-researching):\n{last_result[:800]}"
+                from src.api.loki_developer_adapter import seal_envelope_truncation
+                research_note = (
+                    "PRIOR RESEARCH (already gathered — use this, skip re-researching):\n"
+                    + seal_envelope_truncation(last_result[:800])
+                )
                 init_state["messages"] = init_state.get("messages", []) + [HumanMessage(content=research_note)]
             if model_preference:
                 init_state["model_preference"] = model_preference

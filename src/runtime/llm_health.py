@@ -212,10 +212,20 @@ def probe_pool(timeout_per_provider: float = 30.0) -> List[ProbeResult]:
     # exit would `wait=True` for every worker, which means a single
     # hung `llm.invoke("ping")` (no per-call timeout, just
     # `as_completed` deadline) would hang the whole probe until that
-    # invoke unblocks. We accept the dangling thread (Python's GIL
-    # will reap it eventually when the network call returns / errors)
-    # in exchange for a probe that actually returns within the
-    # advertised timeout window.
+    # invoke unblocks.
+    #
+    # `cancel_futures=True` only cancels QUEUED futures (not yet
+    # running), not the in-flight ones. A worker already inside
+    # `llm.invoke("ping")` keeps running until the network call
+    # returns or errors — which can be minutes on a TCP retransmit /
+    # RST cycle. The thread + LLM client + ThreadPoolExecutor refs
+    # leak for that duration. Repeated probes against a permanently-
+    # hung provider accumulate threads; in practice this is bounded
+    # because the provider eventually returns 5xx (or the underlying
+    # httpx connect timeout fires, ~5s default). If `!health` ever
+    # gets put on a tight cron, we'll need explicit per-call timeouts
+    # in `_probe_one` to make worker exit cooperative — for the chat-
+    # command + dev-time-script use cases, the bounded leak is fine.
     results: List[ProbeResult] = []
     pool_exec = concurrent.futures.ThreadPoolExecutor(
         max_workers=max(1, len(pool))
@@ -261,6 +271,18 @@ def probe_pool(timeout_per_provider: float = 30.0) -> List[ProbeResult]:
 # ---------------------------------------------------------------------------
 
 
+# Serialise concurrent reflection-stubbing windows. The stub mutates
+# module-global functions on `src.reflection.engine`, so two threads
+# entering `_stubbed_reflections()` concurrently would interleave their
+# save/restore pairs — thread B would save thread A's stub as its
+# "original", then on exit restore the stub, leaving the engine
+# permanently broken for the rest of the process. The lock makes the
+# stub-and-restore window atomic; concurrent `round_robin_scenarios`
+# calls (e.g. two `!health full` chat commands) serialise here.
+# Process-global; no nested `with _stubbed_reflections()` paths exist.
+_REFLECTION_STUB_LOCK = threading.Lock()
+
+
 @contextlib.contextmanager
 def _stubbed_reflections():
     """Context manager that stubs the reflection engine for the
@@ -270,7 +292,11 @@ def _stubbed_reflections():
     `src.reflection.engine.analyze` and `format_reflections` for the
     rest of the process — calling `!health full` once would silently
     disable reflection analysis for every subsequent planner turn in
-    the same runtime. Now scoped to the `with` block.
+    the same runtime. Now scoped to the `with` block AND protected
+    by `_REFLECTION_STUB_LOCK` so two concurrent
+    `round_robin_scenarios` calls can't tangle their save/restore
+    pairs (the lock holds for the duration of the run, which is
+    typically 10-30 s for `!health full`).
 
     No-op + safe-yield when the reflection module is unavailable
     (e.g. minimal test environments)."""
@@ -279,15 +305,16 @@ def _stubbed_reflections():
     except Exception:
         yield
         return
-    saved_analyze = eng.analyze
-    saved_format = eng.format_reflections
-    eng.analyze = lambda: []
-    eng.format_reflections = lambda r: ""
-    try:
-        yield
-    finally:
-        eng.analyze = saved_analyze
-        eng.format_reflections = saved_format
+    with _REFLECTION_STUB_LOCK:
+        saved_analyze = eng.analyze
+        saved_format = eng.format_reflections
+        eng.analyze = lambda: []
+        eng.format_reflections = lambda r: ""
+        try:
+            yield
+        finally:
+            eng.analyze = saved_analyze
+            eng.format_reflections = saved_format
 
 
 def _evaluate_expectations(plan_obj: Any,
