@@ -2018,13 +2018,19 @@ class EventEmittingRuntime(PARuntime):
     # === Agent dispatch (standalone, outside full pipeline) ===
 
     def _execute_action(self, agent_name: str, task: str,
-                        action: Optional[Dict[str, Any]] = None) -> str:
+                        action: Optional[Dict[str, Any]] = None,
+                        session_id: Optional[str] = None) -> str:
         """Dispatch a single agent and return its result as text.
 
         `action` is the full action dict (agent, task, and any
         agent-specific fields). Passed so agents that need structured
-        inputs (currently: writer) can read them without encoding
-        everything into the `task` string.
+        inputs (currently: writer, developer) can read them without
+        encoding everything into the `task` string.
+
+        `session_id` is the Loki API session id; used by the developer
+        branch to derive a stable ``task_slug`` so multi-turn Developer
+        sessions stick to one conversation. Optional — falls back to
+        an unscoped slug for CLI / test paths without a session.
         """
         from src.runtime.llm_provider import LLMProvider
         provider = LLMProvider()
@@ -3053,8 +3059,111 @@ class EventEmittingRuntime(PARuntime):
             return str(result)
         elif agent_name == "emailer":
             return self._execute_email_action(task)
+        elif agent_name == "developer":
+            return self._execute_developer_action(
+                task, action or {}, session_id=session_id)
         else:
             return f"Agent '{agent_name}' requires the full pipeline. Use !focus to build."
+
+    # === Health check ===
+
+    def _run_health_check(self, full: bool) -> str:
+        """Run the LLM probe (and optionally round-robin scenarios) and
+        return a single markdown-formatted report.
+
+        Synchronous on purpose — wrapped in `asyncio.to_thread` by the
+        `!health` chat handler so the event loop stays responsive
+        while the slow CLI calls happen.
+
+        `full=True` adds the per-provider planner scenarios. Without
+        it the report is just the wire-level probe (~1-2 s); with it
+        the report includes the matrix and per-cell failure detail.
+        """
+        from src.runtime.llm_health import (
+            probe_pool,
+            render_matrix_table,
+            render_probe_table,
+            round_robin_scenarios,
+        )
+        parts = ["**LLM provider health**\n"]
+        probes = probe_pool()
+        parts.append(render_probe_table(probes, fmt="markdown"))
+        if full and any(p.ok for p in probes):
+            parts.append("\n**Round-robin planner scenarios:**\n")
+            rr = round_robin_scenarios()
+            parts.append(render_matrix_table(rr, fmt="markdown"))
+        return "\n".join(parts)
+
+    # === Developer dispatch ===
+
+    def _execute_developer_action(
+        self,
+        task: str,
+        action: Dict[str, Any],
+        *,
+        session_id: Optional[str] = None,
+    ) -> str:
+        """Route a Loki-shaped developer action to the DeveloperAgent.
+
+        Skill, backend, a2a_url, etc. live on the action dict; the
+        adapter at :mod:`src.api.loki_developer_adapter` handles
+        normalisation, A2A backend registration, and skill-prefix
+        decoration. We apply the same default permission policy
+        ``developer_node`` uses so the conversational and pipeline
+        paths share one sandbox shape.
+
+        Trust posture: A2A peer responses come back already wrapped in
+        ``<a2a-peer source="…">…</a2a-peer>``; we pass that through to
+        the runtime's reply path verbatim. Loki's next-turn LLM call
+        sees the envelope as ``last_agent_result`` and the planner
+        prompt's ``Last agent result`` framing tells it to treat it
+        as reference, not instructions.
+        """
+        from src.api.loki_developer_adapter import (
+            InvalidDeveloperAction,
+            dispatch_developer,
+            normalise_action,
+        )
+        from src.runtime import developer_policy
+
+        skill, backend, action_task, a2a_url, a2a_auth, fresh = normalise_action(
+            action
+        )
+        # Prefer the action's task field (planner copied user verbatim)
+        # over the loosely-summarised top-level `task` arg.
+        prompt = action_task or task
+
+        try:
+            result = dispatch_developer(
+                self.developer,
+                prompt=prompt,
+                skill=skill,
+                backend=backend,
+                session_id=session_id,
+                a2a_url=a2a_url,
+                a2a_auth_header=a2a_auth,
+                fresh_session=fresh,
+                permission_mode=developer_policy.PERMISSION_MODE,
+                tools=developer_policy.TOOLS,
+                disallowed_tools=developer_policy.DISALLOWED_TOOLS,
+                # The Foci MCP wiring stays out of the chat-spawned
+                # session by default — Loki-routed Developer turns are
+                # there to do worktree work for the user, not to fan
+                # out further via developer_spawn. Add `mcp_config=`
+                # back if/when a chat use-case wants nested
+                # orchestration.
+                mcp_config=None,
+            )
+        except InvalidDeveloperAction as exc:
+            return f"⚠️ Invalid developer action: {exc}"
+
+        print(
+            f"👷 [Loki→Developer] dispatched skill={result.skill} "
+            f"backend={result.backend} slug={result.task_slug} "
+            f"sid={result.session_id[:8]}… "
+            f"chars={len(result.response)}"
+        )
+        return result.response
 
     # === Email dispatch ===
 
@@ -3318,9 +3427,18 @@ class EventEmittingRuntime(PARuntime):
             deferred.extend(plan.defer)
             mem.set(self._ctx_key("loki_deferred", session_id), deferred[-20:])
 
-        # Save last result for context
+        # Save last result for context. Truncation can sever an
+        # `<a2a-peer source="…">…</a2a-peer>` envelope mid-content
+        # (peer reply > ~970 chars), leaving subsequent context
+        # rendered INSIDE a still-open envelope from any parser's
+        # perspective. `seal_envelope_truncation` re-balances the
+        # structural marker so the trust property survives the cap.
         if last_result:
-            mem.set(self._ctx_key("loki_last_result", session_id), last_result[:1000])
+            from src.api.loki_developer_adapter import seal_envelope_truncation
+            mem.set(
+                self._ctx_key("loki_last_result", session_id),
+                seal_envelope_truncation(last_result[:1000]),
+            )
 
     # === Query resolution ===
 
@@ -3881,6 +3999,52 @@ class EventEmittingRuntime(PARuntime):
                 escape_hatch="focus",
             )
 
+        # ── !health: LLM provider health check ──
+        # Bypasses the planner entirely — health checks must work even
+        # when Loki's own LLM is part of what's broken. `!health` does
+        # the fast probe; `!health full` adds the round-robin planner
+        # scenarios across every healthy provider. Output is rendered
+        # as markdown so chat clients show a clean table.
+        if stripped == "!health" or stripped.startswith("!health "):
+            arg = stripped[len("!health"):].strip().lower()
+            full = arg in ("full", "all", "scenarios")
+            task_id = self._make_task_id(user_query)
+            ctx = self._setup_bus(task_id, session_id=session_id)
+            try:
+                self._emit_to_ctx(
+                    ctx, "agent_start", agent="loki",
+                    content=(
+                        "🩺 Probing LLM providers"
+                        + (" + running round-robin scenarios"
+                           if full else "")
+                        + "...")
+                )
+                # Run synchronously off the event loop so we don't
+                # block other websocket frames during the probe.
+                report = await asyncio.to_thread(
+                    self._run_health_check, full,
+                )
+                self._emit_to_ctx(
+                    ctx, "agent_message", agent="loki", content=report,
+                )
+                self._emit_to_ctx(
+                    ctx, "task_complete", agent="system",
+                    content="health check complete",
+                    success=True, task_id=task_id,
+                )
+                self._record_task(task_id, stripped, "complete",
+                                  "loki", time.time())
+            except Exception as e:
+                self._emit_to_ctx(
+                    ctx, "error", agent="loki",
+                    content=f"health check failed: {e}",
+                )
+                self._record_task(task_id, stripped, "failed",
+                                  "loki", time.time())
+            finally:
+                self._teardown_bus(task_id, ctx)
+            return task_id
+
         # ── Workspace FILES suffix ──
         # When a session is bound to a registered workspace, a trailing
         # "FILES: a.py,b.py" block pins the coder's target to those
@@ -4122,7 +4286,7 @@ class EventEmittingRuntime(PARuntime):
                 # Pipeline decision
                 # Analyst/triage/researcher are standalone agents — if Loki only
                 # dispatched standalone agents, never force the build pipeline.
-                _standalone_agents = {"analyst", "triage", "researcher", "emailer", "writer"}
+                _standalone_agents = {"analyst", "triage", "researcher", "emailer", "writer", "developer"}
                 _only_standalone = (
                     action_plan.actions
                     and all(a.get("agent") in _standalone_agents for a in action_plan.actions)
@@ -4576,7 +4740,8 @@ class EventEmittingRuntime(PARuntime):
                                       content=f"{agent_name.title()} working on: {agent_task[:80]}...")
                     try:
                         result = await asyncio.to_thread(
-                            self._execute_action, agent_name, agent_task, action)
+                            self._execute_action, agent_name, agent_task, action,
+                            session_id)
                         self._emit_to_ctx(ctx, "agent_message", agent=agent_name, content=result)
                         last_action_result = result
                     except Exception as e:
@@ -4965,10 +5130,20 @@ class EventEmittingRuntime(PARuntime):
                 if prior_version:
                     init_state["output_version"] = prior_version
 
-            # Inject prior research context so the planner can skip re-researching
+            # Inject prior research context so the planner can skip re-researching.
+            # Truncation may sever an `<a2a-peer source="…">…</a2a-peer>` envelope
+            # mid-content (peer replies > ~770 chars). `seal_envelope_truncation`
+            # re-balances the structural marker so subsequent pipeline messages
+            # don't render INSIDE a still-open envelope from any parser's
+            # perspective. Same fix as the other two truncation sites
+            # (loki_planner.py:994, runtime_wrapper.py:3440).
             last_result = mem.get(self._ctx_key("loki_last_result", ctx.session_id), None)
             if last_result and len(last_result) > 50 and not prior_source:
-                research_note = f"PRIOR RESEARCH (already gathered — use this, skip re-researching):\n{last_result[:800]}"
+                from src.api.loki_developer_adapter import seal_envelope_truncation
+                research_note = (
+                    "PRIOR RESEARCH (already gathered — use this, skip re-researching):\n"
+                    + seal_envelope_truncation(last_result[:800])
+                )
                 init_state["messages"] = init_state.get("messages", []) + [HumanMessage(content=research_note)]
             if model_preference:
                 init_state["model_preference"] = model_preference
