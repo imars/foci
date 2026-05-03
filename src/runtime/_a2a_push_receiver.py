@@ -495,6 +495,14 @@ def _verify_signature(
     signature = headers.get(SIGNATURE_HEADER)
     if not timestamp or not signature:
         return "missing signature headers"
+    # Cap the input width before parsing. `int()` accepts arbitrarily
+    # long strings and Python's int parser is O(n^2) on input length;
+    # a peer (or attacker probing the receiver) sending a megabyte-
+    # long ASCII digit run would burn CPU before we ever got to the
+    # cheap replay-window check. 12 chars covers unix epoch through
+    # year 33658 — anything wider is a malformed header by definition.
+    if len(timestamp) > 12:
+        return "malformed timestamp"
     try:
         ts_int = int(timestamp)
     except ValueError:

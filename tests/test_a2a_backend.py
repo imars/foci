@@ -1097,6 +1097,41 @@ async def test_receiver_rejects_replayed_notification():
 
 
 @pytest.mark.asyncio
+async def test_receiver_rejects_oversized_timestamp():
+    """A peer sending an absurdly-long timestamp header must be
+    rejected before `int()` parses it. Python's int parser is O(n^2)
+    on input length, so a megabyte-long ASCII digit run would burn
+    real CPU before the cheap replay-window check ever ran. The
+    receiver caps the header width at 12 chars (covers unix epoch
+    through year 33658) — anything wider is malformed by definition."""
+    from src.runtime._a2a_push_receiver import PushReceiver
+
+    receiver = PushReceiver(base_url="http://test-recv")
+    receptor = receiver.allocate(secret="shh")
+
+    # 100-char digit run. Long enough to trip the width guard, short
+    # enough that the test itself runs fast even if the guard ever
+    # regressed.
+    oversized_ts = "1" * 100
+    transport = httpx.ASGITransport(app=receiver.app)
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://test-recv",
+    ) as client:
+        resp = await client.post(
+            f"/_a2a/push/{receptor.receiver_id}",
+            content=b"{}",
+            headers={
+                "X-A2A-Notification-Timestamp": oversized_ts,
+                # Signature value doesn't matter — the timestamp gate
+                # short-circuits before we ever recompute.
+                "X-A2A-Notification-Signature": "sha256=" + "0" * 64,
+                "Content-Type": "application/json",
+            },
+        )
+    assert resp.status_code == 401
+
+
+@pytest.mark.asyncio
 async def test_receiver_unknown_id_returns_404():
     """A POST to a receiver_id we never allocated (or one we already
     deallocated) is a 404, not a 401. The id is part of the URL —
