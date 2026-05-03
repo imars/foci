@@ -10,6 +10,17 @@ inference:
 runtime:
   output_filename: foci.py
   project_name: foci
+  # Path A — LLM escalation on regex-ambiguous prompts (PR #495 → #498).
+  # Default disabled. Flip `intent_llm_escalation: true` to wrap the
+  # runtime force-dispatch decision in an extra LLM round-trip when
+  # `src.api.intent._is_ambiguous` flags conflicting signals on the
+  # prompt. The escalation is defensive — any LLM failure (timeout,
+  # parse error, network) silently falls back to the regex result, so
+  # flipping this on can't break the chat path. Adds ~600ms latency on
+  # ambiguous turns only (the unambiguous fast path skips the LLM).
+  # Cross-model benchmark data is recorded in
+  # out/intent_benchmark/ when available.
+  intent_llm_escalation: false
 
 # GitHub integration (self-policing + triage)
 github:

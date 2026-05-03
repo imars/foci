@@ -26,6 +26,8 @@ from src.api.loki_planner import plan as loki_plan, LokiActionPlan
 from src.api.intent import (
     AFFIRMATION_PHRASES as _PLANNER_AFFIRMATION_PHRASES,
     classify as classify_intent,
+    escalate_runtime_wants_build,
+    llm_escalation_enabled,
 )
 from src.scheduler.engine import SchedulerEngine
 from src.scheduler.store import JobStore
@@ -4050,8 +4052,21 @@ class EventEmittingRuntime(PARuntime):
                 # 11-turn E2E run was repeatedly pulled into build mode by
                 # casual chat before this tightening.
                 _intent = classify_intent(stripped)
-                _has_build_kw = _intent.runtime_wants_build(
-                    has_prior_build=_has_prior_build)
+                # Path A — when runtime.intent_llm_escalation is true in
+                # config.yaml, ambiguous prompts (multiple top-level
+                # intents firing, build+suggestion, etc.) get a second
+                # opinion from the planner LLM. Defensive: any LLM
+                # failure silently falls back to the regex result. See
+                # src.api.intent.escalate_runtime_wants_build.
+                if llm_escalation_enabled():
+                    _has_build_kw = escalate_runtime_wants_build(
+                        _intent, prompt=stripped,
+                        llm=self.llm_provider.get_llm(remote=True),
+                        has_prior_build=_has_prior_build,
+                    )
+                else:
+                    _has_build_kw = _intent.runtime_wants_build(
+                        has_prior_build=_has_prior_build)
                 if _has_build_kw and _has_prior_build and not _intent.has_build_keyword:
                     print(f"🔄 [Loki] Iterative keyword detected with prior build in session → treating as build request")
 

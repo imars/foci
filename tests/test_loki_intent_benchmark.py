@@ -385,3 +385,96 @@ def test_report_records_variant_for_traceability():
     )
     assert report.prompt_variant == "neutral"
     assert "neutral prompt" in report.summary_md()
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# Hybrid (Path A) classifier — third column in the report
+# ──────────────────────────────────────────────────────────────────────────
+
+
+def test_report_includes_hybrid_metrics():
+    """Every report carries hybrid_right + hybrid_escalations +
+    hybrid_llm_skipped, derived from the same LLM responses without a
+    second round of calls."""
+    report = run_benchmark(
+        _StubLLM(perfect=True),
+        model_label="hybrid-shape",
+        corpus=BENCHMARK_CORPUS,
+    )
+    # Hybrid escalations + skipped account for every row.
+    assert (report.hybrid_escalations + report.hybrid_llm_skipped
+            == report.total)
+    # Perfect-stub LLM → hybrid is at least as accurate as regex.
+    assert report.hybrid_right >= report.regex_right
+
+
+def test_hybrid_skips_unambiguous_rows():
+    """On unambiguous rows, hybrid uses regex output verbatim (no LLM
+    influence). Confirm via a stub that ALWAYS says True: hybrid still
+    matches regex for unambiguous rows."""
+    stub = _StubLLM(always=True)
+    report = run_benchmark(
+        stub,
+        model_label="hybrid-skip-check",
+        corpus=BENCHMARK_CORPUS,
+    )
+    # For each row, if not ambiguous, hybrid_verdict must == regex_verdict
+    # regardless of what the always-true stub said.
+    for row in report.rows:
+        if not row.is_ambiguous:
+            assert row.hybrid_verdict == row.regex_verdict, (
+                f"unambiguous row {row.case_id} let LLM override regex"
+            )
+
+
+def test_hybrid_uses_llm_on_ambiguous_rows():
+    """On ambiguous rows where the LLM produces a parseable answer,
+    hybrid takes the LLM verdict."""
+    # Always-true stub: any ambiguous row's hybrid should be True.
+    stub = _StubLLM(always=True)
+    report = run_benchmark(
+        stub,
+        model_label="hybrid-llm-on-ambig",
+        corpus=BENCHMARK_CORPUS,
+    )
+    ambiguous_rows = [r for r in report.rows if r.is_ambiguous]
+    assert len(ambiguous_rows) > 0, (
+        "test corpus expected to have at least one ambiguous row "
+        "by _is_ambiguous's heuristic — none found"
+    )
+    for row in ambiguous_rows:
+        # Stub returned True for everything; LLM verdict should be True;
+        # hybrid should follow.
+        assert row.llm_verdict is True
+        assert row.hybrid_verdict is True
+
+
+def test_hybrid_falls_back_when_llm_parse_fails_on_ambiguous():
+    """Ambiguous row + LLM parse failure → hybrid must fall back to
+    regex, NOT carry None."""
+    stub = _StubLLM(broken_response="not json")
+    report = run_benchmark(
+        stub,
+        model_label="hybrid-parse-fallback",
+        corpus=BENCHMARK_CORPUS,
+    )
+    # Every row's hybrid should be a bool (never None).
+    for row in report.rows:
+        assert isinstance(row.hybrid_verdict, bool), (
+            f"row {row.case_id} hybrid_verdict was {row.hybrid_verdict!r}"
+        )
+        # On ambiguous + parse-fail, hybrid == regex (the fallback).
+        if row.is_ambiguous:
+            assert row.hybrid_verdict == row.regex_verdict
+
+
+def test_summary_md_renders_hybrid_metrics():
+    report = run_benchmark(
+        _StubLLM(perfect=True),
+        model_label="hybrid-render",
+        corpus=BENCHMARK_CORPUS,
+    )
+    md = report.summary_md()
+    assert "Hybrid right (Path A)" in md
+    assert "escalations" in md
+    assert "regex-only" in md
