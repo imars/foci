@@ -174,6 +174,34 @@ def test_normalise_action_carries_a2a_fields():
     assert fresh is True
 
 
+def test_normalise_action_does_not_extract_allow_local():
+    """SSRF defence-in-depth — `normalise_action` must NOT lift
+    `allow_local` out of the action dict. The chat-surface caller
+    (runtime._execute_developer_action) doesn't pass it through to
+    `dispatch_developer` either, so the SSRF policy is set entirely
+    by trusted code, never by a planner LLM (or a peer-prompt-injected
+    developer action arriving via the chat surface).
+
+    A regression here means a hostile action dict like
+    ``{"agent":"developer","backend":"a2a","a2a_url":"http://169.254.169.254/","allow_local":true}``
+    could pivot through the Developer's network position to cloud
+    metadata or RFC1918 hosts via the chat surface. High-severity
+    SSRF regression — pin it.
+    """
+    # Even when the action carries allow_local: True, the tuple shape
+    # is the same — there's no extra slot — and the value is silently
+    # dropped.
+    out = normalise_action({
+        "task": "x", "backend": "a2a",
+        "a2a_url": "http://169.254.169.254/",
+        "allow_local": True,
+    })
+    # The returned tuple has exactly six fields; allow_local has no
+    # slot. If a future refactor adds one, this assertion fails loud
+    # and forces an explicit decision (vs. quiet pass-through).
+    assert len(out) == 6
+
+
 # ─── dispatch_developer ────────────────────────────────────────────────────
 
 

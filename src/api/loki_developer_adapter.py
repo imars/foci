@@ -327,6 +327,16 @@ def normalise_action(
     fresh_session)`` with defaults filled in. Unknown skill or missing
     a2a_url are left for :func:`dispatch_developer` to reject — this
     helper is purely shape coercion, not validation.
+
+    Deliberate omission — ``allow_local`` is NOT extracted. A planner-
+    LLM (or a peer-prompt-injected developer action arriving via the
+    chat surface) must not be able to flip the SSRF guard by adding
+    ``"allow_local": true`` to the action dict. The SSRF policy is set
+    by trusted code: the runtime's ``_execute_developer_action`` always
+    leaves ``allow_local`` at its False default for chat-spawned A2A
+    backends. If a future use-case wants to expose the knob, that has
+    to be a deliberate code change here AND in the runtime, not a
+    quiet action-dict pass-through.
     """
     skill = (action.get("skill") or "develop").strip().lower()
     backend = (action.get("backend") or "claude").strip().lower()
