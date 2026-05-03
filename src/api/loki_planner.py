@@ -1145,6 +1145,159 @@ def _invoke_planner_llm(prompt: str, llm, stream_fn) -> str:
     return response.content.strip()
 
 
+# ──────────────────────────────────────────────────────────────────────────
+# Per-turn helpers extracted from plan(). The legacy plan() captured these
+# as closures over its locals; lifting them here makes them testable in
+# isolation and keeps plan() focused on orchestration. See "Option 3" in
+# the refactor design — telemetry is the only genuinely-shared mutable
+# state, so it lives in a dataclass; everything else flows as discrete
+# args declaring exactly what each helper depends on.
+# ──────────────────────────────────────────────────────────────────────────
+
+
+@dataclass
+class _Telemetry:
+    """Counters accumulated through the lookup loop and emitted once at
+    the end. Replaces the ``_emitted = [False]`` list-as-mutable-ref
+    trick from the closure version with explicit dataclass mutation.
+    Only ``_run_lookup_loop`` and ``_emit_planner_timing`` mutate it.
+    """
+    t_start: float
+    voice_label: str
+    llm_ms: float = 0.0
+    streamed: bool = False
+    prompt_tokens_approx: int = 0
+    emitted: bool = False
+
+
+def _stamp(plan_obj: LokiActionPlan,
+           last_successful_slug: Optional[str]) -> LokiActionPlan:
+    """Carry the session's last successful slug forward on build turns.
+
+    Soft default — ``_generate_task_slug`` lets ``extract_pinned_slug``
+    still win for explicit ``out/<slug>/`` paths in the prompt. Chat-only
+    turns don't spawn a pipeline, so the hint would be wasted context;
+    we only stamp when ``run_pipeline=True``.
+    """
+    if (plan_obj.run_pipeline and last_successful_slug
+            and not plan_obj.slug_hint):
+        plan_obj.slug_hint = last_successful_slug
+    return plan_obj
+
+
+def _maybe_apply_preference(plan_obj: LokiActionPlan,
+                            llm,
+                            user_prompt: str,
+                            last_successful_slug: Optional[str]
+                            ) -> LokiActionPlan:
+    """Implicit preference recognition (design §2.7).
+
+    One extra classifier pass per user message, auto-applying to the
+    sidecars on the active project. Silent on failure — the user's
+    explicit heart/dislike clicks remain the authoritative path. Gated
+    by ``last_successful_slug`` + the cheap regex prefilter inside
+    ``classify_preference``.
+    """
+    if not last_successful_slug:
+        return plan_obj
+    try:
+        from src.skills.preference_classifier import (
+            apply_signal, classify_preference)
+        signal = classify_preference(llm, user_prompt)
+        if signal is None:
+            return plan_obj
+        applied = apply_signal(signal, last_successful_slug)
+        if applied is None:
+            return plan_obj
+        ver = applied.get("version")
+        feat = applied.get("feature")
+        detail = ""
+        if ver:
+            detail += f" v{ver}"
+        if feat:
+            detail += f" ({feat})"
+        print(f"[Loki] ♥ preference recognised: "
+              f"{applied.get('action')} on "
+              f"{applied.get('slug')}{detail}")
+        if hasattr(plan_obj, "preference_applied"):
+            plan_obj.preference_applied = applied
+    except Exception as exc:    # noqa: BLE001
+        print(f"⚠️ [Loki] preference classifier failed: {exc}")
+    return plan_obj
+
+
+def _emit_planner_timing(tel: _Telemetry) -> None:
+    """Emit per-turn latency telemetry exactly once.
+
+    Idempotent via ``tel.emitted`` so finally-blocks at multiple return
+    points don't double-count. Mutates ``tel.emitted = True``.
+    """
+    if tel.emitted:
+        return
+    tel.emitted = True
+    total_ms = (time.perf_counter() - tel.t_start) * 1000.0
+    print(
+        f"⏱️ [Loki Planner] total={total_ms:.0f}ms "
+        f"llm={tel.llm_ms:.0f}ms voice={tel.voice_label} "
+        f"streamed={tel.streamed} "
+        f"prompt~{tel.prompt_tokens_approx} tok"
+    )
+    try:
+        from src.utils.llm_utils import accumulate_planner_timing
+        accumulate_planner_timing(
+            total_ms=total_ms, llm_ms=tel.llm_ms,
+            voice=tel.voice_label, streamed=tel.streamed,
+            prompt_tokens_approx=tel.prompt_tokens_approx,
+        )
+    except Exception:
+        pass
+    try:
+        from src.runtime.signal_bus import get_signal_bus
+        from src.types.signals import AgentSignal
+        get_signal_bus().emit(AgentSignal(
+            signal_type="planner_timing",
+            severity="low",
+            source_agent="loki",
+            title=f"planner turn {total_ms:.0f}ms "
+                  f"(llm {tel.llm_ms:.0f}ms, voice={tel.voice_label})",
+            description=(
+                f"Loki planner call: total_plan_ms={total_ms:.1f} "
+                f"llm_call_ms={tel.llm_ms:.1f} voice={tel.voice_label} "
+                f"streamed={tel.streamed} "
+                f"prompt_tokens_approx={tel.prompt_tokens_approx}"
+            ),
+            context={
+                "total_plan_ms": total_ms,
+                "llm_call_ms": tel.llm_ms,
+                "voice": tel.voice_label,
+                "streamed": tel.streamed,
+                "prompt_tokens_approx": tel.prompt_tokens_approx,
+            },
+        ))
+    except Exception:
+        pass
+
+
+def _finalize(plan_obj: LokiActionPlan, *,
+              llm,
+              user_prompt: str,
+              last_successful_slug: Optional[str],
+              tel: _Telemetry) -> LokiActionPlan:
+    """Apply slug-stamp + preference recognition, emit timing.
+
+    Unifies the ``try: stamp + preference / finally: emit timing`` pattern
+    that recurred at every return point in the legacy ``plan()``. Timing
+    fires even when preference application throws (it shouldn't, but the
+    closure version preserved this and so do we).
+    """
+    try:
+        return _maybe_apply_preference(
+            _stamp(plan_obj, last_successful_slug),
+            llm, user_prompt, last_successful_slug)
+    finally:
+        _emit_planner_timing(tel)
+
+
 def plan(user_prompt: str, conversation_history: List[Dict],
          notes: List[str], deferred: List[Dict],
          proactivity: int, llm, last_result: Optional[str] = None,
@@ -1205,120 +1358,24 @@ def plan(user_prompt: str, conversation_history: List[Dict],
     # iteration so persona register holds across lookup rounds.
     persona = _load_voice_persona(voice) if voice else ""
 
-    # Wall-clock baseline for latency telemetry. See
-    # docs/design/loki_voice_critique_vs_fewshot.md Q1 — three voice
-    # mechanisms differ primarily in round-trip cost, and we need
-    # production numbers before picking one.
-    _t_plan_start = time.perf_counter()
-    _llm_ms = 0.0
-    _streamed = False
-    _voice_label = voice or "none"
-    # Updated to the final composed prompt's length per-round inside
-    # the loop below — see "_prompt_tokens_approx = len(prompt) // 4"
-    # after each prompt assembly.
-    _prompt_tokens_approx = 0
+    # Per-turn telemetry counters. The wall-clock baseline matters because
+    # docs/design/loki_voice_critique_vs_fewshot.md Q1 needs production
+    # numbers to pick between the three voice mechanisms. Mutated by the
+    # lookup loop (llm_ms, streamed, prompt_tokens_approx) and emitted
+    # once at the end via _emit_planner_timing.
+    tel = _Telemetry(
+        t_start=time.perf_counter(),
+        voice_label=voice or "none",
+    )
 
     # Session-scoped "current project" slug. Pulled out once so it can
     # be stamped onto the parsed plan below whenever the planner says
-    # run_pipeline=true — see the stamp block after _parse_plan.
+    # run_pipeline=true — see _stamp / _finalize.
     last_successful_slug: Optional[str] = None
     if isinstance(build_outcomes, dict):
         raw = build_outcomes.get("last_successful_slug")
         if isinstance(raw, str) and raw:
             last_successful_slug = raw
-
-    def _stamp(plan_obj: LokiActionPlan) -> LokiActionPlan:
-        # Only carry the slug forward on build turns. Chat-only turns
-        # don't spawn a pipeline, so the hint would be wasted context.
-        # _generate_task_slug still lets an explicit out/<slug>/ path
-        # win via extract_pinned_slug, so this hint is a soft default.
-        if plan_obj.run_pipeline and last_successful_slug \
-                and not plan_obj.slug_hint:
-            plan_obj.slug_hint = last_successful_slug
-        return plan_obj
-
-    _emitted = [False]
-
-    def _emit_timing() -> None:
-        if _emitted[0]:
-            return
-        _emitted[0] = True
-        total_ms = (time.perf_counter() - _t_plan_start) * 1000.0
-        print(
-            f"⏱️ [Loki Planner] total={total_ms:.0f}ms "
-            f"llm={_llm_ms:.0f}ms voice={_voice_label} "
-            f"streamed={_streamed} prompt~{_prompt_tokens_approx} tok"
-        )
-        try:
-            from src.utils.llm_utils import accumulate_planner_timing
-            accumulate_planner_timing(
-                total_ms=total_ms, llm_ms=_llm_ms,
-                voice=_voice_label, streamed=_streamed,
-                prompt_tokens_approx=_prompt_tokens_approx,
-            )
-        except Exception:
-            pass
-        try:
-            from src.runtime.signal_bus import get_signal_bus
-            from src.types.signals import AgentSignal
-            get_signal_bus().emit(AgentSignal(
-                signal_type="planner_timing",
-                severity="low",
-                source_agent="loki",
-                title=f"planner turn {total_ms:.0f}ms "
-                      f"(llm {_llm_ms:.0f}ms, voice={_voice_label})",
-                description=(
-                    f"Loki planner call: total_plan_ms={total_ms:.1f} "
-                    f"llm_call_ms={_llm_ms:.1f} voice={_voice_label} "
-                    f"streamed={_streamed} "
-                    f"prompt_tokens_approx={_prompt_tokens_approx}"
-                ),
-                context={
-                    "total_plan_ms": total_ms,
-                    "llm_call_ms": _llm_ms,
-                    "voice": _voice_label,
-                    "streamed": _streamed,
-                    "prompt_tokens_approx": _prompt_tokens_approx,
-                },
-            ))
-        except Exception:
-            pass
-
-    def _maybe_apply_preference(plan_obj: LokiActionPlan) -> LokiActionPlan:
-        """Implicit preference recognition (design §2.7).
-
-        One extra classifier pass per user message, auto-applying to
-        the sidecars on the active project. Silent on failure — the
-        user's explicit heart/dislike clicks remain the authoritative
-        path. Gated by ``last_successful_slug`` + the cheap regex
-        prefilter inside ``classify_preference``.
-        """
-        if not last_successful_slug:
-            return plan_obj
-        try:
-            from src.skills.preference_classifier import (
-                apply_signal, classify_preference)
-            signal = classify_preference(llm, user_prompt)
-            if signal is None:
-                return plan_obj
-            applied = apply_signal(signal, last_successful_slug)
-            if applied is None:
-                return plan_obj
-            ver = applied.get("version")
-            feat = applied.get("feature")
-            detail = ""
-            if ver:
-                detail += f" v{ver}"
-            if feat:
-                detail += f" ({feat})"
-            print(f"[Loki] ♥ preference recognised: "
-                  f"{applied.get('action')} on "
-                  f"{applied.get('slug')}{detail}")
-            if hasattr(plan_obj, "preference_applied"):
-                plan_obj.preference_applied = applied
-        except Exception as exc:    # noqa: BLE001
-            print(f"⚠️ [Loki] preference classifier failed: {exc}")
-        return plan_obj
 
     # Plan-review gate: detect once at the top of the call. If active,
     # we short-circuit the entire lookup loop — the gate reply is fully
@@ -1346,10 +1403,8 @@ def plan(user_prompt: str, conversation_history: List[Dict],
             todos=[],
             plan_review_pending=True,
         )
-        try:
-            return _maybe_apply_preference(_stamp(gate_plan))
-        finally:
-            _emit_timing()
+        return _finalize(gate_plan, llm=llm, user_prompt=user_prompt,
+                         last_successful_slug=last_successful_slug, tel=tel)
 
     # Audit turns sample ≥3 reports side-by-side; the default 4k cap
     # chops samples mid-paragraph and hides the very pattern we're
@@ -1427,7 +1482,7 @@ def plan(user_prompt: str, conversation_history: List[Dict],
             # so latency telemetry reflects what actually went on the
             # wire (the bare-prompt baseline computed above is wrong
             # once persona + composed sections are added).
-            _prompt_tokens_approx = len(prompt) // 4
+            tel.prompt_tokens_approx = len(prompt) // 4
 
             # Stream only on the round we expect to be final (round 0 if
             # the planner doesn't ask for lookups, or the explicit final
@@ -1437,10 +1492,10 @@ def plan(user_prompt: str, conversation_history: List[Dict],
             this_stream = stream_fn if (round_idx == 0 or is_final_round) else None
             _t_llm = time.perf_counter()
             text = _invoke_planner_llm(prompt, llm, this_stream)
-            _llm_ms += (time.perf_counter() - _t_llm) * 1000.0
+            tel.llm_ms += (time.perf_counter() - _t_llm) * 1000.0
             if this_stream is not None and _streaming_enabled() \
                     and hasattr(llm, "stream"):
-                _streamed = True
+                tel.streamed = True
             last_plan = _parse_plan(text)
 
             # Plan-review gate (defense in depth): the top-of-function
@@ -1461,10 +1516,10 @@ def plan(user_prompt: str, conversation_history: List[Dict],
                     f"{rendered}\n\n"
                     "Run this plan as-is, amend it, or cancel?"
                 )
-                try:
-                    return _maybe_apply_preference(_stamp(last_plan))
-                finally:
-                    _emit_timing()
+                return _finalize(last_plan, llm=llm,
+                                 user_prompt=user_prompt,
+                                 last_successful_slug=last_successful_slug,
+                                 tel=tel)
 
             # Early-exit signals: forced final, no more lookups, OR the
             # LLM has produced a substantive plan (todos present AFTER
@@ -1483,10 +1538,10 @@ def plan(user_prompt: str, conversation_history: List[Dict],
                 # Drop any straggler lookups that won't be executed.
                 if last_plan.lookups and (is_final_round or _has_plan_payload):
                     last_plan.lookups = []
-                try:
-                    return _maybe_apply_preference(_stamp(last_plan))
-                finally:
-                    _emit_timing()
+                return _finalize(last_plan, llm=llm,
+                                 user_prompt=user_prompt,
+                                 last_successful_slug=last_successful_slug,
+                                 tel=tel)
 
             # Execute requested lookups and feed results back next round.
             # Notify the caller (runtime) so it can surface progress to the
@@ -1505,12 +1560,10 @@ def plan(user_prompt: str, conversation_history: List[Dict],
 
         # Defensive: loop should always return inside, but if it falls
         # through (e.g. MAX_LOOKUP_ROUNDS is 0), surface whatever we have.
-        try:
-            return _maybe_apply_preference(
-                _stamp(last_plan) if last_plan else LokiActionPlan(
-                    reply="I'm here — what can I help you with?"))
-        finally:
-            _emit_timing()
+        fallback = last_plan if last_plan else LokiActionPlan(
+            reply="I'm here — what can I help you with?")
+        return _finalize(fallback, llm=llm, user_prompt=user_prompt,
+                         last_successful_slug=last_successful_slug, tel=tel)
     except Exception as e:
         print(f"⚠️ [Loki Planner] LLM call failed: {type(e).__name__}: {e}")
         # focus_020 inc.2 — surface the failure as a structured AgentError
@@ -1537,4 +1590,4 @@ def plan(user_prompt: str, conversation_history: List[Dict],
                 reply="I'm here — what can I help you with?",
             )
         finally:
-            _emit_timing()
+            _emit_planner_timing(tel)
