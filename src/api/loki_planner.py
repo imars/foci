@@ -551,7 +551,11 @@ _AFFIRMATION_RE = re.compile(
 )
 
 _DIAGNOSTIC_RE = re.compile(
-    r"\b(health|status|metric|diagnos|reflection|monitor|signal|observ|"
+    # Plurals: 'metrics' / 'reflections' / 'monitors' / 'signals' are all
+    # natural noun forms that match real diagnostic prompts. \bmetric\b
+    # alone missed "show me the metrics" — surfaced by the L1 intent
+    # corpus (PR #490).
+    r"\b(health|status|metrics?|diagnos|reflections?|monitors?|signals?|observ|"
     r"system\s+(?:state|health|status)|how\s+(?:is|are)\s+(?:the|loki|"
     r"the\s+system)|why\s+did|what\s+went\s+wrong|debug|investigate)\b",
     re.IGNORECASE,
