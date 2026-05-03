@@ -72,6 +72,23 @@ def _build_llm(args: argparse.Namespace):
         from langchain_anthropic import ChatAnthropic
         llm = ChatAnthropic(model=args.anthropic, temperature=0.0)
         return llm, args.label or args.anthropic
+    if args.cerebras:
+        # Cerebras is OpenAI-compatible. The CEREBRAS_API_KEY env var
+        # is read directly so the user can switch keys without
+        # touching the code path.
+        from langchain_openai import ChatOpenAI
+        api_key = os.environ.get("CEREBRAS_API_KEY")
+        if not api_key:
+            raise RuntimeError("CEREBRAS_API_KEY not set in environment")
+        llm = ChatOpenAI(
+            model=args.cerebras,
+            openai_api_base="https://api.cerebras.ai/v1",
+            openai_api_key=api_key,
+            temperature=0.0,
+            max_tokens=512,
+            timeout=60,
+        )
+        return llm, args.label or f"cerebras-{args.cerebras}"
     # Default: foci's resolved LLM.
     from src.runtime.llm_provider import get_llm
     llm = get_llm(remote=True)
@@ -128,6 +145,11 @@ def main(argv: list[str] | None = None) -> int:
     model_group.add_argument(
         "--anthropic", metavar="MODEL",
         help="Use ChatAnthropic with this model name.",
+    )
+    model_group.add_argument(
+        "--cerebras", metavar="MODEL",
+        help="Use Cerebras (OpenAI-compatible) with this model name. "
+             "Reads CEREBRAS_API_KEY from environment.",
     )
     parser.add_argument(
         "--label", metavar="NAME",
