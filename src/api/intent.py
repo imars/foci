@@ -1,0 +1,477 @@
+"""User-prompt intent classification — single source of truth.
+
+The L1 chat path runs each user message through several deterministic
+classifiers BEFORE any LLM call:
+
+  * Planner (`src.api.loki_planner`) decides which prompt sections to
+    append to the system prompt (BUILD/WRITER/SCHEDULE/AUDIT/...).
+    Over-inclusion is safe — irrelevant section just costs tokens.
+
+  * Runtime (`src.api.runtime_wrapper`) decides whether to force-dispatch
+    the code pipeline on top of whatever the planner LLM chose.
+    Conservative — false positive wastes a full pipeline run on chat.
+
+Before this module landed, those two layers had seven scattered globals
+each, with subtle divergences (e.g. ``write`` was in runtime's keyword
+set but not in the planner's, so prose prompts force-dispatched the code
+pipeline). This module consolidates the regex layer into a single
+:func:`classify` call returning an :class:`IntentResult` with atomic
+signals + computed predicates that encode policy.
+
+The intent corpus at ``tests/test_loki_l1_intent_corpus.py`` is the
+contract: every regex / signal / predicate change must keep the matrix
+green or update it in the same commit.
+"""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from typing import FrozenSet, List, Tuple
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# Regex sources — atomic signal definitions
+# ──────────────────────────────────────────────────────────────────────────
+#
+# Each regex below captures one atomic intent signal. Convention: keep
+# them lean and over-include rather than under-include; the IntentResult
+# computed predicates layer policy on top.
+
+
+# Prose / writer intent. Matches verbs that signal voiced prose (op-ed,
+# article, README, email body, commit message, ...).
+_PROSE_RE = re.compile(
+    r"\b(write|writing|draft|drafting|compose|publish|post|edit|rewrite|"
+    r"article|op[-\s]?ed|essay|letter|email body|announcement|"
+    r"release notes?|readme|prose|blog|story|poem|memo|copy|dispatch|"
+    r"editorial|showcase|about[-\s]?page|commit message)\b",
+    re.IGNORECASE,
+)
+
+
+# Planner-side build signal. Broader than the runtime keyword set —
+# includes affirmation-shaped phrases ("do it", "go ahead") and broader
+# build vocabulary ("construct", "application", "begin", "start", ...).
+# Used for prompt section gating (over-include is safe).
+_BUILD_PHRASE_RE = re.compile(
+    r"\b(build|create|make|produce|generate|implement|construct|develop|"
+    r"script|app|application|tool|simulation|pdf|spreadsheet|dashboard|"
+    r"prototype|run the pipeline|do it|go ahead|proceed|begin|start|"
+    r"continue|engage|let'?s (?:go|do|build|build it)|yes\s+(?:please|go)?|"
+    r"make it so|you decide|your choice|whatever you (?:think|prefer))\b",
+    re.IGNORECASE,
+)
+
+
+# Runtime-side build keyword. Strict word-boundary regex — substring
+# matching previously fired ``write`` inside ``writer`` and ``rewrite``,
+# force-dispatching the code pipeline on prose / audit prompts (PR #492).
+_BUILD_KEYWORD_RE = re.compile(
+    r"\b(?:"
+    r"build|create|produce|make|implement|generate|write|develop|"
+    r"code|output|pdf|script|app|program|file|upgrade|integrate|"
+    r"hot-swap|train\s+model|transformer"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+# Iterative-edit keyword. Only meaningful when the session has prior
+# build output — a bare "fix" or "update" on a fresh session is usually
+# conversational, not a code edit. Callers branch on
+# ``has_prior_build`` to decide whether to consult this signal.
+_ITERATIVE_KEYWORD_RE = re.compile(
+    r"\b(?:"
+    r"add|change|update|modify|refactor|"
+    r"fix|improve|redesign|restyle|remove|"
+    r"now|also|instead|swap|replace"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+# Bare-affirmation phrases — typically confirm a build the user proposed
+# earlier. Used both as a regex (free-form prompt detection) and a
+# frozenset (exact-match noise filtering elsewhere). Public via
+# :data:`AFFIRMATION_PHRASES`.
+AFFIRMATION_PHRASES: FrozenSet[str] = frozenset({
+    "yes", "yep", "yeah", "ok", "okay", "sure", "go", "do it",
+    "sounds good", "let's go", "lets go", "proceed", "continue",
+    "make it so",
+})
+_AFFIRMATION_RE = re.compile(
+    r"^\s*(yes|yep|yeah|ok|okay|sure|go|do it|sounds good|let'?s go|"
+    r"proceed|continue|make it so)\s*[.!]*\s*$",
+    re.IGNORECASE,
+)
+
+
+# Schedule / temporal phrasing. Cron syntax, named recurrences, relative
+# clocks, and notification-shape phrases that imply timing.
+_TEMPORAL_RE = re.compile(
+    r"\b(every\s+\d+|every\s+(?:morning|evening|afternoon|night|day|week|"
+    r"month|monday|tuesday|wednesday|thursday|friday|saturday|sunday|"
+    r"hour|minute|second)|tomorrow|tonight|daily|weekly|monthly|hourly|"
+    r"nightly|in\s+\d+\s+(?:second|minute|hour|day|week|month|year)s?|"
+    r"at\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)?|cron|schedule|recurring|"
+    r"remind|notify\s+me\s+when|let\s+me\s+know\s+when|@daily|@hourly|"
+    r"@weekly|@monthly)\b",
+    re.IGNORECASE,
+)
+
+
+# Audit / inspection intent. Tightened 2026-04-29 after the valhalla.md
+# regression — dropped `look at`, `check`, `examine`, `review`,
+# `inspect` because they fired on file-read+plan prompts. Audit triggers
+# now require an EXPLICIT verb (`audit`, `scan`) OR an audit-shape
+# phrase (`recent reports`, `researcher's reports`, `past output`,
+# `are X hallucinated`).
+_AUDIT_RE = re.compile(
+    r"\b(audit|scan|"
+    r"hallucinat|hallucination|hallucinated|drift|drifted|stale|"
+    r"is\s+(?:this|that|it)\s+(?:correct|right|accurate|true)|"
+    r"are\s+(?:the|these|those)\s+\w+\s+(?:hallucinated|wrong|right|"
+    r"accurate|correct|stale)|"
+    r"recent\s+(?:research\s+)?reports?|past\s+(?:research|reports?|"
+    r"output|builds?|drafts?)|"
+    r"researcher'?s?\s+reports?|prior\s+(?:reports?|output|builds?)|"
+    r"what\s+did\s+(?:the\s+)?(?:researcher|writer|coder|architect)"
+    r"\s+(?:produce|generate|find|do))\b",
+    re.IGNORECASE,
+)
+
+
+# Diagnostic / observability intent. Plurals (metrics, reflections,
+# monitors, signals) added in PR #492 — `\bmetric\b` alone missed
+# "show me the metrics" due to the trailing word boundary.
+_DIAGNOSTIC_RE = re.compile(
+    r"\b(health|status|metrics?|diagnos|reflections?|monitors?|signals?|observ|"
+    r"system\s+(?:state|health|status)|how\s+(?:is|are)\s+(?:the|loki|"
+    r"the\s+system)|why\s+did|what\s+went\s+wrong|debug|investigate)\b",
+    re.IGNORECASE,
+)
+
+
+# Notification phrasing — "let me know when X", "ping us when Y",
+# "remind me if Z". Vetoes runtime force-dispatch when a build keyword
+# appears as a noun in the notification target ("the build goes green").
+# `(?:know\s+)?` covers "let me know when X" — without it the regex
+# only matched "let me when" (broken English).
+_NOTIFICATION_RE = re.compile(
+    r"\b(?:let|tell|notify|ping|alert|message|email|page)\s+"
+    r"(?:me|us)\s+(?:know\s+)?(?:when|once|after|if)\b",
+    re.IGNORECASE,
+)
+
+
+# Suggestion-seeking phrasing — the user is asking what to build, not
+# describing what to build. Vetoes runtime force-dispatch.
+_SUGGESTION_PATTERNS: Tuple[re.Pattern, ...] = (
+    re.compile(r"\bwhat'?s\s+a\s+(fun|cool|good|nice|neat|interesting|simple|quick)\b"),
+    re.compile(
+        r"\bwhat\s+(should|could|can|would|do|shall)\s+"
+        r"(i|we|you|us|ya)\b.*\b"
+        r"(build|make|create|do|develop|code|produce|generate)\b"
+    ),
+    re.compile(r"\bwhat\s+to\s+(build|make|create|develop|code|produce|generate)\b"),
+    re.compile(r"\b(got|have|any)\s+(any\s+)?ideas?\b"),
+    re.compile(r"\bany\s+suggestions?\b"),
+    re.compile(r"\bsuggest\s+(something|anything|a|an)\b"),
+    re.compile(r"\brecommend\s+(something|anything|a|an)\b"),
+    re.compile(r"\bwhat\s+(kind|sort|type)\s+of\b"),
+)
+
+
+# Vague targets — no concrete noun phrase behind a build verb. Vetoes
+# runtime force-dispatch.
+_VAGUE_TARGETS: Tuple[re.Pattern, ...] = (
+    re.compile(r"\b(something|anything)\s+(fun|cool|interesting|nice|simple|random|neat|quick)\b"),
+    re.compile(r"\bwhatever\s+(you|ya)\s+(think|want|like|prefer)\b"),
+)
+
+
+# Greeting opener — a build request without a concrete target attached
+# is just a greeting ("hi loki" alone). Vetoes runtime force-dispatch
+# when no concrete target follows.
+_GREETING_OPENER = re.compile(
+    r"^\s*(?:hi|hello|hey|yo|sup|howdy|greetings|"
+    r"good\s+(?:morning|afternoon|evening))\b",
+    re.IGNORECASE,
+)
+
+
+# Concrete target detector — used together with _GREETING_OPENER to
+# distinguish "hey, build me a tetris clone" (build) from
+# "hi loki, what's a fun app to build?" (chat).
+_CONCRETE_TARGET = re.compile(
+    r"\b(build|make|create|generate|produce|write|develop|code|implement)\s+"
+    r"(?:me\s+|us\s+|you\s+)?"
+    r"(?:a|an|the|some|my|our|another|yet\s+another)?\s*"
+    r"[\w\-]{2,}",
+    re.IGNORECASE,
+)
+
+
+# Polite-imperative build — "can you build me a tetris?" is a build
+# request despite ending with "?". Overrides the discussion-question
+# gate so polite imperatives still dispatch.
+_POLITE_IMPERATIVE_BUILD = re.compile(
+    r"\b(can|could|will|would)\s+(you|ya|u)\s+"
+    r"(please\s+)?"
+    r"(build|make|create|generate|produce|write|develop|code|implement)\b",
+    re.IGNORECASE,
+)
+
+
+# Discussion deferral — "before we start", "first quick question", etc.
+# Combined with a "?" anywhere in the prompt, vetoes runtime dispatch.
+_DEFERRAL_PHRASES: Tuple[str, ...] = (
+    "before we start",
+    "before we build",
+    "before we begin",
+    "before we dive",
+    "before we jump",
+    "before we code",
+    "before we move on",
+    "before starting",
+    "before building",
+    "before you start",
+    "before you build",
+    "before jumping in",
+    "before diving in",
+    "first though,",
+    "first, though",
+    "quick question",
+    "one quick question",
+    "one question first",
+    "couple of questions",
+    "few questions first",
+)
+
+
+# Discussion interrogatives — sentences that open with these are
+# scope/planning questions, not directives. Vetoes runtime dispatch.
+_DISCUSSION_INTERROGATIVES: Tuple[re.Pattern, ...] = (
+    re.compile(r"^\s*what\s+(features|options|colors|colours|names|things|parts|fields|pieces)\b"),
+    re.compile(r"^\s*what\s+(should|could|would|might)\s+"),
+    re.compile(r"^\s*what(?:['’]?s|\s+is)\s+(a\s+)?(sensible|reasonable|sane|good|smart|the)\b"),
+    re.compile(r"^\s*which\s+"),
+    re.compile(r"^\s*how\s+about\s+"),
+    re.compile(r"^\s*should\s+we\s+"),
+    re.compile(r"^\s*could\s+we\s+"),
+    re.compile(r"^\s*would\s+(you|we)\s+"),
+    re.compile(r"^\s*do\s+you\s+think\s+"),
+    re.compile(r"^\s*what\s+do\s+you\s+think\b"),
+    re.compile(r"^\s*thoughts\s+on\s+"),
+    re.compile(r"^\s*any\s+thoughts\b"),
+)
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# IntentResult — the public contract
+# ──────────────────────────────────────────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class IntentResult:
+    """Snapshot of what a user prompt means, before any LLM call.
+
+    Atomic signals are pure regex matches (no policy). Computed
+    predicates (``planner_wants_build``, ``runtime_wants_build``) layer
+    policy on top — different callers want different precision/recall
+    tradeoffs.
+
+    Frozen so the result is hashable and safe to pass around.
+    """
+    # ── Atomic phrase signals (regex matches, no policy) ──────────────
+    has_writer_verb: bool
+    has_build_phrase: bool        # broad — planner section gate
+    has_build_keyword: bool       # strict — runtime force-dispatch
+    has_iterative_keyword: bool   # contextual on has_prior_build
+    has_affirmation: bool         # bare yes/go/etc.
+    has_schedule_phrase: bool
+    has_audit_phrase: bool
+    has_diagnostic_phrase: bool
+    has_notification_phrase: bool
+    # ── Shape modifiers (about prompt structure) ──────────────────────
+    is_lone_greeting: bool        # greeting opener with no concrete target
+    is_polite_imperative: bool
+    # ── Discourse modifiers (about user stance) ───────────────────────
+    is_discussion_question: bool
+    is_suggestion_seeking: bool
+    is_vague_target: bool
+
+    @property
+    def planner_wants_build(self) -> bool:
+        """Permissive: the BUILD_GUIDANCE prompt section should fire.
+
+        Used when over-include is safe (the L1 LLM sees both BUILD and
+        WRITER guidance and picks). Matches the legacy
+        ``loki_planner._wants_build`` behavior.
+        """
+        return self.has_build_phrase or self.has_affirmation
+
+    def runtime_wants_build(self, *, has_prior_build: bool = False) -> bool:
+        """Conservative: should the runtime force-dispatch the code
+        pipeline?
+
+        Used when a false positive wastes a full pipeline run on chat.
+        Matches the legacy ``runtime_wrapper._wants_build`` behavior:
+
+          * Iterative keywords only count when ``has_prior_build`` —
+            a bare "fix" on a fresh session is usually conversational.
+          * Vetoes: suggestion-seeking, vague target, lone greeting,
+            discussion question, audit, notification, prose-only.
+        """
+        has_kw = self.has_build_keyword
+        if not has_kw and has_prior_build:
+            has_kw = self.has_iterative_keyword
+        if not has_kw:
+            return False
+        if self.is_suggestion_seeking or self.is_vague_target:
+            return False
+        if self.is_lone_greeting:
+            return False
+        if self.is_discussion_question:
+            return False
+        if self.has_audit_phrase:
+            return False
+        if self.has_notification_phrase:
+            return False
+        # Prose-only veto: planner sees writer intent AND no build
+        # intent at all. Crucial divergence from the strict keyword
+        # check — `write` is in the strict keyword set (so
+        # has_build_keyword is True for "write a release note") but
+        # NOT in the broader planner regex (so planner_wants_build is
+        # False). The legacy runtime check used the planner's view to
+        # decide; preserve that.
+        if self.has_writer_verb and not self.planner_wants_build:
+            return False
+        return True
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# Discussion-question gate (composite signal)
+# ──────────────────────────────────────────────────────────────────────────
+
+
+def _last_sentence(lower: str) -> str:
+    """Return the last non-empty sentence/clause of ``lower``.
+
+    Split on ., !, ? and em/en dashes so "Let's build X. Before we
+    start, what features...?" returns "what features...?" for
+    interrogative matching. The trailing "?" is preserved.
+    """
+    parts = re.split(r"(?<=[.!?])\s+|\s+[—–-]{1,2}\s+", lower.strip())
+    for p in reversed(parts):
+        s = p.strip()
+        if s:
+            return s
+    return lower.strip()
+
+
+def _is_discussion_question(lower: str) -> bool:
+    """Composite: deferral-marker + question OR pure interrogative.
+
+    Returns True when the user is asking about scope rather than
+    directing a build. Polite-imperative builds ("can you build me X?")
+    short-circuit to False even though they end with "?".
+
+    Sibling tests in ``test_loki_discussion_gate.py`` enumerate the
+    accepted shapes — see that file for the full corpus.
+    """
+    if not lower:
+        return False
+    lower = lower.strip()
+    if not lower:
+        return False
+
+    # Polite imperatives always route to build, never discussion.
+    if _POLITE_IMPERATIVE_BUILD.search(lower):
+        return False
+
+    contains_q = "?" in lower
+    has_deferral = any(p in lower for p in _DEFERRAL_PHRASES)
+
+    # Deferral phrase + a question anywhere → discussion.
+    if has_deferral and contains_q:
+        return True
+
+    if not contains_q:
+        return False
+
+    # Pure discussion: any sentence opens with a discussion
+    # interrogative. Scanning ALL sentences (not only the last) catches
+    # prompts that pin a length/format directive after the actual
+    # question ("...what should v1 include? Two short paragraphs.").
+    sentences = re.split(r"(?<=[.!?])\s+|\s+[—–-]{1,2}\s+", lower)
+    for s in sentences:
+        s = s.strip()
+        if not s:
+            continue
+        if any(pat.match(s) for pat in _DISCUSSION_INTERROGATIVES):
+            return True
+
+    return False
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# Public entry point
+# ──────────────────────────────────────────────────────────────────────────
+
+
+def classify(prompt: str) -> IntentResult:
+    """Classify ``prompt`` into atomic intent signals + modifiers.
+
+    Pure regex — no LLM, no I/O. Idempotent and side-effect-free.
+
+    The returned :class:`IntentResult` is frozen; callers either read
+    atomic fields directly or use the computed predicates
+    (``planner_wants_build`` / ``runtime_wants_build``) for the
+    layered policy decisions.
+    """
+    if not prompt:
+        return _empty_result()
+    lower = prompt.lower().strip()
+    if not lower:
+        return _empty_result()
+
+    is_greeting = bool(_GREETING_OPENER.search(lower))
+    has_concrete = bool(_CONCRETE_TARGET.search(lower))
+
+    return IntentResult(
+        has_writer_verb=bool(_PROSE_RE.search(lower)),
+        has_build_phrase=bool(_BUILD_PHRASE_RE.search(lower)),
+        has_build_keyword=bool(_BUILD_KEYWORD_RE.search(lower)),
+        has_iterative_keyword=bool(_ITERATIVE_KEYWORD_RE.search(lower)),
+        has_affirmation=bool(_AFFIRMATION_RE.match(lower)),
+        has_schedule_phrase=bool(_TEMPORAL_RE.search(lower)),
+        has_audit_phrase=bool(_AUDIT_RE.search(lower)),
+        has_diagnostic_phrase=bool(_DIAGNOSTIC_RE.search(lower)),
+        has_notification_phrase=bool(_NOTIFICATION_RE.search(lower)),
+        is_lone_greeting=is_greeting and not has_concrete,
+        is_polite_imperative=bool(_POLITE_IMPERATIVE_BUILD.search(lower)),
+        is_discussion_question=_is_discussion_question(lower),
+        is_suggestion_seeking=any(p.search(lower) for p in _SUGGESTION_PATTERNS),
+        is_vague_target=any(p.search(lower) for p in _VAGUE_TARGETS),
+    )
+
+
+def _empty_result() -> IntentResult:
+    """Result for empty / whitespace-only input — every field False."""
+    return IntentResult(
+        has_writer_verb=False,
+        has_build_phrase=False,
+        has_build_keyword=False,
+        has_iterative_keyword=False,
+        has_affirmation=False,
+        has_schedule_phrase=False,
+        has_audit_phrase=False,
+        has_diagnostic_phrase=False,
+        has_notification_phrase=False,
+        is_lone_greeting=False,
+        is_polite_imperative=False,
+        is_discussion_question=False,
+        is_suggestion_seeking=False,
+        is_vague_target=False,
+    )
