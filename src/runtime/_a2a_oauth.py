@@ -180,24 +180,56 @@ class JWKSSource:
 
 
 class StaticJWKSSource(JWKSSource):
-    """JWKS loaded from a local JSON file once at startup.
+    """JWKS loaded from a local JSON file, mtime-cached.
 
-    Tests and air-gapped deployments. No HTTP, no cache, no TTL — the
-    file is the truth. Re-loaded on every call so an operator can
-    `kill -HUP` the server after rotating keys without restart, but
-    the read is cheap (small file) and synchronous.
+    Tests and air-gapped deployments. The file is the truth — no
+    HTTP, no TTL. The previous shape re-read + parsed on every
+    request, which is fine at low rates but compounds quickly under
+    load (a thousand-RPS operator burns a thousand `read_text` +
+    `json.loads` per second on the same kilobyte).
+
+    The mtime cache keeps the rotation property the operator expects
+    (drop a new `jwks.json` in place; the next request picks it up,
+    no restart needed): `os.stat()` is cheap, and we only re-read +
+    re-parse when the mtime has actually moved. The stat itself is
+    still synchronous on each call so the operator can rotate
+    without `kill -HUP`.
     """
 
     def __init__(self, path: Path) -> None:
         self._path = path
+        self._lock = asyncio.Lock()
+        self._cached_mtime_ns: Optional[int] = None
+        self._cached_keys: Optional[List[Dict[str, Any]]] = None
 
     async def get_jwks(self) -> List[Dict[str, Any]]:
-        # Read on every call so a rotated file picks up without
-        # restart. Files are tiny (typically <2KB) so the cost is
-        # noise; if it ever isn't we can add an mtime-cache.
-        text = await asyncio.to_thread(self._path.read_text)
-        data = json.loads(text)
-        return list(data.get("keys", []))
+        # `stat` runs in-thread because it's cheap (single syscall,
+        # no blocking I/O of consequence). If the mtime matches what
+        # we have cached, hand back the parsed keys directly —
+        # zero file I/O on the hot path.
+        mtime_ns = self._path.stat().st_mtime_ns
+        if (
+            self._cached_keys is not None
+            and self._cached_mtime_ns == mtime_ns
+        ):
+            return self._cached_keys
+        async with self._lock:
+            # Re-check inside the lock: another coroutine may have
+            # refreshed while we were waiting. Without the recheck a
+            # burst of concurrent requests after a rotation would
+            # each re-read + re-parse.
+            mtime_ns = self._path.stat().st_mtime_ns
+            if (
+                self._cached_keys is not None
+                and self._cached_mtime_ns == mtime_ns
+            ):
+                return self._cached_keys
+            text = await asyncio.to_thread(self._path.read_text)
+            data = json.loads(text)
+            keys = list(data.get("keys", []))
+            self._cached_keys = keys
+            self._cached_mtime_ns = mtime_ns
+            return keys
 
 
 class HTTPJWKSSource(JWKSSource):
