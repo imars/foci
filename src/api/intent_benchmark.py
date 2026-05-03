@@ -422,12 +422,26 @@ BENCHMARK_CORPUS: List[BenchmarkCase] = [
 # ──────────────────────────────────────────────────────────────────────────
 
 
-# Lean on purpose. Spelling out every regex rule would force the LLM
-# to reproduce the regex — the point of the eval is to probe its
-# INDEPENDENT judgement on ambiguous phrasings. The prompt names the
-# core distinction (concrete code-build vs everything else) and the
-# critical context (has_prior_build) and trusts the model to reason.
-LLM_INTENT_PROMPT = """\
+# Two prompt variants for the eval. Both produce the same JSON shape;
+# they differ in how much they tell the LLM about the policy we want.
+#
+# BIASED (the original): explicit category list — "false for prose,
+# audit, discussion, schedule, suggestion-seeking, vague targets".
+# This essentially asks the LLM to apply the runtime's existing
+# policy more accurately than the regex does. Useful for measuring
+# how well the policy executes when given a stronger applier.
+#
+# NEUTRAL: describes the question without naming the categories that
+# map to False. Tests whether the LLM, reasoning from scratch,
+# converges on the same answers as the regex-encoded policy. Probes
+# the LLM's INDEPENDENT judgement.
+#
+# Run both and compare deltas — same prompts, same model, only the
+# instruction wording changes. Material differences between the two
+# runs reveal how much of the LLM's score depends on being told the
+# policy in advance.
+
+LLM_INTENT_PROMPT_BIASED = """\
 Decide if a single user message is a CONCRETE CODE-BUILD REQUEST that \
 should immediately run a multi-stage code-build pipeline (architect \
 → coder → tester).
@@ -451,6 +465,35 @@ message: {prompt}
 Return JSON only, no prose: \
 {{"force_dispatch": true|false, "confidence": 0-100, "reason": "<≤15 words>"}}\
 """
+
+
+LLM_INTENT_PROMPT_NEUTRAL = """\
+Should this user message immediately trigger a multi-stage code-build \
+pipeline (architect → coder → tester) that produces code or files?
+
+`has_prior_build` indicates whether the session already has an existing \
+code project the user might be iterating on (true) or not (false).
+
+has_prior_build={has_prior_build}
+message: {prompt}
+
+Return JSON only, no prose: \
+{{"force_dispatch": true|false, "confidence": 0-100, "reason": "<≤15 words>"}}\
+"""
+
+
+# Backwards-compat alias for callers that imported the original name.
+# Defaults to the biased variant — the headline run from the first
+# baseline used this. The CLI now selects via --prompt-variant.
+LLM_INTENT_PROMPT = LLM_INTENT_PROMPT_BIASED
+
+
+# Map: variant name → template string. Public so CLI flag values can
+# be validated against the registered set.
+PROMPT_VARIANTS = {
+    "biased": LLM_INTENT_PROMPT_BIASED,
+    "neutral": LLM_INTENT_PROMPT_NEUTRAL,
+}
 
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -477,9 +520,10 @@ class BenchmarkRow:
 
 @dataclass(frozen=True)
 class BenchmarkReport:
-    """Aggregate results for one (corpus, model) run."""
+    """Aggregate results for one (corpus, model, prompt_variant) run."""
     model: str
     timestamp: str               # ISO-8601, generated at run start
+    prompt_variant: str          # "biased" or "neutral"
     rows: List[BenchmarkRow]
     # Aggregate counters — derived from rows for at-a-glance reading.
     total: int
@@ -506,7 +550,8 @@ class BenchmarkReport:
         agree_pct = 100.0 * self.agree / n
         avg_llm_ms = self.total_llm_ms / n if n else 0.0
         lines = [
-            f"# Intent benchmark — {self.model} @ {self.timestamp}",
+            f"# Intent benchmark — {self.model} "
+            f"({self.prompt_variant} prompt) @ {self.timestamp}",
             "",
             f"- Total cases: **{self.total}**",
             f"- Regex right: **{self.regex_right}/{self.total}** "
@@ -579,10 +624,11 @@ def _parse_llm_response(text: str) -> Tuple[Optional[bool], Optional[int],
     return (fd, conf, reason)
 
 
-def _classify_with_llm(case: BenchmarkCase, llm) -> Tuple[
+def _classify_with_llm(case: BenchmarkCase, llm,
+                       prompt_template: str) -> Tuple[
         Optional[bool], Optional[int], Optional[str], str, float]:
     """Single LLM call. Returns (verdict, confidence, reason, raw, ms)."""
-    prompt = LLM_INTENT_PROMPT.format(
+    prompt = prompt_template.format(
         has_prior_build=str(case.has_prior_build).lower(),
         prompt=case.prompt,
     )
@@ -602,20 +648,33 @@ def _classify_with_llm(case: BenchmarkCase, llm) -> Tuple[
 
 def run_benchmark(llm, *, model_label: str,
                   corpus: Optional[List[BenchmarkCase]] = None,
-                  on_row=None) -> BenchmarkReport:
+                  on_row=None,
+                  prompt_variant: str = "biased") -> BenchmarkReport:
     """Run the full corpus through regex + LLM, return the report.
+
+    ``prompt_variant`` (default "biased"): which entry in
+    :data:`PROMPT_VARIANTS` to send to the LLM. Material differences
+    between variants reveal how much of the LLM's score depends on
+    being told the policy in advance.
 
     ``on_row`` callback (optional): called with each completed
     ``BenchmarkRow`` so a CLI wrapper can stream progress to stderr
     while the run proceeds.
     """
+    template = PROMPT_VARIANTS.get(prompt_variant)
+    if template is None:
+        raise ValueError(
+            f"unknown prompt_variant {prompt_variant!r}; "
+            f"expected one of {sorted(PROMPT_VARIANTS)}"
+        )
     rows: List[BenchmarkRow] = []
     cases = corpus if corpus is not None else BENCHMARK_CORPUS
     total_llm_ms = 0.0
     for case in cases:
         regex_result = classify(case.prompt).runtime_wants_build(
             has_prior_build=case.has_prior_build)
-        llm_v, llm_c, llm_r, llm_raw, llm_ms = _classify_with_llm(case, llm)
+        llm_v, llm_c, llm_r, llm_raw, llm_ms = _classify_with_llm(
+            case, llm, template)
         total_llm_ms += llm_ms
         row = BenchmarkRow(
             case_id=case.id,
@@ -663,6 +722,7 @@ def run_benchmark(llm, *, model_label: str,
     return BenchmarkReport(
         model=model_label,
         timestamp=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        prompt_variant=prompt_variant,
         rows=rows,
         total=total,
         regex_right=regex_right,

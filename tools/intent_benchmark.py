@@ -50,6 +50,7 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.api.intent_benchmark import (    # noqa: E402
     BENCHMARK_CORPUS,
+    PROMPT_VARIANTS,
     BenchmarkRow,
     run_benchmark,
 )
@@ -204,6 +205,13 @@ def main(argv: list[str] | None = None) -> int:
         help="Label for the output directory (defaults to model name).",
     )
     parser.add_argument(
+        "--prompt-variant", choices=sorted(PROMPT_VARIANTS), default="biased",
+        help="Which LLM prompt to use. 'biased' (default) names the policy "
+             "categories explicitly; 'neutral' describes the question without "
+             "category hints. Run both and compare to measure how much of the "
+             "LLM's score depends on being told the policy.",
+    )
+    parser.add_argument(
         "--no-save", action="store_true",
         help="Skip writing JSON/markdown artefacts under out/.",
     )
@@ -222,13 +230,15 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     sys.stderr.write(
-        f"Running {len(BENCHMARK_CORPUS)} cases against '{label}'...\n"
+        f"Running {len(BENCHMARK_CORPUS)} cases against '{label}' "
+        f"({args.prompt_variant} prompt)...\n"
         f"Marker key: OK both right · L- LLM wrong · R- regex wrong · "
         f"BB both wrong agree · ** disagree both wrong · ?? LLM parse fail\n\n"
     )
     t0 = time.perf_counter()
     report = run_benchmark(
         llm, model_label=label,
+        prompt_variant=args.prompt_variant,
         on_row=None if args.quiet else _on_row,
     )
     elapsed = (time.perf_counter() - t0)

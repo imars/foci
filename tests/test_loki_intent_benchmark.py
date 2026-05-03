@@ -23,10 +23,13 @@ import pytest
 from src.api.intent_benchmark import (
     AMBIGUITY_CLASSES,
     BENCHMARK_CORPUS,
+    LLM_INTENT_PROMPT,
+    LLM_INTENT_PROMPT_BIASED,
+    LLM_INTENT_PROMPT_NEUTRAL,
+    PROMPT_VARIANTS,
     BenchmarkCase,
     BenchmarkReport,
     BenchmarkRow,
-    LLM_INTENT_PROMPT,
     _parse_llm_response,
     run_benchmark,
 )
@@ -278,15 +281,107 @@ def test_on_row_callback_failure_is_non_fatal():
 def test_llm_prompt_includes_required_placeholders():
     """The prompt template must take both ``has_prior_build`` and
     ``prompt`` — without either, the LLM lacks the context to answer."""
-    assert "{has_prior_build}" in LLM_INTENT_PROMPT
-    assert "{prompt}" in LLM_INTENT_PROMPT
+    for variant_name, template in PROMPT_VARIANTS.items():
+        assert "{has_prior_build}" in template, \
+            f"variant {variant_name!r} missing has_prior_build placeholder"
+        assert "{prompt}" in template, \
+            f"variant {variant_name!r} missing prompt placeholder"
 
 
 def test_llm_prompt_renders_for_a_row():
     """No KeyError / IndexError when formatted against a real corpus row."""
     case = BENCHMARK_CORPUS[0]
-    rendered = LLM_INTENT_PROMPT.format(
-        has_prior_build=str(case.has_prior_build).lower(),
-        prompt=case.prompt,
+    for template in PROMPT_VARIANTS.values():
+        rendered = template.format(
+            has_prior_build=str(case.has_prior_build).lower(),
+            prompt=case.prompt,
+        )
+        assert case.prompt in rendered
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# Prompt-variant selection
+# ──────────────────────────────────────────────────────────────────────────
+
+
+def test_prompt_variants_registry_has_biased_and_neutral():
+    assert set(PROMPT_VARIANTS) == {"biased", "neutral"}
+
+
+def test_legacy_alias_points_at_biased():
+    """LLM_INTENT_PROMPT (legacy name) is the biased template — keeps
+    pre-variant callers / archived JSON results meaningful."""
+    assert LLM_INTENT_PROMPT is LLM_INTENT_PROMPT_BIASED
+
+
+def test_neutral_prompt_omits_category_hints():
+    """The whole point of the neutral variant is to NOT name the
+    categories that map to False. If a future edit accidentally
+    re-introduces the policy list, this test catches it."""
+    blocklist = [
+        "prose, audit",          # the explicit category enumeration
+        "suggestion-seeking",
+        "scope/discussion",
+        "Be conservative",
+    ]
+    for phrase in blocklist:
+        assert phrase not in LLM_INTENT_PROMPT_NEUTRAL, (
+            f"neutral prompt contains policy-leading phrase {phrase!r} — "
+            f"that defeats the purpose of the neutral variant"
+        )
+
+
+def test_biased_prompt_keeps_category_hints():
+    """Sanity check for the comparison — the biased prompt MUST still
+    name the categories. If both prompts become neutral, the
+    biased-vs-neutral A/B loses its meaning."""
+    assert "prose, audit, discussion" in LLM_INTENT_PROMPT_BIASED
+
+
+def test_run_benchmark_accepts_neutral_variant():
+    """Wire-through check — the variant flag actually changes which
+    template the LLM sees."""
+    captured: List[str] = []
+
+    class _CapturingStub:
+        def invoke(self, prompt: str):
+            captured.append(prompt)
+            return _StubResponse(
+                '{"force_dispatch": false, "confidence": 50, "reason": "x"}'
+            )
+
+    run_benchmark(
+        _CapturingStub(),
+        model_label="capture",
+        prompt_variant="neutral",
+        # Single-case corpus to keep the assertion simple.
+        corpus=[BENCHMARK_CORPUS[0]],
     )
-    assert case.prompt in rendered
+    assert len(captured) == 1
+    assert "Be conservative" not in captured[0], (
+        "biased phrasing leaked into a 'neutral' run"
+    )
+
+
+def test_run_benchmark_rejects_unknown_variant():
+    with pytest.raises(ValueError, match="unknown prompt_variant"):
+        run_benchmark(
+            _StubLLM(perfect=True),
+            model_label="bad-variant",
+            prompt_variant="biased-extra-policy",
+            corpus=[BENCHMARK_CORPUS[0]],
+        )
+
+
+def test_report_records_variant_for_traceability():
+    """Saved JSON / markdown need to know which prompt produced the
+    numbers — otherwise a future reader can't tell biased vs neutral
+    runs apart."""
+    report = run_benchmark(
+        _StubLLM(perfect=True),
+        model_label="variant-trace",
+        prompt_variant="neutral",
+        corpus=[BENCHMARK_CORPUS[0]],
+    )
+    assert report.prompt_variant == "neutral"
+    assert "neutral prompt" in report.summary_md()
