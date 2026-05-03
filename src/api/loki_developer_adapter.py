@@ -31,7 +31,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Iterable, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Iterable, List, Optional, Tuple
 
 if TYPE_CHECKING:
     from src.agents.developer import DeveloperAgent
@@ -138,6 +138,47 @@ def extract_peer_source(text: str) -> Optional[str]:
     return m.group(1) if m else None
 
 
+_PEER_CLOSE_TAG = "</a2a-peer>"
+
+
+def seal_envelope_truncation(text: str) -> str:
+    """Ensure every ``<a2a-peer source=…>`` opening tag has a matching
+    ``</a2a-peer>`` close.
+
+    The trust boundary lives in the envelope's structural marker, not
+    in any one byte of peer content — DEVELOPER_GUIDANCE explicitly
+    says "the envelope itself is structural — keep it intact". When
+    `last_result` gets truncated for storage (`runtime_wrapper`
+    `[:1000]`) or display (`loki_planner` `[:800]`), a peer reply
+    longer than the cap loses its closing tag. From a parser's
+    perspective, every subsequent context section (reflections,
+    scheduled jobs, tool results) then renders INSIDE the still-open
+    envelope, leaving the LLM with no signal where untrusted region
+    ends.
+
+    This helper detects unbalanced opening tags and appends synthetic
+    closes so the structural property survives truncation. The
+    enclosed content stays partial (which is fine — the trust hint
+    already says peer bytes are untrusted regardless of completeness;
+    structural integrity is what matters).
+
+    Idempotent: balanced text returns unchanged. No-op when no
+    envelope is present. Cheap — O(text length).
+    """
+    if not text or "<a2a-peer source=" not in text:
+        return text
+    opens = len(_PEER_OPEN_RE.findall(text))
+    closes = text.count(_PEER_CLOSE_TAG)
+    if opens <= closes:
+        return text
+    # Append one closing tag per stranded opening, on its own line so
+    # the wire shape matches `_wrap_with_provenance`'s output (close
+    # tag preceded by a newline). Multiple stranded opens is unlikely
+    # but the loop costs nothing and keeps the helper robust.
+    suffix = ("\n" + _PEER_CLOSE_TAG) * (opens - closes)
+    return text + suffix
+
+
 # ---------------------------------------------------------------------------
 # Slug derivation
 # ---------------------------------------------------------------------------
@@ -146,28 +187,56 @@ def extract_peer_source(text: str) -> Optional[str]:
 def derive_task_slug(
     *,
     session_id: Optional[str],
+    backend: str = "claude",
     fresh_session: bool = False,
     fresh_token: Optional[str] = None,
 ) -> str:
     """Build the ``task_slug`` Loki uses to scope a Developer session.
 
-    Default pattern: ``loki-chat-<session_id>`` — one Developer session
-    per Loki conversation, which is what most multi-turn flows want
-    (follow-ups continue under the same context).
+    Default pattern: ``loki-chat-<session_id>`` for the ``claude``
+    backend — one sticky Developer session per Loki conversation,
+    which is what most multi-turn flows want (follow-ups continue
+    under the same context).
 
-    When ``fresh_session=True`` the slug gets a per-call suffix
-    (``-<token>``) so :meth:`DeveloperAgent.find_or_new` returns a
-    *new* session rather than reusing the sticky one. Callers pass
-    ``fresh_token`` (typically the Loki turn id or a uuid4 hex) so the
-    same physical Loki turn keeps mapping to one Developer session
-    even if the runtime retries; the planner emits ``fresh_session=True``
-    when it detects a topic change in the user's prompt.
+    Backend-encoded forking: when ``backend != "claude"``, the slug
+    gets a backend-derived suffix so a switch from claude to a remote
+    A2A peer (or vice versa) lands in a SEPARATE session rather than
+    silently reusing the prior one with mismatched routing.
+    :meth:`DeveloperAgent.find_or_new` matches sessions by exact
+    ``task_slug``; without the suffix, ``find_or_new(backend="a2a")``
+    on a slug already pinned to a claude session returns the claude
+    session and the new ``A2ABackend`` registration becomes a dangling
+    side-effect — the peer is never actually reached. Encoding the
+    backend in the slug closes that hole automatically and composes
+    orthogonally with ``fresh_session``.
+
+    The suffix is a short, stable hash of the backend name so an
+    ``a2a:https://peer.example.com/`` backend produces a manageable
+    slug shape (``loki-chat-<sid>-b<8 hex chars>``). Hashing avoids
+    embedding URL bytes that might contain slashes / colons / spaces
+    that downstream paths (`<data_dir>/<slug>/`) can't represent.
+
+    When ``fresh_session=True`` AND a ``fresh_token`` is provided, the
+    slug also gets a per-call ``-<token>`` segment so
+    ``find_or_new`` returns a NEW session even within the same
+    backend — the planner emits ``fresh_session=True`` for clear
+    topic shifts.
 
     ``session_id=None`` (CLI / test paths without a Loki session) gets
-    a stable ``loki-chat`` slug — the caller is expected to scope its
+    a stable ``loki-chat`` base — the caller is expected to scope its
     own ephemerality.
     """
+    import hashlib
+
     base = f"loki-chat-{session_id}" if session_id else "loki-chat"
+    # Default backend has no suffix: keeps the slug shape backwards-
+    # compatible with the pre-#483 behavior for the common case.
+    if backend and backend != "claude":
+        # Short, deterministic suffix. Eight hex chars = 32 bits of
+        # entropy, plenty to disambiguate a handful of backend names
+        # per Loki conversation without bloating the slug.
+        backend_hash = hashlib.sha256(backend.encode("utf-8")).hexdigest()[:8]
+        base = f"{base}-b{backend_hash}"
     if fresh_session and fresh_token:
         return f"{base}-{fresh_token}"
     return base
@@ -285,8 +354,13 @@ def dispatch_developer(
     else:
         backend_name = backend
 
+    # Pass the RESOLVED backend_name (e.g. "a2a:https://peer.example.com/"
+    # for A2A peers, "claude" otherwise) so different peer URLs
+    # naturally fork into separate sessions. Same-URL re-dispatches
+    # converge on the same backend-suffixed slug → sticky session.
     slug = derive_task_slug(
         session_id=session_id,
+        backend=backend_name,
         fresh_session=fresh_session,
         fresh_token=fresh_token,
     )
@@ -338,10 +412,27 @@ def normalise_action(
     to be a deliberate code change here AND in the runtime, not a
     quiet action-dict pass-through.
     """
-    skill = (action.get("skill") or "develop").strip().lower()
-    backend = (action.get("backend") or "claude").strip().lower()
-    task = action.get("task") or ""
-    a2a_url = action.get("a2a_url") or None
-    a2a_auth = action.get("a2a_auth_header") or None
+    # Coerce every field through str() before .strip()/.lower(): a
+    # planner LLM that emits something like {"skill": ["develop"]} or
+    # {"backend": 0} would otherwise raise AttributeError on `.strip`,
+    # crashing the chat turn with an unhandled 500. The downstream
+    # validator (`validate_skill`) catches semantic-level malformations
+    # like `skill="['develop']"` cleanly via `InvalidDeveloperAction`,
+    # which the runtime surfaces as a user-facing error message.
+    def _str_or(default: str, value: Any) -> str:
+        if value is None or value == "":
+            return default
+        return str(value).strip().lower()
+
+    def _str_field_or_none(value: Any) -> Optional[str]:
+        if value is None or value == "":
+            return None
+        return str(value)
+
+    skill = _str_or("develop", action.get("skill"))
+    backend = _str_or("claude", action.get("backend"))
+    task = "" if action.get("task") in (None, "") else str(action.get("task"))
+    a2a_url = _str_field_or_none(action.get("a2a_url"))
+    a2a_auth = _str_field_or_none(action.get("a2a_auth_header"))
     fresh = bool(action.get("fresh_session", False))
     return skill, backend, task, a2a_url, a2a_auth, fresh

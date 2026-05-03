@@ -985,7 +985,16 @@ def _build_context(conversation_history: List[Dict], notes: List[str],
             )
         parts.append("Scheduled jobs (already active for this session):\n" + "\n".join(items))
     if last_result:
-        parts.append(f"Last agent result (already produced — reference this, don't re-create):\n  {last_result[:800]}")
+        # `seal_envelope_truncation` re-balances any `<a2a-peer>` open
+        # tag whose `</a2a-peer>` close was severed by the [:800] cap.
+        # Without this, peer replies > ~770 chars leak their open tag
+        # into the rest of the assembled prompt, and the LLM has no
+        # structural signal where untrusted region ends.
+        from src.api.loki_developer_adapter import seal_envelope_truncation
+        sealed = seal_envelope_truncation(last_result[:800])
+        parts.append(
+            f"Last agent result (already produced — reference this, don't re-create):\n  {sealed}"
+        )
     if reflections_text:
         parts.append(reflections_text)
     tool_block = _format_tool_results(tool_results or [], cap=tool_results_cap)

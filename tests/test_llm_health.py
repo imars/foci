@@ -394,3 +394,163 @@ def test_to_json_includes_round_robin_when_provided(stub_pool, stub_planner):
     assert "round_robin" in parsed
     assert parsed["round_robin"]["providers"] == ["cerebras"]
     assert parsed["round_robin"]["totals"]["cerebras"] >= 0
+
+
+# ─── Reflection stub restoration ───────────────────────────────────────────
+
+
+def test_round_robin_restores_reflection_engine_after_run(
+    stub_pool, stub_planner,
+):
+    """The previous version permanently overwrote
+    `src.reflection.engine.analyze` and `format_reflections`. One
+    `!health full` invocation would silently disable reflection
+    analysis for every subsequent planner turn in the same runtime.
+
+    Pin that originals are saved on entry and restored on exit, even
+    on a clean run.
+    """
+    import src.reflection.engine as eng
+    saved_analyze = eng.analyze
+    saved_format = eng.format_reflections
+
+    stub_pool["pool"] = {"cerebras": _OkLLM()}
+    round_robin_scenarios()
+
+    # After the run, the originals must be back in place.
+    assert eng.analyze is saved_analyze, (
+        "analyze() not restored — `!health full` would permanently "
+        "break reflection analysis for the rest of the process"
+    )
+    assert eng.format_reflections is saved_format
+
+
+def test_round_robin_restores_reflection_engine_on_exception(
+    stub_pool, monkeypatch,
+):
+    """Restore-on-exception via the context-manager `finally`. If the
+    planner stub raises mid-loop, originals must STILL be back."""
+    import src.reflection.engine as eng
+    saved_analyze = eng.analyze
+    saved_format = eng.format_reflections
+
+    stub_pool["pool"] = {"flaky": _OkLLM()}
+
+    def _exploding(**_kw):
+        raise RuntimeError("kaboom")
+
+    monkeypatch.setattr("src.api.loki_planner.plan", _exploding)
+    # round_robin doesn't propagate per-cell exceptions — they go
+    # into ScenarioResult. So this returns normally; the relevant
+    # assertion is restoration.
+    round_robin_scenarios()
+    assert eng.analyze is saved_analyze
+    assert eng.format_reflections is saved_format
+
+
+# ─── Markdown sanitisation ─────────────────────────────────────────────────
+
+
+def test_render_probe_table_sanitises_pipe_in_detail():
+    """Provider error text containing `|` must NOT break the markdown
+    table layout. The sanitiser replaces with `／` so the table
+    still parses; the original tail remains readable for debugging.
+    """
+    probes = [
+        ProbeResult(
+            name="hostile", ok=False, latency_ms=100.0,
+            detail="500 | bad gateway | upstream timeout",
+        ),
+    ]
+    md = render_probe_table(probes, fmt="markdown")
+    # The cell separator | count for a 4-column row is exactly 5
+    # (one before each cell plus one trailing). Without sanitisation
+    # the bad_gateway row would have extra | from the detail, breaking
+    # markdown rendering.
+    rows = [line for line in md.splitlines() if line.startswith("|") and "hostile" in line]
+    assert len(rows) == 1
+    assert rows[0].count("|") == 5
+
+
+def test_render_probe_table_sanitises_html_brackets():
+    """Some chat clients render `<...>` as HTML. Replace `<`/`>` with
+    safe lookalikes so a provider error containing markup can't be
+    rendered as a tag."""
+    probes = [
+        ProbeResult(
+            name="x", ok=False, latency_ms=100.0,
+            detail="<script>alert(1)</script>",
+        ),
+    ]
+    md = render_probe_table(probes, fmt="markdown")
+    assert "<script>" not in md
+    assert "</script>" not in md
+
+
+def test_render_probe_table_sanitises_newlines():
+    """A `\\n` in detail would drop the cell out of its row. Replace
+    with space."""
+    probes = [
+        ProbeResult(
+            name="x", ok=False, latency_ms=100.0,
+            detail="line1\nline2\rline3",
+        ),
+    ]
+    md = render_probe_table(probes, fmt="markdown")
+    # Find the row with our provider; it must be a single line.
+    matching = [
+        line for line in md.splitlines()
+        if line.startswith("|") and "x" in line and "line1" in line
+    ]
+    assert len(matching) == 1
+    # Each replacement preserves the original tail, just with safe
+    # whitespace.
+    assert "line1 line2 line3" in matching[0]
+
+
+# ─── Probe shutdown safety ─────────────────────────────────────────────────
+
+
+def test_probe_pool_does_not_block_on_hung_provider(stub_pool):
+    """A provider whose invoke() never returns must NOT hang the
+    whole probe — the previous `with ThreadPoolExecutor` exit waited
+    for ALL workers, defeating the per-provider timeout. Pin that
+    `probe_pool` returns within a bounded window even when a worker
+    is stuck.
+
+    We use a very short timeout AND a hung provider to make the
+    deadline behaviour observable in the test.
+    """
+    import threading
+    import time as _time
+
+    blocker = threading.Event()
+
+    class _HangingLLM:
+        def invoke(self, _prompt):
+            # Block for longer than any reasonable test timeout.
+            blocker.wait(timeout=60)
+            return None
+
+    stub_pool["pool"] = {
+        "fast": _OkLLM(),
+        "hung": _HangingLLM(),
+    }
+    t0 = _time.time()
+    results = probe_pool(timeout_per_provider=0.5)
+    elapsed = _time.time() - t0
+    # Must return within ~2x timeout (the safety multiplier in the
+    # implementation) plus generous overhead. Pre-fix this would
+    # block until `blocker` was set (which we never do).
+    assert elapsed < 5.0, f"probe_pool blocked on hung worker: {elapsed:.2f}s"
+    # Both providers should be in the result (fast as ok, hung as
+    # timeout-failure with explanatory detail).
+    names = {r.name for r in results}
+    assert names == {"fast", "hung"}
+    hung_result = next(r for r in results if r.name == "hung")
+    assert hung_result.ok is False
+    assert "timeout" in hung_result.detail.lower()
+    # Release the blocker so the leaked thread can finish (cosmetic;
+    # the test passes either way because shutdown(wait=False) doesn't
+    # hold us up).
+    blocker.set()

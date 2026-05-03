@@ -99,6 +99,64 @@ def test_slug_fresh_without_token_falls_back_to_sticky():
     ) == "loki-chat-abc"
 
 
+def test_slug_default_backend_has_no_suffix():
+    """Backwards compat with the pre-fix sticky shape: claude backend
+    (the implicit default) keeps the bare `loki-chat-<sid>` slug so
+    existing sessions don't get orphaned by the backend-encoding
+    change."""
+    assert derive_task_slug(session_id="abc", backend="claude") == "loki-chat-abc"
+
+
+def test_slug_a2a_backend_forks_into_distinct_slug():
+    """Same Loki session_id, different backend → different slug.
+    Without this, find_or_new(backend='a2a') on a slug already pinned
+    to a claude session returns the claude session and the
+    A2ABackend registration becomes a dangling side-effect — the peer
+    is never reached. Pin that the slug forks automatically."""
+    claude_slug = derive_task_slug(session_id="abc", backend="claude")
+    a2a_slug = derive_task_slug(
+        session_id="abc",
+        backend="a2a:https://peer.example.com/",
+    )
+    assert claude_slug != a2a_slug
+    # Backend-derived suffix is short, deterministic, and prefix-tagged
+    # so debugging "why two sessions?" is obvious from the slug shape.
+    assert a2a_slug.startswith("loki-chat-abc-b")
+    # Hash is 8 hex chars after the `b` marker.
+    assert len(a2a_slug) == len("loki-chat-abc-b") + 8
+
+
+def test_slug_a2a_different_urls_fork_separately():
+    """Two different remote peers → two different sessions. Same
+    URL → same session (sticky)."""
+    peer_a = derive_task_slug(
+        session_id="abc", backend="a2a:https://peer-a.example.com/",
+    )
+    peer_b = derive_task_slug(
+        session_id="abc", backend="a2a:https://peer-b.example.com/",
+    )
+    peer_a_again = derive_task_slug(
+        session_id="abc", backend="a2a:https://peer-a.example.com/",
+    )
+    assert peer_a != peer_b
+    assert peer_a == peer_a_again
+
+
+def test_slug_backend_fork_composes_with_fresh_session():
+    """Backend-encoded slug AND fresh_session compose orthogonally:
+    fresh_session always forks; backend-change always forks too;
+    sticky requires BOTH same backend AND not fresh_session."""
+    sticky_a2a = derive_task_slug(
+        session_id="abc", backend="a2a:https://x/",
+    )
+    fresh_a2a = derive_task_slug(
+        session_id="abc", backend="a2a:https://x/",
+        fresh_session=True, fresh_token="t1",
+    )
+    assert sticky_a2a != fresh_a2a
+    assert fresh_a2a.startswith(sticky_a2a + "-")
+
+
 # ─── Trust-boundary helpers ───────────────────────────────────────────────
 
 
@@ -141,6 +199,52 @@ def test_extract_peer_source_handles_missing_envelope():
     assert extract_peer_source("") is None
 
 
+# ─── Envelope sealing (truncation safety) ─────────────────────────────────
+
+
+def test_seal_envelope_idempotent_on_balanced_text():
+    """Balanced input round-trips byte-identical — no spurious tags."""
+    from src.api.loki_developer_adapter import seal_envelope_truncation
+    text = '<a2a-peer source="x">\nhello\n</a2a-peer>'
+    assert seal_envelope_truncation(text) == text
+
+
+def test_seal_envelope_noop_when_no_envelope():
+    from src.api.loki_developer_adapter import seal_envelope_truncation
+    assert seal_envelope_truncation("plain reply") == "plain reply"
+    assert seal_envelope_truncation("") == ""
+
+
+def test_seal_envelope_appends_close_when_truncated():
+    """The load-bearing case: peer reply > 800 chars truncated to
+    sever the closing tag. Without sealing, subsequent context
+    renders INSIDE a still-open envelope. Pin that the helper
+    detects the imbalance and appends the close."""
+    from src.api.loki_developer_adapter import seal_envelope_truncation
+    long_peer = "x" * 1500
+    full = f'<a2a-peer source="https://peer/">\n{long_peer}\n</a2a-peer>'
+    truncated = full[:800]
+    sealed = seal_envelope_truncation(truncated)
+    # The close tag must be present.
+    assert sealed.endswith("</a2a-peer>")
+    # The opening tag is preserved (structural marker intact).
+    assert '<a2a-peer source="https://peer/">' in sealed
+    # opens == closes after sealing
+    from src.api.loki_developer_adapter import _PEER_OPEN_RE
+    assert len(_PEER_OPEN_RE.findall(sealed)) == sealed.count("</a2a-peer>")
+
+
+def test_seal_envelope_handles_multiple_unbalanced_opens():
+    """Defence in depth — if some absurd path produces two opens and
+    no closes, we close BOTH. Realistic input is one open + one close
+    or one open + zero closes; this just pins the helper is robust."""
+    from src.api.loki_developer_adapter import seal_envelope_truncation
+    text = '<a2a-peer source="a">stuff <a2a-peer source="b">more stuff'
+    sealed = seal_envelope_truncation(text)
+    assert sealed.count("</a2a-peer>") == 2
+    assert sealed.count("<a2a-peer source=") == 2
+
+
 # ─── normalise_action (planner output → dispatch kwargs) ───────────────────
 
 
@@ -172,6 +276,37 @@ def test_normalise_action_carries_a2a_fields():
     assert url == "https://peer.example.com/"
     assert auth == "Bearer token123"
     assert fresh is True
+
+
+def test_normalise_action_coerces_non_string_skill_to_str():
+    """Defensive against misbehaving LLMs that emit a list/int/null
+    where a string is expected. Pre-fix: `(action.get("skill") or
+    "develop").strip().lower()` raised AttributeError on `["develop"]`,
+    crashing the chat turn with an unhandled 500. Now coerces via
+    str() — semantic validation (`validate_skill`) catches the
+    coerced result cleanly via `InvalidDeveloperAction` downstream.
+    """
+    skill, *_ = normalise_action({"task": "x", "skill": ["develop"]})
+    # Coerced to string — no crash.
+    assert isinstance(skill, str)
+    # Whatever the coercion produced, it shouldn't validate as a real
+    # skill (so the runtime returns "Invalid developer action: ..."
+    # instead of dispatching).
+    from src.api.loki_developer_adapter import validate_skill
+    assert validate_skill(skill) is False
+
+
+def test_normalise_action_handles_non_string_backend_and_url():
+    skill, backend, task, url, auth, fresh = normalise_action({
+        "task": 42, "skill": "develop", "backend": 0,
+        "a2a_url": ["http://peer/"],
+    })
+    assert isinstance(backend, str)
+    assert isinstance(task, str)
+    assert task == "42"  # coerced
+    # a2a_url coerced to str (validate_skill / dispatch_developer
+    # catches the malformed URL semantically).
+    assert isinstance(url, str)
 
 
 def test_normalise_action_does_not_extract_allow_local():

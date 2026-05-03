@@ -3427,9 +3427,18 @@ class EventEmittingRuntime(PARuntime):
             deferred.extend(plan.defer)
             mem.set(self._ctx_key("loki_deferred", session_id), deferred[-20:])
 
-        # Save last result for context
+        # Save last result for context. Truncation can sever an
+        # `<a2a-peer source="…">…</a2a-peer>` envelope mid-content
+        # (peer reply > ~970 chars), leaving subsequent context
+        # rendered INSIDE a still-open envelope from any parser's
+        # perspective. `seal_envelope_truncation` re-balances the
+        # structural marker so the trust property survives the cap.
         if last_result:
-            mem.set(self._ctx_key("loki_last_result", session_id), last_result[:1000])
+            from src.api.loki_developer_adapter import seal_envelope_truncation
+            mem.set(
+                self._ctx_key("loki_last_result", session_id),
+                seal_envelope_truncation(last_result[:1000]),
+            )
 
     # === Query resolution ===
 

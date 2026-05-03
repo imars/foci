@@ -20,8 +20,10 @@ chat command renders inline; the script has --json for scripting.
 """
 from __future__ import annotations
 
+import contextlib
 import io
 import sys
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
@@ -127,6 +129,17 @@ DEFAULT_SCENARIOS: List[Dict[str, Any]] = [
 # ---------------------------------------------------------------------------
 
 
+# Serialise concurrent stdout/stderr swaps. Both
+# `contextlib.redirect_stdout` and the manual swap are PROCESS-global,
+# so two concurrent `_build_pool_quietly` calls (e.g. two `!health`
+# turns from different sessions racing through `asyncio.to_thread`)
+# would tangle their swap/restore pairs and could permanently break
+# stdout for the process. The lock makes the redirect window
+# atomic — only one health check builds the pool at a time. Probe
+# /scenario work after the build is parallel-safe.
+_BUILD_POOL_LOCK = threading.Lock()
+
+
 def _build_pool_quietly() -> Dict[str, Any]:
     """Build the provider pool with stdout AND stderr suppressed.
 
@@ -135,21 +148,22 @@ def _build_pool_quietly() -> Dict[str, Any]:
     `🚀 LLM STARTUP SANITY CHECK`, `🏊 [Pool] Pre-warmed N
     provider(s)`, …) that would bury the actual health output, and
     crucially break `--json` mode if it lands on stdout before the
-    JSON payload. We swallow both for the duration of the build, then
-    restore so subsequent invokes still log normally.
+    JSON payload.
+
+    `contextlib.redirect_stdout/redirect_stderr` are exception-safe
+    versions of the previous manual swap — they restore on any control
+    flow (exception, generator close, return). Combined with
+    `_BUILD_POOL_LOCK` to serialise concurrent calls, the redirect
+    window can no longer permanently break stdout if two health
+    checks race.
 
     Both streams need redirecting because some sub-modules write to
     stdout (the banner above) and others to stderr (warnings)."""
-    saved_out = sys.stdout
-    saved_err = sys.stderr
-    sys.stdout = io.StringIO()
-    sys.stderr = io.StringIO()
-    try:
-        from src.runtime.llm_provider import _build_provider_pool
-        return _build_provider_pool()
-    finally:
-        sys.stdout = saved_out
-        sys.stderr = saved_err
+    with _BUILD_POOL_LOCK:
+        with contextlib.redirect_stdout(io.StringIO()):
+            with contextlib.redirect_stderr(io.StringIO()):
+                from src.runtime.llm_provider import _build_provider_pool
+                return _build_provider_pool()
 
 
 # ---------------------------------------------------------------------------
@@ -193,18 +207,49 @@ def probe_pool(timeout_per_provider: float = 30.0) -> List[ProbeResult]:
                 detail=msg,
             )
 
+    # Explicit lifecycle so we can issue `shutdown(wait=False,
+    # cancel_futures=True)` on the way out — the default `with`-block
+    # exit would `wait=True` for every worker, which means a single
+    # hung `llm.invoke("ping")` (no per-call timeout, just
+    # `as_completed` deadline) would hang the whole probe until that
+    # invoke unblocks. We accept the dangling thread (Python's GIL
+    # will reap it eventually when the network call returns / errors)
+    # in exchange for a probe that actually returns within the
+    # advertised timeout window.
     results: List[ProbeResult] = []
-    with concurrent.futures.ThreadPoolExecutor(
+    pool_exec = concurrent.futures.ThreadPoolExecutor(
         max_workers=max(1, len(pool))
-    ) as pool_exec:
+    )
+    try:
         futs = {
             pool_exec.submit(_probe_one, item): item[0]
             for item in pool.items()
         }
-        for fut in concurrent.futures.as_completed(
-            futs, timeout=timeout_per_provider * 2,
-        ):
-            results.append(fut.result())
+        try:
+            for fut in concurrent.futures.as_completed(
+                futs, timeout=timeout_per_provider * 2,
+            ):
+                results.append(fut.result())
+        except concurrent.futures.TimeoutError:
+            # Per-provider deadline blew; record "fail (timeout)" for
+            # any provider that hadn't completed yet so the report is
+            # still well-formed instead of returning a partial map.
+            done_names = {
+                futs[f] for f in futs if f.done()
+            }
+            for f, name in futs.items():
+                if name not in done_names and name not in (
+                    r.name for r in results
+                ):
+                    results.append(ProbeResult(
+                        name=name, ok=False,
+                        latency_ms=timeout_per_provider * 2 * 1000.0,
+                        detail="timeout (no response within probe deadline)",
+                    ))
+    finally:
+        # Cancel anything still pending; do NOT block on workers
+        # whose invoke() may be hung on a non-cooperative socket.
+        pool_exec.shutdown(wait=False, cancel_futures=True)
 
     # Stable order: ok first, then by latency.
     results.sort(key=lambda r: (not r.ok, r.latency_ms))
@@ -216,16 +261,33 @@ def probe_pool(timeout_per_provider: float = 30.0) -> List[ProbeResult]:
 # ---------------------------------------------------------------------------
 
 
-def _stub_reflections() -> None:
-    """Force the reflection engine to a no-op so per-provider runs
-    don't mix in real reflection state (which would be order-dependent
-    and confound the matrix). Idempotent — safe to call repeatedly."""
+@contextlib.contextmanager
+def _stubbed_reflections():
+    """Context manager that stubs the reflection engine for the
+    duration of a round-robin run, then restores the originals.
+
+    Without restoration the previous version permanently overwrote
+    `src.reflection.engine.analyze` and `format_reflections` for the
+    rest of the process — calling `!health full` once would silently
+    disable reflection analysis for every subsequent planner turn in
+    the same runtime. Now scoped to the `with` block.
+
+    No-op + safe-yield when the reflection module is unavailable
+    (e.g. minimal test environments)."""
     try:
         import src.reflection.engine as eng
-        eng.analyze = lambda: []
-        eng.format_reflections = lambda r: ""
     except Exception:
-        pass
+        yield
+        return
+    saved_analyze = eng.analyze
+    saved_format = eng.format_reflections
+    eng.analyze = lambda: []
+    eng.format_reflections = lambda r: ""
+    try:
+        yield
+    finally:
+        eng.analyze = saved_analyze
+        eng.format_reflections = saved_format
 
 
 def _evaluate_expectations(plan_obj: Any,
@@ -309,81 +371,110 @@ def round_robin_scenarios(
         }
 
     scenarios = scenarios if scenarios is not None else DEFAULT_SCENARIOS
-    _stub_reflections()
 
     # Deferred import — `loki_planner` pulls in heavy modules on
     # first import (LangChain, ChromaDB, etc.); we only need it when
     # the caller is actually running scenarios.
     from src.api.loki_planner import plan as _plan
 
-    # Pre-flight ping per provider, optional.
-    healthy: List[Tuple[str, Any]] = []
-    if only_healthy:
-        for name, llm in pool.items():
-            try:
-                llm.invoke("ping")
-                healthy.append((name, llm))
-            except Exception:
-                continue
-    else:
-        healthy = list(pool.items())
+    # Reflections are stubbed only for the duration of the loop —
+    # restored on exit so subsequent planner turns in this process
+    # see the real reflection engine again. Without `with`, the
+    # previous version permanently broke reflection analysis after
+    # one `!health full` invocation.
+    with _stubbed_reflections():
+        # Pre-flight ping per provider, optional.
+        healthy: List[Tuple[str, Any]] = []
+        if only_healthy:
+            for name, llm in pool.items():
+                try:
+                    llm.invoke("ping")
+                    healthy.append((name, llm))
+                except Exception:
+                    continue
+        else:
+            healthy = list(pool.items())
 
-    flat: List[ScenarioResult] = []
-    matrix: Dict[str, Dict[str, ScenarioResult]] = {}
-    totals: Dict[str, int] = {}
+        flat: List[ScenarioResult] = []
+        matrix: Dict[str, Dict[str, ScenarioResult]] = {}
+        totals: Dict[str, int] = {}
 
-    for pname, llm in healthy:
-        matrix[pname] = {}
-        totals[pname] = 0
-        for scen in scenarios:
-            sname = scen["name"]
-            t0 = time.time()
-            try:
-                plan_obj = _plan(
-                    user_prompt=scen["prompt"],
-                    conversation_history=[], notes=[], deferred=[],
-                    proactivity=proactivity, llm=llm,
-                )
-                latency = (time.time() - t0) * 1000.0
-                ok, detail = _evaluate_expectations(
-                    plan_obj, scen.get("expects") or {},
-                )
-                cell = ScenarioResult(
-                    provider=pname, scenario=sname, ok=ok,
-                    latency_ms=latency,
-                    reply_len=len(plan_obj.reply or ""),
-                    actions=[a.get("agent") for a in plan_obj.actions],
-                    run_pipeline=plan_obj.run_pipeline,
-                    lookups=[l.get("tool") for l in plan_obj.lookups],
-                    detail=detail,
-                )
-            except Exception as e:
-                latency = (time.time() - t0) * 1000.0
-                msg = (
-                    type(e).__name__ + ": "
-                    + (str(e).splitlines()[0][:120] if str(e) else "")
-                )
-                cell = ScenarioResult(
-                    provider=pname, scenario=sname, ok=False,
-                    latency_ms=latency, detail=msg,
-                )
-            flat.append(cell)
-            matrix[pname][sname] = cell
-            if cell.ok:
-                totals[pname] += 1
+        for pname, llm in healthy:
+            matrix[pname] = {}
+            totals[pname] = 0
+            for scen in scenarios:
+                sname = scen["name"]
+                t0 = time.time()
+                try:
+                    plan_obj = _plan(
+                        user_prompt=scen["prompt"],
+                        conversation_history=[], notes=[], deferred=[],
+                        proactivity=proactivity, llm=llm,
+                    )
+                    latency = (time.time() - t0) * 1000.0
+                    ok, detail = _evaluate_expectations(
+                        plan_obj, scen.get("expects") or {},
+                    )
+                    cell = ScenarioResult(
+                        provider=pname, scenario=sname, ok=ok,
+                        latency_ms=latency,
+                        reply_len=len(plan_obj.reply or ""),
+                        actions=[a.get("agent") for a in plan_obj.actions],
+                        run_pipeline=plan_obj.run_pipeline,
+                        lookups=[l.get("tool") for l in plan_obj.lookups],
+                        detail=detail,
+                    )
+                except Exception as e:
+                    latency = (time.time() - t0) * 1000.0
+                    msg = (
+                        type(e).__name__ + ": "
+                        + (str(e).splitlines()[0][:120] if str(e) else "")
+                    )
+                    cell = ScenarioResult(
+                        provider=pname, scenario=sname, ok=False,
+                        latency_ms=latency, detail=msg,
+                    )
+                flat.append(cell)
+                matrix[pname][sname] = cell
+                if cell.ok:
+                    totals[pname] += 1
 
-    return {
-        "providers": [p for p, _ in healthy],
-        "scenarios": [s["name"] for s in scenarios],
-        "results": flat,
-        "matrix": matrix,
-        "totals": totals,
-    }
+        return {
+            "providers": [p for p, _ in healthy],
+            "scenarios": [s["name"] for s in scenarios],
+            "results": flat,
+            "matrix": matrix,
+            "totals": totals,
+        }
 
 
 # ---------------------------------------------------------------------------
 # Renderers (markdown / plain / JSON-compatible dict)
 # ---------------------------------------------------------------------------
+
+
+def _md_cell(text: str) -> str:
+    """Sanitise text for safe inclusion in a markdown table cell.
+
+    Provider error messages flow into the `detail` column verbatim
+    (truncated to ~120 chars by `probe_pool`). Without sanitisation,
+    a `|` in the upstream error breaks the table layout, a `\\n`
+    drops the cell out of its row, and angle brackets risk being
+    rendered as HTML by some chat clients. Replace those characters
+    with safe equivalents — cosmetic for table layout, harmless for
+    debugging since the original tail is still readable.
+
+    Cheap. O(n) on already-truncated short strings.
+    """
+    if not text:
+        return ""
+    return (
+        text.replace("|", "／")
+            .replace("\n", " ")
+            .replace("\r", " ")
+            .replace("<", "‹")
+            .replace(">", "›")
+    )
 
 
 def render_probe_table(probes: List[ProbeResult],
@@ -400,7 +491,7 @@ def render_probe_table(probes: List[ProbeResult],
             icon = "✅ ok" if r.ok else "❌ fail"
             lines.append(
                 f"| {r.name} | {icon} | {r.latency_ms:.0f} ms | "
-                f"{r.detail or ''} |"
+                f"{_md_cell(r.detail) or ''} |"
             )
         ok_count = sum(1 for r in probes if r.ok)
         lines.append("")
@@ -444,13 +535,17 @@ def render_matrix_table(rr_result: Dict[str, Any],
                 f"| {p} | " + " | ".join(cells)
                 + f" | {totals[p]}/{len(scenarios)} |"
             )
-        # Failure detail block, only if any cell failed.
+        # Failure detail block, only if any cell failed. Sanitise the
+        # detail so an upstream error containing `|`/newlines/HTML
+        # control chars can't break the markdown around it.
         failures = [r for r in rr_result["results"] if not r.ok]
         if failures:
             rows.append("")
             rows.append("**Failures:**")
             for r in failures:
-                rows.append(f"- `{r.provider}` × `{r.scenario}`: {r.detail}")
+                rows.append(
+                    f"- `{r.provider}` × `{r.scenario}`: {_md_cell(r.detail)}"
+                )
         return "\n".join(rows)
 
     # plain
