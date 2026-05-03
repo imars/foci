@@ -70,6 +70,15 @@ class LokiActionPlan:
     # the user's NEXT affirmation drives the actual dispatch. See
     # PLAN_CONFIRMATION_GUIDANCE for the LLM-side instructions.
     plan_review_pending: bool = False
+    # Observability-only: the LLM's raw `run_pipeline` choice as parsed
+    # from the model output, captured BEFORE any runtime override flips
+    # `run_pipeline`. The runtime's regex/LLM disagreement logger
+    # compares this against `_wants_build(...)` to feed signals into the
+    # intent-classifier living artifact (see
+    # feedback_intent_classification_living_artifact.md). None means
+    # the field was never populated (e.g. a synthetic plan constructed
+    # outside _parse_plan); consumers should treat None as "unknown".
+    _llm_run_pipeline_raw: Optional[bool] = None
 
 
 # Cap on how many lookup rounds the planner can chain before being forced
@@ -959,12 +968,13 @@ def _parse_plan(text: str) -> LokiActionPlan:
                 "active_form": active,
                 "status": status,
             })
+        run_pipeline_val = bool(data.get("run_pipeline", False))
         return LokiActionPlan(
             reply=str(data.get("reply", "")),
             actions=kept_actions,
             notes=[str(n) for n in data.get("notes", []) if n],
             defer=[d for d in data.get("defer", []) if isinstance(d, dict)],
-            run_pipeline=bool(data.get("run_pipeline", False)),
+            run_pipeline=run_pipeline_val,
             set_proactivity=data.get("set_proactivity"),
             model_preference=data.get("model_preference"),
             coding_mode=data.get("coding_mode"),
@@ -972,6 +982,7 @@ def _parse_plan(text: str) -> LokiActionPlan:
             schedule=sched,
             lookups=lookups,
             todos=todos,
+            _llm_run_pipeline_raw=run_pipeline_val,
         )
 
     # Try 1: strict JSON parse
@@ -999,6 +1010,9 @@ def _parse_plan(text: str) -> LokiActionPlan:
         # Try to extract run_pipeline even from broken JSON
         if re.search(r'"run_pipeline"\s*:\s*true', cleaned, re.IGNORECASE):
             plan.run_pipeline = True
+            plan._llm_run_pipeline_raw = True
+        elif re.search(r'"run_pipeline"\s*:\s*false', cleaned, re.IGNORECASE):
+            plan._llm_run_pipeline_raw = False
         # Extract actions
         actions_match = re.search(r'"actions"\s*:\s*\[([^\]]*)\]', cleaned, re.DOTALL)
         if actions_match:

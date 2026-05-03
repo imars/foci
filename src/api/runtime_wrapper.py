@@ -196,6 +196,153 @@ _PHANTOM_COMPLETION_REPLY = (
 )
 
 
+# ── L1 intent-classifier disagreement logger ────────────────────────────────
+# Mechanism 1 of the L1 intent self-improvement plan
+# (feedback_intent_classification_living_artifact.md). Whenever the runtime
+# regex's `_wants_build` verdict differs from the planner LLM's raw
+# `run_pipeline` choice, emit a structured signal carrying both verdicts and
+# every atomic intent feature we can derive from existing detectors. Over
+# time the accumulated signals become input for regex tightening — same
+# pattern the ARC self-sustainment loop uses.
+
+# Per-signal prompt-length cap. The signal bus retains AgentSignals in
+# memory until triage drains them; a multi-MB user prompt × thousands of
+# disagreements would grow that list unboundedly. 2000 chars is well past
+# the practical readability ceiling for triage and the atomic intent
+# breakdown carries the load-bearing payload anyway.
+_DISAGREEMENT_PROMPT_CAP = 2000
+
+def _intent_signals_breakdown(text: str) -> Dict[str, bool]:
+    """Compute a structured breakdown of every L1 intent atomic feature.
+
+    Reuses the existing module-level detectors / regexes (here and in
+    loki_planner) so the breakdown can't drift away from what the runtime
+    actually checks. Pure observability — no behavioral coupling. Defensive
+    against missing imports so a refactor in loki_planner can never break
+    the chat path through this helper.
+
+    `has_prior_build` is NOT a parameter here on purpose: the runtime
+    regex's gating on prior-build is already captured separately in
+    the signal's `context.has_prior_build` field. This helper records
+    raw atomic signals so triage can decide whether the gating made
+    sense in retrospect.
+    """
+    if text is None:
+        text = ""
+    lower = text.lower().strip()
+
+    # Local-runtime feature detectors. Match what `_wants_build` /
+    # `_is_discussion_question` actually consult so the disagreement
+    # signal mirrors the regex's reasoning, not a parallel one.
+    has_build_keyword = any(kw in lower for kw in _BUILD_KEYWORDS)
+    has_iterative_keyword = any(kw in lower for kw in _ITERATIVE_KEYWORDS)
+    is_suggestion_seeking = any(p.search(lower) for p in _SUGGESTION_PATTERNS)
+    is_vague_target = any(p.search(lower) for p in _VAGUE_TARGETS)
+    has_concrete_target = bool(_CONCRETE_TARGET.search(lower))
+    has_greeting_opener = bool(_GREETING_OPENER.search(lower))
+    is_lone_greeting = has_greeting_opener and not has_concrete_target
+    is_polite_imperative = bool(_POLITE_IMPERATIVE_BUILD.search(lower))
+    is_discussion_question = _is_discussion_question(text)
+
+    # Planner-side feature detectors. Imported lazily so a circular-
+    # import or refactor in loki_planner doesn't break the chat path.
+    has_build_phrase = False
+    has_writer_verb = False
+    has_affirmation = False
+    has_schedule_phrase = False
+    has_audit_phrase = False
+    has_diagnostic_phrase = False
+    try:
+        from src.api import loki_planner as _lp
+        has_build_phrase = bool(_lp._BUILD_RE.search(text or ""))
+        has_writer_verb = bool(_lp._PROSE_RE.search(text or ""))
+        has_affirmation = bool(_lp._AFFIRMATION_RE.match(text or ""))
+        has_schedule_phrase = _lp._wants_schedule(text or "")
+        has_audit_phrase = _lp._wants_audit(text or "")
+        has_diagnostic_phrase = _lp._wants_diagnostic(text or "")
+    except Exception:
+        pass
+
+    # Notification phrasing piggy-backs on the temporal regex (which
+    # covers "remind", "notify me when", "let me know when"); we narrow
+    # to the notification verbs here so the field measures intent to be
+    # alerted, not just any temporal mention.
+    has_notification_phrase = bool(_re.search(
+        r"\b(notify|remind|alert|let\s+me\s+know|ping\s+me)\b", lower
+    ))
+
+    return {
+        "has_writer_verb": bool(has_writer_verb),
+        "has_build_phrase": bool(has_build_phrase),
+        "has_build_keyword": bool(has_build_keyword),
+        "has_iterative_keyword": bool(has_iterative_keyword),
+        "has_affirmation": bool(has_affirmation),
+        "has_schedule_phrase": bool(has_schedule_phrase),
+        "has_audit_phrase": bool(has_audit_phrase),
+        "has_diagnostic_phrase": bool(has_diagnostic_phrase),
+        "has_notification_phrase": bool(has_notification_phrase),
+        "is_lone_greeting": bool(is_lone_greeting),
+        "is_polite_imperative": bool(is_polite_imperative),
+        "is_discussion_question": bool(is_discussion_question),
+        "is_suggestion_seeking": bool(is_suggestion_seeking),
+        "is_vague_target": bool(is_vague_target),
+    }
+
+
+def _emit_regex_intent_disagreement(prompt: str,
+                                    has_prior_build: bool,
+                                    regex_verdict: bool,
+                                    llm_verdict: Optional[bool]) -> None:
+    """Emit a `regex_intent_disagreement` signal when verdicts differ.
+
+    Defensive: any failure in the signal-bus path is swallowed — the chat
+    path must never break because observability hit a snag. Mirrors the
+    `_emit_planner_timing` try/except shape in loki_planner.
+    """
+    # `None` means the LLM's raw choice was never captured (e.g. a synthetic
+    # plan constructed outside _parse_plan). Treat as "unknown" → no signal.
+    if llm_verdict is None:
+        return
+    if bool(regex_verdict) == bool(llm_verdict):
+        return
+    try:
+        from src.runtime.signal_bus import get_signal_bus
+        from src.types.signals import AgentSignal
+        intent_signals = _intent_signals_breakdown(prompt)
+        # Cap stored prompt to keep the in-memory signal bus bounded
+        # under prolonged disagreement traffic. The atomic intent
+        # breakdown is the load-bearing payload; the prompt is for
+        # human-readable triage, where 2000 chars is well past the
+        # practical readability ceiling.
+        prompt_for_storage = (prompt or "")[:_DISAGREEMENT_PROMPT_CAP]
+        truncated = bool(prompt) and len(prompt) > _DISAGREEMENT_PROMPT_CAP
+        get_signal_bus().emit(AgentSignal(
+            signal_type="regex_intent_disagreement",
+            severity="low",
+            source_agent="loki",
+            title=(
+                f"regex={regex_verdict} llm={llm_verdict}: "
+                f"{(prompt or '')[:60]}"
+            ),
+            description=(
+                f"Runtime regex would force_dispatch={regex_verdict}; "
+                f"planner LLM chose run_pipeline={llm_verdict}. "
+                f"Prompt: {prompt_for_storage!r}"
+                f"{' [truncated]' if truncated else ''}"
+            ),
+            context={
+                "prompt": prompt_for_storage,
+                "prompt_truncated": truncated,
+                "has_prior_build": bool(has_prior_build),
+                "regex_verdict": bool(regex_verdict),
+                "llm_verdict": bool(llm_verdict),
+                "intent_signals": intent_signals,
+            },
+        ))
+    except Exception as exc:
+        print(f"⚠️ [Loki] regex/LLM disagreement signal emit failed: {exc}")
+
+
 @dataclass
 class PermissionRequest:
     """A pending interactive permission ask (focus_017 inc.1).
@@ -4069,6 +4216,23 @@ class EventEmittingRuntime(PARuntime):
                         has_prior_build=_has_prior_build)
                 if _has_build_kw and _has_prior_build and not _intent.has_build_keyword:
                     print(f"🔄 [Loki] Iterative keyword detected with prior build in session → treating as build request")
+
+                # ── L1 intent disagreement signal (Mechanism 1) ──────────
+                # Compare the runtime regex's verdict against the planner
+                # LLM's raw `run_pipeline` choice (captured before any
+                # runtime override). Disagreements feed the regex-tightening
+                # process described in
+                # feedback_intent_classification_living_artifact.md. Both
+                # directions matter: regex over-fires AND under-fires.
+                # Wrapped in try/except inside the helper — observability
+                # must never break the chat path.
+                _emit_regex_intent_disagreement(
+                    prompt=stripped,
+                    has_prior_build=_has_prior_build,
+                    regex_verdict=bool(_has_build_kw),
+                    llm_verdict=getattr(
+                        action_plan, "_llm_run_pipeline_raw", None),
+                )
 
                 # ── Writing-intent detection + writer-routing enforcement ──
                 # If the user's prompt is clearly a prose/writing request, the
