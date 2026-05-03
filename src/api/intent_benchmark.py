@@ -120,8 +120,11 @@ BENCHMARK_CORPUS: List[BenchmarkCase] = [
         "prose-bv-005",
         "draft a script that writes a poem",
         "prose-with-build-verb",
-        truth=True,
-        rationale="'a script' is the deliverable — code; poem is its output",
+        truth=False,
+        rationale="ambiguous — 'script' could be code or screenplay. "
+                  "Default to False on ambiguity: false-positive on "
+                  "code dispatch wastes a pipeline run; chat is "
+                  "recoverable. (User-confirmed flip 2026-05-03.)",
     ),
     BenchmarkCase(
         "prose-bv-006",
