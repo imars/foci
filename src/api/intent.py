@@ -475,3 +475,207 @@ def _empty_result() -> IntentResult:
         is_suggestion_seeking=False,
         is_vague_target=False,
     )
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# Path A — LLM escalation on regex-ambiguous prompts
+# ──────────────────────────────────────────────────────────────────────────
+#
+# Ships the hybrid direction recorded in
+# project_intent_hybrid_direction.md: regex encodes policy and handles
+# the unambiguous 80%; the LLM (with the same policy spelled out)
+# resolves the ambiguous 20%. Validated by PR #495's benchmark on
+# Cerebras llama3.1-8b — the biased-prompt LLM scored 97.6% vs the
+# regex's 80.5% on hand-picked ambiguous prompts.
+#
+# Implementation contract: this function is DEFENSIVE. Any LLM
+# failure (timeout, parse error, network) falls back silently to the
+# regex result. The chat path must never break because the
+# escalation layer hiccupped.
+
+
+# Canonical LLM prompt for the runtime dispatch decision. Identical
+# in shape to the BIASED variant in src.api.intent_benchmark — names
+# the policy categories that map to False so the LLM applies the
+# existing policy rather than trying to derive it. This module is
+# the source of truth; the benchmark imports from here.
+LLM_DISPATCH_PROMPT = """\
+Decide if a single user message is a CONCRETE CODE-BUILD REQUEST that \
+should immediately run a multi-stage code-build pipeline (architect \
+→ coder → tester).
+
+Be conservative: a false positive wastes a full pipeline run on prose, \
+audit, discussion, schedule, or chat. A false negative just leaves the \
+turn in chat — recoverable.
+
+Force dispatch (true) when the user is directing a code/file deliverable \
+to be produced now. Don't force dispatch (false) for prose, audit/inspection \
+of past output, scope/discussion questions, schedule notifications, \
+suggestion-seeking, or vague targets.
+
+If `has_prior_build=true`, iterative edits ("fix the bug", "add a \
+toggle") count as build directives. If `has_prior_build=false`, they \
+don't — they're chat about something that doesn't exist yet.
+
+has_prior_build={has_prior_build}
+message: {prompt}
+
+Return JSON only, no prose: \
+{{"force_dispatch": true|false, "confidence": 0-100, "reason": "<≤15 words>"}}\
+"""
+
+
+def _is_ambiguous(intent: IntentResult) -> bool:
+    """Decide whether the regex's verdict on this prompt is uncertain
+    enough to escalate to the LLM.
+
+    Two signals trigger escalation:
+
+      1. Multiple top-level phrase intents fire simultaneously —
+         writer + build, audit + build, notification + build,
+         schedule + build, etc. The regex picks one based on veto
+         order; the LLM can read the actual deliverable.
+
+      2. Build keyword co-occurs with suggestion-seeking phrasing
+         ("got any ideas for an app to build"). The regex's
+         suggestion veto handles the obvious cases; this rule
+         catches edge ones where build keyword fires without the
+         suggestion regex's full set of phrasings.
+
+    Lean toward over-escalation: a wrongly-flagged ambiguous prompt
+    just costs an LLM call (~600ms). A wrongly-confident regex
+    result wastes a full pipeline run (many seconds, many tokens).
+    Cost asymmetry favors more LLM calls.
+
+    KNOWN GAPS: PR #495's benchmark showed the LLM catches a few
+    cases this heuristic misses — e.g. "Could you build me a CRM,
+    but first do you think we need user roles?" has only one phrase
+    signal (build_keyword) because ``is_discussion_question`` is
+    suppressed when polite-imperative also matches (by design — see
+    that function's body). Closing those gaps requires either
+    looser atomic regexes or text-level heuristics in this function;
+    out of scope for the initial Path A landing.
+    """
+    phrase_signals = sum([
+        intent.has_writer_verb,
+        intent.has_build_keyword,
+        intent.has_audit_phrase,
+        intent.has_notification_phrase,
+        intent.has_schedule_phrase,
+    ])
+    if phrase_signals >= 2:
+        return True
+    # Build keyword + suggestion phrasing the regex's veto might miss.
+    if intent.has_build_keyword and intent.is_suggestion_seeking:
+        return True
+    return False
+
+
+# Tolerant JSON extraction — duplicated narrowly from
+# intent_benchmark._JSON_RE so production code doesn't depend on a
+# benchmark module. If a third caller emerges, lift to a shared
+# `_parse_dispatch_json` helper.
+import re as _re_local
+_DISPATCH_JSON_RE = _re_local.compile(
+    r'\{[^{}]*"force_dispatch"\s*:\s*(?:true|false)[^{}]*\}',
+    _re_local.DOTALL | _re_local.IGNORECASE,
+)
+
+
+def _parse_dispatch_response(text: str) -> Optional[bool]:
+    """Extract the LLM's dispatch verdict. Returns None on any parse
+    failure — defensive by design."""
+    if not text:
+        return None
+    cleaned = text.strip()
+    if cleaned.startswith("```"):
+        cleaned = _re_local.sub(r"^```(?:json)?\s*", "", cleaned)
+        cleaned = _re_local.sub(r"\s*```\s*$", "", cleaned)
+    import json as _json
+    try:
+        data = _json.loads(cleaned)
+    except (ValueError, TypeError):
+        match = _DISPATCH_JSON_RE.search(cleaned)
+        if not match:
+            return None
+        try:
+            data = _json.loads(match.group())
+        except (ValueError, TypeError):
+            return None
+    if not isinstance(data, dict):
+        return None
+    fd = data.get("force_dispatch")
+    return fd if isinstance(fd, bool) else None
+
+
+def escalate_runtime_wants_build(
+    intent: IntentResult,
+    prompt: str,
+    *,
+    llm,
+    has_prior_build: bool = False,
+    timeout_s: float = 5.0,
+) -> bool:
+    """Path A: regex when confident, LLM (policy-aware) on ambiguous.
+
+    Wraps :meth:`IntentResult.runtime_wants_build` with an LLM
+    escalation step that fires only when :func:`_is_ambiguous`
+    detects conflicting or marginal signals. The LLM sees the
+    canonical :data:`LLM_DISPATCH_PROMPT` (the same biased prompt
+    that scored 97.6% on the PR #495 benchmark).
+
+    Defensive on failure:
+      * LLM call raises → log + return regex verdict
+      * LLM call exceeds ``timeout_s`` → log + return regex verdict
+      * LLM response is unparseable → return regex verdict
+
+    The chat path must never break because the escalation layer
+    hiccupped — the regex result is always a usable fallback.
+    """
+    base = intent.runtime_wants_build(has_prior_build=has_prior_build)
+    if not _is_ambiguous(intent):
+        return base
+    rendered = LLM_DISPATCH_PROMPT.format(
+        has_prior_build=str(has_prior_build).lower(),
+        prompt=prompt,
+    )
+    # Timeout handling: ChatOpenAI / ChatOllama / ChatAnthropic all
+    # accept a `timeout` kwarg at construction time, but we can't
+    # mutate the caller's llm. Wrap the invoke in a soft watchdog
+    # via signal — but signal-based timeouts don't work off the main
+    # thread, so use threading.Thread with a join-with-timeout.
+    import threading
+    result_box: list = [None]
+    error_box: list = [None]
+
+    def _invoke() -> None:
+        try:
+            result_box[0] = llm.invoke(rendered)
+        except Exception as exc:
+            error_box[0] = exc
+
+    t = threading.Thread(target=_invoke, daemon=True)
+    t.start()
+    t.join(timeout=timeout_s)
+    if t.is_alive():
+        print(
+            f"⚠️ [intent] LLM dispatch escalation timed out after "
+            f"{timeout_s:.1f}s; falling back to regex"
+        )
+        return base
+    if error_box[0] is not None:
+        print(
+            f"⚠️ [intent] LLM dispatch escalation failed "
+            f"({type(error_box[0]).__name__}); falling back to regex"
+        )
+        return base
+    response = result_box[0]
+    raw = (getattr(response, "content", None) or str(response)).strip()
+    verdict = _parse_dispatch_response(raw)
+    if verdict is None:
+        print(
+            "⚠️ [intent] LLM dispatch escalation returned unparseable "
+            "JSON; falling back to regex"
+        )
+        return base
+    return verdict

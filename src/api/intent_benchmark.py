@@ -42,7 +42,11 @@ import time
 from dataclasses import dataclass, field, asdict
 from typing import Any, Dict, List, Optional, Tuple
 
-from src.api.intent import IntentResult, classify
+from src.api.intent import (
+    LLM_DISPATCH_PROMPT,
+    IntentResult,
+    classify,
+)
 
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -444,30 +448,12 @@ BENCHMARK_CORPUS: List[BenchmarkCase] = [
 # runs reveal how much of the LLM's score depends on being told the
 # policy in advance.
 
-LLM_INTENT_PROMPT_BIASED = """\
-Decide if a single user message is a CONCRETE CODE-BUILD REQUEST that \
-should immediately run a multi-stage code-build pipeline (architect \
-→ coder → tester).
-
-Be conservative: a false positive wastes a full pipeline run on prose, \
-audit, discussion, schedule, or chat. A false negative just leaves the \
-turn in chat — recoverable.
-
-Force dispatch (true) when the user is directing a code/file deliverable \
-to be produced now. Don't force dispatch (false) for prose, audit/inspection \
-of past output, scope/discussion questions, schedule notifications, \
-suggestion-seeking, or vague targets.
-
-If `has_prior_build=true`, iterative edits ("fix the bug", "add a \
-toggle") count as build directives. If `has_prior_build=false`, they \
-don't — they're chat about something that doesn't exist yet.
-
-has_prior_build={has_prior_build}
-message: {prompt}
-
-Return JSON only, no prose: \
-{{"force_dispatch": true|false, "confidence": 0-100, "reason": "<≤15 words>"}}\
-"""
+# The biased variant is the canonical runtime dispatch prompt — it lives
+# in src.api.intent (production code) and is re-exported here so the
+# benchmark module isn't a separate source of truth. PR #495's 97.6%
+# headline used this prompt; PR-after-495 (Path A) uses it in
+# escalate_runtime_wants_build.
+LLM_INTENT_PROMPT_BIASED = LLM_DISPATCH_PROMPT
 
 
 LLM_INTENT_PROMPT_NEUTRAL = """\

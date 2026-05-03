@@ -22,7 +22,13 @@ from __future__ import annotations
 
 import pytest
 
+import time
+
 from src.api.intent import (
+    LLM_DISPATCH_PROMPT,
+    _is_ambiguous,
+    _parse_dispatch_response,
+    escalate_runtime_wants_build,
     AFFIRMATION_PHRASES,
     IntentResult,
     classify,
@@ -453,3 +459,217 @@ def test_intent_result_is_hashable():
     # Same input → same fields → equal + same hash.
     assert r1 == r2
     assert hash(r1) == hash(r2)
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# Path A — _is_ambiguous + escalate_runtime_wants_build
+# ──────────────────────────────────────────────────────────────────────────
+
+
+class _StubResponse:
+    def __init__(self, content: str):
+        self.content = content
+
+
+class _StubLLM:
+    """Records each invoke + returns scripted responses."""
+
+    def __init__(self, responses: list = None,
+                 raise_on_call: Exception = None,
+                 sleep_s: float = 0.0):
+        self.responses = list(responses or [])
+        self.raise_on_call = raise_on_call
+        self.sleep_s = sleep_s
+        self.calls: list = []
+
+    def invoke(self, prompt: str):
+        self.calls.append(prompt)
+        if self.sleep_s > 0:
+            time.sleep(self.sleep_s)
+        if self.raise_on_call:
+            raise self.raise_on_call
+        if not self.responses:
+            return _StubResponse(
+                '{"force_dispatch": false, "confidence": 50, "reason": "x"}'
+            )
+        return _StubResponse(self.responses.pop(0))
+
+
+class TestIsAmbiguous:
+    """Each ambiguity pattern fires; unambiguous shapes don't."""
+
+    def test_two_phrase_signals_fire(self):
+        # Writer + build keyword (e.g. "write me a python script")
+        intent = classify("write me a python script")
+        assert intent.has_writer_verb and intent.has_build_keyword
+        assert _is_ambiguous(intent)
+
+    def test_audit_plus_build_keyword_fires(self):
+        # "what did the researcher produce" — audit + build keyword
+        intent = classify("what did the researcher produce last time")
+        assert intent.has_audit_phrase and intent.has_build_keyword
+        assert _is_ambiguous(intent)
+
+    def test_schedule_plus_build_fires(self):
+        # "every morning at 9 produce a digest" — sched + build keyword
+        intent = classify("every morning at 9 produce a digest")
+        assert intent.has_schedule_phrase and intent.has_build_keyword
+        assert _is_ambiguous(intent)
+
+    def test_build_keyword_with_suggestion_fires(self):
+        intent = classify("got any ideas for an app to build")
+        assert intent.has_build_keyword and intent.is_suggestion_seeking
+        assert _is_ambiguous(intent)
+
+    def test_polite_with_trailing_discussion_NOT_caught_by_heuristic(self):
+        """Documents a known gap (see _is_ambiguous docstring): polite
+        imperative + trailing discussion question isn't detectable here
+        because is_discussion_question short-circuits when polite
+        imperative is True. Closing this gap requires looser atomic
+        regexes — out of scope for the initial Path A landing.
+        """
+        intent = classify(
+            "Could you build me a CRM, but first do you think we need user roles?"
+        )
+        assert intent.is_polite_imperative
+        assert not intent.is_discussion_question  # the suppression
+        # Phrase signals = 1 (just build_keyword) → not ambiguous by
+        # the multi-signal rule either.
+        assert not _is_ambiguous(intent)
+
+    def test_clean_build_does_not_fire(self):
+        intent = classify("build me a tetris clone")
+        assert not _is_ambiguous(intent)
+
+    def test_clean_chat_does_not_fire(self):
+        intent = classify("hi loki, how are you today?")
+        assert not _is_ambiguous(intent)
+
+    def test_pure_audit_does_not_fire(self):
+        # Audit phrase alone (no co-occurring build/notify) → unambiguous
+        intent = classify("are these reports stale")
+        assert intent.has_audit_phrase
+        assert not intent.has_build_keyword
+        assert not _is_ambiguous(intent)
+
+    def test_pure_iterative_with_prior_does_not_fire(self):
+        # Iterative-only on a prior-build session → regex's call is unambiguous
+        intent = classify("fix the bug in the login form")
+        assert intent.has_iterative_keyword
+        assert not _is_ambiguous(intent)
+
+
+class TestParseDispatchResponse:
+    """Tolerant LLM JSON parsing for the dispatch verdict."""
+
+    def test_strict_json(self):
+        assert _parse_dispatch_response(
+            '{"force_dispatch": true, "confidence": 90, "reason": "x"}'
+        ) is True
+
+    def test_code_fenced(self):
+        assert _parse_dispatch_response(
+            '```json\n{"force_dispatch": false}\n```'
+        ) is False
+
+    def test_with_trailing_prose(self):
+        assert _parse_dispatch_response(
+            '{"force_dispatch": true, "confidence": 80, "reason": "y"} done.'
+        ) is True
+
+    def test_unparseable_returns_none(self):
+        assert _parse_dispatch_response("not json") is None
+        assert _parse_dispatch_response("") is None
+        assert _parse_dispatch_response(
+            '{"force_dispatch": "maybe"}'
+        ) is None
+
+
+class TestEscalateRuntimeWantsBuild:
+    """End-to-end: regex when confident, LLM on ambiguous, defensive on
+    every LLM failure mode."""
+
+    def test_unambiguous_skips_llm(self):
+        """Regex confident → LLM not called at all."""
+        stub = _StubLLM()
+        intent = classify("build me a tetris clone")
+        result = escalate_runtime_wants_build(
+            intent, "build me a tetris clone", llm=stub)
+        assert result is True   # regex says True
+        assert len(stub.calls) == 0   # LLM not invoked
+
+    def test_unambiguous_chat_skips_llm(self):
+        stub = _StubLLM()
+        intent = classify("hi loki, how are you today?")
+        result = escalate_runtime_wants_build(
+            intent, "hi loki, how are you today?", llm=stub)
+        assert result is False
+        assert len(stub.calls) == 0
+
+    def test_ambiguous_llm_overrides_regex(self):
+        """Ambiguous prompt + LLM returns the opposite verdict → LLM
+        wins."""
+        prompt = "every morning at 9 produce a digest"
+        intent = classify(prompt)
+        # Regex says True (build keyword "produce", no veto fires for
+        # plain schedule_phrase + build). LLM says False — should win.
+        assert intent.runtime_wants_build() is True
+        stub = _StubLLM(responses=[
+            '{"force_dispatch": false, "confidence": 90, "reason": "schedule"}'
+        ])
+        result = escalate_runtime_wants_build(intent, prompt, llm=stub)
+        assert result is False
+        assert len(stub.calls) == 1   # LLM WAS called (ambiguous)
+
+    def test_ambiguous_llm_failure_falls_back_to_regex(self):
+        """LLM raises → return regex result, no propagation."""
+        prompt = "what did the researcher produce last time"  # ambiguous
+        intent = classify(prompt)
+        assert _is_ambiguous(intent)   # sanity
+        regex_baseline = intent.runtime_wants_build()
+        stub = _StubLLM(raise_on_call=RuntimeError("network down"))
+        result = escalate_runtime_wants_build(intent, prompt, llm=stub)
+        assert result == regex_baseline
+        assert len(stub.calls) == 1   # we did try
+
+    def test_ambiguous_llm_unparseable_falls_back_to_regex(self):
+        """LLM returns garbage JSON → return regex result."""
+        prompt = "what did the researcher produce last time"
+        intent = classify(prompt)
+        regex_baseline = intent.runtime_wants_build()
+        stub = _StubLLM(responses=["this is not json"])
+        result = escalate_runtime_wants_build(intent, prompt, llm=stub)
+        assert result == regex_baseline
+
+    def test_ambiguous_llm_timeout_falls_back_to_regex(self):
+        """LLM hangs past timeout → return regex result, log a warning."""
+        prompt = "what did the researcher produce last time"
+        intent = classify(prompt)
+        regex_baseline = intent.runtime_wants_build()
+        # Stub sleeps for 2s; we set timeout to 0.2s so it definitely
+        # exceeds.
+        stub = _StubLLM(sleep_s=2.0)
+        t0 = time.perf_counter()
+        result = escalate_runtime_wants_build(
+            intent, prompt, llm=stub, timeout_s=0.2)
+        elapsed = time.perf_counter() - t0
+        assert result == regex_baseline
+        # Should have returned shortly after the timeout, not waited for
+        # the full sleep.
+        assert elapsed < 1.0, f"escalation didn't honor timeout (took {elapsed:.2f}s)"
+
+    def test_llm_dispatch_prompt_renders_with_required_fields(self):
+        """The dispatch prompt template must accept has_prior_build +
+        prompt placeholders without KeyError."""
+        rendered = LLM_DISPATCH_PROMPT.format(
+            has_prior_build="false",
+            prompt="build me a tetris clone",
+        )
+        assert "build me a tetris clone" in rendered
+        assert "has_prior_build=false" in rendered
+
+    def test_dispatch_prompt_is_canonical_source(self):
+        """LLM_DISPATCH_PROMPT in intent.py is the source of truth — the
+        benchmark module's BIASED variant must point at it."""
+        from src.api.intent_benchmark import LLM_INTENT_PROMPT_BIASED
+        assert LLM_INTENT_PROMPT_BIASED is LLM_DISPATCH_PROMPT
