@@ -126,6 +126,17 @@ _TEMPORAL_RE = re.compile(
 # now require an EXPLICIT verb (`audit`, `scan`) OR an audit-shape
 # phrase (`recent reports`, `researcher's reports`, `past output`,
 # `are X hallucinated`, `yesterday's runs`).
+#
+# Conscious tradeoff: temporal-past phrases (`yesterday's runs`,
+# `today's outputs`, ...) and the `past/recent/prior <noun>` phrases
+# fire on context-only mentions too — e.g.
+# "build a dashboard for today's outputs" trips the audit veto even
+# though the deliverable is a build. We accept this asymmetry: a false
+# audit veto leaves the turn in chat (recoverable on the next message);
+# a false build dispatch wastes a full pipeline run. Cost asymmetry
+# favors more vetoes. Smart-quote apostrophes (U+2019) intentionally
+# don't match — keeps the regex aligned with the rest of `_AUDIT_RE`
+# and the existing `researcher'?s?` pattern.
 _AUDIT_RE = re.compile(
     r"\b(audit|scan|"
     r"hallucinat|hallucination|hallucinated|drift|drifted|stale|"
