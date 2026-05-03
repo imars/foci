@@ -1298,6 +1298,292 @@ def _finalize(plan_obj: LokiActionPlan, *,
         _emit_planner_timing(tel)
 
 
+def _safe_reflections(user_prompt: str) -> str:
+    """Run the reflection engine and format any relevant entries.
+
+    Heuristic, no LLM, fast. The formatted text is only injected into
+    context when relevant — high-impact reflections always show, lower-
+    impact ones only on actionable messages. Pure chat turns get no
+    reflection preamble. Failures are non-fatal — log and return "".
+    """
+    try:
+        from src.reflection.engine import analyze, format_reflections
+        reflections = analyze()
+        if _should_include_reflections(user_prompt, reflections):
+            return format_reflections(reflections)
+    except Exception as e:
+        print(f"⚠️ [Loki] Reflection analysis failed: {e}")
+    return ""
+
+
+def _extract_last_slug(build_outcomes: Optional[Dict[str, Any]]) -> Optional[str]:
+    """Pull `last_successful_slug` from the build-outcomes rollup, if any.
+
+    Returned slug is used by `_stamp` to forward the session's current
+    project on build turns. None when build_outcomes is absent or has
+    no successful run yet — fresh-session case.
+    """
+    if not isinstance(build_outcomes, dict):
+        return None
+    raw = build_outcomes.get("last_successful_slug")
+    if isinstance(raw, str) and raw:
+        return raw
+    return None
+
+
+def _apply_plan_review_gate(
+    user_prompt: str,
+    loki_todos: Optional[List[Dict[str, Any]]],
+    plan_review_active: bool,
+) -> Optional[LokiActionPlan]:
+    """Return a fully-formed gate plan when the user is confirming an
+    existing plan; None otherwise.
+
+    The gate reply is deterministic (numbered todos + confirmation
+    question), so we save the LLM round-trip entirely. Caller proceeds
+    to the lookup loop when this returns None.
+    """
+    if not _wants_plan_confirmation(
+            user_prompt, loki_todos, plan_review_active):
+        return None
+    active = _active_loki_todos(loki_todos)
+    rendered = _format_loki_todos_block(active)
+    return LokiActionPlan(
+        reply=(
+            "Here's the plan you set up earlier:\n"
+            f"{rendered}\n\n"
+            "Run this plan as-is, amend it, or cancel?"
+        ),
+        run_pipeline=False,
+        actions=[],
+        lookups=[],
+        todos=[],
+        plan_review_pending=True,
+    )
+
+
+def _select_max_rounds(user_prompt: str) -> Tuple[int, int]:
+    """Return ``(max_lookup_rounds, tool_results_cap_chars)`` for this turn.
+
+    Audit turns get a bigger budget on both axes:
+      * 3 rounds (vs default 2) so glob → read_file (≥3 reads in
+        parallel) → synth fits. The small L1 LLM struggles to combine
+        glob+read in a single round, so a strict 2-round budget gets
+        it stuck globbing twice.
+      * 12k char cap (vs default 4k) so ≥3 reports fit side-by-side
+        without being truncated mid-paragraph — the chop hides the
+        very pattern an audit is looking for.
+    """
+    if _wants_audit(user_prompt):
+        return (3, _MAX_TOOL_RESULTS_CHARS_AUDIT)
+    return (MAX_LOOKUP_ROUNDS, _MAX_TOOL_RESULTS_CHARS)
+
+
+def _emit_planner_error(exc: Exception) -> None:
+    """Surface a planner failure as a structured AgentError signal.
+
+    Lets downstream consumers (Analyst, reflection engine) react without
+    content-matching the reply string. Silent on signal-bus failure —
+    the user-facing reply still falls back to the safe default.
+    """
+    print(f"⚠️ [Loki Planner] LLM call failed: {type(exc).__name__}: {exc}")
+    try:
+        from src.types.agent_error import classify_exception
+        from src.runtime.signal_bus import get_signal_bus
+        from src.types.signals import AgentSignal
+        err = classify_exception(exc, agent="loki",
+                                 context={"phase": "plan"})
+        get_signal_bus().emit(AgentSignal(
+            signal_type="agent_error",
+            severity="high" if not err.retriable else "medium",
+            source_agent="loki",
+            title=f"loki planner {err.kind}: {err.message[:80]}",
+            description=err.message,
+            context={**err.to_event_metadata(), "phase": "plan"},
+        ))
+    except Exception:
+        pass
+
+
+def _run_lookup_loop(
+    user_prompt: str,
+    conversation_history: List[Dict],
+    notes: List[str],
+    deferred: List[Dict],
+    proactivity: int,
+    last_result: Optional[str],
+    scheduled_jobs: Optional[List[Dict]],
+    last_error: Optional[Dict],
+    build_outcomes: Optional[Dict[str, Any]],
+    reflections_text: str,
+    loki_todos: Optional[List[Dict[str, Any]]],
+    plan_review_active: bool,
+    plan_review_gate: bool,
+    max_rounds: int,
+    tool_results_cap: int,
+    persona: str,
+    llm,
+    stream_fn,
+    on_lookup_round,
+    tel: _Telemetry,
+) -> LokiActionPlan:
+    """Multi-round lookup loop. The heart of plan().
+
+    Each round: build context with prior tool_results → compose system
+    prompt (+ persona + final-round / audit-nudge as applicable) →
+    invoke LLM → parse → either return (no more lookups, grounded plan
+    emerged, or final round forced), or execute the requested lookups
+    and feed them into the next round.
+
+    Mutates ``tel.llm_ms``, ``tel.streamed``, ``tel.prompt_tokens_approx``
+    as it runs. Does NOT call ``_finalize`` — the caller does, so the
+    loop's return is just the parsed plan. This keeps the loop focused
+    on its single job (LLM round-trips + lookup orchestration) and
+    leaves slug-stamp / preference / timing emission to plan().
+    """
+    from src.api import loki_tools
+    tool_results: List[Dict[str, Any]] = []
+    last_plan: Optional[LokiActionPlan] = None
+    audit_turn = _wants_audit(user_prompt)
+
+    for round_idx in range(max_rounds + 1):
+        is_final_round = (round_idx == max_rounds)
+        context = _build_context(
+            conversation_history, notes, deferred, last_result,
+            reflections_text=reflections_text,
+            scheduled_jobs=scheduled_jobs,
+            last_error=last_error,
+            tool_results=tool_results,
+            build_outcomes=build_outcomes,
+            tool_results_cap=tool_results_cap,
+        )
+        system = _compose_prompt(
+            user_prompt, context, proactivity,
+            loki_todos=loki_todos,
+            plan_review_active=plan_review_active,
+            gate_firing=plan_review_gate,
+        )
+        if is_final_round:
+            system += (
+                "\n\nFINAL ROUND: do not request more lookups. "
+                "Reply with your best answer using what you already know."
+            )
+        # Audit nudge: if the prior rounds produced glob results but
+        # no file content yet, the small L1 LLM otherwise gets stuck
+        # globbing again or misplaces the next call into `actions`.
+        # Give it the literal JSON shape to copy.
+        if audit_turn and round_idx >= 1 and not is_final_round:
+            _have_glob = any(
+                (e.get("call") or {}).get("tool") == "glob"
+                for e in tool_results
+            )
+            _have_read = any(
+                (e.get("call") or {}).get("tool") == "read_file"
+                for e in tool_results
+            )
+            if _have_glob and not _have_read:
+                system += (
+                    "\n\nROUND HINT (audit): glob already ran. "
+                    "Pick 3 paths from the glob results above and "
+                    "emit them as read_file LOOKUPS (not actions). "
+                    "Copy this exact shape, swapping in the paths:\n"
+                    '{"reply":"","actions":[],"run_pipeline":false,'
+                    '"lookups":['
+                    '{"tool":"read_file","args":{"path":"PATH1",'
+                    '"max_lines":80}},'
+                    '{"tool":"read_file","args":{"path":"PATH2",'
+                    '"max_lines":80}},'
+                    '{"tool":"read_file","args":{"path":"PATH3",'
+                    '"max_lines":80}}'
+                    '],"todos":[]}'
+                )
+        # Prepend the caller-selected voice's identity block. Kept
+        # outside _compose_prompt's .format() so curly braces in
+        # identity YAMLs are never misread as format placeholders.
+        if persona:
+            system = persona + "\n" + system
+        prompt = f"{system}\n\nUser: {user_prompt}"
+        # Update prompt-token estimate to the FINAL composed prompt
+        # so latency telemetry reflects what actually went on the
+        # wire (the bare-prompt baseline computed above is wrong
+        # once persona + composed sections are added).
+        tel.prompt_tokens_approx = len(prompt) // 4
+
+        # Stream only on the round we expect to be final (round 0 if
+        # the planner doesn't ask for lookups, or the explicit final
+        # round). Intermediate rounds aren't streamed because their
+        # tokens are typically a JSON lookup request, not user-facing
+        # text.
+        this_stream = stream_fn if (round_idx == 0 or is_final_round) else None
+        _t_llm = time.perf_counter()
+        text = _invoke_planner_llm(prompt, llm, this_stream)
+        tel.llm_ms += (time.perf_counter() - _t_llm) * 1000.0
+        if this_stream is not None and _streaming_enabled() \
+                and hasattr(llm, "stream"):
+            tel.streamed = True
+        last_plan = _parse_plan(text)
+
+        # Plan-review gate (defense in depth): the top-of-call short-
+        # circuit in plan() should have already returned, so this branch
+        # is unreachable in production. Kept as a paranoia hedge for any
+        # future refactor that reaches the loop without re-checking the
+        # gate.
+        if plan_review_gate:  # pragma: no cover
+            last_plan.run_pipeline = False
+            last_plan.actions = []
+            last_plan.lookups = []
+            last_plan.todos = []
+            last_plan.plan_review_pending = True
+            active = _active_loki_todos(loki_todos)
+            rendered = _format_loki_todos_block(active)
+            last_plan.reply = (
+                "Here's the plan you set up earlier:\n"
+                f"{rendered}\n\n"
+                "Run this plan as-is, amend it, or cancel?"
+            )
+            return last_plan
+
+        # Early-exit signals: forced final, no more lookups, OR the
+        # LLM has produced a substantive plan (todos present AFTER
+        # at least one round of lookups has actually executed).
+        # The todos branch matters for audit turns where the L1
+        # LLM often emits {good reply + todos + one more lookup}
+        # as a "let me also check this" — running that extra
+        # round routinely overwrites the plan with a worse one.
+        # The `tool_results` gate ensures todos must be backed by
+        # file evidence: if the LLM emits todos alongside its
+        # FIRST glob in round 0 (no tool_results yet), we still
+        # execute the glob instead of persisting hallucinated
+        # remediations.
+        _has_plan_payload = bool(last_plan.todos) and bool(tool_results)
+        if is_final_round or not last_plan.lookups or _has_plan_payload:
+            # Drop any straggler lookups that won't be executed.
+            if last_plan.lookups and (is_final_round or _has_plan_payload):
+                last_plan.lookups = []
+            return last_plan
+
+        # Execute requested lookups and feed results back next round.
+        # Notify the caller (runtime) so it can surface progress to the
+        # UI before the round's tools start running — keeps the user
+        # from staring at a blank chat while reads/greps execute.
+        if on_lookup_round is not None:
+            try:
+                on_lookup_round(list(last_plan.lookups))
+            except Exception as exc:
+                print(f"⚠️ [Loki Planner] on_lookup_round callback failed: {exc}")
+        for lookup in last_plan.lookups:
+            tool = lookup.get("tool", "")
+            args = lookup.get("args") or {}
+            result = loki_tools.execute(tool, args)
+            tool_results.append({"call": lookup, "result": result})
+
+    # Defensive fallthrough: the loop should always return inside, but
+    # if MAX_LOOKUP_ROUNDS is 0 (or some future tuning), surface
+    # whatever we have rather than nothing.
+    return last_plan if last_plan else LokiActionPlan(
+        reply="I'm here — what can I help you with?")
+
+
 def plan(user_prompt: str, conversation_history: List[Dict],
          notes: List[str], deferred: List[Dict],
          proactivity: int, llm, last_result: Optional[str] = None,
@@ -1335,256 +1621,54 @@ def plan(user_prompt: str, conversation_history: List[Dict],
     and ``plan_review_pending`` is set on the returned plan so the
     runtime knows to persist a session marker before the next turn.
     """
-    # Run reflection analysis (heuristic, no LLM, fast). The formatted
-    # text is only injected into context when relevant — high-impact
-    # reflections always show; lower-impact ones only on actionable
-    # messages. Pure chat turns no longer get reflection preambles.
-    reflections_text = ""
-    try:
-        from src.reflection.engine import analyze, format_reflections
-        reflections = analyze()
-        if _should_include_reflections(user_prompt, reflections):
-            reflections_text = format_reflections(reflections)
-    except Exception as e:
-        print(f"⚠️ [Loki] Reflection analysis failed: {e}")
-
-    from src.api import loki_tools
-
-    tool_results: List[Dict[str, Any]] = []
-    last_plan: Optional[LokiActionPlan] = None
-
-    # Voice persona — loaded once per turn (cached by mtime inside the
-    # loader). Prepended to the composed system prompt on every loop
-    # iteration so persona register holds across lookup rounds.
+    # 1. Per-turn state + reflection analysis.
+    reflections_text = _safe_reflections(user_prompt)
     persona = _load_voice_persona(voice) if voice else ""
-
-    # Per-turn telemetry counters. The wall-clock baseline matters because
-    # docs/design/loki_voice_critique_vs_fewshot.md Q1 needs production
-    # numbers to pick between the three voice mechanisms. Mutated by the
-    # lookup loop (llm_ms, streamed, prompt_tokens_approx) and emitted
-    # once at the end via _emit_planner_timing.
     tel = _Telemetry(
         t_start=time.perf_counter(),
         voice_label=voice or "none",
     )
+    last_successful_slug = _extract_last_slug(build_outcomes)
 
-    # Session-scoped "current project" slug. Pulled out once so it can
-    # be stamped onto the parsed plan below whenever the planner says
-    # run_pipeline=true — see _stamp / _finalize.
-    last_successful_slug: Optional[str] = None
-    if isinstance(build_outcomes, dict):
-        raw = build_outcomes.get("last_successful_slug")
-        if isinstance(raw, str) and raw:
-            last_successful_slug = raw
-
-    # Plan-review gate: detect once at the top of the call. If active,
-    # we short-circuit the entire lookup loop — the gate reply is fully
-    # deterministic (numbered todos + confirmation question), so the LLM
-    # call would only produce text we discard. Skipping it saves
-    # ~100ms-5s per gate turn (cloud / local) plus tokens. The
-    # short-circuit returns BEFORE the lookup loop, keeping the loop's
-    # in-loop force-stamp as a defense-in-depth path that should now
-    # be unreachable in production but still guards anyone who later
-    # reaches into the loop without re-checking the gate.
-    _plan_review_gate = _wants_plan_confirmation(
+    # 2. Plan-review gate: deterministic early-return when the user is
+    # confirming a previously-emitted chat plan. Saves the LLM round-trip
+    # entirely — the gate reply has no LLM-derived content.
+    gate_plan = _apply_plan_review_gate(
         user_prompt, loki_todos, plan_review_active)
-    if _plan_review_gate:
-        active = _active_loki_todos(loki_todos)
-        rendered = _format_loki_todos_block(active)
-        gate_plan = LokiActionPlan(
-            reply=(
-                "Here's the plan you set up earlier:\n"
-                f"{rendered}\n\n"
-                "Run this plan as-is, amend it, or cancel?"
-            ),
-            run_pipeline=False,
-            actions=[],
-            lookups=[],
-            todos=[],
-            plan_review_pending=True,
-        )
+    if gate_plan is not None:
         return _finalize(gate_plan, llm=llm, user_prompt=user_prompt,
                          last_successful_slug=last_successful_slug, tel=tel)
 
-    # Audit turns sample ≥3 reports side-by-side; the default 4k cap
-    # chops samples mid-paragraph and hides the very pattern we're
-    # looking for. Bump the cap only when the prompt is audit-shaped.
-    _audit_turn = _wants_audit(user_prompt)
-    _tool_results_cap = (
-        _MAX_TOOL_RESULTS_CHARS_AUDIT if _audit_turn
-        else _MAX_TOOL_RESULTS_CHARS
-    )
-    # Audit needs more lookup rounds: glob → read_file (≥3 in parallel)
-    # → synth. The small L1 LLM struggles to combine glob + read in one
-    # round, so a strict 2-round budget gets it stuck globbing twice.
-    # Bump to 3 lookup rounds + 1 final reply for audit turns only.
-    _max_rounds = 3 if _audit_turn else MAX_LOOKUP_ROUNDS
+    # 3. Compute lookup-loop budget for this turn (audit turns get more).
+    max_rounds, tool_results_cap = _select_max_rounds(user_prompt)
 
+    # 4. Run the loop; surface a structured error on failure.
     try:
-        for round_idx in range(_max_rounds + 1):
-            is_final_round = (round_idx == _max_rounds)
-            context = _build_context(
-                conversation_history, notes, deferred, last_result,
-                reflections_text=reflections_text,
-                scheduled_jobs=scheduled_jobs,
-                last_error=last_error,
-                tool_results=tool_results,
-                build_outcomes=build_outcomes,
-                tool_results_cap=_tool_results_cap,
-            )
-            system = _compose_prompt(
-                user_prompt, context, proactivity,
-                loki_todos=loki_todos,
-                plan_review_active=plan_review_active,
-                gate_firing=_plan_review_gate,
-            )
-            if is_final_round:
-                system += (
-                    "\n\nFINAL ROUND: do not request more lookups. "
-                    "Reply with your best answer using what you already know."
-                )
-            # Audit nudge: if the prior rounds produced glob results but
-            # no file content yet, the small L1 LLM otherwise gets stuck
-            # globbing again or misplaces the next call into `actions`.
-            # Give it the literal JSON shape to copy.
-            if _audit_turn and round_idx >= 1 and not is_final_round:
-                _have_glob = any(
-                    (e.get("call") or {}).get("tool") == "glob"
-                    for e in tool_results
-                )
-                _have_read = any(
-                    (e.get("call") or {}).get("tool") == "read_file"
-                    for e in tool_results
-                )
-                if _have_glob and not _have_read:
-                    system += (
-                        "\n\nROUND HINT (audit): glob already ran. "
-                        "Pick 3 paths from the glob results above and "
-                        "emit them as read_file LOOKUPS (not actions). "
-                        "Copy this exact shape, swapping in the paths:\n"
-                        '{"reply":"","actions":[],"run_pipeline":false,'
-                        '"lookups":['
-                        '{"tool":"read_file","args":{"path":"PATH1",'
-                        '"max_lines":80}},'
-                        '{"tool":"read_file","args":{"path":"PATH2",'
-                        '"max_lines":80}},'
-                        '{"tool":"read_file","args":{"path":"PATH3",'
-                        '"max_lines":80}}'
-                        '],"todos":[]}'
-                    )
-            # Prepend the caller-selected voice's identity block. Kept
-            # outside _compose_prompt's .format() so curly braces in
-            # identity YAMLs are never misread as format placeholders.
-            if persona:
-                system = persona + "\n" + system
-            prompt = f"{system}\n\nUser: {user_prompt}"
-            # Update prompt-token estimate to the FINAL composed prompt
-            # so latency telemetry reflects what actually went on the
-            # wire (the bare-prompt baseline computed above is wrong
-            # once persona + composed sections are added).
-            tel.prompt_tokens_approx = len(prompt) // 4
-
-            # Stream only on the round we expect to be final (round 0 if
-            # the planner doesn't ask for lookups, or the explicit final
-            # round). Intermediate rounds aren't streamed because their
-            # tokens are typically a JSON lookup request, not user-facing
-            # text.
-            this_stream = stream_fn if (round_idx == 0 or is_final_round) else None
-            _t_llm = time.perf_counter()
-            text = _invoke_planner_llm(prompt, llm, this_stream)
-            tel.llm_ms += (time.perf_counter() - _t_llm) * 1000.0
-            if this_stream is not None and _streaming_enabled() \
-                    and hasattr(llm, "stream"):
-                tel.streamed = True
-            last_plan = _parse_plan(text)
-
-            # Plan-review gate (defense in depth): the top-of-function
-            # short-circuit should have already returned, so this branch
-            # is unreachable in production. Kept as a safety net for any
-            # future refactor that reaches the loop without re-checking
-            # the gate.
-            if _plan_review_gate:  # pragma: no cover
-                last_plan.run_pipeline = False
-                last_plan.actions = []
-                last_plan.lookups = []
-                last_plan.todos = []
-                last_plan.plan_review_pending = True
-                active = _active_loki_todos(loki_todos)
-                rendered = _format_loki_todos_block(active)
-                last_plan.reply = (
-                    "Here's the plan you set up earlier:\n"
-                    f"{rendered}\n\n"
-                    "Run this plan as-is, amend it, or cancel?"
-                )
-                return _finalize(last_plan, llm=llm,
-                                 user_prompt=user_prompt,
-                                 last_successful_slug=last_successful_slug,
-                                 tel=tel)
-
-            # Early-exit signals: forced final, no more lookups, OR the
-            # LLM has produced a substantive plan (todos present AFTER
-            # at least one round of lookups has actually executed).
-            # The todos branch matters for audit turns where the L1
-            # LLM often emits {good reply + todos + one more lookup}
-            # as a "let me also check this" — running that extra
-            # round routinely overwrites the plan with a worse one.
-            # The `tool_results` gate ensures todos must be backed by
-            # file evidence: if the LLM emits todos alongside its
-            # FIRST glob in round 0 (no tool_results yet), we still
-            # execute the glob instead of persisting hallucinated
-            # remediations.
-            _has_plan_payload = bool(last_plan.todos) and bool(tool_results)
-            if is_final_round or not last_plan.lookups or _has_plan_payload:
-                # Drop any straggler lookups that won't be executed.
-                if last_plan.lookups and (is_final_round or _has_plan_payload):
-                    last_plan.lookups = []
-                return _finalize(last_plan, llm=llm,
-                                 user_prompt=user_prompt,
-                                 last_successful_slug=last_successful_slug,
-                                 tel=tel)
-
-            # Execute requested lookups and feed results back next round.
-            # Notify the caller (runtime) so it can surface progress to the
-            # UI before the round's tools start running — keeps the user
-            # from staring at a blank chat while reads/greps execute.
-            if on_lookup_round is not None:
-                try:
-                    on_lookup_round(list(last_plan.lookups))
-                except Exception as exc:
-                    print(f"⚠️ [Loki Planner] on_lookup_round callback failed: {exc}")
-            for lookup in last_plan.lookups:
-                tool = lookup.get("tool", "")
-                args = lookup.get("args") or {}
-                result = loki_tools.execute(tool, args)
-                tool_results.append({"call": lookup, "result": result})
-
-        # Defensive: loop should always return inside, but if it falls
-        # through (e.g. MAX_LOOKUP_ROUNDS is 0), surface whatever we have.
-        fallback = last_plan if last_plan else LokiActionPlan(
-            reply="I'm here — what can I help you with?")
-        return _finalize(fallback, llm=llm, user_prompt=user_prompt,
+        result = _run_lookup_loop(
+            user_prompt=user_prompt,
+            conversation_history=conversation_history,
+            notes=notes, deferred=deferred,
+            proactivity=proactivity,
+            last_result=last_result,
+            scheduled_jobs=scheduled_jobs,
+            last_error=last_error,
+            build_outcomes=build_outcomes,
+            reflections_text=reflections_text,
+            loki_todos=loki_todos,
+            plan_review_active=plan_review_active,
+            plan_review_gate=False,  # gate already handled above
+            max_rounds=max_rounds,
+            tool_results_cap=tool_results_cap,
+            persona=persona,
+            llm=llm,
+            stream_fn=stream_fn,
+            on_lookup_round=on_lookup_round,
+            tel=tel,
+        )
+        return _finalize(result, llm=llm, user_prompt=user_prompt,
                          last_successful_slug=last_successful_slug, tel=tel)
     except Exception as e:
-        print(f"⚠️ [Loki Planner] LLM call failed: {type(e).__name__}: {e}")
-        # focus_020 inc.2 — surface the failure as a structured AgentError
-        # so downstream consumers (Analyst, reflection engine) can react
-        # without content-matching the reply string.
-        try:
-            from src.types.agent_error import classify_exception
-            from src.runtime.signal_bus import get_signal_bus
-            from src.types.signals import AgentSignal
-            err = classify_exception(e, agent="loki",
-                                       context={"phase": "plan"})
-            get_signal_bus().emit(AgentSignal(
-                signal_type="agent_error",
-                severity="high" if not err.retriable else "medium",
-                source_agent="loki",
-                title=f"loki planner {err.kind}: {err.message[:80]}",
-                description=err.message,
-                context={**err.to_event_metadata(), "phase": "plan"},
-            ))
-        except Exception:
-            pass
+        _emit_planner_error(e)
         try:
             return LokiActionPlan(
                 reply="I'm here — what can I help you with?",
