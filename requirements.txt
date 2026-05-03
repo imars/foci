@@ -64,6 +64,13 @@ mcp>=1.0.0
 # clients can drive a Foci Developer over HTTP+JSON-RPC.
 a2a-sdk[http-server]>=1.0.0
 
+# OAuth2 / OIDC bearer-JWT validation for the A2A Developer server
+# (src/runtime/_a2a_oauth.py). PyJWT handles JWS verification +
+# RFC 7519 claim validation; cryptography is the back-end PyJWT
+# leans on for RS256 / ES256 signature math (RSA + EC primitives).
+pyjwt>=2.8.0
+cryptography>=42.0.0
+
 # Testing
 playwright
 pytest
