@@ -55,6 +55,26 @@ from src.api.intent_benchmark import (    # noqa: E402
 )
 
 
+def _build_openai_compat(*, model: str, base_url: str, api_key_env: str,
+                         label_prefix: str, args: argparse.Namespace):
+    """Construct a ChatOpenAI client against any OpenAI-compatible
+    endpoint (Cerebras, DeepSeek direct, etc.). Reads the API key
+    from ``api_key_env``."""
+    from langchain_openai import ChatOpenAI
+    api_key = os.environ.get(api_key_env)
+    if not api_key:
+        raise RuntimeError(f"{api_key_env} not set in environment")
+    llm = ChatOpenAI(
+        model=model,
+        openai_api_base=base_url,
+        openai_api_key=api_key,
+        temperature=0.0,
+        max_tokens=512,
+        timeout=60,
+    )
+    return llm, args.label or f"{label_prefix}-{model}"
+
+
 def _build_llm(args: argparse.Namespace):
     """Construct an LLM matching the CLI flags. Returns (llm, label)."""
     if args.ollama:
@@ -73,22 +93,32 @@ def _build_llm(args: argparse.Namespace):
         llm = ChatAnthropic(model=args.anthropic, temperature=0.0)
         return llm, args.label or args.anthropic
     if args.cerebras:
-        # Cerebras is OpenAI-compatible. The CEREBRAS_API_KEY env var
-        # is read directly so the user can switch keys without
-        # touching the code path.
-        from langchain_openai import ChatOpenAI
-        api_key = os.environ.get("CEREBRAS_API_KEY")
-        if not api_key:
-            raise RuntimeError("CEREBRAS_API_KEY not set in environment")
-        llm = ChatOpenAI(
+        return _build_openai_compat(
             model=args.cerebras,
-            openai_api_base="https://api.cerebras.ai/v1",
-            openai_api_key=api_key,
-            temperature=0.0,
-            max_tokens=512,
-            timeout=60,
+            base_url="https://api.cerebras.ai/v1",
+            api_key_env="CEREBRAS_API_KEY",
+            label_prefix="cerebras",
+            args=args,
         )
-        return llm, args.label or f"cerebras-{args.cerebras}"
+    if args.deepseek:
+        return _build_openai_compat(
+            model=args.deepseek,
+            base_url="https://api.deepseek.com/v1",
+            api_key_env="DEEPSEEK_API_KEY",
+            label_prefix="deepseek-direct",
+            args=args,
+        )
+    if args.openai_compat:
+        if not args.base_url or not args.api_key_env:
+            raise RuntimeError(
+                "--openai-compat requires --base-url and --api-key-env")
+        return _build_openai_compat(
+            model=args.openai_compat,
+            base_url=args.base_url,
+            api_key_env=args.api_key_env,
+            label_prefix="openai-compat",
+            args=args,
+        )
     # Default: foci's resolved LLM.
     from src.runtime.llm_provider import get_llm
     llm = get_llm(remote=True)
@@ -150,6 +180,24 @@ def main(argv: list[str] | None = None) -> int:
         "--cerebras", metavar="MODEL",
         help="Use Cerebras (OpenAI-compatible) with this model name. "
              "Reads CEREBRAS_API_KEY from environment.",
+    )
+    model_group.add_argument(
+        "--deepseek", metavar="MODEL",
+        help="Use DeepSeek direct API (OpenAI-compatible) with this model "
+             "name. Reads DEEPSEEK_API_KEY from environment.",
+    )
+    model_group.add_argument(
+        "--openai-compat", metavar="MODEL",
+        help="Use any OpenAI-compatible endpoint. Requires --base-url and "
+             "--api-key-env.",
+    )
+    parser.add_argument(
+        "--base-url", metavar="URL",
+        help="Base URL for --openai-compat (e.g. https://api.example.com/v1).",
+    )
+    parser.add_argument(
+        "--api-key-env", metavar="ENV",
+        help="Environment variable holding the API key for --openai-compat.",
     )
     parser.add_argument(
         "--label", metavar="NAME",
