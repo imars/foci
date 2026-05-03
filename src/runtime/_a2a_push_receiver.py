@@ -378,13 +378,23 @@ class PushReceiver:
         if not server.started:
             raise RuntimeError("uvicorn server failed to start within 5s")
         # Pull the bound socket out so we can build a base_url.
-        bound_port = port
+        # Sentinel-based: the previous shape seeded `bound_port = port`
+        # which is 0 in practice, then leaned on `if bound_port:` to
+        # exit the outer loop — that conflates "no socket found" with
+        # "found port 0," and would silently produce `http://host:0`
+        # if the SDK changed shape and `server.servers` was empty.
+        # An explicit None sentinel makes the failure mode loud.
+        bound_port: Optional[int] = None
         for s in server.servers:
             for sock in s.sockets:
                 bound_port = sock.getsockname()[1]
                 break
-            if bound_port:
+            if bound_port is not None:
                 break
+        if bound_port is None:
+            raise RuntimeError(
+                "uvicorn server bound but no listening socket appeared",
+            )
         self._uvicorn_server = server
         self._base_url = f"http://{host}:{bound_port}"
         return self._base_url
