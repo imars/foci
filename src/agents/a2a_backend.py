@@ -51,6 +51,7 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import logging
 from dataclasses import dataclass, field
 from typing import (
     TYPE_CHECKING,
@@ -78,6 +79,9 @@ from src.runtime._ssrf import (
 
 if TYPE_CHECKING:  # pragma: no cover — type-checking only
     from src.agents.developer import Session
+
+
+logger = logging.getLogger(__name__)
 
 
 class A2ABackendError(DeveloperError):
@@ -171,6 +175,29 @@ class A2ABackend:
     #: `developer_spawn(allow_local=…)`'s contract for the spawn-time
     #: guard). Scheme + host-required gates are always enforced.
     allow_local: bool = False
+    #: Optional `PushReceiver` for client-side webhook delivery. When
+    #: set AND the peer's agent card advertises
+    #: `capabilities.push_notifications=True`, each turn dispatches as
+    #: an async push: SendMessage with `return_immediately=True`,
+    #: receiver collects the terminal delivery, backend returns
+    #: aggregated text. The dispatch HTTP call closes immediately
+    #: instead of holding a connection open for the whole turn.
+    #: None falls back to the existing synchronous streaming path.
+    #: Typed `Any` so `_a2a_push_receiver` stays out of this module's
+    #: import chain when the feature isn't used.
+    push_receiver: Optional[Any] = None
+    #: When True, ignore the peer's `push_notifications` capability and
+    #: always use the synchronous streaming path. Operator escape hatch
+    #: for cases where push has surfaced a regression in production
+    #: and the operator needs to flip back without changing the peer's
+    #: advertisement.
+    force_synchronous: bool = False
+    #: Per-turn timeout when waiting for the terminal push delivery.
+    #: Default 600s (10min) is generous — long Developer turns can run
+    #: minutes; we'd rather a long turn complete than a short timeout
+    #: corrupt session state. Operators with shorter SLAs can dial it
+    #: down per-spawn.
+    push_terminal_timeout_seconds: float = 600.0
     #: Remote-allocated `context_id` per foci Session.id. Seeded from
     #: `session.task_slug` on the first turn, then refreshed from the
     #: remote's response (the remote owns context_id allocation; we
@@ -252,11 +279,20 @@ class A2ABackend:
         joins with `"\\n"` to preserve PR #457's join-with-newline
         behaviour, then wraps with provenance.
 
-        Sync callers (PA Runtime, MCP `developer_send`) get exactly the
-        same string they got pre-streaming-refactor — no behaviour
-        change for them. The chunks-then-join pattern is used so the
-        streaming and sync paths share the wire-iteration logic via
-        `_send_stream_chunks_async`."""
+        Routes to `_send_via_push` when ALL of:
+          - a `push_receiver` is configured on the backend,
+          - the peer's agent card advertises
+            `capabilities.push_notifications=True`,
+          - `force_synchronous` is False.
+        Otherwise falls back to the existing streaming path.
+
+        Sync callers (PA Runtime, MCP `developer_send`) get the same
+        string in either mode — push is a transport optimisation, not
+        a semantic change."""
+        if not self.force_synchronous and self.push_receiver is not None:
+            card = await self._ensure_agent_card()
+            if card.capabilities.push_notifications:
+                return await self._send_via_push(session, prompt)
         chunks: List[str] = []
         async for c in self._send_stream_chunks_async(session, prompt):
             chunks.append(c)
@@ -270,6 +306,256 @@ class A2ABackend:
             )
         text = "\n".join(chunks)
         return _wrap_with_provenance(text, source=self.base_url)
+
+    async def _ensure_agent_card(self) -> Any:
+        """Fetch + cache the peer's agent card. Used by `_send_async`
+        to decide between push and streaming modes BEFORE issuing
+        SendMessage — same cache as the streaming path uses, so the
+        first turn pays one resolver round-trip and subsequent turns
+        re-use it.
+        """
+        if self._agent_card is not None:
+            return self._agent_card
+        import httpx
+        from a2a.client import A2ACardResolver
+
+        client_kwargs = self._build_httpx_client_kwargs()
+        async with httpx.AsyncClient(**client_kwargs) as http:
+            resolver = A2ACardResolver(
+                httpx_client=http, base_url=self.base_url,
+            )
+            self._agent_card = await resolver.get_agent_card()
+        return self._agent_card
+
+    def _build_httpx_client_kwargs(self) -> Dict[str, Any]:
+        """Shared kwargs for the per-turn httpx.AsyncClient. Pulled
+        out so `_ensure_agent_card`, `_send_stream_chunks_async`, and
+        `_send_via_push` build matching transports without duplicating
+        the SSRF + redirect + event-hooks wiring.
+        """
+        import httpx
+
+        headers = (
+            {"Authorization": self.auth_header} if self.auth_header else None
+        )
+        allow_local = self.allow_local
+
+        async def _ssrf_request_hook(request: "httpx.Request") -> None:
+            err, addrs = await asyncio.to_thread(
+                _ssrf_check_and_resolve_a2a_url,
+                str(request.url),
+                allow_local=allow_local,
+            )
+            if err is not None:
+                raise A2ABackendError(
+                    f"a2a request refused by SSRF guard: {err}"
+                )
+            host = request.url.host
+            if not host or not addrs:
+                return
+            try:
+                ipaddress.ip_address(host)
+                return
+            except ValueError:
+                pass
+            request.extensions[_SSRF_PINNED_IP_EXT_KEY] = str(addrs[0])
+
+        client_kwargs: Dict[str, Any] = {
+            "headers": headers,
+            "follow_redirects": False,
+            "event_hooks": {"request": [_ssrf_request_hook]},
+        }
+        if self.httpx_transport is not None:
+            client_kwargs["transport"] = self.httpx_transport
+        else:
+            client_kwargs["transport"] = _SSRFGuardedTransport(
+                httpx.AsyncHTTPTransport(),
+                allow_local=self.allow_local,
+                error_factory=A2ABackendError,
+            )
+        return client_kwargs
+
+    async def _send_via_push(
+        self, session: "Session", prompt: str,
+    ) -> str:
+        """Push-mode dispatch. Allocates a Receptor + secret, sends
+        the message with the inline push config + return_immediately,
+        awaits the terminal delivery, deregisters the config.
+
+        Failure modes:
+        - SendMessage HTTP error → propagates as `httpx`/`A2ABackendError`
+          (the same shape sync `_send_stream_chunks_async` emits).
+        - Receiver timeout → raises `A2ABackendError` with the
+          `push_terminal_timeout_seconds` value in the message.
+        - Cleanup (`DeleteTaskPushNotificationConfig`) errors are
+          suppressed — the call is best-effort and a peer that's
+          already torn down isn't worth surfacing as a turn failure.
+
+        No automatic fallback to the streaming path: a turn that
+        opted into push and then timed out is a hard failure (the
+        operator chose push for connection-liveness reasons; silently
+        falling back would re-introduce the very blocking behaviour
+        push is supposed to avoid). Operators who want a fallback
+        should set `force_synchronous=True` after observing repeated
+        push failures.
+        """
+        import contextlib
+        import secrets as _secrets
+        import uuid as _uuid
+
+        import httpx
+        from a2a.client import A2ACardResolver, ClientConfig, create_client
+        from a2a.types.a2a_pb2 import (
+            Message,
+            Part,
+            Role,
+            SendMessageConfiguration,
+            SendMessageRequest,
+            TaskPushNotificationConfig,
+        )
+
+        receiver = self.push_receiver
+
+        secret = _secrets.token_urlsafe(32)
+        receptor = receiver.allocate(secret=secret)
+        push_config_id = receptor.receiver_id  # pinned 1:1
+
+        client_kwargs = self._build_httpx_client_kwargs()
+        async with httpx.AsyncClient(**client_kwargs) as http:
+            if self._agent_card is None:
+                resolver = A2ACardResolver(
+                    httpx_client=http, base_url=self.base_url,
+                )
+                self._agent_card = await resolver.get_agent_card()
+            # `streaming=False` is load-bearing: the A2A SDK's
+            # `on_message_send_stream` (the streaming endpoint) does
+            # NOT honour `return_immediately` — it iterates every
+            # event the executor emits before returning. Only the
+            # non-streaming `on_message_send` breaks early on the
+            # initial Task event, which is the whole point of push
+            # mode (don't block on the SendMessage HTTP connection).
+            client = await create_client(
+                agent=self._agent_card,
+                client_config=ClientConfig(
+                    streaming=False, httpx_client=http,
+                ),
+            )
+            try:
+                msg = Message(
+                    message_id=_uuid.uuid4().hex,
+                    role=Role.ROLE_USER,
+                    parts=[Part(text=prompt)],
+                )
+                cid = (
+                    self._context_ids.get(session.id) or session.task_slug
+                )
+                if cid:
+                    msg.context_id = cid
+
+                push_cfg = TaskPushNotificationConfig(
+                    id=push_config_id,
+                    url=receptor.url,
+                    token=secret,
+                )
+                # `return_immediately=True` makes the non-streaming
+                # endpoint ack the SendMessage as soon as the Task
+                # is queued. The executor continues running in the
+                # server's background and POSTs events to our
+                # registered webhook.
+                config = SendMessageConfiguration(
+                    return_immediately=True,
+                    task_push_notification_config=push_cfg,
+                )
+                request = SendMessageRequest(
+                    message=msg, configuration=config,
+                )
+                # Non-streaming returns a single response (the
+                # initial Task or final Message). With
+                # `return_immediately=True` it returns the initial
+                # Task — we capture its id for cleanup and the
+                # context_id for multi-turn continuity.
+                async for chunk in client.send_message(request):
+                    payload_kind = chunk.WhichOneof("payload")
+                    if payload_kind == "task":
+                        if (
+                            receptor.observed_task_id is None
+                            and chunk.task.id
+                        ):
+                            receptor.observed_task_id = chunk.task.id
+                        if chunk.task.context_id:
+                            self._context_ids[session.id] = (
+                                chunk.task.context_id
+                            )
+                    # Non-streaming yields exactly one item — break
+                    # is implicit when the iterator drains.
+
+                try:
+                    text = await receptor.wait_for_terminal(
+                        timeout=self.push_terminal_timeout_seconds,
+                    )
+                except asyncio.TimeoutError:
+                    raise A2ABackendError(
+                        f"timed out waiting for push delivery from "
+                        f"{self.base_url!r} after "
+                        f"{self.push_terminal_timeout_seconds}s"
+                    )
+            finally:
+                # Best-effort cleanup: deregister the push config so
+                # the peer doesn't keep it on file. Failure to delete
+                # is non-fatal — the config is per-task and will go
+                # away with the task; logging at debug avoids noisy
+                # warnings on a peer that's already torn down.
+                if receptor.observed_task_id is not None:
+                    with contextlib.suppress(Exception):
+                        await self._delete_push_config(
+                            http,
+                            task_id=receptor.observed_task_id,
+                            config_id=push_config_id,
+                        )
+                receiver.deallocate(receptor.receiver_id)
+                await client.close()
+
+        return _wrap_with_provenance(text, source=self.base_url)
+
+    async def _delete_push_config(
+        self,
+        http: Any,
+        *,
+        task_id: str,
+        config_id: str,
+    ) -> None:
+        """Issue a `DeleteTaskPushNotificationConfig` JSON-RPC call to
+        the peer. Done via raw httpx instead of the SDK client because
+        the SDK's high-level wrapper is uneven across the methods we
+        need; the JSON-RPC envelope is short and stable.
+        """
+        # The peer's JSON-RPC endpoint is the rpc_url the agent card
+        # advertises under `supported_interfaces[0].url`. We re-use
+        # the same connection (`http`) so the call rides on the
+        # existing httpx pool / SSRF transport.
+        rpc_url = self.base_url
+        for iface in self._agent_card.supported_interfaces:
+            if iface.protocol_binding == "JSONRPC":
+                rpc_url = iface.url
+                break
+        payload = {
+            "jsonrpc": "2.0",
+            "id": "delete-push-config",
+            "method": "DeleteTaskPushNotificationConfig",
+            "params": {"taskId": task_id, "id": config_id},
+        }
+        response = await http.post(rpc_url, json=payload)
+        # Best-effort cleanup, but DO log non-2xx so an operator
+        # tracing a leaking peer-side config store has a breadcrumb.
+        # Without this, the call silently succeeds at the HTTP layer
+        # while the JSON-RPC envelope reports an error.
+        if response.status_code >= 400:
+            logger.warning(
+                "DeleteTaskPushNotificationConfig got HTTP %s "
+                "from %r for task_id=%r config_id=%r — peer may "
+                "leak the config until the task is cleared",
+                response.status_code, rpc_url, task_id, config_id,
+            )
 
     async def _send_stream_chunks_async(
         self, session: "Session", prompt: str,
