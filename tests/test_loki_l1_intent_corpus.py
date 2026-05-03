@@ -41,10 +41,7 @@ from typing import Dict, List, Tuple
 import pytest
 
 from src.api import loki_planner as lp
-from src.api.runtime_wrapper import (
-    _is_discussion_question,
-    _wants_build as _rt_wants_build,
-)
+from src.api.intent import classify as classify_intent
 
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -428,16 +425,22 @@ CORPUS: List[IntentCase] = [
 
 
 def _classify(case: IntentCase) -> Dict[str, bool]:
-    """Run every detector against ``case``. Pure regex — no LLM, no I/O."""
+    """Run every detector against ``case``. Pure regex — no LLM, no I/O.
+
+    Reads from the consolidated ``src.api.intent`` classifier — the
+    seven scattered ``_wants_*`` globals + ``_is_discussion_question``
+    that this corpus once probed are now fields and predicates on a
+    single ``IntentResult``.
+    """
+    r = classify_intent(case.prompt)
     return {
-        "p_writer": lp._wants_writer(case.prompt),
-        "p_build": lp._wants_build(case.prompt),
-        "p_schedule": lp._wants_schedule(case.prompt),
-        "p_audit": lp._wants_audit(case.prompt),
-        "p_diagnostic": lp._wants_diagnostic(case.prompt),
-        "r_build": _rt_wants_build(case.prompt,
-                                   has_prior_build=case.has_prior_build),
-        "r_discussion": _is_discussion_question(case.prompt),
+        "p_writer": r.has_writer_verb,
+        "p_build": r.planner_wants_build,
+        "p_schedule": r.has_schedule_phrase,
+        "p_audit": r.has_audit_phrase,
+        "p_diagnostic": r.has_diagnostic_phrase,
+        "r_build": r.runtime_wants_build(has_prior_build=case.has_prior_build),
+        "r_discussion": r.is_discussion_question,
     }
 
 

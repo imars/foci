@@ -16,7 +16,16 @@ greeting ("hey, build me a tetris clone").
 """
 import pytest
 
-from src.api.runtime_wrapper import _wants_build
+from src.api.intent import classify as classify_intent
+
+
+def _wants_build(prompt: str, has_prior_build: bool = False) -> bool:
+    """Local shim for the legacy detector. The runtime force-dispatch
+    decision moved to ``IntentResult.runtime_wants_build`` in the
+    consolidation refactor; this wrapper keeps the runtime-conservative
+    test bodies below readable."""
+    return classify_intent(prompt).runtime_wants_build(
+        has_prior_build=has_prior_build)
 
 
 # ── Positive cases: must still route to build ──────────────────────────────
