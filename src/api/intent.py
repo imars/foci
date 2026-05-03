@@ -125,7 +125,18 @@ _TEMPORAL_RE = re.compile(
 # `inspect` because they fired on file-read+plan prompts. Audit triggers
 # now require an EXPLICIT verb (`audit`, `scan`) OR an audit-shape
 # phrase (`recent reports`, `researcher's reports`, `past output`,
-# `are X hallucinated`).
+# `are X hallucinated`, `yesterday's runs`).
+#
+# Conscious tradeoff: temporal-past phrases (`yesterday's runs`,
+# `today's outputs`, ...) and the `past/recent/prior <noun>` phrases
+# fire on context-only mentions too — e.g.
+# "build a dashboard for today's outputs" trips the audit veto even
+# though the deliverable is a build. We accept this asymmetry: a false
+# audit veto leaves the turn in chat (recoverable on the next message);
+# a false build dispatch wastes a full pipeline run. Cost asymmetry
+# favors more vetoes. Smart-quote apostrophes (U+2019) intentionally
+# don't match — keeps the regex aligned with the rest of `_AUDIT_RE`
+# and the existing `researcher'?s?` pattern.
 _AUDIT_RE = re.compile(
     r"\b(audit|scan|"
     r"hallucinat|hallucination|hallucinated|drift|drifted|stale|"
@@ -134,6 +145,8 @@ _AUDIT_RE = re.compile(
     r"accurate|correct|stale)|"
     r"recent\s+(?:research\s+)?reports?|past\s+(?:research|reports?|"
     r"output|builds?|drafts?)|"
+    r"(?:yesterday|today|last\s+night|this\s+morning)'?s\s+"
+    r"(?:runs?|outputs?|reports?|builds?|results?|logs?|drafts?)|"
     r"researcher'?s?\s+reports?|prior\s+(?:reports?|output|builds?)|"
     r"what\s+did\s+(?:the\s+)?(?:researcher|writer|coder|architect)"
     r"\s+(?:produce|generate|find|do))\b",
@@ -175,6 +188,17 @@ _SUGGESTION_PATTERNS: Tuple[re.Pattern, ...] = (
     ),
     re.compile(r"\bwhat\s+to\s+(build|make|create|develop|code|produce|generate)\b"),
     re.compile(r"\b(got|have|any)\s+(any\s+)?ideas?\b"),
+    # "give me ... ideas" / "gimme ... ideas" — imperative-shaped but
+    # asking for brainstorming, not a build. "gimme" is a contraction
+    # of "give me" (no separate "me"/"us" required); "give" must be
+    # followed by an explicit "me"/"us" pronoun. Mirrors the existing
+    # `got any ideas` shape; the {0,5} word window keeps it from
+    # matching across long paragraphs.
+    re.compile(
+        r"\b(?:give\s+(?:me|us)|gimme)\s+"
+        r"(?:\w+\s+){0,5}"
+        r"(?:ideas?|suggestions?|recommendations?)\b"
+    ),
     re.compile(r"\bany\s+suggestions?\b"),
     re.compile(r"\bsuggest\s+(something|anything|a|an)\b"),
     re.compile(r"\brecommend\s+(something|anything|a|an)\b"),
@@ -241,6 +265,13 @@ _DEFERRAL_PHRASES: Tuple[str, ...] = (
     "before diving in",
     "first though,",
     "first, though",
+    # "but first" / "first do you" — substring matches, so "but first
+    # — should it have multi-tenant?" and "could you build X, but
+    # first do you think we need Y?" both register as deferrals when
+    # paired with a "?". Doesn't fire on bare "build it first" (no
+    # leading "but"/"do you" context, no "?").
+    "but first",
+    "first do you",
     "quick question",
     "one quick question",
     "one question first",
@@ -370,12 +401,33 @@ def _last_sentence(lower: str) -> str:
     return lower.strip()
 
 
+def _last_clause(lower: str) -> str:
+    """Return the last clause — comma-aware variant of ``_last_sentence``.
+
+    Splits on .!? + whitespace, em/en dashes, AND ", " so a trailing
+    scope question after a leading polite imperative ("Could you build
+    me X, but first do you think we need Y?") returns the trailing
+    clause. The polite-imperative suppression in
+    :func:`_is_discussion_question` uses this — without comma
+    splitting, the suppression silently swallows the trailing question.
+    """
+    parts = re.split(r"(?<=[.!?])\s+|\s+[—–-]{1,2}\s+|,\s+", lower.strip())
+    for p in reversed(parts):
+        s = p.strip()
+        if s:
+            return s
+    return lower.strip()
+
+
 def _is_discussion_question(lower: str) -> bool:
     """Composite: deferral-marker + question OR pure interrogative.
 
     Returns True when the user is asking about scope rather than
     directing a build. Polite-imperative builds ("can you build me X?")
-    short-circuit to False even though they end with "?".
+    short-circuit to False even though they end with "?" — but ONLY
+    when the polite imperative is the LAST clause. A trailing scope
+    question after a polite imperative ("could you build X, but first
+    do you think Y?") still triggers discussion.
 
     Sibling tests in ``test_loki_discussion_gate.py`` enumerate the
     accepted shapes — see that file for the full corpus.
@@ -386,8 +438,12 @@ def _is_discussion_question(lower: str) -> bool:
     if not lower:
         return False
 
-    # Polite imperatives always route to build, never discussion.
-    if _POLITE_IMPERATIVE_BUILD.search(lower):
+    # Polite imperatives in the LAST clause route to build, never
+    # discussion. Earlier-clause polite imperatives ("could you build
+    # me X, but first do you think Y?") fall through so the trailing
+    # scope question still gets caught.
+    last = _last_clause(lower)
+    if _POLITE_IMPERATIVE_BUILD.search(last):
         return False
 
     contains_q = "?" in lower
@@ -568,14 +624,14 @@ def _is_ambiguous(intent: IntentResult) -> bool:
     result wastes a full pipeline run (many seconds, many tokens).
     Cost asymmetry favors more LLM calls.
 
-    KNOWN GAPS: PR #495's benchmark showed the LLM catches a few
-    cases this heuristic misses — e.g. "Could you build me a CRM,
-    but first do you think we need user roles?" has only one phrase
-    signal (build_keyword) because ``is_discussion_question`` is
-    suppressed when polite-imperative also matches (by design — see
-    that function's body). Closing those gaps requires either
-    looser atomic regexes or text-level heuristics in this function;
-    out of scope for the initial Path A landing.
+    Five gaps from PR #498's benchmark were closed in the follow-up
+    by loosening atomic regexes rather than adding text awareness
+    here: "give me ... ideas" joined ``_SUGGESTION_PATTERNS``,
+    "but first" / "first do you" joined ``_DEFERRAL_PHRASES``,
+    polite-imperative suppression in ``_is_discussion_question``
+    moved to a last-clause check, and "yesterday's runs" joined
+    ``_AUDIT_RE``. Those rows now resolve to the correct verdict
+    via the regex's own vetoes — no LLM escalation needed.
     """
     phrase_signals = sum([
         intent.has_writer_verb,

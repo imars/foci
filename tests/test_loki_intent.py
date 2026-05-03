@@ -200,6 +200,14 @@ class TestAuditPhrase:
         "are these reports hallucinated",
         "is this report stale",
         "what did the researcher produce last time",
+        # Temporal-past phrasings — added with the
+        # polite-disc-004 benchmark gap fix. "Will you generate a
+        # report on yesterday's runs?" must register as audit so the
+        # runtime audit veto fires instead of a build dispatch.
+        "will you generate a report on yesterday's runs?",
+        "summarize today's outputs",
+        "what did last night's builds emit",
+        "this morning's reports look off",
     ])
     def test_positive(self, prompt):
         assert classify(prompt).has_audit_phrase is True
@@ -311,13 +319,26 @@ class TestDiscussionQuestion:
         ("Good ideas. Let's actually build a pomodoro timer with a "
          "task list. Before we start, what features would you put "
          "in v1 vs leave for later?"),
+        # "but first" deferral phrase — added with the discuss-003
+        # benchmark gap fix. Build verb + "but first" + "?" reads as
+        # "directing a build, but defer until the question is answered."
+        "build a CRM for dentists, but first — should it have multi-tenant?",
+        # Polite imperative + trailing scope question — added with
+        # the polite-disc-002/003 benchmark gap fix. Polite imperative
+        # in the LEADING clause no longer suppresses the discussion
+        # gate; only a polite imperative in the LAST clause does.
+        ("Could you build me a CRM, but first do you think we need "
+         "user roles?"),
+        "Would you make a habit tracker — what features should it have?",
     ])
     def test_positive(self, prompt):
         assert classify(prompt).is_discussion_question is True
 
     @pytest.mark.parametrize("prompt", [
-        # Polite imperatives override the discussion gate.
+        # Polite imperatives in the LAST clause still suppress.
         "can you build me a tetris clone?",
+        "could you create a todo app for me?",
+        "would you make a snake game?",
         # Imperative builds.
         "build me a tetris clone",
         # Bare affirmations.
@@ -334,6 +355,12 @@ class TestSuggestionSeeking:
         "what should I build today?",
         "got any ideas for an app?",
         "suggest something fun to build",
+        # "give me ... ideas" / "gimme ... ideas" — added with
+        # the suggest-001 benchmark gap fix. Imperative shape but
+        # asking for brainstorming, not directing a build.
+        "give me a few app ideas to build this weekend",
+        "gimme some project ideas",
+        "give us suggestions for the hackathon",
     ])
     def test_positive(self, prompt):
         assert classify(prompt).is_suggestion_seeking is True
@@ -409,6 +436,16 @@ class TestRuntimeWantsBuild:
         "rewrite the README",
         "write a release note",  # prose-only veto
         "fix the bug",  # iterative — needs prior build
+        # PR follow-up to #498: the five rows the hybrid heuristic
+        # missed on the live benchmark. Each one is now caught by
+        # widened atomic regexes — runtime_wants_build returns False
+        # without any LLM escalation.
+        "give me a few app ideas to build this weekend",  # suggest-001
+        "build a CRM for dentists, but first — should it have multi-tenant?",  # discuss-003
+        ("Could you build me a CRM, but first do you think we need "
+         "user roles?"),  # polite-disc-002
+        "Would you make a habit tracker — what features should it have?",  # polite-disc-003
+        "Will you generate a report on yesterday's runs?",  # polite-disc-004
     ])
     def test_negative_fresh(self, prompt):
         assert classify(prompt).runtime_wants_build() is False
@@ -521,21 +558,18 @@ class TestIsAmbiguous:
         assert intent.has_build_keyword and intent.is_suggestion_seeking
         assert _is_ambiguous(intent)
 
-    def test_polite_with_trailing_discussion_NOT_caught_by_heuristic(self):
-        """Documents a known gap (see _is_ambiguous docstring): polite
-        imperative + trailing discussion question isn't detectable here
-        because is_discussion_question short-circuits when polite
-        imperative is True. Closing this gap requires looser atomic
-        regexes — out of scope for the initial Path A landing.
+    def test_polite_with_trailing_discussion_caught_by_regex(self):
+        """The PR-#498 gap is now closed: polite imperative in the
+        LEADING clause + trailing scope question correctly registers
+        as discussion. ``runtime_wants_build`` returns False via the
+        discussion veto — no LLM escalation needed.
         """
         intent = classify(
             "Could you build me a CRM, but first do you think we need user roles?"
         )
-        assert intent.is_polite_imperative
-        assert not intent.is_discussion_question  # the suppression
-        # Phrase signals = 1 (just build_keyword) → not ambiguous by
-        # the multi-signal rule either.
-        assert not _is_ambiguous(intent)
+        assert intent.is_polite_imperative           # atomic flag still True
+        assert intent.is_discussion_question         # last-clause check now fires
+        assert intent.runtime_wants_build() is False  # discussion veto wins
 
     def test_clean_build_does_not_fire(self):
         intent = classify("build me a tetris clone")

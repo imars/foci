@@ -177,6 +177,13 @@ CORPUS: List[IntentCase] = [
     IntentCase("build-suggest-006",
                "build whatever you think is best",
                "build-suggestion", p_build=True),
+    IntentCase("build-suggest-007",
+               "give me a few app ideas to build this weekend",
+               "build-suggestion",
+               note="PR-#498 follow-up (suggest-001): 'give me ... ideas' "
+                    "joins _SUGGESTION_PATTERNS; build verb fires planner "
+                    "BUILD but runtime suggestion veto blocks dispatch",
+               p_build=True),
 
     # ── Discussion deferral: build verb + question + deferral phrase ───────
     # Canonical T2 prompt from the unruffled-franklin pomo4 E2E run.
@@ -205,6 +212,29 @@ CORPUS: List[IntentCase] = [
                 "should we leave for later iterations? Two short paragraphs."),
                "build-discussion",
                note="trailing length directive must not knock out detection",
+               p_build=True, r_discussion=True),
+    IntentCase("build-discuss-006",
+               "build a CRM for dentists, but first — should it have multi-tenant?",
+               "build-discussion",
+               note="PR-#498 follow-up (discuss-003): 'but first' joins "
+                    "_DEFERRAL_PHRASES; deferral + question fires the "
+                    "discussion gate even with a leading build verb",
+               p_build=True, r_discussion=True),
+    IntentCase("build-discuss-007",
+               ("Could you build me a CRM, but first do you think we "
+                "need user roles?"),
+               "build-discussion",
+               note="PR-#498 follow-up (polite-disc-002): polite imperative "
+                    "is no longer suppressed when it sits in a LEADING "
+                    "clause — the trailing scope question still triggers "
+                    "the discussion gate",
+               p_build=True, r_discussion=True),
+    IntentCase("build-discuss-008",
+               "Would you make a habit tracker — what features should it have?",
+               "build-discussion",
+               note="PR-#498 follow-up (polite-disc-003): em-dash splits "
+                    "the polite imperative off; trailing scope question "
+                    "matches the discussion-interrogative scan",
                p_build=True, r_discussion=True),
 
     # ── Polite-imperative builds: end with "?" but ARE build requests ──────
@@ -289,6 +319,14 @@ CORPUS: List[IntentCase] = [
                     "_wants_build catches this. Planner _BUILD_RE still "
                     "matches 'produce' (over-include is fine — the LLM "
                     "follows AUDIT_GUIDANCE which forbids dispatch).",
+               p_audit=True, p_build=True),
+    IntentCase("audit-007",
+               "Will you generate a report on yesterday's runs?",
+               "audit",
+               note="PR-#498 follow-up (polite-disc-004): "
+                    "\"yesterday's runs\" joins _AUDIT_RE; polite "
+                    "imperative + build verb 'generate' would otherwise "
+                    "force-dispatch, but the audit veto wins",
                p_audit=True, p_build=True),
 
     # ── Audit-negative: file-read prompts that USED to over-fire ──────────
