@@ -74,11 +74,18 @@ DEFAULT_CACHE_TTL_SECONDS: float = 300.0
 DEFAULT_CLOCK_SKEW_SECONDS: int = 60
 
 #: Algorithms we accept. `none` is excluded by construction (PyJWT
-#: refuses to verify it without explicit opt-in). RS256 + ES256 cover
-#: every major IdP; HS256 is intentionally absent — symmetric keys
-#: don't fit the JWKS distribution model and would weaken the
-#: deployment shape.
-DEFAULT_ALGORITHMS: tuple[str, ...] = ("RS256", "RS384", "RS512", "ES256", "ES384")
+#: refuses to verify it without explicit opt-in). RS* + ES* + PS*
+#: cover every major IdP; HS256 is intentionally absent — symmetric
+#: keys don't fit the JWKS distribution model and would weaken the
+#: deployment shape. PSS variants (`PS256`/`PS384`/`PS512`) are
+#: required because Auth0 and Okta increasingly default to RSA-PSS
+#: for newly provisioned tenants — without them, operators on those
+#: IdPs hit "The specified alg value is not allowed" on every request.
+DEFAULT_ALGORITHMS: tuple[str, ...] = (
+    "RS256", "RS384", "RS512",
+    "PS256", "PS384", "PS512",
+    "ES256", "ES384",
+)
 
 #: Per-fetch timeout for outbound JWKS / discovery requests. Inline on
 #: the validator's request path, so kept tight to bound tail latency.
