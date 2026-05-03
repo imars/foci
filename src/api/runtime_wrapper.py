@@ -19,19 +19,13 @@ import re as _re
 
 from src.runtime.pa_runtime import PARuntime
 from src.api.events import PipelineEvent, TaskEventBus, create_bus, remove_bus, _buses
-# Underscored privates from src.api.loki_planner are imported here
-# deliberately — the runtime's force-dispatch decision needs the planner's
-# intent classifiers to keep both sides aligned. A future consolidation
-# refactor will expose these via a public `intent` module (recommendation
-# #3 in PR #490's plan); for now, treat this import block as the seam.
-from src.api.loki_planner import (
-    plan as loki_plan,
-    LokiActionPlan,
-    _wants_build as _planner_wants_build,
-    _wants_audit as _planner_wants_audit,
-    _wants_schedule as _planner_wants_schedule,
-    _wants_writer as _planner_wants_writer,
+from src.api.loki_planner import plan as loki_plan, LokiActionPlan
+# Intent classification — single source of truth (replaces the
+# cross-module private imports this file used to do against
+# `loki_planner` for `_wants_*` helpers and AFFIRMATION_PHRASES).
+from src.api.intent import (
     AFFIRMATION_PHRASES as _PLANNER_AFFIRMATION_PHRASES,
+    classify as classify_intent,
 )
 from src.scheduler.engine import SchedulerEngine
 from src.scheduler.store import JobStore
@@ -50,324 +44,15 @@ def _extract_uid(task: str) -> str | None:
     return m.group(1) if m else None
 
 
-# ── Build-intent detection ──────────────────────────────────────────────────
-# Used by the proactivity override to decide whether a user message should
-# force run_pipeline=true. Kept at module scope so tests can exercise it
-# without spinning up an EventEmittingRuntime.
-#
-# Word-boundary regex (not substring `kw in lower`): the substring form
-# matched `write` inside `writer` and `rewrite`, force-dispatching the code
-# pipeline on prose/audit prompts. Surfaced by the L1 intent corpus
-# (PR #490). Word boundaries also let `train\s+model` work as a phrase
-# without needing a separate code path.
-
-_BUILD_KEYWORD_RE = _re.compile(
-    r"\b(?:"
-    r"build|create|produce|make|implement|generate|write|develop|"
-    r"code|output|pdf|script|app|program|file|upgrade|integrate|"
-    r"hot-swap|train\s+model|transformer"
-    r")\b",
-    _re.IGNORECASE,
-)
-
-# Only meaningful when the session already has prior build output — a bare
-# "fix" or "update" on a fresh session is usually conversational.
-_ITERATIVE_KEYWORD_RE = _re.compile(
-    r"\b(?:"
-    r"add|change|update|modify|refactor|"
-    r"fix|improve|redesign|restyle|remove|"
-    r"now|also|instead|swap|replace"
-    r")\b",
-    _re.IGNORECASE,
-)
-
-# Notification-style prompts ("let me know when X is done", "ping me
-# when build goes green", "remind me when the test fails") look temporal
-# but the user wants a notification, not an immediate code build. The
-# planner _wants_schedule fires correctly here; the runtime force-
-# dispatch should NOT, even when a build keyword appears in the
-# notification target ("the build", "the test"). Surfaced by the L1
-# intent corpus (PR #490) on "let me know when the build goes green".
-_NOTIFICATION_RE = _re.compile(
-    # `(?:know\s+)?` covers "let me know when X" — the most common form;
-    # without it the regex matched "let me when" (broken English) only.
-    r"\b(?:let|tell|notify|ping|alert|message|email|page)\s+"
-    r"(?:me|us)\s+(?:know\s+)?(?:when|once|after|if)\b",
-    _re.IGNORECASE,
-)
-
-# Suggestion-seeking phrasing: the user is asking what to build, not
-# describing what to build. Match these BEFORE the keyword check can win.
-_SUGGESTION_PATTERNS = (
-    # "what's a fun/cool/good ... (app|project|...)"
-    _re.compile(r"\bwhat'?s\s+a\s+(fun|cool|good|nice|neat|interesting|simple|quick)\b"),
-    # "what should/could/can/would I/we/you build|make|..."
-    _re.compile(
-        r"\bwhat\s+(should|could|can|would|do|shall)\s+"
-        r"(i|we|you|us|ya)\b.*\b"
-        r"(build|make|create|do|develop|code|produce|generate)\b"
-    ),
-    # "what to build|make|..."
-    _re.compile(r"\bwhat\s+to\s+(build|make|create|develop|code|produce|generate)\b"),
-    # "got any ideas", "have any ideas", "any ideas"
-    _re.compile(r"\b(got|have|any)\s+(any\s+)?ideas?\b"),
-    # "any suggestions"
-    _re.compile(r"\bany\s+suggestions?\b"),
-    # "suggest something / suggest a / suggest an"
-    _re.compile(r"\bsuggest\s+(something|anything|a|an)\b"),
-    # "recommend something / recommend a / recommend an"
-    _re.compile(r"\brecommend\s+(something|anything|a|an)\b"),
-    # "what kind/sort/type of X should we build"
-    _re.compile(r"\bwhat\s+(kind|sort|type)\s+of\b"),
-)
-
-# Vague targets — no concrete noun phrase behind a build verb.
-_VAGUE_TARGETS = (
-    _re.compile(r"\b(something|anything)\s+(fun|cool|interesting|nice|simple|random|neat|quick)\b"),
-    _re.compile(r"\bwhatever\s+(you|ya)\s+(think|want|like|prefer)\b"),
-)
-
-_GREETING_OPENER = _re.compile(
-    r"^\s*(?:hi|hello|hey|yo|sup|howdy|greetings|"
-    r"good\s+(?:morning|afternoon|evening))\b",
-    _re.IGNORECASE,
-)
-
-# A concrete target looks like "<build-verb> [me/us] a/an/the <noun>" or
-# a quoted/identifier target right after a build verb. We also accept
-# plural/bare noun phrases ("build tetris", "create todos").
-_CONCRETE_TARGET = _re.compile(
-    r"\b(build|make|create|generate|produce|write|develop|code|implement)\s+"
-    r"(?:me\s+|us\s+|you\s+)?"
-    r"(?:a|an|the|some|my|our|another|yet\s+another)?\s*"
-    r"[\w\-]{2,}",
-    _re.IGNORECASE,
-)
-
-
-def _wants_build(text: str, has_prior_build: bool = False) -> bool:
-    """Return True when ``text`` is a concrete build request.
-
-    The caller uses this to decide whether to force the full build
-    pipeline on top of whatever the planner LLM chose. Conservative by
-    design: a false negative means Loki chats (cheap), a false positive
-    means we dispatch the pipeline on an opener and waste a run.
-
-    Rejects:
-      - greeting-only openers with no concrete target
-      - suggestion-seeking phrasing ("what's a fun app to build?",
-        "got any ideas?", "what should we build today?")
-      - vague targets ("make something fun")
-      - audit prompts ("audit the writer drafts" — flow stays in chat)
-      - notification requests ("let me know when X is done")
-      - prose-only prompts ("write a release note" — planner routes to
-        the writer agent; runtime should not also dispatch the code
-        pipeline)
-
-    Accepts:
-      - "build me a tetris clone"
-      - "create a todo app with React"
-      - "make a CRM for dentists"
-      - on sessions with prior output, iterative edits ("fix the bug",
-        "add a dark mode toggle")
-    """
-    if not text:
-        return False
-    lower = text.lower().strip()
-
-    has_kw = bool(_BUILD_KEYWORD_RE.search(lower))
-    if not has_kw and has_prior_build:
-        has_kw = bool(_ITERATIVE_KEYWORD_RE.search(lower))
-    if not has_kw:
-        return False
-
-    # Veto order below is short-circuit-by-first-match. Each veto returns
-    # False immediately; later vetoes never run for a prompt the earlier
-    # ones caught. The order doesn't affect the result (any one match
-    # vetoes), but it controls which veto a debugger sees first when
-    # tracing a False return. Cheapest-and-most-common-first ordering:
-    # suggestion / vague phrasing → greeting → discussion-question →
-    # planner-intent vetoes (audit, notification, prose-only).
-
-    # Suggestion-seeking phrasing wins over any keyword match. The user
-    # is asking what to build, not telling us to build something.
-    for pat in _SUGGESTION_PATTERNS:
-        if pat.search(lower):
-            return False
-    for pat in _VAGUE_TARGETS:
-        if pat.search(lower):
-            return False
-
-    # Greeting openers only count as build requests when there's a
-    # concrete target attached — "hey, build me a tetris clone" is a
-    # build; "hi loki, what's a fun app to build?" is not.
-    if _GREETING_OPENER.search(lower) and not _CONCRETE_TARGET.search(lower):
-        return False
-
-    # Discussion/deferral prompts ("Let's build X. Before we start, what
-    # features would v1 have?") must stay in chat even though they match
-    # a build keyword — the user is explicitly deferring the build. See
-    # _is_discussion_question for the signals.
-    if _is_discussion_question(lower):
-        return False
-
-    # Planner-intent vetoes (PR #490 corpus surfaced these false
-    # positives). The runtime force-dispatch is for code-build intents
-    # only — audit / schedule-notification / pure-prose prompts have
-    # their own routing through the planner LLM and should not get the
-    # code pipeline force-dispatched on top.
-    #
-    # We pass the original ``text`` (not ``lower``) because the planner
-    # detectors do their own case-folding and some patterns expect the
-    # raw text shape.
-    if _planner_wants_audit(text):
-        return False
-    if _NOTIFICATION_RE.search(lower):
-        return False
-    if _planner_wants_writer(text) and not _planner_wants_build(text):
-        return False
-
-    return True
-
-
-# ── Discussion/question gate ────────────────────────────────────────────────
-# A mixed-intent prompt like
-#   "Let's actually build a pomodoro timer. Before we start, what features
-#    would you put in v1 vs leave for later?"
-# previously tripped both the build-keyword heuristic AND the planner LLM,
-# dispatching the full pipeline on what was plainly a discussion turn. Even
-# a bare "what features should v1 have?" leaked through because the planner
-# LLM sometimes hallucinates run_pipeline=true on any project-adjacent
-# question. The gate below lets both paths be vetoed by explicit defer/chat
-# signals — interrogative opener, trailing "?", or a "before we start"
-# deferral marker.
-
-_DEFERRAL_PHRASES = (
-    "before we start",
-    "before we build",
-    "before we begin",
-    "before we dive",
-    "before we jump",
-    "before we code",
-    "before we move on",
-    "before starting",
-    "before building",
-    "before you start",
-    "before you build",
-    "before jumping in",
-    "before diving in",
-    "first though,",
-    "first, though",
-    "quick question",
-    "one quick question",
-    "one question first",
-    "couple of questions",
-    "few questions first",
-)
-
-# Interrogative / speculative openers that flag a discussion question.
-# Matched against the *last sentence* of the prompt so "Let's build X.
-# What do you think?" still lands in discussion mode.
-_DISCUSSION_INTERROGATIVES = (
-    _re.compile(r"^\s*what\s+(features|options|colors|colours|names|things|parts|fields|pieces)\b"),
-    _re.compile(r"^\s*what\s+(should|could|would|might)\s+"),
-    _re.compile(r"^\s*what(?:['’]?s|\s+is)\s+(a\s+)?(sensible|reasonable|sane|good|smart|the)\b"),
-    _re.compile(r"^\s*which\s+"),
-    _re.compile(r"^\s*how\s+about\s+"),
-    _re.compile(r"^\s*should\s+we\s+"),
-    _re.compile(r"^\s*could\s+we\s+"),
-    _re.compile(r"^\s*would\s+(you|we)\s+"),
-    _re.compile(r"^\s*do\s+you\s+think\s+"),
-    _re.compile(r"^\s*what\s+do\s+you\s+think\b"),
-    _re.compile(r"^\s*thoughts\s+on\s+"),
-    _re.compile(r"^\s*any\s+thoughts\b"),
-)
-
-# Polite-imperative build requests ("can you build me a tetris?") must NOT
-# be treated as discussion even though they end with "?".
-_POLITE_IMPERATIVE_BUILD = _re.compile(
-    r"\b(can|could|will|would)\s+(you|ya|u)\s+"
-    r"(please\s+)?"
-    r"(build|make|create|generate|produce|write|develop|code|implement)\b",
-    _re.IGNORECASE,
-)
-
-
-def _last_sentence(lower: str) -> str:
-    """Return the last non-empty sentence/clause of ``lower``.
-
-    Split on ., !, ? and em/en dashes so "Let's build X. Before we start,
-    what features...?" returns "what features...?" for interrogative
-    matching. The trailing "?" is preserved.
-    """
-    parts = _re.split(r"(?<=[.!?])\s+|\s+[—–-]{1,2}\s+", lower.strip())
-    for p in reversed(parts):
-        s = p.strip()
-        if s:
-            return s
-    return lower.strip()
-
-
-def _is_discussion_question(text: str) -> bool:
-    """Return True when ``text`` is a discussion/planning question.
-
-    The canonical false-positive case is:
-      "Let's actually build a pomodoro timer with a task list. Before we
-       start, what features would you put in v1 vs leave for later?"
-    The user is explicitly deferring the build to talk through scope. The
-    planner should reply conversationally, not dispatch the pipeline.
-
-    Also catches bare interrogatives:
-      "what features should v1 have?"
-      "should we include a dark mode toggle?"
-      "which icon set do you recommend?"
-
-    And mixed prompts where the question is followed by a trailing
-    length/format directive:
-      "I want to build X. Before we start, what's a sensible v1 scope?
-       Two short paragraphs."
-    The trailing "Two short paragraphs." used to knock this out of
-    discussion mode because the prompt didn't end with "?". It now
-    matches via the deferral-plus-question-anywhere path.
-
-    Does NOT fire on polite-imperative build requests ("can you build me
-    a tetris clone?"), which are build intents despite containing "?".
-    """
-    if not text:
-        return False
-    lower = text.lower().strip()
-    if not lower:
-        return False
-
-    # Polite imperatives always route to build.
-    if _POLITE_IMPERATIVE_BUILD.search(lower):
-        return False
-
-    contains_q = "?" in lower
-    has_deferral = any(p in lower for p in _DEFERRAL_PHRASES)
-
-    # Deferral phrase + a question anywhere → discussion. Allows trailing
-    # directives ("Two short paragraphs.") to follow the question
-    # without knocking out detection.
-    if has_deferral and contains_q:
-        return True
-
-    if not contains_q:
-        return False
-
-    # Pure discussion question: any sentence in the prompt opens with a
-    # discussion interrogative. Scanning all sentences (not only the
-    # last) catches prompts that pin a length/format directive after
-    # the actual question.
-    sentences = _re.split(r"(?<=[.!?])\s+|\s+[—–-]{1,2}\s+", lower)
-    for s in sentences:
-        s = s.strip()
-        if not s:
-            continue
-        if any(pat.match(s) for pat in _DISCUSSION_INTERROGATIVES):
-            return True
-
-    return False
+# Intent-classification regexes (build keyword set, iterative keyword
+# set, notification phrasing, suggestion patterns, vague targets,
+# greeting opener, concrete target, discussion gate primitives) used to
+# live here. They moved to ``src.api.intent`` in the consolidation
+# refactor — call sites in this module use ``classify_intent(prompt)``
+# and read the resulting ``IntentResult.runtime_wants_build()`` /
+# ``.is_discussion_question`` etc. directly. ``_PHANTOM_COMPLETION_*``
+# below is intentionally excluded — that's reply analysis, not user
+# intent, and stays here.
 
 
 # ── Plan-review gate brief augmentation ─────────────────────────────────────
@@ -4359,12 +4044,15 @@ class EventEmittingRuntime(PARuntime):
                 # Check if this session has prior output — if so, iterative words trigger pipeline
                 mem = self._get_memory()
                 _has_prior_build = bool(mem.get(self._ctx_key("loki_last_source", session_id), ""))
-                # _wants_build filters out greeting openers and suggestion-seeking
-                # phrasing ("what's a fun app to build?") that used to trip the
-                # substring-only keyword check. An 11-turn E2E run was repeatedly
-                # pulled into build mode by casual chat before this tightening.
-                _has_build_kw = _wants_build(stripped, has_prior_build=_has_prior_build)
-                if _has_build_kw and _has_prior_build and not _BUILD_KEYWORD_RE.search(_lower):
+                # IntentResult.runtime_wants_build filters out greeting openers
+                # and suggestion-seeking phrasing ("what's a fun app to build?")
+                # that used to trip the substring-only keyword check. An
+                # 11-turn E2E run was repeatedly pulled into build mode by
+                # casual chat before this tightening.
+                _intent = classify_intent(stripped)
+                _has_build_kw = _intent.runtime_wants_build(
+                    has_prior_build=_has_prior_build)
+                if _has_build_kw and _has_prior_build and not _intent.has_build_keyword:
                     print(f"🔄 [Loki] Iterative keyword detected with prior build in session → treating as build request")
 
                 # ── Writing-intent detection + writer-routing enforcement ──
@@ -4510,25 +4198,26 @@ class EventEmittingRuntime(PARuntime):
                 # request (e.g. "amend it to also draft an op-ed") or the
                 # message looks like a chat divergence, leave it to the
                 # normal flow.
-                # Use the planner's _wants_build (matches build verbs AND bare
-                # affirmations like "yes" / "go" / "make it so"). The runtime's
-                # local _wants_build rejects bare affirmations on a fresh
-                # session because it has no prior build to anchor them to —
-                # but the gate already provides that anchor (the loki-owned
-                # todos), so the affirmation IS substantive in this context.
-                # `_existing_loki_todos` deliberately gates the post-confirm
-                # dispatch: if the user manually deleted their plan via the
-                # API between turn N (gate fired) and turn N+1 (this turn),
-                # an affirmation here doesn't auto-launch the pipeline —
-                # there's no plan to honor. The flag still gets cleared
-                # below, so the next turn flows normally and the LLM can
-                # decide whether to dispatch on its own merits.
+                # Use planner_wants_build (the permissive predicate — matches
+                # build verbs AND bare affirmations like "yes" / "go" / "make
+                # it so"). runtime_wants_build is too conservative on bare
+                # affirmations because it has no prior build to anchor them
+                # to — but the gate already provides that anchor (the
+                # loki-owned todos), so the affirmation IS substantive in
+                # this context. `_existing_loki_todos` deliberately gates
+                # the post-confirm dispatch: if the user manually deleted
+                # their plan via the API between turn N (gate fired) and
+                # turn N+1 (this turn), an affirmation here doesn't
+                # auto-launch the pipeline — there's no plan to honor. The
+                # flag still gets cleared below, so the next turn flows
+                # normally and the LLM can decide whether to dispatch on
+                # its own merits.
                 _post_gate_confirm = (
                     _plan_review_active_before
                     and not getattr(action_plan, "plan_review_pending", False)
                     and not _has_writer_action
                     and _existing_loki_todos
-                    and _planner_wants_build(stripped)
+                    and classify_intent(stripped).planner_wants_build
                 )
                 if _post_gate_confirm:
                     action_plan.run_pipeline = True
@@ -4580,7 +4269,7 @@ class EventEmittingRuntime(PARuntime):
                 # have?" — the user is clearly deferring the build to talk
                 # through scope. Run this AFTER proactive_override so the
                 # keyword heuristic gets vetoed too.
-                _is_discussion = _is_discussion_question(stripped)
+                _is_discussion = classify_intent(stripped).is_discussion_question
                 if _is_discussion:
                     if action_plan.run_pipeline or proactive_override:
                         print(

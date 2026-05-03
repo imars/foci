@@ -19,6 +19,7 @@ from unittest.mock import patch
 import pytest
 
 from src.api import loki_planner
+from src.api.intent import classify as classify_intent
 from src.api.loki_planner import (
     AUDIT_GUIDANCE,
     BUILD_GUIDANCE,
@@ -30,8 +31,14 @@ from src.api.loki_planner import (
     _build_context,
     _compose_prompt,
     _parse_plan,
-    _wants_audit,
 )
+
+
+def _wants_audit(prompt: str) -> bool:
+    """Local shim for the legacy detector — delegates to intent.classify.
+    Kept so the audit-detector tests below stay readable; intent.py is
+    the source of truth for the regex itself."""
+    return classify_intent(prompt).has_audit_phrase
 
 
 # ─── Detector ───────────────────────────────────────────────────────────────

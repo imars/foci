@@ -417,72 +417,15 @@ class TestRuntimeWantsBuild:
 
 
 # ──────────────────────────────────────────────────────────────────────────
-# Parity with the legacy detectors (deleted in commit 2)
+# Module invariants
 # ──────────────────────────────────────────────────────────────────────────
 #
-# These tests prove `intent.classify()` is a behavior-equivalent
-# superset of the legacy detectors before the migration commit removes
-# them. The L1 intent corpus rows are the canonical inputs — for each
-# row, the new predicates must match the legacy ones bit-for-bit.
-
-
-def _legacy_outputs(prompt: str, has_prior_build: bool):
-    """Run the legacy detectors. Imported lazily so the parity tests
-    can be removed in the migration commit without import errors when
-    the legacy entry points are gone."""
-    from src.api import loki_planner as lp
-    from src.api.runtime_wrapper import (
-        _wants_build as rt_wants_build,
-        _is_discussion_question,
-    )
-    return {
-        "p_writer": lp._wants_writer(prompt),
-        "p_build": lp._wants_build(prompt),
-        "p_schedule": lp._wants_schedule(prompt),
-        "p_audit": lp._wants_audit(prompt),
-        "p_diagnostic": lp._wants_diagnostic(prompt),
-        "r_build": rt_wants_build(prompt, has_prior_build=has_prior_build),
-        "r_discussion": _is_discussion_question(prompt),
-    }
-
-
-def _new_outputs(prompt: str, has_prior_build: bool):
-    r = classify(prompt)
-    return {
-        "p_writer": r.has_writer_verb,
-        "p_build": r.planner_wants_build,
-        "p_schedule": r.has_schedule_phrase,
-        "p_audit": r.has_audit_phrase,
-        "p_diagnostic": r.has_diagnostic_phrase,
-        "r_build": r.runtime_wants_build(has_prior_build=has_prior_build),
-        "r_discussion": r.is_discussion_question,
-    }
-
-
-def test_parity_with_legacy_for_corpus_rows():
-    """Every L1 intent corpus row produces identical new vs legacy
-    outputs. The corpus is the canonical input set; this test is the
-    bridge that lets commit 2 delete the legacy entry points safely."""
-    from tests.test_loki_l1_intent_corpus import CORPUS
-
-    drift = []
-    for case in CORPUS:
-        legacy = _legacy_outputs(case.prompt, case.has_prior_build)
-        new = _new_outputs(case.prompt, case.has_prior_build)
-        if legacy != new:
-            deltas = {k: (new[k], legacy[k])
-                      for k in legacy if new[k] != legacy[k]}
-            drift.append((case.id, case.prompt, deltas))
-
-    if drift:
-        pretty = "\n".join(
-            f"  {cid}: {prompt!r}\n    delta (new, legacy): {d}"
-            for cid, prompt, d in drift
-        )
-        pytest.fail(
-            f"intent.classify() diverges from legacy on {len(drift)} "
-            f"corpus rows:\n{pretty}"
-        )
+# The parity-with-legacy test that lived here in commit 1 (which compared
+# new outputs against the soon-to-be-deleted legacy detectors) was
+# removed at commit 2 — the legacy entry points no longer exist. The L1
+# intent corpus at tests/test_loki_l1_intent_corpus.py is now the
+# canonical end-to-end behavior contract; the unit tests above cover
+# each atomic signal in isolation.
 
 
 def test_affirmation_phrases_set_re_exported():

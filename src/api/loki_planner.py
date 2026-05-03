@@ -7,6 +7,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Dict, Any, Optional, Tuple
 
+# Intent classification — single source of truth for atomic prompt
+# signals + computed predicates. Replaces the seven scattered regex
+# globals + five `_wants_*` helpers this module used to host.
+from src.api.intent import (
+    AFFIRMATION_PHRASES,
+    IntentResult,
+    classify as classify_intent,
+)
+
 
 @dataclass
 class LokiActionPlan:
@@ -460,106 +469,17 @@ def _wants_plan_confirmation(user_prompt: str,
         return False
     if not _active_loki_todos(loki_todos):
         return False
-    return _wants_build(user_prompt)
+    return classify_intent(user_prompt).planner_wants_build
 
 
-def _wants_audit(user_prompt: str) -> bool:
-    """Detect audit/investigation intent (inspecting past on-disk output).
-
-    Triggers AUDIT_GUIDANCE and the larger tool-results cap. Lean toward
-    over-inclusion — false positives just add prompt tokens, false
-    negatives keep us in the failure mode where Loki dispatches the very
-    agent it's supposed to be inspecting.
-    """
-    return bool(_AUDIT_RE.search(user_prompt or ""))
-
-
-_AUDIT_RE = re.compile(
-    # Tightened 2026-04-29 after the valhalla.md regression: dropped
-    # `look at`, `check`, `examine`, `review`, `inspect` because they
-    # fired on file-read + plan prompts ("Please take a look at
-    # docs/design/valhalla.md and form a plan to complete it") and
-    # biased the LLM toward AUDIT_GUIDANCE's example patterns
-    # (out/**/research_reports/*.yaml) instead of the file the user
-    # actually named. Audit triggers should be EXPLICIT: an audit verb
-    # ("audit", "scan") OR an audit-shape phrase ("recent reports",
-    # "researcher's reports", "past output", "are X hallucinated").
-    # File-read prompts continue to flow through the standard Lookups
-    # section in CORE_PROMPT.
-    r"\b(audit|scan|"
-    r"hallucinat|hallucination|hallucinated|drift|drifted|stale|"
-    r"is\s+(?:this|that|it)\s+(?:correct|right|accurate|true)|"
-    r"are\s+(?:the|these|those)\s+\w+\s+(?:hallucinated|wrong|right|"
-    r"accurate|correct|stale)|"
-    r"recent\s+(?:research\s+)?reports?|past\s+(?:research|reports?|"
-    r"output|builds?|drafts?)|"
-    r"researcher'?s?\s+reports?|prior\s+(?:reports?|output|builds?)|"
-    r"what\s+did\s+(?:the\s+)?(?:researcher|writer|coder|architect)"
-    r"\s+(?:produce|generate|find|do))\b",
-    re.IGNORECASE,
-)
-
-
-# Heuristic detectors. Lean toward over-inclusion: a wrongly-included
-# section adds tokens but won't break behavior; a wrongly-omitted section
-# removes guidance the LLM may need.
-_PROSE_RE = re.compile(
-    r"\b(write|writing|draft|drafting|compose|publish|post|edit|rewrite|"
-    r"article|op[-\s]?ed|essay|letter|email body|announcement|"
-    r"release notes?|readme|prose|blog|story|poem|memo|copy|dispatch|"
-    r"editorial|showcase|about[-\s]?page|commit message)\b",
-    re.IGNORECASE,
-)
-
-_BUILD_RE = re.compile(
-    r"\b(build|create|make|produce|generate|implement|construct|develop|"
-    r"script|app|application|tool|simulation|pdf|spreadsheet|dashboard|"
-    r"prototype|run the pipeline|do it|go ahead|proceed|begin|start|"
-    r"continue|engage|let'?s (?:go|do|build|build it)|yes\s+(?:please|go)?|"
-    r"make it so|you decide|your choice|whatever you (?:think|prefer))\b",
-    re.IGNORECASE,
-)
-
-_TEMPORAL_RE = re.compile(
-    r"\b(every\s+\d+|every\s+(?:morning|evening|afternoon|night|day|week|"
-    r"month|monday|tuesday|wednesday|thursday|friday|saturday|sunday|"
-    r"hour|minute|second)|tomorrow|tonight|daily|weekly|monthly|hourly|"
-    r"nightly|in\s+\d+\s+(?:second|minute|hour|day|week|month|year)s?|"
-    r"at\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)?|cron|schedule|recurring|"
-    r"remind|notify\s+me\s+when|let\s+me\s+know\s+when|@daily|@hourly|"
-    r"@weekly|@monthly)\b",
-    re.IGNORECASE,
-)
-
-# Short affirmations like "yes", "go", "do it" — typically confirm a
-# build the user proposed earlier. Include BUILD_GUIDANCE for these even
-# when no build verb appears.
-#
-# AFFIRMATION_PHRASES: canonical set used both by the regex below (for
-# free-form prompt detection) and by the runtime's brief-augmentation
-# helper (which tests for exact-match bare-affirmation noise to skip
-# echoing back as trailing context). Keep both in sync via this set.
-AFFIRMATION_PHRASES = frozenset({
-    "yes", "yep", "yeah", "ok", "okay", "sure", "go", "do it",
-    "sounds good", "let's go", "lets go", "proceed", "continue",
-    "make it so",
-})
-_AFFIRMATION_RE = re.compile(
-    r"^\s*(yes|yep|yeah|ok|okay|sure|go|do it|sounds good|let'?s go|"
-    r"proceed|continue|make it so)\s*[.!]*\s*$",
-    re.IGNORECASE,
-)
-
-_DIAGNOSTIC_RE = re.compile(
-    # Plurals: 'metrics' / 'reflections' / 'monitors' / 'signals' are all
-    # natural noun forms that match real diagnostic prompts. \bmetric\b
-    # alone missed "show me the metrics" — surfaced by the L1 intent
-    # corpus (PR #490).
-    r"\b(health|status|metrics?|diagnos|reflections?|monitors?|signals?|observ|"
-    r"system\s+(?:state|health|status)|how\s+(?:is|are)\s+(?:the|loki|"
-    r"the\s+system)|why\s+did|what\s+went\s+wrong|debug|investigate)\b",
-    re.IGNORECASE,
-)
+# Atomic intent regexes (`_PROSE_RE`, `_BUILD_RE`, `_TEMPORAL_RE`,
+# `_AFFIRMATION_RE`, `_DIAGNOSTIC_RE`, `_AUDIT_RE`) and their
+# corresponding `_wants_*` helpers used to live here. They moved to
+# `src.api.intent` in the consolidation refactor — call sites in this
+# module use ``classify_intent(prompt)`` and read the resulting
+# ``IntentResult`` fields directly. ``AFFIRMATION_PHRASES`` is
+# re-exported from ``intent`` at the top of this file for callers that
+# import it from this module's surface.
 
 # Developer-shaped intent. Lean toward inclusion: a wrongly-shown
 # DEVELOPER_GUIDANCE block costs tokens; a wrongly-omitted one removes
@@ -648,27 +568,6 @@ def _render_skill_catalogue() -> str:
 _HIGH_IMPACT_REFLECTION_CATEGORIES = {"recurring_failure", "model_issue"}
 
 
-def _wants_writer(user_prompt: str) -> bool:
-    return bool(_PROSE_RE.search(user_prompt or ""))
-
-
-def _wants_build(user_prompt: str) -> bool:
-    txt = user_prompt or ""
-    if _BUILD_RE.search(txt):
-        return True
-    if _AFFIRMATION_RE.match(txt):
-        return True
-    return False
-
-
-def _wants_schedule(user_prompt: str) -> bool:
-    return bool(_TEMPORAL_RE.search(user_prompt or ""))
-
-
-def _wants_diagnostic(user_prompt: str) -> bool:
-    return bool(_DIAGNOSTIC_RE.search(user_prompt or ""))
-
-
 def _should_include_reflections(user_prompt: str, reflections: list) -> bool:
     """Decide whether to surface reflections in the prompt this turn.
 
@@ -685,7 +584,8 @@ def _should_include_reflections(user_prompt: str, reflections: list) -> bool:
         return False
     if any(r.category in _HIGH_IMPACT_REFLECTION_CATEGORIES for r in active):
         return True
-    return _wants_build(user_prompt) or _wants_diagnostic(user_prompt)
+    intent = classify_intent(user_prompt)
+    return intent.planner_wants_build or intent.has_diagnostic_phrase
 
 
 def _has_active_reflections(context: str) -> bool:
@@ -755,7 +655,11 @@ def _compose_prompt(user_prompt: str, context: str, proactivity: int,
         _has_a2a_peer_envelope(context)
         or _has_a2a_peer_envelope(user_prompt)
     )
-    if _wants_writer(user_prompt):
+    # One classify() per call — atomic signals re-read across the
+    # section gates below. Cheap pure-regex pass; saves five separate
+    # walks of the prompt vs the legacy `_wants_*` helpers.
+    intent = classify_intent(user_prompt)
+    if intent.has_writer_verb:
         parts.append(WRITER_GUIDANCE)
     if _wants_developer(user_prompt):
         # Render the live skill catalogue. Held outside the f-string
@@ -772,13 +676,13 @@ def _compose_prompt(user_prompt: str, context: str, proactivity: int,
         parts.append(PLAN_CONFIRMATION_GUIDANCE.format(
             todos_block=_format_loki_todos_block(active),
         ))
-    elif _wants_build(user_prompt):
+    elif intent.planner_wants_build:
         parts.append(BUILD_GUIDANCE)
         if _has_packages_listed(context):
             parts.append(PACKAGES_HINT)
-    if _wants_schedule(user_prompt):
+    if intent.has_schedule_phrase:
         parts.append(SCHEDULE_GUIDANCE)
-    if _wants_audit(user_prompt):
+    if intent.has_audit_phrase:
         parts.append(AUDIT_GUIDANCE)
     if _has_active_reflections(context):
         parts.append(REFLECTIONS_HINT)
@@ -1374,7 +1278,7 @@ def _select_max_rounds(user_prompt: str) -> Tuple[int, int]:
         without being truncated mid-paragraph — the chop hides the
         very pattern an audit is looking for.
     """
-    if _wants_audit(user_prompt):
+    if classify_intent(user_prompt).has_audit_phrase:
         return (3, _MAX_TOOL_RESULTS_CHARS_AUDIT)
     return (MAX_LOOKUP_ROUNDS, _MAX_TOOL_RESULTS_CHARS)
 
@@ -1444,7 +1348,7 @@ def _run_lookup_loop(
     from src.api import loki_tools
     tool_results: List[Dict[str, Any]] = []
     last_plan: Optional[LokiActionPlan] = None
-    audit_turn = _wants_audit(user_prompt)
+    audit_turn = classify_intent(user_prompt).has_audit_phrase
 
     for round_idx in range(max_rounds + 1):
         is_final_round = (round_idx == max_rounds)
