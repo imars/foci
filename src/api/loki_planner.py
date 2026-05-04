@@ -88,10 +88,10 @@ class LokiActionPlan:
 
 
 # Cap on how many lookup rounds the planner can chain before being forced
-# to produce a final reply. 2 is enough for "look once, then answer" plus
-# a follow-up if needed; higher would invite latency blowups on the local
-# L1 LLM.
-MAX_LOOKUP_ROUNDS = 2
+# to produce a final reply. 4 allows glob → read (×3 parallel) → answer,
+# which is the typical audit / edit flow without sacrificing responsiveness.
+# Audit turns get a further bump via _select_max_rounds (see below).
+MAX_LOOKUP_ROUNDS = 4
 
 
 # Persona preamble — prepended to the composed prompt at plan() time. The
@@ -256,8 +256,10 @@ Lookups (read-only project inspection — PREFER over agents for local files):
 - READ-BEFORE-PLAN: when the user names a specific file path AND asks you to "form a plan", "complete", "finish", "extend", "build from", "implement from", or otherwise ACT on that file's content — emit a read_file lookup FIRST, in round 0. Do NOT dispatch agents, do NOT set run_pipeline=true, do NOT propose todos until you've actually read the file. Planning a build from a filename alone hallucinates the brief and the downstream agents waste a full pipeline cycle on a fictional spec.
 - Inspecting PAST AGENT OUTPUT — research reports (`out/**/research_reports/*.yaml`), built artefacts (`out/<slug>/v*/`), prior writer drafts, manifests, transcripts — is a lookup task, NOT an agent dispatch. Use glob to enumerate (`{{"tool":"glob","args":{{"pattern":"out/**/research_reports/*.yaml"}}}}`), then read_file the most recent ones. Auditing the researcher's quality by dispatching the researcher is a circular trap that hides the very hallucinations you're trying to find.
 - read_file ALWAYS returns total_lines in the result, so for line-count questions you do NOT need to read the whole file — `max_lines: 5` is enough. Do not re-read a file you've already seen this turn; trust total_lines.
+- For large files, use `offset` to page: read_file with offset=500 starts at line 500. Each read returns up to 500 lines.
 - Tools:
   * read_file: {{"tool": "read_file", "args": {{"path": "src/api/loki_planner.py", "max_lines": 50}}}}
+  * read_file (paged): {{"tool": "read_file", "args": {{"path": "src/api/loki_planner.py", "offset": 200, "max_lines": 100}}}}
   * grep:     {{"tool": "grep",      "args": {{"pattern": "MAX_LOOKUP_ROUNDS", "path": "src"}}}}
   * glob:     {{"tool": "glob",      "args": {{"pattern": "tests/test_loki_*.py"}}}}
   * list_dir: {{"tool": "list_dir",  "args": {{"path": "config/meta"}}}}

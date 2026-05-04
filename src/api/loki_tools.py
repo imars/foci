@@ -26,8 +26,8 @@ from typing import Any, Dict, List, Optional
 
 # Hard caps — the local L1 LLM can over-request, so the runtime enforces
 # limits regardless of what arguments come back from the planner.
-MAX_READ_LINES = 200
-MAX_GREP_MATCHES = 50
+MAX_READ_LINES = 500
+MAX_GREP_MATCHES = 100
 MAX_GLOB_PATHS = 100
 MAX_LIST_ENTRIES = 100
 SUBPROCESS_TIMEOUT_S = 3.0
@@ -76,13 +76,17 @@ def _scope(path: str) -> Optional[Path]:
         return None
 
 
-def read_file(path: str, max_lines: int = MAX_READ_LINES) -> Dict[str, Any]:
+def read_file(path: str, max_lines: int = MAX_READ_LINES,
+              offset: int = 0) -> Dict[str, Any]:
     """Read a text file.
 
     Always returns `total_lines` so the planner can answer line-count
-    questions without re-reading; `lines` holds the first `max_lines`
-    (capped at MAX_READ_LINES) and `truncated` flags whether content
-    was elided.
+    questions without re-reading; `lines` holds `max_lines` lines
+    starting at `offset` (0-based, capped at MAX_READ_LINES) and
+    `truncated` flags whether content was elided.
+
+    Use `offset` to page through large files across lookup rounds
+    without re-reading the beginning.
     """
     target = _scope(path)
     if target is None:
@@ -92,19 +96,21 @@ def read_file(path: str, max_lines: int = MAX_READ_LINES) -> Dict[str, Any]:
     if not target.is_file():
         return {"error": f"path '{path}' is not a file"}
     cap = min(max_lines, MAX_READ_LINES)
+    offset = max(0, int(offset))
     try:
         lines: List[str] = []
         total = 0
         with target.open("r", encoding="utf-8", errors="replace") as fh:
             for i, line in enumerate(fh):
                 total += 1
-                if i < cap:
+                if offset <= i < offset + cap:
                     lines.append(line.rstrip("\n"))
         return {
             "path": str(target.relative_to(_project_root())),
+            "offset": offset,
             "lines": lines,
             "total_lines": total,
-            "truncated": total > cap,
+            "truncated": (offset + cap) < total,
         }
     except Exception as exc:
         return {"error": f"read failed: {type(exc).__name__}: {exc}"}
