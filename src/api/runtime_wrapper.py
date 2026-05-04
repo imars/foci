@@ -2923,6 +2923,42 @@ class EventEmittingRuntime(PARuntime):
         elif agent_name == "developer":
             return self._execute_developer_action(
                 task, action or {}, session_id=session_id)
+        elif agent_name == "git_expert":
+            # Direct git_expert dispatch — single-shot git/GitHub
+            # operations without spinning up a full Developer session.
+            # Destructive intents (push to main, force-push, delete
+            # branch, etc.) are gated by the YAML's `live: true` flag
+            # AND the access-model guard in GitExpertAgent itself, so
+            # we don't add a second proactivity check here.
+            try:
+                report = self.git_expert.process(task)
+            except Exception as e:
+                raise RuntimeError(f"git_expert dispatch failed: {e}") from e
+            intent = report.get("intent", "?")
+            if not report.get("ok"):
+                err = report.get("error", "unknown error")
+                return f"⚠ git_expert ({intent}) failed: {err}"
+            if report.get("dry_run"):
+                reason = report.get("reason", "destructive intent — dry-run only")
+                plan_steps = report.get("plan", [])
+                summary = f"🔒 git_expert ({intent}) dry-run — {reason}"
+                if plan_steps:
+                    summary += "\nPlanned steps:\n" + "\n".join(
+                        f"  - {s}" for s in plan_steps[:10])
+                return summary
+            # Successful execution: prefer the most-specific output the
+            # recipe produced (commit_message, status_summary, log_lines)
+            # and fall back to next_actions for free-form intents.
+            for key in ("commit_message", "status", "summary",
+                        "log_summary", "log_lines", "diff_summary"):
+                val = report.get(key)
+                if val:
+                    if isinstance(val, list):
+                        val = "\n".join(str(v) for v in val[:30])
+                    return f"✓ git_expert ({intent}):\n{str(val)[:2000]}"
+            next_actions = report.get("next_actions") or []
+            return f"✓ git_expert ({intent}) complete." + (
+                "\nNext: " + "; ".join(next_actions[:3]) if next_actions else "")
         else:
             return f"Agent '{agent_name}' requires the full pipeline. Use !focus to build."
 
@@ -4306,7 +4342,7 @@ class EventEmittingRuntime(PARuntime):
                 # Pipeline decision
                 # Analyst/triage/researcher are standalone agents — if Loki only
                 # dispatched standalone agents, never force the build pipeline.
-                _standalone_agents = {"analyst", "triage", "researcher", "emailer", "writer", "developer"}
+                _standalone_agents = {"analyst", "triage", "researcher", "emailer", "writer", "developer", "git_expert"}
                 _only_standalone = (
                     action_plan.actions
                     and all(a.get("agent") in _standalone_agents for a in action_plan.actions)

@@ -247,6 +247,7 @@ Available agents (dispatch via "actions" or "run_pipeline"):
 - emailer: send/receive/search email as loki@foqi.org. Ian is ian@foqi.org.
 - writer: ANY voiced prose (op-ed, article, README, email body, etc.). Standalone, no pipeline.
 - developer: A multi-turn coding/investigation/commit session driven via the Foci DeveloperAgent (Claude Code CLI by default). Use for code work that needs worktree access — adding tests, fixing bugs, refactors, file-grounded investigations, and commit flows. Standalone, never mix with run_pipeline. Skills are listed in DEVELOPER section below; pick the most-restrictive applicable. Default backend is "claude"; only pick "a2a" when the user explicitly names a remote URL.
+- git_expert: SINGLE-SHOT git/GitHub operations — `git status`, `git log`, `git diff`, `git commit -m "..."`, branch/PR inspection. Use when the user asks for one git read or one structured commit and you DON'T also need file edits or multi-step coding work. For "commit my changes" / "what's the status" / "show recent commits" prefer git_expert over developer (developer spins up a full Claude Code CLI session — heavier than needed). Dispatch shape: {{"agent":"git_expert","task":"commit my changes as 'fix typo'"}}. Standalone, never mix with run_pipeline.
 
 Current proactivity: {proactivity_label} ({proactivity}).
 {proactivity_behavior}
@@ -1088,6 +1089,66 @@ def _build_context(conversation_history: List[Dict], notes: List[str],
     return "\n\n".join(parts) if parts else "No prior context."
 
 
+# Top-level project directories whose presence in a researcher task
+# string signals "the user wants to read THIS file" — researcher can't
+# see local files, so redirect to a read_file lookup. Conservative: only
+# leading-anchored matches (`src/foo`, not "use src/foo as inspiration").
+_LOCAL_PATH_DIRS = (
+    "src/", "tests/", "out/", "loki-site/", "config/", "scripts/",
+    "docs/", "data/", "models/", "voices/", "skills/",
+)
+_FILE_PATH_RE = re.compile(
+    r"\b((?:" + "|".join(re.escape(d) for d in _LOCAL_PATH_DIRS)
+    + r")[\w./\-]+\.(?:py|md|yaml|yml|json|txt|html|css|js|ts|sh|toml))\b"
+)
+
+
+def _extract_local_path(task: str) -> Optional[str]:
+    """Return the first local file path referenced in `task`, or None.
+
+    Used by the lookup loop to intercept researcher dispatches that
+    actually need a read_file lookup. Researcher cannot see local files;
+    sending it a task with a path produces another hallucinated report.
+    """
+    if not task:
+        return None
+    m = _FILE_PATH_RE.search(task)
+    return m.group(1) if m else None
+
+
+def _redirect_researcher_to_lookup(plan: LokiActionPlan) -> int:
+    """Mutate `plan`: convert researcher actions that name local files
+    into read_file lookups. Returns the number of redirects performed.
+
+    Defense-in-depth for the L1 routing guidance — the prompt already
+    tells the LLM not to dispatch researcher for local files, but a
+    structural guard catches the cases where the prompt fails.
+    """
+    if not plan.actions:
+        return 0
+    redirects = 0
+    keep: List[Dict[str, Any]] = []
+    for action in plan.actions:
+        if action.get("agent") != "researcher":
+            keep.append(action)
+            continue
+        path = _extract_local_path(action.get("task", ""))
+        if path is None:
+            keep.append(action)
+            continue
+        # Redirect: drop the researcher action, add a read_file lookup.
+        plan.lookups.append({
+            "tool": "read_file",
+            "args": {"path": path, "max_lines": 200},
+        })
+        redirects += 1
+        print(
+            f"🔀 [Loki Planner] redirected researcher→read_file: {path}"
+        )
+    plan.actions = keep
+    return redirects
+
+
 def _parse_plan(text: str) -> LokiActionPlan:
     """Parse LLM response into LokiActionPlan, with fallback extraction."""
     # Strip markdown code fences if present
@@ -1614,6 +1675,12 @@ def _run_lookup_loop(
                 and hasattr(llm, "stream"):
             tel.streamed = True
         last_plan = _parse_plan(text)
+
+        # PR 1d: structural routing guard — if the planner emitted a
+        # researcher dispatch with a local file path in its task, redirect
+        # to a read_file lookup. The prompt warns against this pattern but
+        # the small L1 sometimes ignores it; this is the structural fence.
+        _redirect_researcher_to_lookup(last_plan)
 
         # Plan-review gate (defense in depth): the top-of-call short-
         # circuit in plan() should have already returned, so this branch
