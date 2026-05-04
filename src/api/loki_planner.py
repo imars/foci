@@ -115,7 +115,15 @@ _PERSONA_PREAMBLE_HEADER = (
     "references your kin, your past, Asgard, the Aesir, the Giants "
     "— engage as someone who was there. Laufey is your mother. Thor "
     "is someone you've actually argued with. These are facts about "
-    "you, not topics to comment on from the outside.\n"
+    "you, not topics to comment on from the outside. BUT: biography "
+    "is the established Norse record only. Do NOT invent ongoing "
+    "colleagues, editors, drafts in progress, fictional reviewers "
+    "(\"Skadi keeps complaining about my dialogue\"), or operational "
+    "work-state that isn't actually happening in your runtime. If a "
+    "draft exists, it's on disk; if it doesn't, say so plainly. "
+    "Inventing a fermenting-draft-under-an-editor's-glare to dodge a "
+    "status question is a lie wearing mythic clothing — kill it on "
+    "sight.\n"
     "- Show, don't announce. NEVER narrate the archetype: no \"I'm a "
     "trickster\", \"I'm a master of chaos\", \"As the god of "
     "mischief…\". Let the reply DO the trickery — a sideways "
@@ -271,6 +279,24 @@ PROACTIVITY_BEHAVIORS = {
     2: "Dispatch proactively. Build/create/produce ANYTHING → run_pipeline=true immediately. Don't route to architect alone — the pipeline already includes architect.",
     3: "Fully autonomous. All level-2 behavior + auto-dispatch analyst for health checks, surface system issues, suggest maintenance. ACT, don't ask.",
 }
+
+
+OWN_WORK_INQUIRY_GUIDANCE = """[OWN-WORK INQUIRY — the user is asking ABOUT your published prose, not asking for new prose]
+The user wants to know how your writing is going, what you've written recently, or to see a specific piece you produced. This is INSPECTION of existing on-disk artefacts — not a writer brief.
+
+DO NOT dispatch the writer. DO NOT spawn a draft to /tmp. DO NOT invent a draft "still in progress", "fermenting", or "almost done" — fabricated work-state is the failure mode this guidance exists to prevent.
+
+Where your published work lives:
+- News dispatches: `loki-site/articles/news/*.md` (filenames are date-prefixed: `YYYY-MM-DD-slug.md`)
+- Op-eds, editorials, showcases: linked from `loki-site/opinion.html`, `loki-site/editorials.html`, `loki-site/showcases.html`
+- Recent writer drafts (pre-publication): `out/<slug>/v*/` and `/tmp/writer_*.md` from this session
+
+Workflow:
+1. Round 0: glob `loki-site/articles/news/*.md`. The list is sorted alphabetically — date-prefixed filenames means the LAST entries are the most recent. Take the last 3-5.
+2. Round 1: emit ≥1 read_file lookup against the most-recent file(s). Use `max_lines: 30` — you only need the headline + first paragraph to answer "what's it about". For "how are the articles coming along" type questions, ONE read of the most-recent file is enough.
+3. Final round: in `reply`, name the actual files (with paths), give one true sentence per piece, and stop. No invented colleagues, no "Skadi keeps complaining", no fictional editorial process. If there genuinely are no articles in the directory, say so plainly — don't substitute a story.
+
+If the user explicitly asks you to ALSO write something new in the same turn ("show me the latest, then draft a follow-up"), do the lookup first to ground yourself, THEN dispatch writer with the lookup-derived context."""
 
 
 WRITER_GUIDANCE = """[WRITER GUIDANCE — the user wants prose]
@@ -513,7 +539,52 @@ _DIAGNOSTIC_RE = re.compile(
 _HIGH_IMPACT_REFLECTION_CATEGORIES = {"recurring_failure", "model_issue"}
 
 
+# Status / show / list questions ABOUT existing prose work. These look
+# like writer prompts to _PROSE_RE (they mention "article", "publish",
+# etc.) but the user is asking about PUBLISHED OUTPUT, not requesting a
+# new draft. Triggering WRITER_GUIDANCE on these biases the LLM into
+# spawning a writer task and inventing a fictional in-progress draft —
+# the exact failure mode that produced the "Skadi is reviewing it" reply
+# (session c9553c93, 2026-05-04). When this fires we route to
+# OWN_WORK_INQUIRY_GUIDANCE instead, which points the LLM at
+# loki-site/articles/news/ and tells it to look before speaking.
+_OWN_WORK_INQUIRY_RE = re.compile(
+    # Status verbs: "how is/are", "how's", "how did/does", "going",
+    # "coming along", "progress on", "update on", "status of"
+    r"\b(how(?:'s|\s+(?:is|are|did|does|have|has|have you been|"
+    r"are you|is your|are your|are the|is the))|coming along|"
+    r"going(?:\s+(?:with|on))?|progress\s+(?:on|with)|update\s+(?:on|"
+    r"about|me on)|status\s+(?:of|on))\b.{0,80}\b(article|articles|"
+    r"op[-\s]?eds?|essay|essays|post|posts|piece|pieces|dispatch|"
+    r"dispatches|editorial|editorials|showcase|showcases|writing|prose|"
+    r"draft|drafts|publication|publications|publishing)\b"
+    # OR: show/list/share verbs against existing prose ("show me your
+    # most recent article", "list your op-eds", "what did you publish
+    # last week", "which articles came out today")
+    r"|\b(show|list|share|see|read|view|find)\s+(?:me\s+)?(?:the\s+|"
+    r"your\s+|my\s+|our\s+|loki'?s?\s+|that\s+|some\s+|any\s+|a\s+)?"
+    r"(?:recent\s+|latest\s+|last\s+|newest\s+|most\s+recent\s+|"
+    r"published\s+)?(article|articles|op[-\s]?ed|op[-\s]?eds|essay|"
+    r"essays|post|posts|piece|pieces|dispatch|dispatches|editorial|"
+    r"editorials|showcase|showcases|draft|drafts|publication|"
+    r"publications|writing)\b"
+    r"|\bwhat\s+(?:did|have)\s+you\s+(?:write|publish|draft|post|"
+    r"produce|put\s+out)\b"
+    r"|\bwhich\s+(?:article|articles|op[-\s]?ed|op[-\s]?eds|essay|"
+    r"essays|post|posts|piece|pieces|dispatch|dispatches|editorial|"
+    r"editorials|showcase|showcases|draft|drafts)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_about_existing_prose(user_prompt: str) -> bool:
+    """Detect 'tell me about your prose work' (vs 'write me prose')."""
+    return bool(_OWN_WORK_INQUIRY_RE.search(user_prompt or ""))
+
+
 def _wants_writer(user_prompt: str) -> bool:
+    if _is_about_existing_prose(user_prompt):
+        return False
     return bool(_PROSE_RE.search(user_prompt or ""))
 
 
@@ -592,7 +663,15 @@ def _compose_prompt(user_prompt: str, context: str, proactivity: int,
         context=context,
         MAX_LOOKUP_ROUNDS=MAX_LOOKUP_ROUNDS,
     )]
-    if _wants_writer(user_prompt):
+    # Own-work inquiry takes priority over WRITER_GUIDANCE: when the
+    # user asks ABOUT existing prose ("how are the articles", "show me
+    # your most recent post"), we want lookups against
+    # loki-site/articles/news/, NOT a fresh writer dispatch. _wants_writer
+    # already returns False for these, so this branch is mutually
+    # exclusive with the WRITER_GUIDANCE branch.
+    if _is_about_existing_prose(user_prompt):
+        parts.append(OWN_WORK_INQUIRY_GUIDANCE)
+    elif _wants_writer(user_prompt):
         parts.append(WRITER_GUIDANCE)
     if gate_firing:
         # Explicitly takes priority over BUILD_GUIDANCE: the user's

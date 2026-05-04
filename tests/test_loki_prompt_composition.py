@@ -13,6 +13,7 @@ from src.api import loki_planner as lp
 from src.api.loki_planner import (
     CORE_PROMPT,
     WRITER_GUIDANCE,
+    OWN_WORK_INQUIRY_GUIDANCE,
     BUILD_GUIDANCE,
     SCHEDULE_GUIDANCE,
     REFLECTIONS_HINT,
@@ -46,6 +47,69 @@ class TestProseDetection:
     ])
     def test_no_false_positive_for_non_prose(self, msg):
         assert not lp._wants_writer(msg)
+
+    @pytest.mark.parametrize("msg", [
+        # Status questions about existing prose work — these read like
+        # writer prompts to a naive regex but the user is asking ABOUT
+        # output, not requesting new output. Regression cases from
+        # session c9553c93 (2026-05-04).
+        "Hello Loki. How are the articles you're publishing coming along?",
+        "How's the writing going?",
+        "What's the progress on those op-eds?",
+        "Update me on the dispatches you've been writing.",
+        # Show / list / read / which — inspect existing
+        "Can you show me your most recent article?",
+        "List your op-eds from this week.",
+        "Show me the latest dispatch.",
+        "What did you publish today?",
+        "Which articles came out this morning?",
+        "Read me the most recent post.",
+    ])
+    def test_status_or_show_about_prose_does_not_trigger_writer(self, msg):
+        # _wants_writer returns False for own-work-inquiry phrasings, so
+        # WRITER_GUIDANCE is suppressed. _is_about_existing_prose is True
+        # for the same set, so OWN_WORK_INQUIRY_GUIDANCE takes its place.
+        assert not lp._wants_writer(msg), (
+            f"WRITER_GUIDANCE would fire for: {msg!r}")
+        assert lp._is_about_existing_prose(msg), (
+            f"OWN_WORK_INQUIRY detector missed: {msg!r}")
+
+
+class TestOwnWorkInquiryComposition:
+    """When the user asks about existing prose, the prompt must include
+    OWN_WORK_INQUIRY_GUIDANCE (with paths to loki-site/articles/news/)
+    and must NOT include WRITER_GUIDANCE — otherwise the LLM dispatches
+    a writer task and invents a fictional in-progress draft."""
+
+    @pytest.mark.parametrize("msg", [
+        "How are the articles you're publishing coming along?",
+        "Can you show me your most recent article?",
+        "What did you publish today?",
+        "How's the writing going?",
+    ])
+    def test_routes_to_own_work_inquiry_not_writer(self, msg):
+        prompt = _compose_prompt(msg, "ctx", proactivity=1)
+        assert OWN_WORK_INQUIRY_GUIDANCE in prompt, (
+            f"OWN_WORK_INQUIRY_GUIDANCE missing for: {msg!r}")
+        assert WRITER_GUIDANCE not in prompt, (
+            f"WRITER_GUIDANCE leaked into own-work-inquiry for: {msg!r}")
+        # Sanity: the guidance must name the actual on-disk location so
+        # the LLM has something to glob.
+        assert "loki-site/articles/news" in prompt
+
+    @pytest.mark.parametrize("msg", [
+        # Genuine writer prompts — own-work-inquiry must not hijack these.
+        "draft an op-ed about Loki",
+        "write a release note for v3",
+        "publish a post tonight about the launch",
+        "compose an article on the planner refactor",
+    ])
+    def test_genuine_write_requests_still_route_to_writer(self, msg):
+        prompt = _compose_prompt(msg, "ctx", proactivity=1)
+        assert WRITER_GUIDANCE in prompt, (
+            f"WRITER_GUIDANCE missing for genuine write request: {msg!r}")
+        assert OWN_WORK_INQUIRY_GUIDANCE not in prompt, (
+            f"OWN_WORK_INQUIRY_GUIDANCE wrongly fired for: {msg!r}")
 
 
 class TestBuildDetection:
