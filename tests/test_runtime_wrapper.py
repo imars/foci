@@ -42,6 +42,10 @@ EXPECTED_INTENT_FIELDS = (
     "is_discussion_question",
     "is_suggestion_seeking",
     "is_vague_target",
+    # Added in PR #501 — own-work-inquiry detection (session c9553c93
+    # regression) is part of the same atomic-intent surface, so the
+    # disagreement breakdown carries it for triage too.
+    "is_about_existing_prose",
 )
 
 
@@ -272,8 +276,14 @@ def test_intent_breakdown_schedule_phrase():
 
 
 def test_intent_breakdown_notification_phrase():
+    # ``has_notification_phrase`` matches the listener pattern "tell me
+    # when X happens" used by the runtime to veto false-positive build
+    # dispatch (the build-keyword "deploy" appears as a noun in the
+    # notification target, not a verb the user is directing). It does
+    # NOT match active-reminder phrasings like "remind me to do X" —
+    # those are schedule intent, captured by ``has_schedule_phrase``.
     fields = _intent_signals_breakdown(
-        "remind me to check the deploy in 10 minutes")
+        "let me know when the deploy goes green")
     assert fields["has_notification_phrase"] is True
 
 

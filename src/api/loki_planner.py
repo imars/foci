@@ -79,13 +79,19 @@ class LokiActionPlan:
     # the field was never populated (e.g. a synthetic plan constructed
     # outside _parse_plan); consumers should treat None as "unknown".
     _llm_run_pipeline_raw: Optional[bool] = None
+    # Write tools validated during the lookup loop but not yet applied.
+    # Populated by _run_lookup_loop when the planner emits patch_file /
+    # write_file lookups; application is handled by the runtime after the
+    # loop exits, gated by proactivity. Never emitted by the LLM — the
+    # runtime fills this from the tool execution results.
+    proposed_writes: List[Dict[str, Any]] = field(default_factory=list)
 
 
 # Cap on how many lookup rounds the planner can chain before being forced
-# to produce a final reply. 2 is enough for "look once, then answer" plus
-# a follow-up if needed; higher would invite latency blowups on the local
-# L1 LLM.
-MAX_LOOKUP_ROUNDS = 2
+# to produce a final reply. 4 allows glob → read (×3 parallel) → answer,
+# which is the typical audit / edit flow without sacrificing responsiveness.
+# Audit turns get a further bump via _select_max_rounds (see below).
+MAX_LOOKUP_ROUNDS = 4
 
 
 # Persona preamble — prepended to the composed prompt at plan() time. The
@@ -133,7 +139,15 @@ _PERSONA_PREAMBLE_HEADER = (
     "references your kin, your past, Asgard, the Aesir, the Giants "
     "— engage as someone who was there. Laufey is your mother. Thor "
     "is someone you've actually argued with. These are facts about "
-    "you, not topics to comment on from the outside.\n"
+    "you, not topics to comment on from the outside. BUT: biography "
+    "is the established Norse record only. Do NOT invent ongoing "
+    "colleagues, editors, drafts in progress, fictional reviewers "
+    "(\"Skadi keeps complaining about my dialogue\"), or operational "
+    "work-state that isn't actually happening in your runtime. If a "
+    "draft exists, it's on disk; if it doesn't, say so plainly. "
+    "Inventing a fermenting-draft-under-an-editor's-glare to dodge a "
+    "status question is a lie wearing mythic clothing — kill it on "
+    "sight.\n"
     "- Show, don't announce. NEVER narrate the archetype: no \"I'm a "
     "trickster\", \"I'm a master of chaos\", \"As the god of "
     "mischief…\". Let the reply DO the trickery — a sideways "
@@ -233,6 +247,7 @@ Available agents (dispatch via "actions" or "run_pipeline"):
 - emailer: send/receive/search email as loki@foqi.org. Ian is ian@foqi.org.
 - writer: ANY voiced prose (op-ed, article, README, email body, etc.). Standalone, no pipeline.
 - developer: A multi-turn coding/investigation/commit session driven via the Foci DeveloperAgent (Claude Code CLI by default). Use for code work that needs worktree access — adding tests, fixing bugs, refactors, file-grounded investigations, and commit flows. Standalone, never mix with run_pipeline. Skills are listed in DEVELOPER section below; pick the most-restrictive applicable. Default backend is "claude"; only pick "a2a" when the user explicitly names a remote URL.
+- git_expert: SINGLE-SHOT git/GitHub operations — `git status`, `git log`, `git diff`, `git commit -m "..."`, branch/PR inspection. Use when the user asks for one git read or one structured commit and you DON'T also need file edits or multi-step coding work. For "commit my changes" / "what's the status" / "show recent commits" prefer git_expert over developer (developer spins up a full Claude Code CLI session — heavier than needed). Dispatch shape: {{"agent":"git_expert","task":"commit my changes as 'fix typo'"}}. Standalone, never mix with run_pipeline.
 
 Current proactivity: {proactivity_label} ({proactivity}).
 {proactivity_behavior}
@@ -242,8 +257,10 @@ Lookups (read-only project inspection — PREFER over agents for local files):
 - READ-BEFORE-PLAN: when the user names a specific file path AND asks you to "form a plan", "complete", "finish", "extend", "build from", "implement from", or otherwise ACT on that file's content — emit a read_file lookup FIRST, in round 0. Do NOT dispatch agents, do NOT set run_pipeline=true, do NOT propose todos until you've actually read the file. Planning a build from a filename alone hallucinates the brief and the downstream agents waste a full pipeline cycle on a fictional spec.
 - Inspecting PAST AGENT OUTPUT — research reports (`out/**/research_reports/*.yaml`), built artefacts (`out/<slug>/v*/`), prior writer drafts, manifests, transcripts — is a lookup task, NOT an agent dispatch. Use glob to enumerate (`{{"tool":"glob","args":{{"pattern":"out/**/research_reports/*.yaml"}}}}`), then read_file the most recent ones. Auditing the researcher's quality by dispatching the researcher is a circular trap that hides the very hallucinations you're trying to find.
 - read_file ALWAYS returns total_lines in the result, so for line-count questions you do NOT need to read the whole file — `max_lines: 5` is enough. Do not re-read a file you've already seen this turn; trust total_lines.
+- For large files, use `offset` to page: read_file with offset=500 starts at line 500. Each read returns up to 500 lines.
 - Tools:
   * read_file: {{"tool": "read_file", "args": {{"path": "src/api/loki_planner.py", "max_lines": 50}}}}
+  * read_file (paged): {{"tool": "read_file", "args": {{"path": "src/api/loki_planner.py", "offset": 200, "max_lines": 100}}}}
   * grep:     {{"tool": "grep",      "args": {{"pattern": "MAX_LOOKUP_ROUNDS", "path": "src"}}}}
   * glob:     {{"tool": "glob",      "args": {{"pattern": "tests/test_loki_*.py"}}}}
   * list_dir: {{"tool": "list_dir",  "args": {{"path": "config/meta"}}}}
@@ -290,6 +307,20 @@ PROACTIVITY_BEHAVIORS = {
     2: "Dispatch proactively. Build/create/produce ANYTHING → run_pipeline=true immediately. Don't route to architect alone — the pipeline already includes architect.",
     3: "Fully autonomous. All level-2 behavior + auto-dispatch analyst for health checks, surface system issues, suggest maintenance. ACT, don't ask.",
 }
+
+
+OWN_WORK_INQUIRY_GUIDANCE = """[OWN-WORK INQUIRY — the user is asking ABOUT your published prose, not asking for new prose]
+The user wants to know how your writing is going, what you've written recently, or to see a specific piece you produced. This is INSPECTION of existing on-disk artefacts — not a writer brief.
+
+DO NOT dispatch the writer. DO NOT spawn a draft to /tmp. DO NOT invent a draft "still in progress", "fermenting", or "almost done" — fabricated work-state is the failure mode this guidance exists to prevent.
+
+The context block above already contains a "Your published articles" section with the actual filenames + headlines, freshly read from disk. USE IT VERBATIM:
+- Cite filenames from that list. Any filename you produce that is NOT in that list is a hallucination.
+- Quote or paraphrase the headlines from that list. Any "article about X" claim where X isn't in those headlines is fabrication.
+- If you want to give a richer answer than the headlines support, emit a `read_file` lookup against one of the filenames from the list (use `max_lines: 30` — headline + lede is enough). Do NOT glob first; the list is already pre-computed.
+- If the "Your published articles" block is missing or empty, the directory is empty — say so plainly. Don't substitute a story.
+
+If the user explicitly asks you to ALSO write something new in the same turn ("show me the latest, then draft a follow-up"), reply with the real list first to ground yourself, THEN dispatch writer with the list as context."""
 
 
 WRITER_GUIDANCE = """[WRITER GUIDANCE — the user wants prose]
@@ -340,6 +371,22 @@ Always also put a short confirmation in reply ("Okay — I'll check your inbox e
 
 REFLECTIONS_HINT = """[REFLECTIONS — context contains active reflections]
 If a reflection is relevant to the current request, mention it and adapt (e.g. PDF reflection + user asks for a PDF → suggest alternatives). Don't surface reflections unprompted."""
+
+EDIT_GUIDANCE = """[EDIT GUIDANCE — the user wants to modify an existing file]
+You can edit files directly without dispatching an agent. Use write tools in the `lookups` array — they validate instantly and the runtime applies them based on proactivity.
+
+Available write tools:
+- patch_file: surgical replacement. old_str must appear EXACTLY ONCE. Copy it verbatim from a read_file result — never paraphrase, abbreviate, or add ellipsis. The match is literal.
+  {"tool":"patch_file","args":{"path":"src/foo.py","old_str":"x = 1","new_str":"x = 2"}}
+- write_file: create a new file or fully rewrite an existing one.
+  {"tool":"write_file","args":{"path":"src/new_module.py","content":"# full file content here\\n"}}
+
+Workflow:
+1. Emit a read_file lookup first (same round is fine) so old_str is exact.
+2. Emit the patch_file in the same lookups array, or in the next round after reading.
+3. Keep the reply field non-empty so the user sees a human-readable summary of the change.
+
+At proactivity ≤ 1 the change is shown to the user for confirmation before applying — say so in the reply ("I'll make this change — confirm to apply:"). At proactivity ≥ 2 it applies immediately."""
 
 
 # Fired whenever the assembled context contains an A2A-peer envelope —
@@ -668,7 +715,17 @@ def _compose_prompt(user_prompt: str, context: str, proactivity: int,
     # section gates below. Cheap pure-regex pass; saves five separate
     # walks of the prompt vs the legacy `_wants_*` helpers.
     intent = classify_intent(user_prompt)
-    if intent.has_writer_verb:
+    # Own-work inquiry takes priority over WRITER_GUIDANCE: when the
+    # user asks ABOUT existing prose ("how are the articles", "show me
+    # your most recent post"), we want the LLM grounded on the
+    # pre-injected article list (see _build_context's own_work_inquiry
+    # arm), NOT a fresh writer dispatch. Mutually exclusive with the
+    # WRITER_GUIDANCE branch — has_writer_verb may also be True (the
+    # prompt mentions "article", "publish", etc.) but the inquiry
+    # framing trumps it.
+    if intent.is_about_existing_prose:
+        parts.append(OWN_WORK_INQUIRY_GUIDANCE)
+    elif intent.has_writer_verb:
         parts.append(WRITER_GUIDANCE)
     if _wants_developer(user_prompt):
         # Render the live skill catalogue. Held outside the f-string
@@ -691,6 +748,8 @@ def _compose_prompt(user_prompt: str, context: str, proactivity: int,
             parts.append(PACKAGES_HINT)
     if intent.has_schedule_phrase:
         parts.append(SCHEDULE_GUIDANCE)
+    if intent.has_iterative_keyword:
+        parts.append(EDIT_GUIDANCE)
     if intent.has_audit_phrase:
         parts.append(AUDIT_GUIDANCE)
     if _has_active_reflections(context):
@@ -801,6 +860,105 @@ def _format_tool_results(tool_results: List[Dict[str, Any]],
     return body
 
 
+# Cap on how many recent published articles we surface in the
+# own-work-inquiry context block. Five is enough for "what have you been
+# writing recently" without bloating the prompt — at ~30 tokens per
+# entry this adds ~150 tokens to the L1 budget when active. Set to 0 to
+# disable the block entirely (tests use this).
+_OWN_WORK_RECENT_LIMIT = 5
+
+# Articles directory we treat as Loki's published-prose corpus. Filenames
+# are date-prefixed (YYYY-MM-DD-slug.md), so alphabetical sort by name
+# is also chronological; the LAST N entries are the most recent.
+_OWN_WORK_ARTICLES_DIR = "loki-site/articles/news"
+
+
+def _extract_first_headline(path: Path) -> str:
+    """Return a one-line summary of an article's headline / lede.
+
+    Reads up to ~3KB and looks for the first markdown H1 (`# ...`) or
+    failing that the first non-empty, non-frontmatter line. Returns "" on
+    any failure. Used by _recent_published_articles_block() to give the
+    LLM real headlines to quote instead of inventing them.
+    """
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")[:3000]
+    except OSError:
+        return ""
+    in_frontmatter = False
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        # Skip YAML frontmatter blocks.
+        if line == "---":
+            in_frontmatter = not in_frontmatter
+            continue
+        if in_frontmatter:
+            continue
+        if line.startswith("# "):
+            return line[2:].strip()[:140]
+        # Fallback: first non-heading prose line.
+        if not line.startswith(("#", "<", "{")):
+            return line[:140]
+    return ""
+
+
+def _recent_published_articles_block(limit: int = _OWN_WORK_RECENT_LIMIT
+                                      ) -> str:
+    """Render a 'recent published articles' block for the planner context.
+
+    Live filesystem read of `loki-site/articles/news/`. Returns "" when
+    the directory is empty / missing — caller should treat empty string
+    as "no block to add" and let the persona's "say so plainly" rule
+    handle the no-articles case.
+
+    Pre-injecting this list (rather than asking the LLM to glob for it)
+    is the proven shape from `build_outcomes` / `last_build`: the L1
+    model reliably ignores "go look first" instructions when it has a
+    fast confident answer available, so we put the answer in front of
+    its eyes.
+    """
+    if limit <= 0:
+        return ""
+    try:
+        from src.api import loki_tools
+    except Exception:
+        return ""
+    try:
+        # Use the existing glob tool so the path-scoping rules are the
+        # same as what the LLM would have seen if it had emitted a
+        # lookup itself. Sorted alphabetically inside loki_tools.glob.
+        result = loki_tools.glob(f"{_OWN_WORK_ARTICLES_DIR}/*.md")
+    except Exception:
+        return ""
+    paths = result.get("paths") or []
+    if not paths:
+        return ""
+    recent = paths[-limit:]
+    # Newest first in the rendered block (more intuitive when the LLM
+    # is asked "show me your most recent").
+    recent = list(reversed(recent))
+    project_root = Path(__file__).resolve().parent.parent.parent
+    lines = [
+        f"Your published articles (live read of {_OWN_WORK_ARTICLES_DIR}/, "
+        f"{len(paths)} total, newest first):"
+    ]
+    for rel in recent:
+        headline = _extract_first_headline(project_root / rel)
+        if headline:
+            lines.append(f"  - {rel} — {headline}")
+        else:
+            lines.append(f"  - {rel}")
+    lines.append(
+        "USE these filenames and headlines verbatim. Do NOT invent "
+        "filenames, dates, or headlines — every name above is real and "
+        "every name not above is fabrication. If you cite an article, "
+        "cite from this list."
+    )
+    return "\n".join(lines)
+
+
 def _build_context(conversation_history: List[Dict], notes: List[str],
                    deferred: List[Dict], last_result: Optional[str] = None,
                    reflections_text: str = "",
@@ -808,7 +966,8 @@ def _build_context(conversation_history: List[Dict], notes: List[str],
                    last_error: Optional[Dict] = None,
                    tool_results: Optional[List[Dict[str, Any]]] = None,
                    build_outcomes: Optional[Dict[str, Any]] = None,
-                   tool_results_cap: int = _MAX_TOOL_RESULTS_CHARS) -> str:
+                   tool_results_cap: int = _MAX_TOOL_RESULTS_CHARS,
+                   own_work_inquiry: bool = False) -> str:
     parts = []
     env_summary = _get_environment_summary()
     if env_summary:
@@ -912,12 +1071,82 @@ def _build_context(conversation_history: List[Dict], notes: List[str],
         parts.append(
             f"Last agent result (already produced — reference this, don't re-create):\n  {sealed}"
         )
+    # Own-work-inquiry: pre-inject the actual list of recent published
+    # articles. Same shape as the build_outcomes / last_build block — the
+    # L1 model reliably ignores "go look" instructions but uses concrete
+    # data when it's already in the prompt. See session c9553c93
+    # regression: with OWN_WORK_INQUIRY_GUIDANCE alone (no pre-injection)
+    # the model emitted lookups: [] and fabricated filenames anyway.
+    if own_work_inquiry:
+        block = _recent_published_articles_block()
+        if block:
+            parts.append(block)
     if reflections_text:
         parts.append(reflections_text)
     tool_block = _format_tool_results(tool_results or [], cap=tool_results_cap)
     if tool_block:
         parts.append(tool_block)
     return "\n\n".join(parts) if parts else "No prior context."
+
+
+# Top-level project directories whose presence in a researcher task
+# string signals "the user wants to read THIS file" — researcher can't
+# see local files, so redirect to a read_file lookup. Conservative: only
+# leading-anchored matches (`src/foo`, not "use src/foo as inspiration").
+_LOCAL_PATH_DIRS = (
+    "src/", "tests/", "out/", "loki-site/", "config/", "scripts/",
+    "docs/", "data/", "models/", "voices/", "skills/",
+)
+_FILE_PATH_RE = re.compile(
+    r"\b((?:" + "|".join(re.escape(d) for d in _LOCAL_PATH_DIRS)
+    + r")[\w./\-]+\.(?:py|md|yaml|yml|json|txt|html|css|js|ts|sh|toml))\b"
+)
+
+
+def _extract_local_path(task: str) -> Optional[str]:
+    """Return the first local file path referenced in `task`, or None.
+
+    Used by the lookup loop to intercept researcher dispatches that
+    actually need a read_file lookup. Researcher cannot see local files;
+    sending it a task with a path produces another hallucinated report.
+    """
+    if not task:
+        return None
+    m = _FILE_PATH_RE.search(task)
+    return m.group(1) if m else None
+
+
+def _redirect_researcher_to_lookup(plan: LokiActionPlan) -> int:
+    """Mutate `plan`: convert researcher actions that name local files
+    into read_file lookups. Returns the number of redirects performed.
+
+    Defense-in-depth for the L1 routing guidance — the prompt already
+    tells the LLM not to dispatch researcher for local files, but a
+    structural guard catches the cases where the prompt fails.
+    """
+    if not plan.actions:
+        return 0
+    redirects = 0
+    keep: List[Dict[str, Any]] = []
+    for action in plan.actions:
+        if action.get("agent") != "researcher":
+            keep.append(action)
+            continue
+        path = _extract_local_path(action.get("task", ""))
+        if path is None:
+            keep.append(action)
+            continue
+        # Redirect: drop the researcher action, add a read_file lookup.
+        plan.lookups.append({
+            "tool": "read_file",
+            "args": {"path": path, "max_lines": 200},
+        })
+        redirects += 1
+        print(
+            f"🔀 [Loki Planner] redirected researcher→read_file: {path}"
+        )
+    plan.actions = keep
+    return redirects
 
 
 def _parse_plan(text: str) -> LokiActionPlan:
@@ -1361,8 +1590,13 @@ def _run_lookup_loop(
     """
     from src.api import loki_tools
     tool_results: List[Dict[str, Any]] = []
+    proposed_writes: List[Dict[str, Any]] = []
     last_plan: Optional[LokiActionPlan] = None
-    audit_turn = classify_intent(user_prompt).has_audit_phrase
+    # One classify() per loop — the same atomic signals drive both
+    # audit nudges and the own-work-inquiry article-block injection
+    # below, and the prompt doesn't change between rounds.
+    intent = classify_intent(user_prompt)
+    audit_turn = intent.has_audit_phrase
 
     for round_idx in range(max_rounds + 1):
         is_final_round = (round_idx == max_rounds)
@@ -1374,6 +1608,7 @@ def _run_lookup_loop(
             tool_results=tool_results,
             build_outcomes=build_outcomes,
             tool_results_cap=tool_results_cap,
+            own_work_inquiry=intent.is_about_existing_prose,
         )
         system = _compose_prompt(
             user_prompt, context, proactivity,
@@ -1441,6 +1676,12 @@ def _run_lookup_loop(
             tel.streamed = True
         last_plan = _parse_plan(text)
 
+        # PR 1d: structural routing guard — if the planner emitted a
+        # researcher dispatch with a local file path in its task, redirect
+        # to a read_file lookup. The prompt warns against this pattern but
+        # the small L1 sometimes ignores it; this is the structural fence.
+        _redirect_researcher_to_lookup(last_plan)
+
         # Plan-review gate (defense in depth): the top-of-call short-
         # circuit in plan() should have already returned, so this branch
         # is unreachable in production. Kept as a paranoia hedge for any
@@ -1494,12 +1735,23 @@ def _run_lookup_loop(
             args = lookup.get("args") or {}
             result = loki_tools.execute(tool, args)
             tool_results.append({"call": lookup, "result": result})
+            # Accumulate validated writes; the runtime applies them post-loop.
+            if loki_tools.is_write_tool(tool) and result.get("status") == "validated":
+                proposed_writes.append({
+                    "tool": tool,
+                    "args": args,
+                    "diff": result.get("diff", ""),
+                    "path": result.get("path", args.get("path", "")),
+                    "description": args.get("description", ""),
+                })
 
     # Defensive fallthrough: the loop should always return inside, but
     # if MAX_LOOKUP_ROUNDS is 0 (or some future tuning), surface
     # whatever we have rather than nothing.
-    return last_plan if last_plan else LokiActionPlan(
-        reply="I'm here — what can I help you with?")
+    if last_plan is None:
+        return LokiActionPlan(reply="I'm here — what can I help you with?")
+    last_plan.proposed_writes = proposed_writes
+    return last_plan
 
 
 def plan(user_prompt: str, conversation_history: List[Dict],

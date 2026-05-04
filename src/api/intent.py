@@ -177,6 +177,47 @@ _NOTIFICATION_RE = re.compile(
 )
 
 
+# Status / show / list questions ABOUT existing prose work. These look
+# like writer prompts to ``_PROSE_RE`` (they mention "article",
+# "publish", etc.) but the user is asking about PUBLISHED OUTPUT, not
+# requesting a new draft. Triggering WRITER_GUIDANCE on these biases
+# the LLM into spawning a writer task and inventing a fictional
+# in-progress draft — the failure mode that produced the "Skadi is
+# reviewing it" reply (session c9553c93, 2026-05-04). Consumers route
+# to OWN_WORK_INQUIRY_GUIDANCE instead, which points the LLM at
+# loki-site/articles/news/ and tells it to look before speaking.
+#
+# Three alternation arms:
+#   1. Status verbs near a prose noun ("how are the articles", "progress
+#      on the op-eds", "update on those drafts").
+#   2. Show / list / share verbs against existing prose ("show me your
+#      most recent article", "list your op-eds").
+#   3. "what did/have you write|publish|draft|post" + "which article…"
+#      — direct interrogatives about published output.
+_OWN_WORK_INQUIRY_RE = re.compile(
+    r"\b(how(?:'s|\s+(?:is|are|did|does|have|has|have you been|"
+    r"are you|is your|are your|are the|is the))|coming along|"
+    r"going(?:\s+(?:with|on))?|progress\s+(?:on|with)|update\s+(?:on|"
+    r"about|me on)|status\s+(?:of|on))\b.{0,80}\b(article|articles|"
+    r"op[-\s]?eds?|essay|essays|post|posts|piece|pieces|dispatch|"
+    r"dispatches|editorial|editorials|showcase|showcases|writing|prose|"
+    r"draft|drafts|publication|publications|publishing)\b"
+    r"|\b(show|list|share|see|read|view|find)\s+(?:me\s+)?(?:the\s+|"
+    r"your\s+|my\s+|our\s+|loki'?s?\s+|that\s+|some\s+|any\s+|a\s+)?"
+    r"(?:recent\s+|latest\s+|last\s+|newest\s+|most\s+recent\s+|"
+    r"published\s+)?(article|articles|op[-\s]?ed|op[-\s]?eds|essay|"
+    r"essays|post|posts|piece|pieces|dispatch|dispatches|editorial|"
+    r"editorials|showcase|showcases|draft|drafts|publication|"
+    r"publications|writing)\b"
+    r"|\bwhat\s+(?:did|have)\s+you\s+(?:write|publish|draft|post|"
+    r"produce|put\s+out)\b"
+    r"|\bwhich\s+(?:article|articles|op[-\s]?ed|op[-\s]?eds|essay|"
+    r"essays|post|posts|piece|pieces|dispatch|dispatches|editorial|"
+    r"editorials|showcase|showcases|draft|drafts)\b",
+    re.IGNORECASE,
+)
+
+
 # Suggestion-seeking phrasing — the user is asking what to build, not
 # describing what to build. Vetoes runtime force-dispatch.
 _SUGGESTION_PATTERNS: Tuple[re.Pattern, ...] = (
@@ -324,6 +365,13 @@ class IntentResult:
     has_audit_phrase: bool
     has_diagnostic_phrase: bool
     has_notification_phrase: bool
+    # Status / show / list questions ABOUT existing prose work — see
+    # ``_OWN_WORK_INQUIRY_RE``. When True, ``has_writer_verb`` may also
+    # be True (the prompt mentions "article", "publish", etc.) but
+    # consumers should route to OWN_WORK_INQUIRY_GUIDANCE instead of
+    # WRITER_GUIDANCE: the user wants to inspect existing output, not
+    # generate new prose.
+    is_about_existing_prose: bool
     # ── Shape modifiers (about prompt structure) ──────────────────────
     is_lone_greeting: bool        # greeting opener with no concrete target
     is_polite_imperative: bool
@@ -505,6 +553,7 @@ def classify(prompt: str) -> IntentResult:
         has_audit_phrase=bool(_AUDIT_RE.search(lower)),
         has_diagnostic_phrase=bool(_DIAGNOSTIC_RE.search(lower)),
         has_notification_phrase=bool(_NOTIFICATION_RE.search(lower)),
+        is_about_existing_prose=bool(_OWN_WORK_INQUIRY_RE.search(lower)),
         is_lone_greeting=is_greeting and not has_concrete,
         is_polite_imperative=bool(_POLITE_IMPERATIVE_BUILD.search(lower)),
         is_discussion_question=_is_discussion_question(lower),
@@ -525,6 +574,7 @@ def _empty_result() -> IntentResult:
         has_audit_phrase=False,
         has_diagnostic_phrase=False,
         has_notification_phrase=False,
+        is_about_existing_prose=False,
         is_lone_greeting=False,
         is_polite_imperative=False,
         is_discussion_question=False,

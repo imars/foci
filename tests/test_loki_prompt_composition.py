@@ -14,7 +14,9 @@ from src.api.intent import classify as classify_intent
 from src.api.loki_planner import (
     CORE_PROMPT,
     WRITER_GUIDANCE,
+    OWN_WORK_INQUIRY_GUIDANCE,
     BUILD_GUIDANCE,
+    EDIT_GUIDANCE,
     SCHEDULE_GUIDANCE,
     REFLECTIONS_HINT,
     PACKAGES_HINT,
@@ -41,6 +43,10 @@ def _wants_schedule(prompt: str) -> bool:
     return classify_intent(prompt).has_schedule_phrase
 
 
+def _is_about_existing_prose(prompt: str) -> bool:
+    return classify_intent(prompt).is_about_existing_prose
+
+
 # ─── Trigger detectors ──────────────────────────────────────────────────────
 
 class TestProseDetection:
@@ -64,6 +70,71 @@ class TestProseDetection:
     ])
     def test_no_false_positive_for_non_prose(self, msg):
         assert not _wants_writer(msg)
+
+    @pytest.mark.parametrize("msg", [
+        # Status questions about existing prose work — these read like
+        # writer prompts to a naive regex but the user is asking ABOUT
+        # output, not requesting new output. Regression cases from
+        # session c9553c93 (2026-05-04).
+        "Hello Loki. How are the articles you're publishing coming along?",
+        "How's the writing going?",
+        "What's the progress on those op-eds?",
+        "Update me on the dispatches you've been writing.",
+        # Show / list / read / which — inspect existing
+        "Can you show me your most recent article?",
+        "List your op-eds from this week.",
+        "Show me the latest dispatch.",
+        "What did you publish today?",
+        "Which articles came out this morning?",
+        "Read me the most recent post.",
+    ])
+    def test_status_or_show_about_prose_does_not_trigger_writer(self, msg):
+        # is_about_existing_prose fires for these — that's the atomic
+        # signal _compose_prompt routes on to inject
+        # OWN_WORK_INQUIRY_GUIDANCE *instead of* WRITER_GUIDANCE
+        # (TestOwnWorkInquiryComposition below verifies the composition
+        # outcome). has_writer_verb is intentionally policy-free so it
+        # may also be True here — the routing decision lives in
+        # _compose_prompt.
+        assert _is_about_existing_prose(msg), (
+            f"is_about_existing_prose missed: {msg!r}")
+
+
+class TestOwnWorkInquiryComposition:
+    """When the user asks about existing prose, the prompt must include
+    OWN_WORK_INQUIRY_GUIDANCE (with paths to loki-site/articles/news/)
+    and must NOT include WRITER_GUIDANCE — otherwise the LLM dispatches
+    a writer task and invents a fictional in-progress draft."""
+
+    @pytest.mark.parametrize("msg", [
+        "How are the articles you're publishing coming along?",
+        "Can you show me your most recent article?",
+        "What did you publish today?",
+        "How's the writing going?",
+    ])
+    def test_routes_to_own_work_inquiry_not_writer(self, msg):
+        prompt = _compose_prompt(msg, "ctx", proactivity=1)
+        assert OWN_WORK_INQUIRY_GUIDANCE in prompt, (
+            f"OWN_WORK_INQUIRY_GUIDANCE missing for: {msg!r}")
+        assert WRITER_GUIDANCE not in prompt, (
+            f"WRITER_GUIDANCE leaked into own-work-inquiry for: {msg!r}")
+        # Sanity: the guidance must reference the pre-injected context
+        # block so the LLM knows where to look.
+        assert "Your published articles" in prompt
+
+    @pytest.mark.parametrize("msg", [
+        # Genuine writer prompts — own-work-inquiry must not hijack these.
+        "draft an op-ed about Loki",
+        "write a release note for v3",
+        "publish a post tonight about the launch",
+        "compose an article on the planner refactor",
+    ])
+    def test_genuine_write_requests_still_route_to_writer(self, msg):
+        prompt = _compose_prompt(msg, "ctx", proactivity=1)
+        assert WRITER_GUIDANCE in prompt, (
+            f"WRITER_GUIDANCE missing for genuine write request: {msg!r}")
+        assert OWN_WORK_INQUIRY_GUIDANCE not in prompt, (
+            f"OWN_WORK_INQUIRY_GUIDANCE wrongly fired for: {msg!r}")
 
 
 class TestBuildDetection:
@@ -138,8 +209,28 @@ def test_chat_only_message_omits_all_optional_sections():
     assert WRITER_GUIDANCE not in prompt
     assert BUILD_GUIDANCE not in prompt
     assert SCHEDULE_GUIDANCE not in prompt
+    assert EDIT_GUIDANCE not in prompt
     assert REFLECTIONS_HINT not in prompt
     assert PACKAGES_HINT not in prompt
+
+
+def test_edit_request_includes_edit_guidance():
+    """An iterative/fix-type request must inject EDIT_GUIDANCE."""
+    for msg in (
+        "fix the typo in src/foo.py",
+        "update the MAX_READ_LINES constant",
+        "refactor the loop in loki_tools.py",
+        "change the default to 500",
+    ):
+        prompt = _compose_prompt(msg, "ctx", proactivity=1)
+        assert EDIT_GUIDANCE in prompt, f"EDIT_GUIDANCE missing for: {msg!r}"
+
+
+def test_pure_chat_does_not_include_edit_guidance():
+    """Non-edit messages must not inject EDIT_GUIDANCE."""
+    for msg in ("hi loki", "what does loki_planner.py do", "tell me about the planner"):
+        prompt = _compose_prompt(msg, "ctx", proactivity=1)
+        assert EDIT_GUIDANCE not in prompt, f"EDIT_GUIDANCE wrongly present for: {msg!r}"
 
 
 def test_prose_request_includes_writer_only():
@@ -194,6 +285,73 @@ def test_combined_prose_and_temporal():
         "ctx", proactivity=1)
     assert WRITER_GUIDANCE in prompt
     assert SCHEDULE_GUIDANCE in prompt
+
+
+# ─── Pre-injected recent-articles block (live filesystem) ───────────────────
+
+class TestRecentPublishedArticlesBlock:
+    """The own-work-inquiry context block must read from disk and surface
+    real filenames + headlines — without it, the L1 LLM ignores the
+    'go look first' guidance and fabricates filenames (regression from
+    session c9553c93, 2026-05-04)."""
+
+    def test_block_reads_real_filesystem(self):
+        block = lp._recent_published_articles_block()
+        # In the actual repo there are 39 articles; the block lists the 5
+        # most recent. If the directory ever empties out the block goes
+        # away entirely (returns ""). Assert on the live-state shape.
+        assert "Your published articles" in block
+        assert "loki-site/articles/news/" in block
+        # Filenames are date-prefixed YYYY-MM-DD-slug.md.
+        import re as _re
+        date_prefixed = _re.findall(
+            r"loki-site/articles/news/\d{4}-\d{2}-\d{2}-[\w-]+\.md", block)
+        assert len(date_prefixed) >= 1, (
+            f"expected at least one real article filename, got block:\n"
+            f"{block}")
+        # The "do not invent" warning must be in the block, not just in
+        # the planner-side guidance — pre-inject + warn-at-source is
+        # the proven shape from `last_build`.
+        assert "Do NOT invent" in block
+
+    def test_block_respects_limit_zero(self):
+        # Used by tests + a defensive off-switch if the block ever
+        # becomes harmful: limit=0 disables it entirely.
+        assert lp._recent_published_articles_block(limit=0) == ""
+
+    def test_block_surfaces_in_context_when_inquiry_fires(self):
+        # _build_context with own_work_inquiry=True should include the
+        # block; without it, the block must NOT appear (irrelevant noise
+        # on non-prose-status turns).
+        ctx_on = lp._build_context(
+            conversation_history=[], notes=[], deferred=[],
+            own_work_inquiry=True)
+        ctx_off = lp._build_context(
+            conversation_history=[], notes=[], deferred=[],
+            own_work_inquiry=False)
+        assert "Your published articles" in ctx_on
+        assert "Your published articles" not in ctx_off
+
+    def test_extract_first_headline_handles_yaml_frontmatter(self, tmp_path):
+        # Frontmatter (--- ... ---) must be skipped, then the first H1
+        # headline returned.
+        p = tmp_path / "test.md"
+        p.write_text(
+            "---\ntitle: Frontmatter Title\ndate: 2026-05-04\n---\n"
+            "\n# Real Headline\n\nFirst paragraph body.\n",
+            encoding="utf-8")
+        assert lp._extract_first_headline(p) == "Real Headline"
+
+    def test_extract_first_headline_falls_back_to_first_prose_line(
+            self, tmp_path):
+        p = tmp_path / "no-h1.md"
+        p.write_text("\n\nJust an ordinary first line.\nMore body.\n",
+                     encoding="utf-8")
+        assert lp._extract_first_headline(p) == "Just an ordinary first line."
+
+    def test_extract_first_headline_returns_empty_on_missing_file(
+            self, tmp_path):
+        assert lp._extract_first_headline(tmp_path / "nope.md") == ""
 
 
 # ─── Token economy — the whole point of the refactor ───────────────────────
