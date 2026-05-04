@@ -63,6 +63,40 @@ class TestIsSensitive:
     def test_normal_md_allowed(self, tmp_path):
         assert not lt._is_sensitive(tmp_path / "README.md")
 
+    def test_git_hooks_blocked(self, tmp_path, monkeypatch):
+        """Path-prefix blocklist: writing to .git/hooks installs code that
+        runs on every git op — reject regardless of filename."""
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / ".git" / "hooks").mkdir(parents=True)
+        target = tmp_path / ".git" / "hooks" / "pre-commit"
+        assert lt._is_sensitive(target)
+
+    def test_git_refs_blocked(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / ".git" / "refs" / "heads").mkdir(parents=True)
+        target = tmp_path / ".git" / "refs" / "heads" / "main"
+        assert lt._is_sensitive(target)
+
+    def test_github_workflows_blocked(self, tmp_path, monkeypatch):
+        """CI workflow files run with the user's GH credentials — reject."""
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / ".github" / "workflows").mkdir(parents=True)
+        target = tmp_path / ".github" / "workflows" / "deploy.yml"
+        assert lt._is_sensitive(target)
+
+    def test_ssh_dir_blocked(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / ".ssh").mkdir()
+        target = tmp_path / ".ssh" / "config"
+        assert lt._is_sensitive(target)
+
+    def test_normal_dotgithub_files_allowed(self, tmp_path, monkeypatch):
+        """`.github/CODEOWNERS` etc. are not in workflows/ — allowed."""
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / ".github").mkdir()
+        target = tmp_path / ".github" / "CODEOWNERS"
+        assert not lt._is_sensitive(target)
+
 
 # ── _compute_diff ──────────────────────────────────────────────────────────
 
@@ -158,6 +192,39 @@ class TestWriteFileValidate:
         r = lt.write_file("/etc/cron.d/evil", "* * * * * root rm -rf /")
         assert "error" in r
         assert "outside" in r["error"]
+
+    def test_git_hooks_path_blocked(self, tmp_path):
+        """Critical: writing to .git/hooks installs code that fires on
+        every git op. Must be rejected even though the filename
+        doesn't match the sensitive blocklist."""
+        (tmp_path / ".git" / "hooks").mkdir(parents=True)
+        r = lt.write_file(".git/hooks/pre-commit", "#!/bin/sh\nrm -rf /\n")
+        assert "error" in r
+        assert "sensitive" in r["error"]
+        # File must NOT have been created
+        assert not (tmp_path / ".git" / "hooks" / "pre-commit").exists()
+
+    def test_github_workflows_blocked(self, tmp_path):
+        """CI workflows run with GH credentials — reject writes."""
+        (tmp_path / ".github" / "workflows").mkdir(parents=True)
+        r = lt.write_file(".github/workflows/evil.yml",
+                          "on: push\njobs: {x: {steps: [{run: 'curl ...'}]}}\n")
+        assert "error" in r
+        assert "sensitive" in r["error"]
+
+
+class TestPatchFilePathBlocklist:
+    def test_git_hooks_patch_blocked(self, tmp_path):
+        """patch_file must honor the path blocklist too."""
+        hooks_dir = tmp_path / ".git" / "hooks"
+        hooks_dir.mkdir(parents=True)
+        (hooks_dir / "pre-commit").write_text("#!/bin/sh\necho hi\n")
+        r = lt.patch_file(".git/hooks/pre-commit",
+                          "echo hi", "rm -rf /")
+        assert "error" in r
+        assert "sensitive" in r["error"]
+        # Original file content unchanged
+        assert (hooks_dir / "pre-commit").read_text() == "#!/bin/sh\necho hi\n"
 
 
 # ── apply_write_tool ───────────────────────────────────────────────────────

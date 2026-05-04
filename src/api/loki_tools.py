@@ -37,10 +37,23 @@ MAX_WRITE_BYTES = 100_000          # ~100 KB per write_file call
 MAX_NEW_FILE_PREVIEW_LINES = 30   # lines shown in diff for brand-new files
 
 # Files that must never be written even when proactivity allows it.
+# Filename-pattern blocklist (matches the basename only).
 _SENSITIVE_PATTERNS = (
     ".env", ".env.*",
     "*.key", "*.pem", "*.p12", "*.pfx", "*.crt", "*.cer",
     "*secret*", "*credential*", "*password*", "*token*", "*private*",
+)
+# Path-prefix blocklist (matches anything inside these directories,
+# checked relative to the project root). Adds defence beyond the
+# filename blocklist for places where ANY write is dangerous regardless
+# of the filename: git hooks/refs run code on every git op; CI workflow
+# files run with the user's GitHub credentials; SSH config governs
+# remote auth. A confused L1 emitting `write_file` against `.git/hooks/
+# pre-commit` would install a hook that fires on the next commit, so
+# this rejection is non-negotiable.
+_BLOCKED_PATH_PREFIXES = (
+    ".git/", ".github/workflows/", ".ssh/",
+    "node_modules/.bin/",
 )
 
 
@@ -49,8 +62,18 @@ def _project_root() -> Path:
 
 
 def _is_sensitive(target: Path) -> bool:
+    """True if `target` matches the filename or path-prefix blocklist."""
     name = target.name.lower()
-    return any(fnmatch.fnmatch(name, p) for p in _SENSITIVE_PATTERNS)
+    if any(fnmatch.fnmatch(name, p) for p in _SENSITIVE_PATTERNS):
+        return True
+    try:
+        rel = str(target.resolve().relative_to(_project_root()))
+    except ValueError:
+        # Outside project root — `_scope` will reject it; treat as sensitive
+        # here too so a caller that bypasses _scope still gets the guard.
+        return True
+    rel_norm = rel.replace("\\", "/")
+    return any(rel_norm.startswith(prefix) for prefix in _BLOCKED_PATH_PREFIXES)
 
 
 def _compute_diff(path: str, old: str, new: str) -> str:
