@@ -559,9 +559,9 @@ def _pc(ts: str, provider: str, model: str, caller: str, *,
 def test_provider_spend_aggregates_by_provider_model_caller():
     from src.learner.miner import provider_spend_stats
     events = [
-        _pc("2026-04-20T12:00:00Z", "cerebras", "llama-3.3-70b", "coder", in_tok=1000, out_tok=200, session_id="s1"),
-        _pc("2026-04-20T12:01:00Z", "cerebras", "llama-3.3-70b", "coder", in_tok=500, out_tok=100, session_id="s1", status="rate_limit"),
-        _pc("2026-04-20T12:02:00Z", "cerebras", "llama-3.3-70b", "coder", in_tok=300, out_tok=50, session_id="s2"),
+        _pc("2026-04-20T12:00:00Z", "cerebras", "llama3.1-8b", "coder", in_tok=1000, out_tok=200, session_id="s1"),
+        _pc("2026-04-20T12:01:00Z", "cerebras", "llama3.1-8b", "coder", in_tok=500, out_tok=100, session_id="s1", status="rate_limit"),
+        _pc("2026-04-20T12:02:00Z", "cerebras", "llama3.1-8b", "coder", in_tok=300, out_tok=50, session_id="s2"),
         _pc("2026-04-20T12:03:00Z", "anthropic", "claude-sonnet-4.5", "tester",
             in_tok=100, out_tok=20, cache_rd=50, session_id="s1"),
     ]
@@ -612,13 +612,13 @@ def test_provider_spend_empty_without_events():
 def test_render_report_includes_provider_section_when_events_present():
     """Provider-spend section must render when the corpus has provider_call events."""
     events = [
-        _pc("2026-04-20T12:00:00Z", "cerebras", "llama-3.3-70b", "coder", in_tok=1000, out_tok=200),
+        _pc("2026-04-20T12:00:00Z", "cerebras", "llama3.1-8b", "coder", in_tok=1000, out_tok=200),
     ]
     report = run_miner(events, dry_run=True, window="24h")
     md = render_report(report, summaries=[])
     assert "## Provider-level token spend" in md
     assert "cerebras" in md
-    assert "llama-3.3-70b" in md
+    assert "llama3.1-8b" in md
     assert "coder" in md
     assert "**total**" in md
 

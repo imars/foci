@@ -19,9 +19,8 @@ priority_groq:
   - mixtral-8x7b-32768               # Reliable fallback
 
 priority_cerebras:
-  - llama3.1-8b                      # Fast 8B (llama-3.3-70b deprecated on free tier 2026-04)
-  - llama-3.3-70b                    # 70B, 2600+ tok/s, 30 RPM free (may require paid tier)
-  - qwen-3-235b                      # 235B MoE, massive reasoning
+  - llama3.1-8b                      # Fast 8B
+  - qwen-3-235b-a22b-instruct-2507   # 235B MoE, planner-grade reasoning
   - gpt-oss-120b                     # 120B open GPT
 
 priority_mistral:

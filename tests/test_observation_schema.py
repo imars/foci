@@ -73,7 +73,7 @@ def test_provider_call_event_round_trips(tmp_writer):
         turn_id="turn-pc",
         payload={
             "provider": "cerebras",
-            "model": "llama-3.3-70b",
+            "model": "llama3.1-8b",
             "input_tokens": 1234,
             "output_tokens": 256,
             "cache_read_tokens": None,

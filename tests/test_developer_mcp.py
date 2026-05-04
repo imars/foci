@@ -33,27 +33,46 @@ from src.runtime import developer_mcp_server, developer_policy
 
 @pytest.fixture
 def captured(monkeypatch):
-    """Patch subprocess.run and record every invocation's argv + env.
+    """Patch subprocess.Popen and record every invocation's argv + env.
 
     `env` is captured because the nesting-depth contract (set by
     `DeveloperAgent.send` for sub-sessions) is verified by inspecting
-    the env that reached subprocess.run, not the argv.
+    the env that reached the subprocess, not the argv. Mocks `Popen`
+    rather than `subprocess.run` because `_run` switched to explicit
+    Popen for cancellation support.
     """
     calls = []
 
-    def fake_run(cmd, *args, **kwargs):
-        calls.append({
+    def fake_popen(cmd, *args, **kwargs):
+        record = {
             "argv": list(cmd),
-            "stdin": kwargs.get("input"),
+            "stdin": None,
             "env": kwargs.get("env"),
-        })
-        result = Mock()
-        result.stdout = f"reply#{len(calls)}"
-        result.stderr = ""
-        result.returncode = 0
-        return result
+        }
+        calls.append(record)
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+        class _FakePopen:
+            returncode = 0
+
+            def communicate(self, input=None, timeout=None):
+                record["stdin"] = input
+                return f"reply#{len(calls)}", ""
+
+            def poll(self):
+                return 0
+
+            def terminate(self):
+                pass
+
+            def kill(self):
+                pass
+
+            def wait(self, timeout=None):
+                return 0
+
+        return _FakePopen()
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
     return calls
 
 
@@ -71,8 +90,10 @@ def test_mcp_config_serialized_as_single_json_arg(captured):
     """Claude Code's --mcp-config takes a JSON string. Each call must
     pass the config as one argv arg, not split per server."""
     cfg = {
-        "foci": {"command": "python", "args": ["-m", "fooci.mcp"]},
-        "other": {"type": "sse", "url": "http://localhost:9999"},
+        "mcpServers": {
+            "foci": {"command": "python", "args": ["-m", "fooci.mcp"]},
+            "other": {"type": "sse", "url": "http://localhost:9999"},
+        },
     }
     agent = DeveloperAgent()
     sid = agent.new_session(mcp_config=cfg)
@@ -89,7 +110,7 @@ def test_mcp_config_serialized_as_single_json_arg(captured):
 def test_mcp_config_emitted_on_resume_too(captured):
     """Like the other Claude Code flags — its session store doesn't
     persist mcp_config between invocations, so we re-emit each turn."""
-    cfg = {"foci": {"command": "python", "args": ["-m", "x"]}}
+    cfg = {"mcpServers": {"foci": {"command": "python", "args": ["-m", "x"]}}}
     agent = DeveloperAgent()
     sid = agent.new_session(mcp_config=cfg)
     agent.send(sid, "first")
@@ -99,7 +120,7 @@ def test_mcp_config_emitted_on_resume_too(captured):
 
 
 def test_mcp_config_persisted_and_rehydrated(tmp_path, captured):
-    cfg = {"foci": {"command": "python", "args": ["-m", "x"]}}
+    cfg = {"mcpServers": {"foci": {"command": "python", "args": ["-m", "x"]}}}
     seed = DeveloperAgent(data_dir=tmp_path)
     sid = seed.find_or_new(task_slug="alpha", mcp_config=cfg)
 
@@ -137,8 +158,8 @@ def test_old_persisted_session_without_mcp_config_rehydrates(tmp_path):
 
 
 def test_find_or_new_warns_on_mcp_config_mismatch(captured, capsys):
-    cfg_a = {"foci": {"command": "python", "args": ["-m", "x"]}}
-    cfg_b = {"foci": {"command": "python", "args": ["-m", "y"]}}
+    cfg_a = {"mcpServers": {"foci": {"command": "python", "args": ["-m", "x"]}}}
+    cfg_b = {"mcpServers": {"foci": {"command": "python", "args": ["-m", "y"]}}}
     agent = DeveloperAgent()
     agent.find_or_new(task_slug="alpha", mcp_config=cfg_a)
     agent.find_or_new(task_slug="alpha", mcp_config=cfg_b)
@@ -153,7 +174,7 @@ def test_opencode_backend_signature_accepts_mcp_config():
     with pytest.raises(NotImplementedError):
         backend.build_argv(
             "sid", True, None,
-            mcp_config={"foci": {"command": "x", "args": []}},
+            mcp_config={"mcpServers": {"foci": {"command": "x", "args": []}}},
         )
 
 
@@ -169,11 +190,15 @@ def test_claude_family_default_argv_has_no_mcp_flag():
 def test_default_policy_includes_foci_mcp_server():
     """The shipped MCP_CONFIG must wire the foci server as a stdio
     subprocess with the same Python interpreter PARuntime is running
-    under (so deps from the venv are visible to the subprocess)."""
+    under (so deps from the venv are visible to the subprocess), and
+    must be wrapped in the top-level `mcpServers` key Claude CLI's
+    schema requires."""
     cfg = developer_policy.MCP_CONFIG
-    assert "foci" in cfg
-    assert cfg["foci"]["command"] == sys.executable
-    assert cfg["foci"]["args"][:2] == ["-m", "src.runtime.developer_mcp_server"]
+    assert "mcpServers" in cfg
+    inner = cfg["mcpServers"]
+    assert "foci" in inner
+    assert inner["foci"]["command"] == sys.executable
+    assert inner["foci"]["args"][:2] == ["-m", "src.runtime.developer_mcp_server"]
 
 
 # ── Server tool registration (Python-level introspection) ──────────────────
@@ -787,14 +812,26 @@ def test_developer_send_surfaces_backend_error_cleanly(
     the MCP tool surfaces it as ok=False without crashing the server."""
     spawn = developer_mcp_server.developer_spawn(task_slug="alpha")
 
-    # Re-patch subprocess.run for THIS call only — the captured
-    # fixture set it earlier; we're overriding to raise.
-    def boom(cmd, *args, **kwargs):
-        raise subprocess.CalledProcessError(
-            returncode=2, cmd=cmd, output="", stderr="bad turn",
-        )
+    # Re-patch subprocess.Popen for THIS call only — the captured
+    # fixture set a happy-path Popen earlier; we override to a Popen
+    # whose communicate returns a non-zero exit (the post-refactor
+    # equivalent of CalledProcessError).
+    class _BoomPopen:
+        returncode = 2
 
-    monkeypatch.setattr(subprocess, "run", boom)
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def communicate(self, input=None, timeout=None):
+            return "", "bad turn"
+
+        def kill(self):
+            pass
+
+        def wait(self, timeout=None):
+            return 2
+
+    monkeypatch.setattr(subprocess, "Popen", _BoomPopen)
     res = developer_mcp_server.developer_send(
         session_id=spawn["session_id"], prompt="x",
     )
@@ -811,10 +848,22 @@ def test_developer_send_surfaces_backend_timeout_cleanly(
     must surface as ok=False without crashing the server."""
     spawn = developer_mcp_server.developer_spawn(task_slug="alpha")
 
-    def slow(cmd, *args, **kwargs):
-        raise subprocess.TimeoutExpired(cmd=cmd, timeout=1.0)
+    class _TimeoutPopen:
+        returncode = None
 
-    monkeypatch.setattr(subprocess, "run", slow)
+        def __init__(self, cmd, *args, **kwargs):
+            self._cmd = cmd
+
+        def communicate(self, input=None, timeout=None):
+            raise subprocess.TimeoutExpired(cmd=self._cmd, timeout=timeout)
+
+        def kill(self):
+            pass
+
+        def wait(self, timeout=None):
+            return -9
+
+    monkeypatch.setattr(subprocess, "Popen", _TimeoutPopen)
     res = developer_mcp_server.developer_send(
         session_id=spawn["session_id"], prompt="x",
     )

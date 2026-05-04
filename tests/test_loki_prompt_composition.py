@@ -10,6 +10,7 @@ Verifies that:
 import pytest
 
 from src.api import loki_planner as lp
+from src.api.intent import classify as classify_intent
 from src.api.loki_planner import (
     CORE_PROMPT,
     WRITER_GUIDANCE,
@@ -24,6 +25,27 @@ from src.api.loki_planner import (
 )
 
 
+# Local shims for the legacy detectors that this file's TestProseDetection
+# / TestBuildDetection / TestTemporalDetection classes still reference.
+# The detectors moved to src.api.intent in the consolidation refactor;
+# the test bodies stay readable via these one-liners.
+
+def _wants_writer(prompt: str) -> bool:
+    return classify_intent(prompt).has_writer_verb
+
+
+def _wants_build(prompt: str) -> bool:
+    return classify_intent(prompt).planner_wants_build
+
+
+def _wants_schedule(prompt: str) -> bool:
+    return classify_intent(prompt).has_schedule_phrase
+
+
+def _is_about_existing_prose(prompt: str) -> bool:
+    return classify_intent(prompt).is_about_existing_prose
+
+
 # ─── Trigger detectors ──────────────────────────────────────────────────────
 
 class TestProseDetection:
@@ -36,7 +58,7 @@ class TestProseDetection:
         "publish a post tonight",
     ])
     def test_prose_intent_detected(self, msg):
-        assert lp._wants_writer(msg)
+        assert _wants_writer(msg)
 
     @pytest.mark.parametrize("msg", [
         "build me a script that summarizes PDFs",
@@ -46,7 +68,7 @@ class TestProseDetection:
         "check email",
     ])
     def test_no_false_positive_for_non_prose(self, msg):
-        assert not lp._wants_writer(msg)
+        assert not _wants_writer(msg)
 
     @pytest.mark.parametrize("msg", [
         # Status questions about existing prose work — these read like
@@ -66,13 +88,15 @@ class TestProseDetection:
         "Read me the most recent post.",
     ])
     def test_status_or_show_about_prose_does_not_trigger_writer(self, msg):
-        # _wants_writer returns False for own-work-inquiry phrasings, so
-        # WRITER_GUIDANCE is suppressed. _is_about_existing_prose is True
-        # for the same set, so OWN_WORK_INQUIRY_GUIDANCE takes its place.
-        assert not lp._wants_writer(msg), (
-            f"WRITER_GUIDANCE would fire for: {msg!r}")
-        assert lp._is_about_existing_prose(msg), (
-            f"OWN_WORK_INQUIRY detector missed: {msg!r}")
+        # is_about_existing_prose fires for these — that's the atomic
+        # signal _compose_prompt routes on to inject
+        # OWN_WORK_INQUIRY_GUIDANCE *instead of* WRITER_GUIDANCE
+        # (TestOwnWorkInquiryComposition below verifies the composition
+        # outcome). has_writer_verb is intentionally policy-free so it
+        # may also be True here — the routing decision lives in
+        # _compose_prompt.
+        assert _is_about_existing_prose(msg), (
+            f"is_about_existing_prose missed: {msg!r}")
 
 
 class TestOwnWorkInquiryComposition:
@@ -126,7 +150,7 @@ class TestBuildDetection:
         "proceed",
     ])
     def test_build_or_affirmation_detected(self, msg):
-        assert lp._wants_build(msg)
+        assert _wants_build(msg)
 
     @pytest.mark.parametrize("msg", [
         "what does this file do",
@@ -135,7 +159,7 @@ class TestBuildDetection:
         "draft an article",  # prose, not build
     ])
     def test_no_false_positive_for_non_build(self, msg):
-        assert not lp._wants_build(msg)
+        assert not _wants_build(msg)
 
 
 class TestTemporalDetection:
@@ -150,7 +174,7 @@ class TestTemporalDetection:
         "let me know when the build goes green",
     ])
     def test_temporal_intent_detected(self, msg):
-        assert lp._wants_schedule(msg)
+        assert _wants_schedule(msg)
 
     @pytest.mark.parametrize("msg", [
         "build a hello world",
@@ -158,7 +182,7 @@ class TestTemporalDetection:
         "send an email now",
     ])
     def test_no_false_positive_for_non_temporal(self, msg):
-        assert not lp._wants_schedule(msg)
+        assert not _wants_schedule(msg)
 
 
 # ─── Section inclusion in composed prompt ───────────────────────────────────
