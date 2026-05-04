@@ -23,6 +23,7 @@ from src.api.loki_planner import (
     plan as loki_plan,
     LokiActionPlan,
     _wants_build as _planner_wants_build,
+    _is_about_existing_prose as _planner_is_about_existing_prose,
     AFFIRMATION_PHRASES as _PLANNER_AFFIRMATION_PHRASES,
 )
 from src.scheduler.engine import SchedulerEngine
@@ -4169,6 +4170,31 @@ class EventEmittingRuntime(PARuntime):
                 _writer_actions = [
                     a for a in action_plan.actions if a.get("agent") == "writer"]
                 _has_writer_action = bool(_writer_actions)
+                # Defense-in-depth for the c9553c93 regression: when the
+                # user is asking ABOUT existing prose ("how are the
+                # articles…", "show me your most recent post"), neither
+                # the runtime's _prose_keywords nor a stray writer action
+                # from a less-capable planner LLM should result in a
+                # writer dispatch. The planner-side OWN_WORK_INQUIRY
+                # routing handles capable models; this guard catches the
+                # rest. _planner_is_about_existing_prose mirrors
+                # loki_planner._is_about_existing_prose so the gate fires
+                # on the same prompts the planner saw.
+                if _planner_is_about_existing_prose(stripped):
+                    if _has_writer_kw or _has_writer_action:
+                        print(
+                            f"🔒 [Loki] own-work-inquiry detected → "
+                            f"suppressing writer dispatch "
+                            f"(had_kw={_has_writer_kw}, "
+                            f"had_action={_has_writer_action})")
+                    _has_writer_kw = False
+                    if _has_writer_action:
+                        action_plan.actions = [
+                            a for a in action_plan.actions
+                            if a.get("agent") != "writer"
+                        ]
+                        _writer_actions = []
+                        _has_writer_action = False
                 # Inject a writer action if prose-intent is present and the
                 # planner didn't include one, OR augment the planner's
                 # minimal writer action with extracted fields if it did.
