@@ -286,17 +286,13 @@ The user wants to know how your writing is going, what you've written recently, 
 
 DO NOT dispatch the writer. DO NOT spawn a draft to /tmp. DO NOT invent a draft "still in progress", "fermenting", or "almost done" — fabricated work-state is the failure mode this guidance exists to prevent.
 
-Where your published work lives:
-- News dispatches: `loki-site/articles/news/*.md` (filenames are date-prefixed: `YYYY-MM-DD-slug.md`)
-- Op-eds, editorials, showcases: linked from `loki-site/opinion.html`, `loki-site/editorials.html`, `loki-site/showcases.html`
-- Recent writer drafts (pre-publication): `out/<slug>/v*/` and `/tmp/writer_*.md` from this session
+The context block above already contains a "Your published articles" section with the actual filenames + headlines, freshly read from disk. USE IT VERBATIM:
+- Cite filenames from that list. Any filename you produce that is NOT in that list is a hallucination.
+- Quote or paraphrase the headlines from that list. Any "article about X" claim where X isn't in those headlines is fabrication.
+- If you want to give a richer answer than the headlines support, emit a `read_file` lookup against one of the filenames from the list (use `max_lines: 30` — headline + lede is enough). Do NOT glob first; the list is already pre-computed.
+- If the "Your published articles" block is missing or empty, the directory is empty — say so plainly. Don't substitute a story.
 
-Workflow:
-1. Round 0: glob `loki-site/articles/news/*.md`. The list is sorted alphabetically — date-prefixed filenames means the LAST entries are the most recent. Take the last 3-5.
-2. Round 1: emit ≥1 read_file lookup against the most-recent file(s). Use `max_lines: 30` — you only need the headline + first paragraph to answer "what's it about". For "how are the articles coming along" type questions, ONE read of the most-recent file is enough.
-3. Final round: in `reply`, name the actual files (with paths), give one true sentence per piece, and stop. No invented colleagues, no "Skadi keeps complaining", no fictional editorial process. If there genuinely are no articles in the directory, say so plainly — don't substitute a story.
-
-If the user explicitly asks you to ALSO write something new in the same turn ("show me the latest, then draft a follow-up"), do the lookup first to ground yourself, THEN dispatch writer with the lookup-derived context."""
+If the user explicitly asks you to ALSO write something new in the same turn ("show me the latest, then draft a follow-up"), reply with the real list first to ground yourself, THEN dispatch writer with the list as context."""
 
 
 WRITER_GUIDANCE = """[WRITER GUIDANCE — the user wants prose]
@@ -789,6 +785,105 @@ def _format_tool_results(tool_results: List[Dict[str, Any]],
     return body
 
 
+# Cap on how many recent published articles we surface in the
+# own-work-inquiry context block. Five is enough for "what have you been
+# writing recently" without bloating the prompt — at ~30 tokens per
+# entry this adds ~150 tokens to the L1 budget when active. Set to 0 to
+# disable the block entirely (tests use this).
+_OWN_WORK_RECENT_LIMIT = 5
+
+# Articles directory we treat as Loki's published-prose corpus. Filenames
+# are date-prefixed (YYYY-MM-DD-slug.md), so alphabetical sort by name
+# is also chronological; the LAST N entries are the most recent.
+_OWN_WORK_ARTICLES_DIR = "loki-site/articles/news"
+
+
+def _extract_first_headline(path: Path) -> str:
+    """Return a one-line summary of an article's headline / lede.
+
+    Reads up to ~3KB and looks for the first markdown H1 (`# ...`) or
+    failing that the first non-empty, non-frontmatter line. Returns "" on
+    any failure. Used by _recent_published_articles_block() to give the
+    LLM real headlines to quote instead of inventing them.
+    """
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")[:3000]
+    except OSError:
+        return ""
+    in_frontmatter = False
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        # Skip YAML frontmatter blocks.
+        if line == "---":
+            in_frontmatter = not in_frontmatter
+            continue
+        if in_frontmatter:
+            continue
+        if line.startswith("# "):
+            return line[2:].strip()[:140]
+        # Fallback: first non-heading prose line.
+        if not line.startswith(("#", "<", "{")):
+            return line[:140]
+    return ""
+
+
+def _recent_published_articles_block(limit: int = _OWN_WORK_RECENT_LIMIT
+                                      ) -> str:
+    """Render a 'recent published articles' block for the planner context.
+
+    Live filesystem read of `loki-site/articles/news/`. Returns "" when
+    the directory is empty / missing — caller should treat empty string
+    as "no block to add" and let the persona's "say so plainly" rule
+    handle the no-articles case.
+
+    Pre-injecting this list (rather than asking the LLM to glob for it)
+    is the proven shape from `build_outcomes` / `last_build`: the L1
+    model reliably ignores "go look first" instructions when it has a
+    fast confident answer available, so we put the answer in front of
+    its eyes.
+    """
+    if limit <= 0:
+        return ""
+    try:
+        from src.api import loki_tools
+    except Exception:
+        return ""
+    try:
+        # Use the existing glob tool so the path-scoping rules are the
+        # same as what the LLM would have seen if it had emitted a
+        # lookup itself. Sorted alphabetically inside loki_tools.glob.
+        result = loki_tools.glob(f"{_OWN_WORK_ARTICLES_DIR}/*.md")
+    except Exception:
+        return ""
+    paths = result.get("paths") or []
+    if not paths:
+        return ""
+    recent = paths[-limit:]
+    # Newest first in the rendered block (more intuitive when the LLM
+    # is asked "show me your most recent").
+    recent = list(reversed(recent))
+    project_root = Path(__file__).resolve().parent.parent.parent
+    lines = [
+        f"Your published articles (live read of {_OWN_WORK_ARTICLES_DIR}/, "
+        f"{len(paths)} total, newest first):"
+    ]
+    for rel in recent:
+        headline = _extract_first_headline(project_root / rel)
+        if headline:
+            lines.append(f"  - {rel} — {headline}")
+        else:
+            lines.append(f"  - {rel}")
+    lines.append(
+        "USE these filenames and headlines verbatim. Do NOT invent "
+        "filenames, dates, or headlines — every name above is real and "
+        "every name not above is fabrication. If you cite an article, "
+        "cite from this list."
+    )
+    return "\n".join(lines)
+
+
 def _build_context(conversation_history: List[Dict], notes: List[str],
                    deferred: List[Dict], last_result: Optional[str] = None,
                    reflections_text: str = "",
@@ -796,7 +891,8 @@ def _build_context(conversation_history: List[Dict], notes: List[str],
                    last_error: Optional[Dict] = None,
                    tool_results: Optional[List[Dict[str, Any]]] = None,
                    build_outcomes: Optional[Dict[str, Any]] = None,
-                   tool_results_cap: int = _MAX_TOOL_RESULTS_CHARS) -> str:
+                   tool_results_cap: int = _MAX_TOOL_RESULTS_CHARS,
+                   own_work_inquiry: bool = False) -> str:
     parts = []
     env_summary = _get_environment_summary()
     if env_summary:
@@ -891,6 +987,16 @@ def _build_context(conversation_history: List[Dict], notes: List[str],
         parts.append("Scheduled jobs (already active for this session):\n" + "\n".join(items))
     if last_result:
         parts.append(f"Last agent result (already produced — reference this, don't re-create):\n  {last_result[:800]}")
+    # Own-work-inquiry: pre-inject the actual list of recent published
+    # articles. Same shape as the build_outcomes / last_build block — the
+    # L1 model reliably ignores "go look" instructions but uses concrete
+    # data when it's already in the prompt. See session c9553c93
+    # regression: with OWN_WORK_INQUIRY_GUIDANCE alone (no pre-injection)
+    # the model emitted lookups: [] and fabricated filenames anyway.
+    if own_work_inquiry:
+        block = _recent_published_articles_block()
+        if block:
+            parts.append(block)
     if reflections_text:
         parts.append(reflections_text)
     tool_block = _format_tool_results(tool_results or [], cap=tool_results_cap)
@@ -1268,6 +1374,7 @@ def plan(user_prompt: str, conversation_history: List[Dict],
                 tool_results=tool_results,
                 build_outcomes=build_outcomes,
                 tool_results_cap=_tool_results_cap,
+                own_work_inquiry=_is_about_existing_prose(user_prompt),
             )
             system = _compose_prompt(
                 user_prompt, context, proactivity,
