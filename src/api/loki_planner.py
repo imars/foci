@@ -79,6 +79,12 @@ class LokiActionPlan:
     # the field was never populated (e.g. a synthetic plan constructed
     # outside _parse_plan); consumers should treat None as "unknown".
     _llm_run_pipeline_raw: Optional[bool] = None
+    # Write tools validated during the lookup loop but not yet applied.
+    # Populated by _run_lookup_loop when the planner emits patch_file /
+    # write_file lookups; application is handled by the runtime after the
+    # loop exits, gated by proactivity. Never emitted by the LLM — the
+    # runtime fills this from the tool execution results.
+    proposed_writes: List[Dict[str, Any]] = field(default_factory=list)
 
 
 # Cap on how many lookup rounds the planner can chain before being forced
@@ -362,6 +368,22 @@ Always also put a short confirmation in reply ("Okay — I'll check your inbox e
 
 REFLECTIONS_HINT = """[REFLECTIONS — context contains active reflections]
 If a reflection is relevant to the current request, mention it and adapt (e.g. PDF reflection + user asks for a PDF → suggest alternatives). Don't surface reflections unprompted."""
+
+EDIT_GUIDANCE = """[EDIT GUIDANCE — the user wants to modify an existing file]
+You can edit files directly without dispatching an agent. Use write tools in the `lookups` array — they validate instantly and the runtime applies them based on proactivity.
+
+Available write tools:
+- patch_file: surgical replacement. old_str must appear EXACTLY ONCE. Copy it verbatim from a read_file result — never paraphrase, abbreviate, or add ellipsis. The match is literal.
+  {"tool":"patch_file","args":{"path":"src/foo.py","old_str":"x = 1","new_str":"x = 2"}}
+- write_file: create a new file or fully rewrite an existing one.
+  {"tool":"write_file","args":{"path":"src/new_module.py","content":"# full file content here\\n"}}
+
+Workflow:
+1. Emit a read_file lookup first (same round is fine) so old_str is exact.
+2. Emit the patch_file in the same lookups array, or in the next round after reading.
+3. Keep the reply field non-empty so the user sees a human-readable summary of the change.
+
+At proactivity ≤ 1 the change is shown to the user for confirmation before applying — say so in the reply ("I'll make this change — confirm to apply:"). At proactivity ≥ 2 it applies immediately."""
 
 
 # Fired whenever the assembled context contains an A2A-peer envelope —
@@ -723,6 +745,8 @@ def _compose_prompt(user_prompt: str, context: str, proactivity: int,
             parts.append(PACKAGES_HINT)
     if intent.has_schedule_phrase:
         parts.append(SCHEDULE_GUIDANCE)
+    if intent.has_iterative_keyword:
+        parts.append(EDIT_GUIDANCE)
     if intent.has_audit_phrase:
         parts.append(AUDIT_GUIDANCE)
     if _has_active_reflections(context):
@@ -1503,6 +1527,7 @@ def _run_lookup_loop(
     """
     from src.api import loki_tools
     tool_results: List[Dict[str, Any]] = []
+    proposed_writes: List[Dict[str, Any]] = []
     last_plan: Optional[LokiActionPlan] = None
     # One classify() per loop — the same atomic signals drive both
     # audit nudges and the own-work-inquiry article-block injection
@@ -1641,12 +1666,23 @@ def _run_lookup_loop(
             args = lookup.get("args") or {}
             result = loki_tools.execute(tool, args)
             tool_results.append({"call": lookup, "result": result})
+            # Accumulate validated writes; the runtime applies them post-loop.
+            if loki_tools.is_write_tool(tool) and result.get("status") == "validated":
+                proposed_writes.append({
+                    "tool": tool,
+                    "args": args,
+                    "diff": result.get("diff", ""),
+                    "path": result.get("path", args.get("path", "")),
+                    "description": args.get("description", ""),
+                })
 
     # Defensive fallthrough: the loop should always return inside, but
     # if MAX_LOOKUP_ROUNDS is 0 (or some future tuning), surface
     # whatever we have rather than nothing.
-    return last_plan if last_plan else LokiActionPlan(
-        reply="I'm here — what can I help you with?")
+    if last_plan is None:
+        return LokiActionPlan(reply="I'm here — what can I help you with?")
+    last_plan.proposed_writes = proposed_writes
+    return last_plan
 
 
 def plan(user_prompt: str, conversation_history: List[Dict],

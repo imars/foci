@@ -3214,6 +3214,73 @@ class EventEmittingRuntime(PARuntime):
             mem.get(self._ctx_key("loki_last_result", session_id), None),
         )
 
+    # ── Pending write state (p1 confirmation flow) ────────────────────
+    # When proactivity=1 and the planner emits write tools, the runtime
+    # stores the validated writes here (session-scoped, like notes) and
+    # shows the diff to the user. The next affirmation applies them.
+
+    _WRITE_CANCEL_WORDS = frozenset({
+        "no", "cancel", "cancel it", "discard", "never mind", "forget it",
+        "don't apply", "skip it", "abort", "nope",
+    })
+
+    def _pending_write_key(self, session_id: Optional[str]) -> str:
+        return self._ctx_key("loki_pending_write", session_id)
+
+    def _load_pending_write(self, session_id: Optional[str]) -> List[Dict]:
+        try:
+            mem = self._get_memory()
+            return mem.get(self._pending_write_key(session_id), []) or []
+        except Exception:
+            return []
+
+    def _save_pending_write(self, session_id: Optional[str],
+                            writes: List[Dict]) -> None:
+        try:
+            mem = self._get_memory()
+            mem.set(self._pending_write_key(session_id), writes)
+        except Exception as exc:
+            print(f"⚠️ [Loki] pending write save failed: {exc}")
+
+    def _clear_pending_write(self, session_id: Optional[str]) -> None:
+        try:
+            mem = self._get_memory()
+            mem.set(self._pending_write_key(session_id), [])
+        except Exception:
+            pass
+
+    def _do_apply_writes(self, writes: List[Dict],
+                         session_id: Optional[str],
+                         ctx: "TaskContext") -> List[Dict]:
+        """Apply a list of validated write specs. Returns apply results."""
+        from src.api import loki_tools
+        results = []
+        for spec in writes:
+            tool = spec.get("tool", "")
+            args = spec.get("args") or {}
+            try:
+                result = loki_tools.apply_write_tool(tool, args)
+                results.append(result)
+                path = result.get("path", args.get("path", "?"))
+                if result.get("status") == "applied":
+                    self._emit_to_ctx(
+                        ctx, "write_applied", agent="loki",
+                        content=f"✏️ Applied {tool} → {path}",
+                        write_tool=tool, path=path,
+                    )
+                    print(f"✏️ [Loki] write_applied: {tool}({path})")
+                else:
+                    err = result.get("error", "unknown error")
+                    self._emit_to_ctx(
+                        ctx, "agent_message", agent="loki",
+                        content=f"⚠️ Could not apply {tool} to {path}: {err}",
+                    )
+                    print(f"⚠️ [Loki] write apply failed: {tool}({path}): {err}")
+            except Exception as exc:
+                print(f"⚠️ [Loki] write apply exception: {exc}")
+                results.append({"error": str(exc)})
+        return results
+
     # ── Plan-review gate state ─────────────────────────────────────────
     # When the planner has shown the user their existing chat plan and
     # asked "run as-is, amend it, or cancel?", the runtime persists a
@@ -4004,8 +4071,77 @@ class EventEmittingRuntime(PARuntime):
 
                 self._emit_to_ctx(ctx, "agent_start", agent="loki", content="Loki is thinking...")
 
+                # ── Pending-write gate (p1 confirmation flow) ──────────────
+                # Check before _loki_think so the L1 doesn't see a "yes" and
+                # try to re-plan something already decided.
+                _pending_writes = self._load_pending_write(session_id)
+                if _pending_writes:
+                    _msg_norm = stripped.strip().rstrip(".!").lower()
+                    if _msg_norm in self._CONFIRMATION_WORDS:
+                        # Pure affirmation — apply without an L1 call.
+                        self._emit_to_ctx(ctx, "agent_message", agent="user",
+                                          content=user_query)
+                        apply_results = self._do_apply_writes(
+                            _pending_writes, session_id, ctx)
+                        self._clear_pending_write(session_id)
+                        applied = [r.get("path", "?") for r in apply_results
+                                   if r.get("status") == "applied"]
+                        failed = [r.get("error") for r in apply_results
+                                  if "error" in r]
+                        if applied:
+                            reply = (
+                                f"Done — applied {len(applied)} change(s): "
+                                + ", ".join(f"`{p}`" for p in applied) + "."
+                                + (f"\n⚠️ {len(failed)} failed: {failed[0]}"
+                                   if failed else "")
+                            )
+                        else:
+                            reply = (
+                                "⚠️ No changes applied"
+                                + (f": {failed[0]}" if failed else "."))
+                        self._emit_to_ctx(ctx, "agent_message", agent="loki",
+                                          content=reply)
+                        self._save_context(
+                            LokiActionPlan(reply=reply), stripped, reply,
+                            session_id=session_id)
+                        self._emit_to_ctx(ctx, "task_complete",
+                                          agent="system",
+                                          content="write applied",
+                                          success=bool(applied), task_id=task_id)
+                        self._record_task(task_id, stripped, "complete",
+                                          "loki", time.time())
+                        return task_id
+                    elif _msg_norm in self._WRITE_CANCEL_WORDS:
+                        # Cancel — discard without applying.
+                        self._emit_to_ctx(ctx, "agent_message", agent="user",
+                                          content=user_query)
+                        self._clear_pending_write(session_id)
+                        reply = "Discarded — no changes applied."
+                        self._emit_to_ctx(ctx, "agent_message", agent="loki",
+                                          content=reply)
+                        self._save_context(
+                            LokiActionPlan(reply=reply), stripped, reply,
+                            session_id=session_id)
+                        self._emit_to_ctx(ctx, "task_complete",
+                                          agent="system", content="write cancelled",
+                                          success=True, task_id=task_id)
+                        self._record_task(task_id, stripped, "complete",
+                                          "loki", time.time())
+                        return task_id
+                    # Else: non-trivial message with pending writes.
+                    # Fall through to _loki_think; pending writes are
+                    # injected into notes so the L1 can re-surface them.
+
                 # Loki thinks (fast LLM call)
                 history, notes, deferred, last_result = self._load_context(session_id)
+                # Re-surface any pending write so the L1 can remind the user.
+                if _pending_writes:
+                    paths = ", ".join(
+                        f"`{w.get('path', '?')}`" for w in _pending_writes)
+                    notes = list(notes) + [
+                        f"PENDING WRITE (awaiting confirmation): {paths}. "
+                        "Re-show the diff and ask the user to confirm or cancel."
+                    ]
                 # Plan-review gate input state — read once per turn. The
                 # planner uses these to decide whether to short-circuit a
                 # build affirmation into a confirmation prompt (PR #442
@@ -4074,6 +4210,29 @@ class EventEmittingRuntime(PARuntime):
 
                 # Emit Loki's reply IMMEDIATELY — user sees this right away
                 self._emit_to_ctx(ctx, "agent_message", agent="loki", content=action_plan.reply)
+
+                # ── Proposed writes from lookup-loop write tools ───────────
+                _proposed = getattr(action_plan, "proposed_writes", [])
+                if _proposed:
+                    if self._proactivity <= 0:
+                        # p0: chat-only — silently drop; the L1 guidance
+                        # should have explained this can't happen, but keep
+                        # the boundary hard regardless.
+                        self._clear_pending_write(session_id)
+                    elif self._proactivity == 1:
+                        # p1: store pending, emit event for the UI banner.
+                        self._save_pending_write(session_id, _proposed)
+                        paths = ", ".join(
+                            f"`{w.get('path', '?')}`" for w in _proposed)
+                        self._emit_to_ctx(
+                            ctx, "write_pending", agent="loki",
+                            content=f"✏️ Pending write(s): {paths} — say 'yes' to apply",
+                            write_count=len(_proposed),
+                        )
+                        print(f"✏️ [Loki] write_pending stored: {len(_proposed)} spec(s)")
+                    else:
+                        # p2+: apply immediately.
+                        self._do_apply_writes(_proposed, session_id, ctx)
 
                 # Loki proposed in-conversation todos — persist them as the
                 # session's plan and emit a todo_state_change event so the

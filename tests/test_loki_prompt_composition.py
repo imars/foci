@@ -16,6 +16,7 @@ from src.api.loki_planner import (
     WRITER_GUIDANCE,
     OWN_WORK_INQUIRY_GUIDANCE,
     BUILD_GUIDANCE,
+    EDIT_GUIDANCE,
     SCHEDULE_GUIDANCE,
     REFLECTIONS_HINT,
     PACKAGES_HINT,
@@ -208,8 +209,28 @@ def test_chat_only_message_omits_all_optional_sections():
     assert WRITER_GUIDANCE not in prompt
     assert BUILD_GUIDANCE not in prompt
     assert SCHEDULE_GUIDANCE not in prompt
+    assert EDIT_GUIDANCE not in prompt
     assert REFLECTIONS_HINT not in prompt
     assert PACKAGES_HINT not in prompt
+
+
+def test_edit_request_includes_edit_guidance():
+    """An iterative/fix-type request must inject EDIT_GUIDANCE."""
+    for msg in (
+        "fix the typo in src/foo.py",
+        "update the MAX_READ_LINES constant",
+        "refactor the loop in loki_tools.py",
+        "change the default to 500",
+    ):
+        prompt = _compose_prompt(msg, "ctx", proactivity=1)
+        assert EDIT_GUIDANCE in prompt, f"EDIT_GUIDANCE missing for: {msg!r}"
+
+
+def test_pure_chat_does_not_include_edit_guidance():
+    """Non-edit messages must not inject EDIT_GUIDANCE."""
+    for msg in ("hi loki", "what does loki_planner.py do", "tell me about the planner"):
+        prompt = _compose_prompt(msg, "ctx", proactivity=1)
+        assert EDIT_GUIDANCE not in prompt, f"EDIT_GUIDANCE wrongly present for: {msg!r}"
 
 
 def test_prose_request_includes_writer_only():

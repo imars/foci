@@ -1,14 +1,22 @@
-"""Loki planner-callable read-only tools.
+"""Loki planner-callable tools.
 
-Lets the Loki planner look at the project before deciding what to say or
-dispatch — the equivalent of Claude Code's Read/Grep/Glob, scoped to the
-project root and capped to keep latency sub-second.
+Lets the Loki planner read and (with proactivity gating) write files
+without spawning a full agent — the equivalent of Claude Code's
+Read/Grep/Glob/Edit/Write, scoped to the project root.
 
-These tools are READ-ONLY by design. Any write/exec must go through the
-agent pipeline so it inherits proactivity gating and audit trails.
+Read tools (_TOOLS): execute synchronously inside the lookup loop, always
+safe, no side-effects.
+
+Write tools (_WRITE_TOOLS): VALIDATE inside the loop (compute diff, check
+constraints) but NEVER apply. Application is handled by the runtime after
+the loop exits, gated by proactivity level:
+  p0  — writes rejected entirely (chat-only mode)
+  p1  — diff shown to user, stored as pending, applied on next affirmation
+  p2+ — applied immediately with a signal-bus audit entry
 """
 from __future__ import annotations
 
+import difflib
 import fnmatch
 import shutil
 import subprocess
@@ -24,9 +32,36 @@ MAX_GLOB_PATHS = 100
 MAX_LIST_ENTRIES = 100
 SUBPROCESS_TIMEOUT_S = 3.0
 
+# Write-tool caps
+MAX_WRITE_BYTES = 100_000          # ~100 KB per write_file call
+MAX_NEW_FILE_PREVIEW_LINES = 30   # lines shown in diff for brand-new files
+
+# Files that must never be written even when proactivity allows it.
+_SENSITIVE_PATTERNS = (
+    ".env", ".env.*",
+    "*.key", "*.pem", "*.p12", "*.pfx", "*.crt", "*.cer",
+    "*secret*", "*credential*", "*password*", "*token*", "*private*",
+)
+
 
 def _project_root() -> Path:
     return Path.cwd().resolve()
+
+
+def _is_sensitive(target: Path) -> bool:
+    name = target.name.lower()
+    return any(fnmatch.fnmatch(name, p) for p in _SENSITIVE_PATTERNS)
+
+
+def _compute_diff(path: str, old: str, new: str) -> str:
+    lines = list(difflib.unified_diff(
+        old.splitlines(keepends=True),
+        new.splitlines(keepends=True),
+        fromfile=f"a/{path}",
+        tofile=f"b/{path}",
+        n=3,
+    ))
+    return "".join(lines)
 
 
 def _scope(path: str) -> Optional[Path]:
@@ -155,19 +190,147 @@ def list_dir(path: str = ".") -> Dict[str, Any]:
             "entries": entries}
 
 
-# Tool registry — name → (callable, accepted-args). The planner emits
-# {"tool": name, "args": {...}}; the runtime calls execute() to dispatch.
+# ── Write tools — validate-only inside the lookup loop ────────────────────
+
+def patch_file(path: str, old_str: str, new_str: str,
+               description: str = "") -> Dict[str, Any]:
+    """Validate a targeted string replacement.
+
+    Returns {"status": "validated", "path": ..., "diff": ...} on success.
+    The runtime decides whether to apply based on proactivity; this
+    function never modifies any file.
+
+    old_str must appear exactly once — uniqueness is the contract that
+    lets downstream consumers apply the patch without ambiguity.
+    """
+    target = _scope(path)
+    if target is None:
+        return {"error": f"path '{path}' is outside the project root"}
+    if _is_sensitive(target):
+        return {"error": f"path '{path}' is a sensitive file and cannot be written"}
+    if not target.exists():
+        return {"error": f"path '{path}' does not exist"}
+    if not target.is_file():
+        return {"error": f"path '{path}' is not a file"}
+    try:
+        content = target.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        return {"error": f"path '{path}' appears to be a binary file"}
+    count = content.count(old_str)
+    if count == 0:
+        return {"error": f"old_str not found in '{path}' — copy it verbatim from a read_file result"}
+    if count > 1:
+        return {"error": f"old_str appears {count} times in '{path}'; must be unique — expand the context"}
+    rel = str(target.relative_to(_project_root()))
+    new_content = content.replace(old_str, new_str, 1)
+    diff = _compute_diff(rel, content, new_content)
+    return {"status": "validated", "path": rel, "diff": diff}
+
+
+def write_file(path: str, content: str,
+               description: str = "") -> Dict[str, Any]:
+    """Validate a full-file create or overwrite.
+
+    Returns {"status": "validated", "path": ..., "diff": ...} on success.
+    For new files the diff is a preview of the first MAX_NEW_FILE_PREVIEW_LINES
+    lines. Never modifies any file.
+    """
+    target = _scope(path)
+    if target is None:
+        return {"error": f"path '{path}' is outside the project root"}
+    if _is_sensitive(target):
+        return {"error": f"path '{path}' is a sensitive file and cannot be written"}
+    if len(content.encode("utf-8", errors="replace")) > MAX_WRITE_BYTES:
+        return {"error": f"content exceeds {MAX_WRITE_BYTES // 1000} KB limit"}
+    rel = str(target.relative_to(_project_root())) if target.exists() else path
+    if target.exists():
+        if not target.is_file():
+            return {"error": f"path '{path}' exists but is not a file"}
+        try:
+            old_content = target.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            return {"error": f"existing file '{path}' appears to be binary"}
+        diff = _compute_diff(rel, old_content, content)
+    else:
+        preview = "\n".join(content.splitlines()[:MAX_NEW_FILE_PREVIEW_LINES])
+        total = len(content.splitlines())
+        suffix = f"\n... ({total - MAX_NEW_FILE_PREVIEW_LINES} more lines)" \
+            if total > MAX_NEW_FILE_PREVIEW_LINES else ""
+        diff = f"--- /dev/null\n+++ b/{rel}\n(new file, {total} lines)\n{preview}{suffix}"
+    return {"status": "validated", "path": rel, "diff": diff}
+
+
+def _apply_patch(path: str, old_str: str, new_str: str) -> Dict[str, Any]:
+    """Apply a previously validated patch_file. Re-validates uniqueness."""
+    target = _scope(path)
+    if target is None:
+        return {"error": f"path '{path}' is outside the project root"}
+    try:
+        content = target.read_text(encoding="utf-8")
+    except Exception as exc:
+        return {"error": f"read failed before apply: {exc}"}
+    count = content.count(old_str)
+    if count != 1:
+        return {"error": f"old_str now appears {count} times (content changed since validation)"}
+    target.write_text(content.replace(old_str, new_str, 1), encoding="utf-8")
+    return {"status": "applied", "path": str(target.relative_to(_project_root()))}
+
+
+def _apply_write_file(path: str, content: str) -> Dict[str, Any]:
+    """Apply a previously validated write_file."""
+    target = _scope(path)
+    if target is None:
+        return {"error": f"path '{path}' is outside the project root"}
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        target.write_text(content, encoding="utf-8")
+    except Exception as exc:
+        return {"error": f"write failed: {exc}"}
+    return {"status": "applied", "path": str(target.relative_to(_project_root()))}
+
+
+def apply_write_tool(tool: str, args: Dict[str, Any]) -> Dict[str, Any]:
+    """Apply a previously validated write spec (tool + args).
+
+    Called by the runtime after proactivity gating is satisfied.
+    Keeps application logic here so loki_tools owns the full write
+    surface and runtime_wrapper stays policy-only.
+    """
+    if tool == "patch_file":
+        return _apply_patch(
+            args.get("path", ""),
+            args.get("old_str", ""),
+            args.get("new_str", ""),
+        )
+    if tool == "write_file":
+        return _apply_write_file(args.get("path", ""), args.get("content", ""))
+    return {"error": f"unknown write tool '{tool}'"}
+
+
+# Tool registries — name → callable.
+# _TOOLS: read-only, execute synchronously in the lookup loop.
+# _WRITE_TOOLS: validate-only in the lookup loop; apply via apply_write_tool().
 _TOOLS = {
     "read_file": read_file,
     "grep": grep,
     "glob": glob,
     "list_dir": list_dir,
 }
+_WRITE_TOOLS = {
+    "patch_file": patch_file,
+    "write_file": write_file,
+}
 
 
 def execute(tool: str, args: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """Dispatch a single lookup. Returns {"error": ...} on bad input."""
-    fn = _TOOLS.get(tool)
+    """Dispatch a single lookup or write-validation.
+
+    Read tools execute immediately. Write tools validate (compute diff,
+    check constraints) but never apply — the runtime handles application.
+    Returns {"error": ...} on bad input.
+    """
+    registry = _WRITE_TOOLS if tool in _WRITE_TOOLS else _TOOLS
+    fn = registry.get(tool)
     if fn is None:
         return {"error": f"unknown tool '{tool}'"}
     args = args or {}
@@ -179,8 +342,12 @@ def execute(tool: str, args: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         return {"error": f"bad args for {tool}: {exc}"}
 
 
+def is_write_tool(tool: str) -> bool:
+    return tool in _WRITE_TOOLS
+
+
 def available_tools() -> List[str]:
-    return list(_TOOLS.keys())
+    return list(_TOOLS.keys()) + list(_WRITE_TOOLS.keys())
 
 
 def describe_lookup(lookup: Dict[str, Any]) -> str:
@@ -201,4 +368,8 @@ def describe_lookup(lookup: Dict[str, Any]) -> str:
         return f"glob({args.get('pattern', '?')!r})"
     if tool == "list_dir":
         return f"list_dir({args.get('path', '.')})"
+    if tool == "patch_file":
+        return f"patch_file({args.get('path', '?')})"
+    if tool == "write_file":
+        return f"write_file({args.get('path', '?')})"
     return f"{tool}({args})"
