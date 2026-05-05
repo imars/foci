@@ -16,6 +16,40 @@ except Exception:
     _CONFIG = {}
 
 
+# Phase 5 — context-window registry. Static mapping of model name
+# patterns → context window in tokens. First match wins. Loaded once at
+# module import; live updates require a restart.
+_CTX_WINDOW_CONFIG_PATH = Path("config/model_context_windows.yaml")
+try:
+    with open(_CTX_WINDOW_CONFIG_PATH, encoding="utf-8") as f:
+        _CTX_CONFIG = yaml.safe_load(f) or {}
+except Exception:
+    _CTX_CONFIG = {}
+
+_DEFAULT_CONTEXT_WINDOW = int(_CTX_CONFIG.get("default", 8192))
+_CONTEXT_PATTERNS: list[tuple[str, int]] = [
+    (str(p.get("match", "")), int(p.get("context", _DEFAULT_CONTEXT_WINDOW)))
+    for p in (_CTX_CONFIG.get("patterns") or [])
+    if p.get("match")
+]
+
+
+def context_window_for(model_name: str) -> int:
+    """Return the context window (tokens) for a model name.
+
+    Pattern-matches against config/model_context_windows.yaml; falls
+    back to the configured default (8192) for unknown models.
+    First match wins — patterns ordered most-specific first in the YAML.
+    """
+    if not model_name:
+        return _DEFAULT_CONTEXT_WINDOW
+    name = str(model_name)
+    for pattern, ctx in _CONTEXT_PATTERNS:
+        if pattern and pattern in name:
+            return ctx
+    return _DEFAULT_CONTEXT_WINDOW
+
+
 # Remote providers reachable via an __<name>__ sentinel, ordered by escalation
 # preference. All of these are wired into the pre-warmed pool in llm_provider.py
 # (PRs #305/#309). The coder's retry loop walks this chain before (or after,
@@ -179,8 +213,21 @@ class ModelSelector:
             return 100.0
         return 0.0
 
+    def context_window(self, model_name: str) -> int:
+        """Instance method shim around the module-level helper."""
+        return context_window_for(model_name)
+
+    def models_meeting_context(self, min_tokens: int) -> list[dict]:
+        """Filter discovered models to those whose context window is at
+        least `min_tokens`. Used by Phase 5 context-aware selection."""
+        return [
+            m for m in self._usable_models()
+            if context_window_for(m["name"]) >= min_tokens
+        ]
+
     def select_model(self, query: str, preference: str = None,
-                     iterative_refinement: bool = False) -> str:
+                     iterative_refinement: bool = False,
+                     min_context: Optional[int] = None) -> str:
         """Select the best available model for a task.
         Args:
             query: The task description (used for complexity classification).
@@ -194,8 +241,25 @@ class ModelSelector:
                        min_model_params_b floor), so "simple"-classified
                        prompts get bumped to the "moderate" tier to unblock
                        surgical edits. Fresh builds ignore this flag.
+            min_context: Phase 5 — if set, filter out models whose
+                       context window (per config/model_context_windows.yaml)
+                       is smaller than this. Allows large-context turns
+                       (long file reads, deep audits) to escalate beyond
+                       the small local L1 default.
         """
         models = self._usable_models()
+        if min_context is not None and min_context > 0:
+            filtered = [
+                m for m in models
+                if context_window_for(m["name"]) >= int(min_context)
+            ]
+            if filtered:
+                models = filtered
+            else:
+                print(
+                    f"⚠️ [ModelSelector] No model meets min_context={min_context}; "
+                    "falling back to all usable models"
+                )
         if not models:
             return "qwen3:4b"  # hardcoded fallback
 

@@ -93,6 +93,56 @@ class LokiActionPlan:
 # Audit turns get a further bump via _select_max_rounds (see below).
 MAX_LOOKUP_ROUNDS = 4
 
+# Phase 5 — reply budget reserved on top of the prompt itself when
+# computing whether the active LLM's context window can accommodate
+# this turn. Most replies fit in 2-4K tokens; we reserve 4K for safety.
+_REPLY_TOKEN_BUDGET = 4096
+
+# Above this fraction of the active model's context window, emit a
+# context_pressure signal so the user can see they're approaching the
+# limit. Keeps observability light without blocking the turn.
+_CONTEXT_PRESSURE_THRESHOLD = 0.85
+
+
+def _emit_context_pressure_signal(
+    *, model_name: str, prompt_tokens: int, context_window: int,
+    severity: str = "low",
+) -> None:
+    """Emit a one-line signal-bus event when prompt + reply budget
+    approaches or exceeds the active model's context window.
+
+    Phase 5 observability: surfaces the case where the L1 was given a
+    turn too big for its model. Wrapped in try/except so a broken
+    signal bus never breaks the chat path.
+    """
+    try:
+        from src.runtime.signal_bus import get_signal_bus
+        from src.types.signals import AgentSignal
+        bus = get_signal_bus()
+        bus.emit(AgentSignal(
+            signal_type="context_pressure",
+            severity=severity,
+            source_agent="loki",
+            title=(
+                f"context pressure: {prompt_tokens}/{context_window} tokens "
+                f"({prompt_tokens * 100 // max(1, context_window)}%) "
+                f"on {model_name}"
+            ),
+            description=(
+                f"Prompt+reply budget ({prompt_tokens} tokens) is approaching "
+                f"or exceeds {model_name}'s context window ({context_window}). "
+                "Consider routing to a larger-context model for this turn."
+            ),
+            context={
+                "model": model_name,
+                "prompt_tokens": prompt_tokens,
+                "context_window": context_window,
+                "utilization_pct": prompt_tokens * 100 // max(1, context_window),
+            },
+        ))
+    except Exception as exc:
+        print(f"⚠️ [Loki Planner] context_pressure signal emit failed: {exc}")
+
 
 # Persona preamble — prepended to the composed prompt at plan() time. The
 # block is composed from the active voice's identity_files (same
@@ -1688,6 +1738,31 @@ def _run_lookup_loop(
         # wire (the bare-prompt baseline computed above is wrong
         # once persona + composed sections are added).
         tel.prompt_tokens_approx = len(prompt) // 4
+
+        # Phase 5: context-pressure observability. If the active model's
+        # context window can't comfortably fit prompt + reply, emit a
+        # signal so the user can see they're hitting the ceiling. Only
+        # checked once per round (round-0 budget is the same shape that
+        # subsequent rounds will hit). Does NOT block — we still try the
+        # call. Future Phase 5b will auto-escalate to a larger model.
+        try:
+            from src.runtime.model_selector import context_window_for
+            _model_name = getattr(llm, "model", None) or \
+                getattr(llm, "model_name", None) or ""
+            if _model_name:
+                _ctx = context_window_for(_model_name)
+                _need = tel.prompt_tokens_approx + _REPLY_TOKEN_BUDGET
+                if _need >= int(_ctx * _CONTEXT_PRESSURE_THRESHOLD):
+                    severity = "high" if _need >= _ctx else "medium"
+                    _emit_context_pressure_signal(
+                        model_name=str(_model_name),
+                        prompt_tokens=_need,
+                        context_window=_ctx,
+                        severity=severity,
+                    )
+        except Exception as _exc:
+            # Observability failures must never break the chat path.
+            print(f"⚠️ [Loki Planner] context budget check failed: {_exc}")
 
         # Stream only on the round we expect to be final (round 0 if
         # the planner doesn't ask for lookups, or the explicit final
