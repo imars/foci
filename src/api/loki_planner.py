@@ -1596,6 +1596,7 @@ def _run_lookup_loop(
     on_lookup_round,
     tel: _Telemetry,
     plan_only: bool = False,
+    on_lookup_result=None,
 ) -> LokiActionPlan:
     """Multi-round lookup loop. The heart of plan().
 
@@ -1759,6 +1760,13 @@ def _run_lookup_loop(
             args = lookup.get("args") or {}
             result = loki_tools.execute(tool, args)
             tool_results.append({"call": lookup, "result": result})
+            # Phase 4: per-result echo for streaming UX. Wrapped so a
+            # broken callback never breaks the lookup loop.
+            if on_lookup_result is not None:
+                try:
+                    on_lookup_result(lookup, result)
+                except Exception as exc:
+                    print(f"⚠️ [Loki Planner] on_lookup_result failed: {exc}")
             # Accumulate validated writes; the runtime applies them post-loop.
             if loki_tools.is_write_tool(tool) and result.get("status") == "validated":
                 proposed_writes.append({
@@ -1789,7 +1797,8 @@ def plan(user_prompt: str, conversation_history: List[Dict],
          voice: Optional[str] = None,
          loki_todos: Optional[List[Dict[str, Any]]] = None,
          plan_review_active: bool = False,
-         plan_only: bool = False) -> LokiActionPlan:
+         plan_only: bool = False,
+         on_lookup_result=None) -> LokiActionPlan:
     """Generate a Loki action plan for the given user prompt.
 
     Runs a lookup loop: the planner may emit read-only `lookups` instead
@@ -1860,6 +1869,7 @@ def plan(user_prompt: str, conversation_history: List[Dict],
             on_lookup_round=on_lookup_round,
             tel=tel,
             plan_only=plan_only,
+            on_lookup_result=on_lookup_result,
         )
         # Plan-only mode: force-clear forbidden fields regardless of what
         # the L1 emitted. Defense-in-depth — the prompt asks the LLM to

@@ -402,3 +402,52 @@ def describe_lookup(lookup: Dict[str, Any]) -> str:
     if tool == "write_file":
         return f"write_file({args.get('path', '?')})"
     return f"{tool}({args})"
+
+
+def summarize_result(lookup: Dict[str, Any], result: Dict[str, Any]) -> str:
+    """One-liner summary of a tool's RESULT, for streaming-UX events.
+
+    Phase 4: emitted after each lookup completes so the user sees
+    real-time progress during multi-round explorations instead of
+    waiting for the next round-start announcement or the final reply.
+
+    Distinct from describe_lookup() which summarises the planned call;
+    this summarises the outcome (line counts, match counts, errors).
+    """
+    if not isinstance(result, dict):
+        return f"⚠️ {describe_lookup(lookup)} returned non-dict result"
+    if "error" in result:
+        return f"⚠️ {describe_lookup(lookup)}: {str(result['error'])[:120]}"
+    tool = lookup.get("tool", "?")
+    args = lookup.get("args") or {}
+    if tool == "read_file":
+        path = result.get("path", args.get("path", "?"))
+        total = result.get("total_lines", 0)
+        returned = len(result.get("lines", []) or [])
+        suffix = " (truncated)" if result.get("truncated") else ""
+        return f"📄 {path}: {returned}/{total} lines{suffix}"
+    if tool == "grep":
+        matches = result.get("matches", []) or []
+        suffix = " (capped)" if result.get("truncated") else ""
+        return f"🔍 grep: {len(matches)} matches{suffix}"
+    if tool == "glob":
+        paths = result.get("paths", []) or []
+        suffix = " (capped)" if result.get("truncated") else ""
+        return f"📋 glob: {len(paths)} paths{suffix}"
+    if tool == "list_dir":
+        entries = result.get("entries", []) or []
+        path = result.get("path", args.get("path", "."))
+        return f"📂 {path}: {len(entries)} entries"
+    if tool == "patch_file" and result.get("status") == "validated":
+        path = result.get("path", args.get("path", "?"))
+        diff = result.get("diff", "")
+        # Count changed lines for a fingerprint (additions + deletions).
+        changed = sum(
+            1 for ln in diff.splitlines()
+            if ln.startswith(("+", "-")) and not ln.startswith(("+++", "---"))
+        )
+        return f"✏️ proposed patch to {path}: {changed} line change(s)"
+    if tool == "write_file" and result.get("status") == "validated":
+        path = result.get("path", args.get("path", "?"))
+        return f"📝 proposed write to {path}"
+    return f"{describe_lookup(lookup)}: ok"
