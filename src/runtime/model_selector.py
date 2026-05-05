@@ -55,11 +55,14 @@ def context_window_for(model_name: str) -> int:
 # (PRs #305/#309). The coder's retry loop walks this chain before (or after,
 # depending on current model size) walking up through local Ollama models.
 _REMOTE_ESCALATION_CHAIN = [
+    # xAI promoted to first preference (2026-05-05): Grok 4.3 with paid
+    # API key gives strong reasoning at competitive cost-per-token, so
+    # we try it before falling back to free-tier providers.
+    ("__xai__",         "XAI_API_KEY",          "xAI"),
     ("__cerebras__",    "CEREBRAS_API_KEY",     "Cerebras"),
     ("__github__",      "GITHUB_MODELS_TOKEN",  "GitHub Models"),
     ("__sambanova__",   "SAMBANOVA_API_KEY",    "SambaNova"),
     ("__deepseek__",    "DEEPSEEK_API_KEY",     "DeepSeek"),
-    ("__xai__",         "XAI_API_KEY",          "xAI"),
     ("__cohere__",      "COHERE_API_KEY",       "Cohere"),
     ("__openrouter__",  "OPENROUTER_API_KEY",   "OpenRouter"),
     ("__groq__",        "GROQ_API_KEY",         "Groq"),
@@ -73,7 +76,7 @@ _REMOTE_SENTINEL_SPECS = {
     "__github__":      ("openai/gpt-4.1",                "https://models.github.ai/inference",      "GITHUB_MODELS_TOKEN"),
     "__sambanova__":   ("Meta-Llama-3.3-70B-Instruct",   "https://api.sambanova.ai/v1",             "SAMBANOVA_API_KEY"),
     "__deepseek__":    ("deepseek-chat",                 "https://api.deepseek.com/v1",             "DEEPSEEK_API_KEY"),
-    "__xai__":         ("grok-4-fast-non-reasoning",     "https://api.x.ai/v1",                     "XAI_API_KEY"),
+    "__xai__":         ("grok-4.3",                      "https://api.x.ai/v1",                     "XAI_API_KEY"),
     "__cohere__":      ("command-r-plus-08-2024",        "https://api.cohere.ai/compatibility/v1",  "COHERE_API_KEY"),
     "__openrouter__":  ("qwen/qwen3-coder:free",         "https://openrouter.ai/api/v1",            "OPENROUTER_API_KEY"),
 }

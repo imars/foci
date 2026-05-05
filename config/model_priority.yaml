@@ -126,6 +126,7 @@ priority_cohere:
   - command-r-08-2024                # Command R, faster fallback
 
 priority_xai:
+  - grok-4.3                         # PRIMARY — Grok 4.3 (released 2026-05-05). Verify exact API name with xAI docs.
   - grok-4-fast-reasoning            # Grok 4 Fast (reasoning mode)
   - grok-4-fast-non-reasoning        # Grok 4 Fast (no reasoning, faster)
   - grok-4                           # Grok 4 full (uses more credits)
