@@ -352,6 +352,11 @@ Lookups (read-only project inspection — PREFER over agents for local files):
   * list_dir: {{"tool": "list_dir",  "args": {{"path": "config/meta"}}}}
   * web_search: {{"tool": "web_search", "args": {{"query": "FastAPI latest version", "max_results": 5}}}}
   * web_fetch:  {{"tool": "web_fetch",  "args": {{"url": "https://docs.python.org/3/library/asyncio.html"}}}}
+  * browser_screenshot:    {{"tool": "browser_screenshot",    "args": {{}}}}        — capture the user's active tab (Foci Browser Eyes extension required)
+  * browser_extract_text:  {{"tool": "browser_extract_text",  "args": {{"selector": "main"}}}}  — get text from the active tab
+  * browser_get_page_info: {{"tool": "browser_get_page_info", "args": {{}}}}        — current URL, title, viewport
+  * browser_list_tabs:     {{"tool": "browser_list_tabs",     "args": {{}}}}
+  * browser_find_elements: {{"tool": "browser_find_elements", "args": {{"query": "search bar"}}}}
 - When emitting lookups, set "reply" to "" and "actions" to []. Do not dispatch researcher for local-file questions. Capped at {MAX_LOOKUP_ROUNDS} rounds per turn.
 
 Context:

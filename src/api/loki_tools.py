@@ -291,6 +291,116 @@ def web_fetch(url: str, max_chars: int = MAX_WEB_FETCH_CHARS) -> Dict[str, Any]:
     }
 
 
+# ── Browser tools — read-only via the Foci Browser Eyes extension ────────
+# Phase 7: gives the L1 inline access to a live browser via the chrome-
+# extension + native messaging host (chrome-extension/native-host/
+# foci_browser_host.py + src/skills/browser_skill.py). Read-only set
+# only — interactive actions (navigate/click/type/scroll/eval_js) are
+# Phase 7b under proactivity gating, mirroring Phase 1b's write-tool
+# split. Returns {"error": ...} on connection/skill failures so the
+# planner gets a structured signal rather than an exception.
+
+# Cap on text extracted from a page in a single call. Pages routinely
+# exceed 100K chars; the L1 doesn't need that much for any single turn.
+MAX_BROWSER_TEXT_CHARS = 6_000
+
+
+def _browser_skill():
+    """Lazy import — keeps loki_tools loadable on systems where the
+    browser native host isn't installed (most CI environments)."""
+    from src.skills.browser_skill import get_browser_skill
+    return get_browser_skill()
+
+
+def _browser_call(action_name: str, fn) -> Dict[str, Any]:
+    """Run a BrowserSkill call with uniform error handling.
+
+    `fn` is a 0-arg callable returning the skill's raw response dict.
+    Wraps connection errors / skill-level failures into a flat
+    {"error": ...} so callers see a consistent shape.
+    """
+    try:
+        result = fn()
+    except Exception as exc:
+        return {"error": f"{action_name} failed: {type(exc).__name__}: {exc}"}
+    if isinstance(result, dict) and result.get("ok") is False:
+        return {"error": f"{action_name}: {result.get('error', 'unknown')}"}
+    return result if isinstance(result, dict) else {"result": result}
+
+
+def browser_screenshot(tab_id: Optional[int] = None) -> Dict[str, Any]:
+    """Capture the visible area of the active (or specified) tab.
+
+    Returns {"image_data_url": "data:image/png;base64,..."} on success.
+    The data URL can be large (~500KB+); callers should not log it
+    verbatim. Suitable for direct rendering in a chat surface.
+    """
+    return _browser_call(
+        "browser_screenshot",
+        lambda: _browser_skill().screenshot(tab_id=tab_id),
+    )
+
+
+def browser_extract_text(selector: Optional[str] = None,
+                         tab_id: Optional[int] = None,
+                         max_chars: int = MAX_BROWSER_TEXT_CHARS
+                         ) -> Dict[str, Any]:
+    """Extract visible text from the active (or specified) tab, optionally
+    scoped to a CSS selector. Truncated at MAX_BROWSER_TEXT_CHARS so a
+    single page extract can't blow out the L1 prompt budget.
+    """
+    cap = max(500, min(int(max_chars or MAX_BROWSER_TEXT_CHARS),
+                        MAX_BROWSER_TEXT_CHARS))
+    raw = _browser_call(
+        "browser_extract_text",
+        lambda: _browser_skill().extract_text(
+            selector=selector, tab_id=tab_id),
+    )
+    if "error" in raw:
+        return raw
+    text = str(raw.get("text") or raw.get("content") or "")
+    truncated = len(text) > cap
+    return {
+        "text": text[:cap],
+        "selector": selector,
+        "truncated": truncated,
+        "total_chars": len(text),
+    }
+
+
+def browser_get_page_info(tab_id: Optional[int] = None) -> Dict[str, Any]:
+    """Return basic info about the active (or specified) tab — url,
+    title, viewport size. Cheap; safe to call repeatedly to confirm
+    state between other browser operations."""
+    return _browser_call(
+        "browser_get_page_info",
+        lambda: _browser_skill().get_page_info(tab_id=tab_id),
+    )
+
+
+def browser_list_tabs() -> Dict[str, Any]:
+    """List open tabs in the connected browser. Useful for picking a
+    tab_id to target with subsequent calls."""
+    return _browser_call(
+        "browser_list_tabs",
+        lambda: _browser_skill().list_tabs(),
+    )
+
+
+def browser_find_elements(query: str,
+                          tab_id: Optional[int] = None) -> Dict[str, Any]:
+    """Find page elements by natural-language description (e.g.
+    'search bar', 'submit button'). Returns refs the planner can use
+    in subsequent (Phase 7b) interactive calls."""
+    if not query or not str(query).strip():
+        return {"error": "browser_find_elements: empty query"}
+    return _browser_call(
+        "browser_find_elements",
+        lambda: _browser_skill().find_elements(
+            query=str(query).strip(), tab_id=tab_id),
+    )
+
+
 # ── Write tools — validate-only inside the lookup loop ────────────────────
 
 def patch_file(path: str, old_str: str, new_str: str,
@@ -418,6 +528,11 @@ _TOOLS = {
     "list_dir": list_dir,
     "web_search": web_search,
     "web_fetch": web_fetch,
+    "browser_screenshot": browser_screenshot,
+    "browser_extract_text": browser_extract_text,
+    "browser_get_page_info": browser_get_page_info,
+    "browser_list_tabs": browser_list_tabs,
+    "browser_find_elements": browser_find_elements,
 }
 _WRITE_TOOLS = {
     "patch_file": patch_file,
@@ -480,6 +595,17 @@ def describe_lookup(lookup: Dict[str, Any]) -> str:
         return f"web_search({q!r})"
     if tool == "web_fetch":
         return f"web_fetch({args.get('url', '?')})"
+    if tool == "browser_screenshot":
+        return f"browser_screenshot(tab={args.get('tab_id', 'active')})"
+    if tool == "browser_extract_text":
+        sel = args.get("selector") or "<body>"
+        return f"browser_extract_text({sel})"
+    if tool == "browser_get_page_info":
+        return "browser_get_page_info()"
+    if tool == "browser_list_tabs":
+        return "browser_list_tabs()"
+    if tool == "browser_find_elements":
+        return f"browser_find_elements({args.get('query', '?')!r})"
     return f"{tool}({args})"
 
 
@@ -537,4 +663,23 @@ def summarize_result(lookup: Dict[str, Any], result: Dict[str, Any]) -> str:
         chars = len(result.get("content", "") or "")
         suffix = " (truncated)" if result.get("truncated") else ""
         return f"🌐 fetched {title[:60]}: {chars} chars{suffix}"
+    if tool == "browser_screenshot":
+        # The base64 data URL is huge; just confirm capture succeeded.
+        if result.get("image_data_url") or result.get("imageDataUrl"):
+            return "📸 browser screenshot captured"
+        return "📸 browser screenshot: no data"
+    if tool == "browser_extract_text":
+        chars = result.get("total_chars", len(result.get("text", "") or ""))
+        suffix = " (truncated)" if result.get("truncated") else ""
+        return f"🌐 page text: {chars} chars{suffix}"
+    if tool == "browser_get_page_info":
+        url = result.get("url", "?")
+        title = result.get("title", "")
+        return f"🌐 page: {title[:50] or url}"
+    if tool == "browser_list_tabs":
+        tabs = result.get("tabs", []) or []
+        return f"🪟 {len(tabs)} open tab(s)"
+    if tool == "browser_find_elements":
+        elements = result.get("elements", []) or result.get("results", []) or []
+        return f"🎯 found {len(elements)} element(s)"
     return f"{describe_lookup(lookup)}: ok"
