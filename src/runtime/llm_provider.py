@@ -307,6 +307,44 @@ def _model_id_of(llm: Any) -> Optional[str]:
     return None
 
 
+def find_llm_for_context(min_tokens: int,
+                         exclude_model: Optional[str] = None) -> Optional[Any]:
+    """Phase 5b: pick a pre-warmed LLM whose context window fits.
+
+    Scans the pre-warmed pool, looks up each entry's context window via
+    config/model_context_windows.yaml, and returns the SMALLEST-window
+    model that still meets ``min_tokens``. Returning the smallest fit
+    avoids burning a 1M-context model when 128K would do.
+
+    Returns None when nothing in the pool fits — the caller should keep
+    using whatever LLM it has (the call may still partially work; that's
+    better than failing entirely).
+
+    ``exclude_model`` skips a specific model id (typically the currently-
+    active one, so we never "swap" to the same model).
+    """
+    try:
+        from src.runtime.model_selector import context_window_for
+    except Exception:
+        return None
+    pool = _get_provider_pool()
+    if not pool:
+        return None
+    candidates: List[tuple] = []  # (context_window, model_id, llm)
+    for _name, llm in pool.items():
+        model_id = _model_id_of(llm) or ""
+        if exclude_model and model_id == exclude_model:
+            continue
+        ctx = context_window_for(model_id)
+        if ctx >= int(min_tokens):
+            candidates.append((ctx, model_id, llm))
+    if not candidates:
+        return None
+    # Smallest context that fits — cost-conscious escalation.
+    candidates.sort(key=lambda t: t[0])
+    return candidates[0][2]
+
+
 def _emit_provider_call(
     *,
     provider: str,

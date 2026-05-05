@@ -3543,6 +3543,23 @@ class EventEmittingRuntime(PARuntime):
             on_lookup_round = _on_lookup_round
             on_lookup_result = _on_lookup_result
 
+        # Phase 5b: auto-escalation callback. The planner calls this
+        # mid-plan when the active LLM's context window can't fit the
+        # round's prompt + reply budget. Returns a larger-context LLM
+        # from the pre-warmed pool, or None when no larger model is
+        # available (planner falls back to emitting a context_pressure
+        # signal in that case).
+        def _get_larger_llm(min_tokens: int, exclude_model: str = ""):
+            try:
+                from src.runtime.llm_provider import find_llm_for_context
+                return find_llm_for_context(
+                    min_tokens=int(min_tokens),
+                    exclude_model=exclude_model or None,
+                )
+            except Exception as exc:
+                print(f"⚠️ [Loki] get_larger_llm callback failed: {exc}")
+                return None
+
         # asyncio.to_thread propagates the current contextvars.Context into
         # the worker thread, so call_context(caller=…) set here survives
         # into loki_plan()'s llm.invoke inside the thread.
@@ -3562,6 +3579,7 @@ class EventEmittingRuntime(PARuntime):
                     last_error, _stream_fn, on_lookup_round, build_outcomes,
                     "loki", loki_todos, plan_review_active, plan_only,
                     on_lookup_result=on_lookup_result,
+                    get_larger_llm=_get_larger_llm,
                 )
             )
 

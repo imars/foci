@@ -144,6 +144,42 @@ def _emit_context_pressure_signal(
         print(f"⚠️ [Loki Planner] context_pressure signal emit failed: {exc}")
 
 
+def _emit_model_escalated_signal(
+    *, from_model: str, to_model: str,
+    from_context: int, to_context: int, prompt_tokens: int,
+) -> None:
+    """Emit a one-line signal-bus event when Phase 5b auto-escalation
+    swapped to a larger-context model. Failure-isolated."""
+    try:
+        from src.runtime.signal_bus import get_signal_bus
+        from src.types.signals import AgentSignal
+        bus = get_signal_bus()
+        bus.emit(AgentSignal(
+            signal_type="model_escalated",
+            severity="low",
+            source_agent="loki",
+            title=(
+                f"context escalation: {from_model} ({from_context}) → "
+                f"{to_model} ({to_context}) for {prompt_tokens}-token turn"
+            ),
+            description=(
+                f"Auto-escalated mid-plan from {from_model} to {to_model} "
+                f"because the turn estimate ({prompt_tokens} tokens) "
+                f"exceeded {from_model}'s {from_context}-token context "
+                f"window. Subsequent rounds in this turn use the larger model."
+            ),
+            context={
+                "from_model": from_model,
+                "to_model": to_model,
+                "from_context": from_context,
+                "to_context": to_context,
+                "prompt_tokens": prompt_tokens,
+            },
+        ))
+    except Exception as exc:
+        print(f"⚠️ [Loki Planner] model_escalated signal emit failed: {exc}")
+
+
 # Persona preamble — prepended to the composed prompt at plan() time. The
 # block is composed from the active voice's identity_files (same
 # source the writer pipeline uses — voices/<name>/voice.yaml), so the
@@ -1649,6 +1685,7 @@ def _run_lookup_loop(
     tel: _Telemetry,
     plan_only: bool = False,
     on_lookup_result=None,
+    get_larger_llm=None,
 ) -> LokiActionPlan:
     """Multi-round lookup loop. The heart of plan().
 
@@ -1739,12 +1776,13 @@ def _run_lookup_loop(
         # once persona + composed sections are added).
         tel.prompt_tokens_approx = len(prompt) // 4
 
-        # Phase 5: context-pressure observability. If the active model's
-        # context window can't comfortably fit prompt + reply, emit a
-        # signal so the user can see they're hitting the ceiling. Only
-        # checked once per round (round-0 budget is the same shape that
-        # subsequent rounds will hit). Does NOT block — we still try the
-        # call. Future Phase 5b will auto-escalate to a larger model.
+        # Phase 5/5b: context-pressure detection + auto-escalation.
+        # If the active LLM's context window can't comfortably fit
+        # prompt + reply, try to swap to a larger-context LLM via the
+        # caller-supplied get_larger_llm callback (Phase 5b). If no
+        # callback is wired or no larger model is available, fall back
+        # to the Phase 5 observability behaviour: emit a context_pressure
+        # signal and let the call proceed (it may still partially work).
         try:
             from src.runtime.model_selector import context_window_for
             _model_name = getattr(llm, "model", None) or \
@@ -1753,15 +1791,49 @@ def _run_lookup_loop(
                 _ctx = context_window_for(_model_name)
                 _need = tel.prompt_tokens_approx + _REPLY_TOKEN_BUDGET
                 if _need >= int(_ctx * _CONTEXT_PRESSURE_THRESHOLD):
-                    severity = "high" if _need >= _ctx else "medium"
-                    _emit_context_pressure_signal(
-                        model_name=str(_model_name),
-                        prompt_tokens=_need,
-                        context_window=_ctx,
-                        severity=severity,
-                    )
+                    _swapped = False
+                    if get_larger_llm is not None:
+                        try:
+                            _new_llm = get_larger_llm(_need, _model_name)
+                        except Exception as _exc:
+                            print(
+                                f"⚠️ [Loki Planner] get_larger_llm callback "
+                                f"failed: {_exc}"
+                            )
+                            _new_llm = None
+                        if _new_llm is not None and _new_llm is not llm:
+                            _new_name = (
+                                getattr(_new_llm, "model", None)
+                                or getattr(_new_llm, "model_name", None)
+                                or "?"
+                            )
+                            _new_ctx = context_window_for(str(_new_name))
+                            print(
+                                f"⤴️ [Loki Planner] context pressure "
+                                f"({_need}/{_ctx}) — escalated "
+                                f"{_model_name} → {_new_name} "
+                                f"({_new_ctx} ctx)"
+                            )
+                            _emit_model_escalated_signal(
+                                from_model=str(_model_name),
+                                to_model=str(_new_name),
+                                from_context=_ctx,
+                                to_context=_new_ctx,
+                                prompt_tokens=_need,
+                            )
+                            llm = _new_llm  # rebind for this and later rounds
+                            _swapped = True
+                    if not _swapped:
+                        severity = "high" if _need >= _ctx else "medium"
+                        _emit_context_pressure_signal(
+                            model_name=str(_model_name),
+                            prompt_tokens=_need,
+                            context_window=_ctx,
+                            severity=severity,
+                        )
         except Exception as _exc:
-            # Observability failures must never break the chat path.
+            # Observability / escalation failures must never break the
+            # chat path.
             print(f"⚠️ [Loki Planner] context budget check failed: {_exc}")
 
         # Stream only on the round we expect to be final (round 0 if
@@ -1875,7 +1947,8 @@ def plan(user_prompt: str, conversation_history: List[Dict],
          loki_todos: Optional[List[Dict[str, Any]]] = None,
          plan_review_active: bool = False,
          plan_only: bool = False,
-         on_lookup_result=None) -> LokiActionPlan:
+         on_lookup_result=None,
+         get_larger_llm=None) -> LokiActionPlan:
     """Generate a Loki action plan for the given user prompt.
 
     Runs a lookup loop: the planner may emit read-only `lookups` instead
@@ -1947,6 +2020,7 @@ def plan(user_prompt: str, conversation_history: List[Dict],
             tel=tel,
             plan_only=plan_only,
             on_lookup_result=on_lookup_result,
+            get_larger_llm=get_larger_llm,
         )
         # Plan-only mode: force-clear forbidden fields regardless of what
         # the L1 emitted. Defense-in-depth — the prompt asks the LLM to
