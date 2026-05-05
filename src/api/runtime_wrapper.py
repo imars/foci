@@ -3447,7 +3447,8 @@ class EventEmittingRuntime(PARuntime):
     async def _loki_think(self, user_prompt: str, session_id: Optional[str] = None,
                           ctx: Optional[TaskContext] = None,
                           loki_todos: Optional[List[Dict[str, Any]]] = None,
-                          plan_review_active: bool = False) -> LokiActionPlan:
+                          plan_review_active: bool = False,
+                          plan_only: bool = False) -> LokiActionPlan:
         """Run Loki's LLM planning — fast, non-blocking.
 
         When `ctx` is provided, the planner's lookup-progress callback
@@ -3539,7 +3540,7 @@ class EventEmittingRuntime(PARuntime):
                 loki_plan, user_prompt, history, notes, deferred,
                 self._proactivity, llm, last_result, scheduled_jobs,
                 last_error, _stream_fn, on_lookup_round, build_outcomes,
-                "loki", loki_todos, plan_review_active,
+                "loki", loki_todos, plan_review_active, plan_only,
             )
 
     # === Message interjection (user sends while pipeline runs) ===
@@ -3963,6 +3964,21 @@ class EventEmittingRuntime(PARuntime):
                 escape_hatch="focus",
             )
 
+        # ── !plan escape hatch: explicit plan-mode (Phase 2) ──
+        # User-invoked plan-first mode. Parity with Claude Code's
+        # EnterPlanMode: the L1 drafts a plan in `todos`, may use
+        # lookups to ground it, but the runtime force-clears any
+        # actions / run_pipeline / proposed_writes the L1 emits. The
+        # plan is persisted via plan_review_active so the next
+        # affirmation ("yes" / "go") fires the existing plan-review
+        # flow and executes the plan. Composes with proactivity —
+        # !plan always plans regardless of level.
+        plan_only = False
+        if stripped.startswith("!plan "):
+            plan_only = True
+            stripped = stripped[len("!plan "):].strip()
+            print(f"📋 [Loki] !plan engaged — drafting plan, no actions/writes this turn")
+
         # ── !health: LLM provider health check ──
         # Bypasses the planner entirely — health checks must work even
         # when Loki's own LLM is part of what's broken. `!health` does
@@ -4190,7 +4206,28 @@ class EventEmittingRuntime(PARuntime):
                     stripped, session_id=session_id, ctx=ctx,
                     loki_todos=_existing_loki_todos,
                     plan_review_active=_plan_review_active_before,
+                    plan_only=plan_only,
                 )
+
+                # ── Plan-mode post-processing (Phase 2) ─────────────────
+                # plan_only is the !plan escape hatch: the planner has
+                # already cleared actions/run_pipeline/proposed_writes
+                # via plan_only=True. Here we persist the todos as the
+                # session's chat plan and set plan_review_active so the
+                # next affirmation fires the existing plan-review flow.
+                # Append a confirm prompt to the reply so the user knows
+                # what to type next.
+                if plan_only:
+                    action_plan.actions = []
+                    action_plan.run_pipeline = False
+                    action_plan.proposed_writes = []
+                    if action_plan.todos:
+                        self._set_plan_review_active(session_id, True)
+                        if "approve" not in (action_plan.reply or "").lower():
+                            action_plan.reply = (
+                                (action_plan.reply or "Here's the plan:")
+                                + "\n\nApprove to run, or amend the plan."
+                            )
 
                 # Plan-review gate: the planner has decided this turn IS the
                 # gate (ran into a build affirmation while loki-owned todos

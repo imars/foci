@@ -372,6 +372,22 @@ Always also put a short confirmation in reply ("Okay — I'll check your inbox e
 REFLECTIONS_HINT = """[REFLECTIONS — context contains active reflections]
 If a reflection is relevant to the current request, mention it and adapt (e.g. PDF reflection + user asks for a PDF → suggest alternatives). Don't surface reflections unprompted."""
 
+PLAN_MODE_GUIDANCE = """[PLAN MODE — user invoked !plan, NO execution this turn]
+The user wants you to draft a plan, NOT execute it. This turn is read-and-think only.
+
+Required output shape:
+- `reply`: 2-4 sentences naming the goal and the high-level approach. End with "Approve to run, or amend the plan."
+- `todos`: ordered, concrete, actionable steps. Each: {"content": "imperative phrase", "active_form": "present-continuous", "status": "pending"}. 3-7 items. Each step should be small enough to verify independently.
+- `lookups`: USE THESE FREELY to ground the plan in real code — read_file/grep/glob/list_dir. A plan based on real file content beats a plan based on guesses.
+
+FORBIDDEN this turn:
+- `actions`: MUST be []. Do not dispatch any agent.
+- `run_pipeline`: MUST be false.
+- `patch_file` / `write_file` lookups: MUST NOT appear. Read tools only.
+
+The runtime will force-clear any forbidden fields you emit, but the plan reads cleaner if you respect the contract. The user will see your plan and either say "yes" / "go" (which fires the plan via the normal execution flow next turn) or amend it."""
+
+
 EDIT_GUIDANCE = """[EDIT GUIDANCE — the user wants to modify an existing file]
 You can edit files directly without dispatching an agent. Use write tools in the `lookups` array — they validate instantly and the runtime applies them based on proactivity.
 
@@ -673,7 +689,8 @@ def _has_packages_listed(context: str) -> bool:
 def _compose_prompt(user_prompt: str, context: str, proactivity: int,
                     loki_todos: Optional[List[Dict[str, Any]]] = None,
                     plan_review_active: bool = False,
-                    gate_firing: Optional[bool] = None) -> str:
+                    gate_firing: Optional[bool] = None,
+                    plan_only: bool = False) -> str:
     """Assemble the system prompt from the core + situation-specific sections.
 
     Sections are appended in a stable order so the LLM sees a predictable
@@ -762,6 +779,11 @@ def _compose_prompt(user_prompt: str, context: str, proactivity: int,
         # tells the LLM how to reason about it regardless of which
         # surface delivered it.
         parts.append(A2A_TRUST_HINT)
+    # PLAN_MODE_GUIDANCE last — it overrides any guidance that suggests
+    # dispatching agents or writing files. The runtime force-clears
+    # forbidden fields anyway, but a clean reply needs the LLM on board.
+    if plan_only:
+        parts.append(PLAN_MODE_GUIDANCE)
     return "\n\n".join(parts)
 
 
@@ -1573,6 +1595,7 @@ def _run_lookup_loop(
     stream_fn,
     on_lookup_round,
     tel: _Telemetry,
+    plan_only: bool = False,
 ) -> LokiActionPlan:
     """Multi-round lookup loop. The heart of plan().
 
@@ -1615,6 +1638,7 @@ def _run_lookup_loop(
             loki_todos=loki_todos,
             plan_review_active=plan_review_active,
             gate_firing=plan_review_gate,
+            plan_only=plan_only,
         )
         if is_final_round:
             system += (
@@ -1764,7 +1788,8 @@ def plan(user_prompt: str, conversation_history: List[Dict],
          build_outcomes: Optional[Dict[str, Any]] = None,
          voice: Optional[str] = None,
          loki_todos: Optional[List[Dict[str, Any]]] = None,
-         plan_review_active: bool = False) -> LokiActionPlan:
+         plan_review_active: bool = False,
+         plan_only: bool = False) -> LokiActionPlan:
     """Generate a Loki action plan for the given user prompt.
 
     Runs a lookup loop: the planner may emit read-only `lookups` instead
@@ -1834,7 +1859,17 @@ def plan(user_prompt: str, conversation_history: List[Dict],
             stream_fn=stream_fn,
             on_lookup_round=on_lookup_round,
             tel=tel,
+            plan_only=plan_only,
         )
+        # Plan-only mode: force-clear forbidden fields regardless of what
+        # the L1 emitted. Defense-in-depth — the prompt asks the LLM to
+        # behave, this guarantees it does. Write tools VALIDATE during
+        # the loop so the L1 sees diffs, but they're cleared here so
+        # nothing reaches the runtime apply step.
+        if plan_only and result is not None:
+            result.actions = []
+            result.run_pipeline = False
+            result.proposed_writes = []
         return _finalize(result, llm=llm, user_prompt=user_prompt,
                          last_successful_slug=last_successful_slug, tel=tel)
     except Exception as e:
