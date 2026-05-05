@@ -71,6 +71,18 @@ patterns:
     context: 64000
   - match: "deepseek-chat"
     context: 64000
+  # Grok 4.x: 256K context window per xAI model card. More-specific
+  # patterns first so they match before the generic "grok" fallback.
+  - match: "grok-4.3"
+    context: 256000
+  - match: "grok-4-fast-reasoning"
+    context: 256000
+  - match: "grok-4-fast-non-reasoning"
+    context: 256000
+  - match: "grok-4"
+    context: 256000
+  - match: "grok-3"
+    context: 131072
   - match: "grok"
     context: 128000
   - match: "command-r"

@@ -91,7 +91,7 @@ _REMOTE_PROVIDERS = [
     ("github",      "GITHUB_MODELS_TOKEN",  "https://models.github.ai/inference",                              "priority_github",      "openai/gpt-4o",                      None),
     ("deepseek",    "DEEPSEEK_API_KEY",     "https://api.deepseek.com/v1",                                     "priority_deepseek",    "deepseek-chat",                      None),
     ("cohere",      "COHERE_API_KEY",       "https://api.cohere.ai/compatibility/v1",                          "priority_cohere",      "command-r-plus-08-2024",             None),
-    ("xai",         "XAI_API_KEY",          "https://api.x.ai/v1",                                             "priority_xai",         "grok-4-fast-non-reasoning",          None),
+    ("xai",         "XAI_API_KEY",          "https://api.x.ai/v1",                                             "priority_xai",         "grok-4.3",                           None),
 ]
 
 # ── Pre-warmed provider pool (Tier 2.3: construct once at startup) ───────────
