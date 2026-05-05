@@ -3512,8 +3512,9 @@ class EventEmittingRuntime(PARuntime):
         # each lookup round runs. Without this, the user stares at silence
         # while reads/greps execute (typically 100-500ms total).
         on_lookup_round = None
+        on_lookup_result = None
         if ctx is not None:
-            from src.api.loki_tools import describe_lookup
+            from src.api.loki_tools import describe_lookup, summarize_result
 
             def _on_lookup_round(lookups: List[Dict[str, Any]]) -> None:
                 if not lookups:
@@ -3525,7 +3526,22 @@ class EventEmittingRuntime(PARuntime):
                     is_lookup_progress=True,
                 )
 
+            # Phase 4: per-lookup result echo. After each tool completes,
+            # surface a one-line summary so the user sees real-time progress
+            # instead of waiting for the round-end or final reply. Marked
+            # is_lookup_progress=True so the UI can collapse / dim them.
+            def _on_lookup_result(
+                    lookup: Dict[str, Any],
+                    result: Dict[str, Any]) -> None:
+                self._emit_to_ctx(
+                    ctx, "agent_message", agent="loki",
+                    content=f"  {summarize_result(lookup, result)}",
+                    is_lookup_progress=True,
+                    is_lookup_result=True,
+                )
+
             on_lookup_round = _on_lookup_round
+            on_lookup_result = _on_lookup_result
 
         # asyncio.to_thread propagates the current contextvars.Context into
         # the worker thread, so call_context(caller=…) set here survives
@@ -3536,11 +3552,17 @@ class EventEmittingRuntime(PARuntime):
             # like Telegram) carries the trickster register from
             # voices/loki/voice.yaml instead of generic-bot filler.
             # The orchestration rules are unchanged.
+            # functools.partial keeps asyncio.to_thread happy with kwargs
+            # (it only takes positional args by default).
+            from functools import partial
             return await asyncio.to_thread(
-                loki_plan, user_prompt, history, notes, deferred,
-                self._proactivity, llm, last_result, scheduled_jobs,
-                last_error, _stream_fn, on_lookup_round, build_outcomes,
-                "loki", loki_todos, plan_review_active, plan_only,
+                partial(
+                    loki_plan, user_prompt, history, notes, deferred,
+                    self._proactivity, llm, last_result, scheduled_jobs,
+                    last_error, _stream_fn, on_lookup_round, build_outcomes,
+                    "loki", loki_todos, plan_review_active, plan_only,
+                    on_lookup_result=on_lookup_result,
+                )
             )
 
     # === Message interjection (user sends while pipeline runs) ===
