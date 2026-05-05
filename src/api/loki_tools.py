@@ -219,6 +219,78 @@ def list_dir(path: str = ".") -> Dict[str, Any]:
             "entries": entries}
 
 
+# ── Web tools — direct external read, bypassing the researcher agent ──────
+# Phase 3: gives the L1 planner inline access to web search + page fetch
+# without dispatching the researcher agent. For deep multi-step research
+# the researcher pipeline is still the right path; these are for "look
+# this URL up" / "search for X" turns where a full agent round-trip is
+# overkill. Routes through the existing WebSearchSkill so engine
+# fallback, caching, and health tracking are reused.
+
+MAX_WEB_SEARCH_RESULTS = 8       # cap per call
+MAX_WEB_FETCH_CHARS = 8_000      # excerpt cap for web_fetch result
+
+
+def web_search(query: str, max_results: int = 5,
+               timelimit: Optional[str] = None) -> Dict[str, Any]:
+    """Web search across the configured engines (DuckDuckGo by default).
+
+    Returns {"query": ..., "results": [{title, url, snippet}, ...],
+    "engine": ..., "count": N}. Capped at MAX_WEB_SEARCH_RESULTS.
+
+    `timelimit`: "d" (day), "w" (week), "m" (month), "y" (year), or None
+    for any time. The underlying skill handles engine selection and
+    fallback; we just slim the result shape for the L1's prompt budget.
+    """
+    if not query or not query.strip():
+        return {"error": "web_search: empty query"}
+    cap = max(1, min(int(max_results or 5), MAX_WEB_SEARCH_RESULTS))
+    try:
+        from src.skills.web_search_skill import get_web_search_skill
+        skill = get_web_search_skill()
+        raw = skill.search(query.strip(), max_results=cap, timelimit=timelimit)
+    except Exception as exc:
+        return {"error": f"web_search failed: {type(exc).__name__}: {exc}"}
+    results = []
+    for r in raw or []:
+        results.append({
+            "title": str(r.get("title", ""))[:200],
+            "url": str(r.get("url", "")),
+            "snippet": str(r.get("snippet", ""))[:400],
+        })
+    return {"query": query.strip(), "results": results, "count": len(results)}
+
+
+def web_fetch(url: str, max_chars: int = MAX_WEB_FETCH_CHARS) -> Dict[str, Any]:
+    """Fetch and extract readable text from a URL.
+
+    Returns {"url": ..., "title": ..., "content": ..., "truncated": bool}.
+    Routes through the WebSearchSkill page extractor (Readability-based)
+    so we get article body, not raw HTML.
+    """
+    if not url or not isinstance(url, str):
+        return {"error": "web_fetch: missing url"}
+    if not url.startswith(("http://", "https://")):
+        return {"error": "web_fetch: url must start with http:// or https://"}
+    cap = max(500, min(int(max_chars or MAX_WEB_FETCH_CHARS), MAX_WEB_FETCH_CHARS))
+    try:
+        from src.skills.web_search_skill import get_web_search_skill
+        skill = get_web_search_skill()
+        page = skill.extract_page(url)
+    except Exception as exc:
+        return {"error": f"web_fetch failed: {type(exc).__name__}: {exc}"}
+    if not page:
+        return {"error": f"web_fetch: could not extract content from {url}"}
+    content = str(page.get("content", "") or page.get("excerpt", ""))
+    truncated = len(content) > cap
+    return {
+        "url": url,
+        "title": str(page.get("title", ""))[:200],
+        "content": content[:cap],
+        "truncated": truncated,
+    }
+
+
 # ── Write tools — validate-only inside the lookup loop ────────────────────
 
 def patch_file(path: str, old_str: str, new_str: str,
@@ -344,6 +416,8 @@ _TOOLS = {
     "grep": grep,
     "glob": glob,
     "list_dir": list_dir,
+    "web_search": web_search,
+    "web_fetch": web_fetch,
 }
 _WRITE_TOOLS = {
     "patch_file": patch_file,
@@ -401,6 +475,11 @@ def describe_lookup(lookup: Dict[str, Any]) -> str:
         return f"patch_file({args.get('path', '?')})"
     if tool == "write_file":
         return f"write_file({args.get('path', '?')})"
+    if tool == "web_search":
+        q = args.get("query", "?")
+        return f"web_search({q!r})"
+    if tool == "web_fetch":
+        return f"web_fetch({args.get('url', '?')})"
     return f"{tool}({args})"
 
 
@@ -450,4 +529,12 @@ def summarize_result(lookup: Dict[str, Any], result: Dict[str, Any]) -> str:
     if tool == "write_file" and result.get("status") == "validated":
         path = result.get("path", args.get("path", "?"))
         return f"📝 proposed write to {path}"
+    if tool == "web_search":
+        results = result.get("results", []) or []
+        return f"🌐 web_search: {len(results)} result(s)"
+    if tool == "web_fetch":
+        title = result.get("title", "") or result.get("url", "?")
+        chars = len(result.get("content", "") or "")
+        suffix = " (truncated)" if result.get("truncated") else ""
+        return f"🌐 fetched {title[:60]}: {chars} chars{suffix}"
     return f"{describe_lookup(lookup)}: ok"
