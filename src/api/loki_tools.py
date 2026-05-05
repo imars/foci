@@ -290,10 +290,17 @@ def write_file(path: str, content: str,
 
 
 def _apply_patch(path: str, old_str: str, new_str: str) -> Dict[str, Any]:
-    """Apply a previously validated patch_file. Re-validates uniqueness."""
+    """Apply a previously validated patch_file. Re-validates uniqueness.
+
+    Also re-checks the sensitive-path blocklist: a contrived race where
+    a file moves into .git/ between validate and apply must not slip a
+    write through.
+    """
     target = _scope(path)
     if target is None:
         return {"error": f"path '{path}' is outside the project root"}
+    if _is_sensitive(target):
+        return {"error": f"path '{path}' is a sensitive file and cannot be written"}
     try:
         content = target.read_text(encoding="utf-8")
     except Exception as exc:
@@ -306,10 +313,12 @@ def _apply_patch(path: str, old_str: str, new_str: str) -> Dict[str, Any]:
 
 
 def _apply_write_file(path: str, content: str) -> Dict[str, Any]:
-    """Apply a previously validated write_file."""
+    """Apply a previously validated write_file. Re-checks sensitivity."""
     target = _scope(path)
     if target is None:
         return {"error": f"path '{path}' is outside the project root"}
+    if _is_sensitive(target):
+        return {"error": f"path '{path}' is a sensitive file and cannot be written"}
     target.parent.mkdir(parents=True, exist_ok=True)
     try:
         target.write_text(content, encoding="utf-8")

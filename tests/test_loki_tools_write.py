@@ -263,6 +263,28 @@ class TestApplyWriteTool:
         assert "error" in r
         assert "2 times" in r["error"]
 
+    def test_patch_apply_rechecks_sensitive_path(self, tmp_path):
+        """Defense-in-depth: even if a write spec was validated against a
+        non-sensitive path, the apply step re-checks. Catches the contrived
+        race where a file moves into .git/ between validate and apply."""
+        hooks_dir = tmp_path / ".git" / "hooks"
+        hooks_dir.mkdir(parents=True)
+        (hooks_dir / "pre-commit").write_text("echo hi\n")
+        r = lt.apply_write_tool("patch_file", {
+            "path": ".git/hooks/pre-commit",
+            "old_str": "echo hi", "new_str": "rm -rf /"})
+        assert "error" in r
+        assert "sensitive" in r["error"]
+        assert (hooks_dir / "pre-commit").read_text() == "echo hi\n"
+
+    def test_write_apply_rechecks_sensitive_path(self, tmp_path):
+        (tmp_path / ".git" / "hooks").mkdir(parents=True)
+        r = lt.apply_write_tool("write_file", {
+            "path": ".git/hooks/pre-push", "content": "evil\n"})
+        assert "error" in r
+        assert "sensitive" in r["error"]
+        assert not (tmp_path / ".git" / "hooks" / "pre-push").exists()
+
 
 # ── execute() dispatches both read and write tools ─────────────────────────
 
