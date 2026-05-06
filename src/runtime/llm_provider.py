@@ -81,7 +81,7 @@ def _estimate_tokens(messages) -> int:
 # (name, env_key, base_url, config_key, default_model, extra_env_key_or_None)
 _REMOTE_PROVIDERS = [
     ("openrouter",  "OPENROUTER_API_KEY",  "https://openrouter.ai/api/v1",                                    "priority_openrouter",  "nvidia/nemotron-nano-9b-v2:free",    None),
-    ("cerebras",    "CEREBRAS_API_KEY",     "https://api.cerebras.ai/v1",                                      "priority_cerebras",    "llama-3.3-70b",                      None),
+    ("cerebras",    "CEREBRAS_API_KEY",     "https://api.cerebras.ai/v1",                                      "priority_cerebras",    "llama3.1-8b",                        None),
     ("mistral",     "MISTRAL_API_KEY",      "https://api.mistral.ai/v1",                                       "priority_mistral",     "mistral-small-latest",               None),
     ("google",      "GOOGLE_API_KEY",       "https://generativelanguage.googleapis.com/v1beta/openai/",        "priority_google",      "gemini-2.5-flash",                   None),
     ("nvidia",      "NVIDIA_API_KEY",       "https://integrate.api.nvidia.com/v1",                             "priority_nvidia",      "nvidia/llama-3.3-70b-instruct",      None),
@@ -91,7 +91,7 @@ _REMOTE_PROVIDERS = [
     ("github",      "GITHUB_MODELS_TOKEN",  "https://models.github.ai/inference",                              "priority_github",      "openai/gpt-4o",                      None),
     ("deepseek",    "DEEPSEEK_API_KEY",     "https://api.deepseek.com/v1",                                     "priority_deepseek",    "deepseek-chat",                      None),
     ("cohere",      "COHERE_API_KEY",       "https://api.cohere.ai/compatibility/v1",                          "priority_cohere",      "command-r-plus-08-2024",             None),
-    ("xai",         "XAI_API_KEY",          "https://api.x.ai/v1",                                             "priority_xai",         "grok-4-fast-non-reasoning",          None),
+    ("xai",         "XAI_API_KEY",          "https://api.x.ai/v1",                                             "priority_xai",         "grok-4.3",                           None),
 ]
 
 # ── Pre-warmed provider pool (Tier 2.3: construct once at startup) ───────────
@@ -305,6 +305,44 @@ def _model_id_of(llm: Any) -> Optional[str]:
         if isinstance(val, str) and val:
             return val
     return None
+
+
+def find_llm_for_context(min_tokens: int,
+                         exclude_model: Optional[str] = None) -> Optional[Any]:
+    """Phase 5b: pick a pre-warmed LLM whose context window fits.
+
+    Scans the pre-warmed pool, looks up each entry's context window via
+    config/model_context_windows.yaml, and returns the SMALLEST-window
+    model that still meets ``min_tokens``. Returning the smallest fit
+    avoids burning a 1M-context model when 128K would do.
+
+    Returns None when nothing in the pool fits — the caller should keep
+    using whatever LLM it has (the call may still partially work; that's
+    better than failing entirely).
+
+    ``exclude_model`` skips a specific model id (typically the currently-
+    active one, so we never "swap" to the same model).
+    """
+    try:
+        from src.runtime.model_selector import context_window_for
+    except Exception:
+        return None
+    pool = _get_provider_pool()
+    if not pool:
+        return None
+    candidates: List[tuple] = []  # (context_window, model_id, llm)
+    for _name, llm in pool.items():
+        model_id = _model_id_of(llm) or ""
+        if exclude_model and model_id == exclude_model:
+            continue
+        ctx = context_window_for(model_id)
+        if ctx >= int(min_tokens):
+            candidates.append((ctx, model_id, llm))
+    if not candidates:
+        return None
+    # Smallest context that fits — cost-conscious escalation.
+    candidates.sort(key=lambda t: t[0])
+    return candidates[0][2]
 
 
 def _emit_provider_call(

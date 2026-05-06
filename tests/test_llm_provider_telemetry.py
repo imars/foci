@@ -106,7 +106,7 @@ def test_extract_usage_handles_bare_message_not_chatresult():
 # ── _model_id_of ──────────────────────────────────────────────────
 
 def test_model_id_of_prefers_model_attr():
-    assert _model_id_of(SimpleNamespace(model="llama-3.3-70b")) == "llama-3.3-70b"
+    assert _model_id_of(SimpleNamespace(model="llama3.1-8b")) == "llama3.1-8b"
     assert _model_id_of(SimpleNamespace(model_name="gpt-4o")) == "gpt-4o"
     assert _model_id_of(SimpleNamespace(repo_id="Qwen/Qwen2.5")) == "Qwen/Qwen2.5"
     assert _model_id_of(SimpleNamespace(other="nope")) is None
@@ -125,7 +125,7 @@ def test_emit_writes_provider_call_row(tmp_writer):
                       pipeline_task_id="pipe-1"):
         _emit_provider_call(
             provider="cerebras",
-            model="llama-3.3-70b",
+            model="llama3.1-8b",
             result=result,
             latency_ms=812.4,
         )
@@ -141,7 +141,7 @@ def test_emit_writes_provider_call_row(tmp_writer):
     assert e["turn_id"] == "t-1"
     p = e["payload"]
     assert p["provider"] == "cerebras"
-    assert p["model"] == "llama-3.3-70b"
+    assert p["model"] == "llama3.1-8b"
     assert p["input_tokens"] == 100
     assert p["output_tokens"] == 25
     assert p["latency_ms"] == 812
@@ -246,7 +246,7 @@ def test_emit_failure_event_carries_error_type(tmp_writer):
     fallback recovery masks it."""
     _emit_provider_call(
         provider="cerebras",
-        model="llama-3.3-70b",
+        model="llama3.1-8b",
         result=None,
         latency_ms=120.0,
         status="rate_limit",

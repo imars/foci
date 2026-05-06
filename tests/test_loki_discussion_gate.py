@@ -21,7 +21,20 @@ a tetris clone?") — those stay as build intents.
 """
 import pytest
 
-from src.api.runtime_wrapper import _is_discussion_question, _wants_build
+from src.api.intent import classify as classify_intent
+
+
+# Local shims for the legacy detectors. The detectors moved to
+# src.api.intent in the consolidation refactor; these wrappers keep the
+# discussion-gate test bodies readable. intent.py owns the regex.
+
+def _is_discussion_question(prompt: str) -> bool:
+    return classify_intent(prompt).is_discussion_question
+
+
+def _wants_build(prompt: str, has_prior_build: bool = False) -> bool:
+    return classify_intent(prompt).runtime_wants_build(
+        has_prior_build=has_prior_build)
 
 
 # ── Discussion/defer prompts: must route to chat ───────────────────────────

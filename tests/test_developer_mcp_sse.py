@@ -47,12 +47,28 @@ def test_make_mcp_config_default_is_stdio():
     """No-arg call defaults to stdio — backward-compatible with the
     `MCP_CONFIG` constant that every existing call site uses."""
     cfg = developer_policy.make_mcp_config()
-    assert "foci" in cfg
-    assert "command" in cfg["foci"]
-    assert cfg["foci"]["args"][:2] == ["-m", "src.runtime.developer_mcp_server"]
+    # Claude CLI's --mcp-config schema requires the top-level
+    # mcpServers wrapper. Without it the CLI exits 1 with "Invalid
+    # MCP configuration: mcpServers: Does not adhere to MCP server
+    # configuration schema".
+    assert "mcpServers" in cfg
+    inner = cfg["mcpServers"]
+    assert "foci" in inner
+    assert "command" in inner["foci"]
+    assert inner["foci"]["args"][:2] == ["-m", "src.runtime.developer_mcp_server"]
     # SSE-only keys must NOT appear in the stdio shape.
-    assert "type" not in cfg["foci"]
-    assert "url" not in cfg["foci"]
+    assert "type" not in inner["foci"]
+    assert "url" not in inner["foci"]
+
+
+def test_make_mcp_config_stdio_has_mcpservers_wrapper():
+    """Pin the CLI-required wrapper explicitly. A regression here
+    means `claude --mcp-config <json>` will exit 1 before the
+    Developer ever runs."""
+    cfg = developer_policy.make_mcp_config("stdio")
+    assert set(cfg.keys()) == {"mcpServers"}, (
+        f"top-level keys must be exactly {{'mcpServers'}}; got {set(cfg.keys())}"
+    )
 
 
 def test_make_mcp_config_stdio_matches_constant():
@@ -64,14 +80,17 @@ def test_make_mcp_config_stdio_matches_constant():
 
 def test_make_mcp_config_sse_shape():
     """SSE shape is `{type: "sse", url: ...}` — Claude Code's expected
-    format for an HTTP SSE endpoint."""
+    format for an HTTP SSE endpoint, wrapped in the mandatory
+    top-level `mcpServers` key."""
     cfg = developer_policy.make_mcp_config(
         "sse", url="http://127.0.0.1:9999/sse",
     )
     assert cfg == {
-        "foci": {
-            "type": "sse",
-            "url": "http://127.0.0.1:9999/sse",
+        "mcpServers": {
+            "foci": {
+                "type": "sse",
+                "url": "http://127.0.0.1:9999/sse",
+            },
         },
     }
 
@@ -96,9 +115,11 @@ def test_make_mcp_config_streamable_http_shape():
         "streamable-http", url="http://127.0.0.1:9999/mcp",
     )
     assert cfg == {
-        "foci": {
-            "type": "http",
-            "url": "http://127.0.0.1:9999/mcp",
+        "mcpServers": {
+            "foci": {
+                "type": "http",
+                "url": "http://127.0.0.1:9999/mcp",
+            },
         },
     }
 
@@ -307,9 +328,11 @@ def test_developer_node_uses_sse_when_url_and_transport_set(monkeypatch):
     call = rt.developer.find_or_new.call_args
     cfg = call.kwargs["mcp_config"]
     assert cfg == {
-        "foci": {
-            "type": "sse",
-            "url": "http://127.0.0.1:9999/sse",
+        "mcpServers": {
+            "foci": {
+                "type": "sse",
+                "url": "http://127.0.0.1:9999/sse",
+            },
         },
     }
 
@@ -337,9 +360,11 @@ def test_developer_node_uses_streamable_http_when_transport_set(monkeypatch):
     call = rt.developer.find_or_new.call_args
     cfg = call.kwargs["mcp_config"]
     assert cfg == {
-        "foci": {
-            "type": "http",
-            "url": "http://127.0.0.1:9999/mcp",
+        "mcpServers": {
+            "foci": {
+                "type": "http",
+                "url": "http://127.0.0.1:9999/mcp",
+            },
         },
     }
 
@@ -367,8 +392,8 @@ def test_developer_node_in_process_transport_also_applies_to_ephemeral_invoke(
 
     call = rt.developer.invoke.call_args
     cfg = call.kwargs["mcp_config"]
-    assert cfg["foci"]["type"] == "sse"
-    assert cfg["foci"]["url"] == "http://127.0.0.1:5000/sse"
+    assert cfg["mcpServers"]["foci"]["type"] == "sse"
+    assert cfg["mcpServers"]["foci"]["url"] == "http://127.0.0.1:5000/sse"
 
 
 # ── Real-binary integration: SSE server actually starts ───────────────────

@@ -19,11 +19,15 @@ import re as _re
 
 from src.runtime.pa_runtime import PARuntime
 from src.api.events import PipelineEvent, TaskEventBus, create_bus, remove_bus, _buses
-from src.api.loki_planner import (
-    plan as loki_plan,
-    LokiActionPlan,
-    _wants_build as _planner_wants_build,
+from src.api.loki_planner import plan as loki_plan, LokiActionPlan
+# Intent classification — single source of truth (replaces the
+# cross-module private imports this file used to do against
+# `loki_planner` for `_wants_*` helpers and AFFIRMATION_PHRASES).
+from src.api.intent import (
     AFFIRMATION_PHRASES as _PLANNER_AFFIRMATION_PHRASES,
+    classify as classify_intent,
+    escalate_runtime_wants_build,
+    llm_escalation_enabled,
 )
 from src.scheduler.engine import SchedulerEngine
 from src.scheduler.store import JobStore
@@ -42,270 +46,15 @@ def _extract_uid(task: str) -> str | None:
     return m.group(1) if m else None
 
 
-# ── Build-intent detection ──────────────────────────────────────────────────
-# Used by the proactivity override to decide whether a user message should
-# force run_pipeline=true. Kept at module scope so tests can exercise it
-# without spinning up an EventEmittingRuntime.
-
-_BUILD_KEYWORDS = (
-    "build", "create", "produce", "make", "implement",
-    "generate", "write", "develop", "code", "output",
-    "pdf", "script", "app", "program", "file",
-    "upgrade", "integrate", "hot-swap", "train model",
-    "transformer",
-)
-
-# Only meaningful when the session already has prior build output — a bare
-# "fix" or "update" on a fresh session is usually conversational.
-_ITERATIVE_KEYWORDS = (
-    "add", "change", "update", "modify", "refactor",
-    "fix", "improve", "redesign", "restyle", "remove",
-    "now ", "also ", "instead", "swap", "replace",
-)
-
-# Suggestion-seeking phrasing: the user is asking what to build, not
-# describing what to build. Match these BEFORE the keyword check can win.
-_SUGGESTION_PATTERNS = (
-    # "what's a fun/cool/good ... (app|project|...)"
-    _re.compile(r"\bwhat'?s\s+a\s+(fun|cool|good|nice|neat|interesting|simple|quick)\b"),
-    # "what should/could/can/would I/we/you build|make|..."
-    _re.compile(
-        r"\bwhat\s+(should|could|can|would|do|shall)\s+"
-        r"(i|we|you|us|ya)\b.*\b"
-        r"(build|make|create|do|develop|code|produce|generate)\b"
-    ),
-    # "what to build|make|..."
-    _re.compile(r"\bwhat\s+to\s+(build|make|create|develop|code|produce|generate)\b"),
-    # "got any ideas", "have any ideas", "any ideas"
-    _re.compile(r"\b(got|have|any)\s+(any\s+)?ideas?\b"),
-    # "any suggestions"
-    _re.compile(r"\bany\s+suggestions?\b"),
-    # "suggest something / suggest a / suggest an"
-    _re.compile(r"\bsuggest\s+(something|anything|a|an)\b"),
-    # "recommend something / recommend a / recommend an"
-    _re.compile(r"\brecommend\s+(something|anything|a|an)\b"),
-    # "what kind/sort/type of X should we build"
-    _re.compile(r"\bwhat\s+(kind|sort|type)\s+of\b"),
-)
-
-# Vague targets — no concrete noun phrase behind a build verb.
-_VAGUE_TARGETS = (
-    _re.compile(r"\b(something|anything)\s+(fun|cool|interesting|nice|simple|random|neat|quick)\b"),
-    _re.compile(r"\bwhatever\s+(you|ya)\s+(think|want|like|prefer)\b"),
-)
-
-_GREETING_OPENER = _re.compile(
-    r"^\s*(?:hi|hello|hey|yo|sup|howdy|greetings|"
-    r"good\s+(?:morning|afternoon|evening))\b",
-    _re.IGNORECASE,
-)
-
-# A concrete target looks like "<build-verb> [me/us] a/an/the <noun>" or
-# a quoted/identifier target right after a build verb. We also accept
-# plural/bare noun phrases ("build tetris", "create todos").
-_CONCRETE_TARGET = _re.compile(
-    r"\b(build|make|create|generate|produce|write|develop|code|implement)\s+"
-    r"(?:me\s+|us\s+|you\s+)?"
-    r"(?:a|an|the|some|my|our|another|yet\s+another)?\s*"
-    r"[\w\-]{2,}",
-    _re.IGNORECASE,
-)
-
-
-def _wants_build(text: str, has_prior_build: bool = False) -> bool:
-    """Return True when ``text`` is a concrete build request.
-
-    The caller uses this to decide whether to force the full build
-    pipeline on top of whatever the planner LLM chose. Conservative by
-    design: a false negative means Loki chats (cheap), a false positive
-    means we dispatch the pipeline on an opener and waste a run.
-
-    Rejects:
-      - greeting-only openers with no concrete target
-      - suggestion-seeking phrasing ("what's a fun app to build?",
-        "got any ideas?", "what should we build today?")
-      - vague targets ("make something fun")
-
-    Accepts:
-      - "build me a tetris clone"
-      - "create a todo app with React"
-      - "make a CRM for dentists"
-      - on sessions with prior output, iterative edits ("fix the bug",
-        "add a dark mode toggle")
-    """
-    if not text:
-        return False
-    lower = text.lower().strip()
-
-    has_kw = any(kw in lower for kw in _BUILD_KEYWORDS)
-    if not has_kw and has_prior_build:
-        has_kw = any(kw in lower for kw in _ITERATIVE_KEYWORDS)
-    if not has_kw:
-        return False
-
-    # Suggestion-seeking phrasing wins over any keyword match. The user
-    # is asking what to build, not telling us to build something.
-    for pat in _SUGGESTION_PATTERNS:
-        if pat.search(lower):
-            return False
-    for pat in _VAGUE_TARGETS:
-        if pat.search(lower):
-            return False
-
-    # Greeting openers only count as build requests when there's a
-    # concrete target attached — "hey, build me a tetris clone" is a
-    # build; "hi loki, what's a fun app to build?" is not.
-    if _GREETING_OPENER.search(lower) and not _CONCRETE_TARGET.search(lower):
-        return False
-
-    # Discussion/deferral prompts ("Let's build X. Before we start, what
-    # features would v1 have?") must stay in chat even though they match
-    # a build keyword — the user is explicitly deferring the build. See
-    # _is_discussion_question for the signals.
-    if _is_discussion_question(lower):
-        return False
-
-    return True
-
-
-# ── Discussion/question gate ────────────────────────────────────────────────
-# A mixed-intent prompt like
-#   "Let's actually build a pomodoro timer. Before we start, what features
-#    would you put in v1 vs leave for later?"
-# previously tripped both the build-keyword heuristic AND the planner LLM,
-# dispatching the full pipeline on what was plainly a discussion turn. Even
-# a bare "what features should v1 have?" leaked through because the planner
-# LLM sometimes hallucinates run_pipeline=true on any project-adjacent
-# question. The gate below lets both paths be vetoed by explicit defer/chat
-# signals — interrogative opener, trailing "?", or a "before we start"
-# deferral marker.
-
-_DEFERRAL_PHRASES = (
-    "before we start",
-    "before we build",
-    "before we begin",
-    "before we dive",
-    "before we jump",
-    "before we code",
-    "before we move on",
-    "before starting",
-    "before building",
-    "before you start",
-    "before you build",
-    "before jumping in",
-    "before diving in",
-    "first though,",
-    "first, though",
-    "quick question",
-    "one quick question",
-    "one question first",
-    "couple of questions",
-    "few questions first",
-)
-
-# Interrogative / speculative openers that flag a discussion question.
-# Matched against the *last sentence* of the prompt so "Let's build X.
-# What do you think?" still lands in discussion mode.
-_DISCUSSION_INTERROGATIVES = (
-    _re.compile(r"^\s*what\s+(features|options|colors|colours|names|things|parts|fields|pieces)\b"),
-    _re.compile(r"^\s*what\s+(should|could|would|might)\s+"),
-    _re.compile(r"^\s*what(?:['’]?s|\s+is)\s+(a\s+)?(sensible|reasonable|sane|good|smart|the)\b"),
-    _re.compile(r"^\s*which\s+"),
-    _re.compile(r"^\s*how\s+about\s+"),
-    _re.compile(r"^\s*should\s+we\s+"),
-    _re.compile(r"^\s*could\s+we\s+"),
-    _re.compile(r"^\s*would\s+(you|we)\s+"),
-    _re.compile(r"^\s*do\s+you\s+think\s+"),
-    _re.compile(r"^\s*what\s+do\s+you\s+think\b"),
-    _re.compile(r"^\s*thoughts\s+on\s+"),
-    _re.compile(r"^\s*any\s+thoughts\b"),
-)
-
-# Polite-imperative build requests ("can you build me a tetris?") must NOT
-# be treated as discussion even though they end with "?".
-_POLITE_IMPERATIVE_BUILD = _re.compile(
-    r"\b(can|could|will|would)\s+(you|ya|u)\s+"
-    r"(please\s+)?"
-    r"(build|make|create|generate|produce|write|develop|code|implement)\b",
-    _re.IGNORECASE,
-)
-
-
-def _last_sentence(lower: str) -> str:
-    """Return the last non-empty sentence/clause of ``lower``.
-
-    Split on ., !, ? and em/en dashes so "Let's build X. Before we start,
-    what features...?" returns "what features...?" for interrogative
-    matching. The trailing "?" is preserved.
-    """
-    parts = _re.split(r"(?<=[.!?])\s+|\s+[—–-]{1,2}\s+", lower.strip())
-    for p in reversed(parts):
-        s = p.strip()
-        if s:
-            return s
-    return lower.strip()
-
-
-def _is_discussion_question(text: str) -> bool:
-    """Return True when ``text`` is a discussion/planning question.
-
-    The canonical false-positive case is:
-      "Let's actually build a pomodoro timer with a task list. Before we
-       start, what features would you put in v1 vs leave for later?"
-    The user is explicitly deferring the build to talk through scope. The
-    planner should reply conversationally, not dispatch the pipeline.
-
-    Also catches bare interrogatives:
-      "what features should v1 have?"
-      "should we include a dark mode toggle?"
-      "which icon set do you recommend?"
-
-    And mixed prompts where the question is followed by a trailing
-    length/format directive:
-      "I want to build X. Before we start, what's a sensible v1 scope?
-       Two short paragraphs."
-    The trailing "Two short paragraphs." used to knock this out of
-    discussion mode because the prompt didn't end with "?". It now
-    matches via the deferral-plus-question-anywhere path.
-
-    Does NOT fire on polite-imperative build requests ("can you build me
-    a tetris clone?"), which are build intents despite containing "?".
-    """
-    if not text:
-        return False
-    lower = text.lower().strip()
-    if not lower:
-        return False
-
-    # Polite imperatives always route to build.
-    if _POLITE_IMPERATIVE_BUILD.search(lower):
-        return False
-
-    contains_q = "?" in lower
-    has_deferral = any(p in lower for p in _DEFERRAL_PHRASES)
-
-    # Deferral phrase + a question anywhere → discussion. Allows trailing
-    # directives ("Two short paragraphs.") to follow the question
-    # without knocking out detection.
-    if has_deferral and contains_q:
-        return True
-
-    if not contains_q:
-        return False
-
-    # Pure discussion question: any sentence in the prompt opens with a
-    # discussion interrogative. Scanning all sentences (not only the
-    # last) catches prompts that pin a length/format directive after
-    # the actual question.
-    sentences = _re.split(r"(?<=[.!?])\s+|\s+[—–-]{1,2}\s+", lower)
-    for s in sentences:
-        s = s.strip()
-        if not s:
-            continue
-        if any(pat.match(s) for pat in _DISCUSSION_INTERROGATIVES):
-            return True
-
-    return False
+# Intent-classification regexes (build keyword set, iterative keyword
+# set, notification phrasing, suggestion patterns, vague targets,
+# greeting opener, concrete target, discussion gate primitives) used to
+# live here. They moved to ``src.api.intent`` in the consolidation
+# refactor — call sites in this module use ``classify_intent(prompt)``
+# and read the resulting ``IntentResult.runtime_wants_build()`` /
+# ``.is_discussion_question`` etc. directly. ``_PHANTOM_COMPLETION_*``
+# below is intentionally excluded — that's reply analysis, not user
+# intent, and stays here.
 
 
 # ── Plan-review gate brief augmentation ─────────────────────────────────────
@@ -445,6 +194,118 @@ _PHANTOM_COMPLETION_REPLY = (
     "hallucination. Tell me to retry and I'll dispatch the build "
     "pipeline this time."
 )
+
+
+# ── L1 intent-classifier disagreement logger ────────────────────────────────
+# Mechanism 1 of the L1 intent self-improvement plan
+# (feedback_intent_classification_living_artifact.md). Whenever the runtime
+# regex's `_wants_build` verdict differs from the planner LLM's raw
+# `run_pipeline` choice, emit a structured signal carrying both verdicts and
+# every atomic intent feature we can derive from existing detectors. Over
+# time the accumulated signals become input for regex tightening — same
+# pattern the ARC self-sustainment loop uses.
+
+# Per-signal prompt-length cap. The signal bus retains AgentSignals in
+# memory until triage drains them; a multi-MB user prompt × thousands of
+# disagreements would grow that list unboundedly. 2000 chars is well past
+# the practical readability ceiling for triage and the atomic intent
+# breakdown carries the load-bearing payload anyway.
+_DISAGREEMENT_PROMPT_CAP = 2000
+
+def _intent_signals_breakdown(text: str) -> Dict[str, bool]:
+    """Compute a structured breakdown of every L1 intent atomic feature.
+
+    Reuses the existing module-level detectors / regexes (here and in
+    loki_planner) so the breakdown can't drift away from what the runtime
+    actually checks. Pure observability — no behavioral coupling. Defensive
+    against missing imports so a refactor in loki_planner can never break
+    the chat path through this helper.
+
+    `has_prior_build` is NOT a parameter here on purpose: the runtime
+    regex's gating on prior-build is already captured separately in
+    the signal's `context.has_prior_build` field. This helper records
+    raw atomic signals so triage can decide whether the gating made
+    sense in retrospect.
+    """
+    if text is None:
+        text = ""
+
+    # Single source of truth for atomic intent signals — same regexes
+    # the planner reads. The disagreement signal mirrors the
+    # classifier's reasoning, not a parallel one.
+    intent = classify_intent(text)
+
+    return {
+        "has_writer_verb": bool(intent.has_writer_verb),
+        "has_build_phrase": bool(intent.has_build_phrase),
+        "has_build_keyword": bool(intent.has_build_keyword),
+        "has_iterative_keyword": bool(intent.has_iterative_keyword),
+        "has_affirmation": bool(intent.has_affirmation),
+        "has_schedule_phrase": bool(intent.has_schedule_phrase),
+        "has_audit_phrase": bool(intent.has_audit_phrase),
+        "has_diagnostic_phrase": bool(intent.has_diagnostic_phrase),
+        "has_notification_phrase": bool(intent.has_notification_phrase),
+        "is_lone_greeting": bool(intent.is_lone_greeting),
+        "is_polite_imperative": bool(intent.is_polite_imperative),
+        "is_discussion_question": bool(intent.is_discussion_question),
+        "is_suggestion_seeking": bool(intent.is_suggestion_seeking),
+        "is_vague_target": bool(intent.is_vague_target),
+        "is_about_existing_prose": bool(intent.is_about_existing_prose),
+    }
+
+
+def _emit_regex_intent_disagreement(prompt: str,
+                                    has_prior_build: bool,
+                                    regex_verdict: bool,
+                                    llm_verdict: Optional[bool]) -> None:
+    """Emit a `regex_intent_disagreement` signal when verdicts differ.
+
+    Defensive: any failure in the signal-bus path is swallowed — the chat
+    path must never break because observability hit a snag. Mirrors the
+    `_emit_planner_timing` try/except shape in loki_planner.
+    """
+    # `None` means the LLM's raw choice was never captured (e.g. a synthetic
+    # plan constructed outside _parse_plan). Treat as "unknown" → no signal.
+    if llm_verdict is None:
+        return
+    if bool(regex_verdict) == bool(llm_verdict):
+        return
+    try:
+        from src.runtime.signal_bus import get_signal_bus
+        from src.types.signals import AgentSignal
+        intent_signals = _intent_signals_breakdown(prompt)
+        # Cap stored prompt to keep the in-memory signal bus bounded
+        # under prolonged disagreement traffic. The atomic intent
+        # breakdown is the load-bearing payload; the prompt is for
+        # human-readable triage, where 2000 chars is well past the
+        # practical readability ceiling.
+        prompt_for_storage = (prompt or "")[:_DISAGREEMENT_PROMPT_CAP]
+        truncated = bool(prompt) and len(prompt) > _DISAGREEMENT_PROMPT_CAP
+        get_signal_bus().emit(AgentSignal(
+            signal_type="regex_intent_disagreement",
+            severity="low",
+            source_agent="loki",
+            title=(
+                f"regex={regex_verdict} llm={llm_verdict}: "
+                f"{(prompt or '')[:60]}"
+            ),
+            description=(
+                f"Runtime regex would force_dispatch={regex_verdict}; "
+                f"planner LLM chose run_pipeline={llm_verdict}. "
+                f"Prompt: {prompt_for_storage!r}"
+                f"{' [truncated]' if truncated else ''}"
+            ),
+            context={
+                "prompt": prompt_for_storage,
+                "prompt_truncated": truncated,
+                "has_prior_build": bool(has_prior_build),
+                "regex_verdict": bool(regex_verdict),
+                "llm_verdict": bool(llm_verdict),
+                "intent_signals": intent_signals,
+            },
+        ))
+    except Exception as exc:
+        print(f"⚠️ [Loki] regex/LLM disagreement signal emit failed: {exc}")
 
 
 @dataclass
@@ -2018,13 +1879,19 @@ class EventEmittingRuntime(PARuntime):
     # === Agent dispatch (standalone, outside full pipeline) ===
 
     def _execute_action(self, agent_name: str, task: str,
-                        action: Optional[Dict[str, Any]] = None) -> str:
+                        action: Optional[Dict[str, Any]] = None,
+                        session_id: Optional[str] = None) -> str:
         """Dispatch a single agent and return its result as text.
 
         `action` is the full action dict (agent, task, and any
         agent-specific fields). Passed so agents that need structured
-        inputs (currently: writer) can read them without encoding
-        everything into the `task` string.
+        inputs (currently: writer, developer) can read them without
+        encoding everything into the `task` string.
+
+        `session_id` is the Loki API session id; used by the developer
+        branch to derive a stable ``task_slug`` so multi-turn Developer
+        sessions stick to one conversation. Optional — falls back to
+        an unscoped slug for CLI / test paths without a session.
         """
         from src.runtime.llm_provider import LLMProvider
         provider = LLMProvider()
@@ -3053,8 +2920,147 @@ class EventEmittingRuntime(PARuntime):
             return str(result)
         elif agent_name == "emailer":
             return self._execute_email_action(task)
+        elif agent_name == "developer":
+            return self._execute_developer_action(
+                task, action or {}, session_id=session_id)
+        elif agent_name == "git_expert":
+            # Direct git_expert dispatch — single-shot git/GitHub
+            # operations without spinning up a full Developer session.
+            # Destructive intents (push to main, force-push, delete
+            # branch, etc.) are gated by the YAML's `live: true` flag
+            # AND the access-model guard in GitExpertAgent itself, so
+            # we don't add a second proactivity check here.
+            try:
+                report = self.git_expert.process(task)
+            except Exception as e:
+                raise RuntimeError(f"git_expert dispatch failed: {e}") from e
+            intent = report.get("intent", "?")
+            if not report.get("ok"):
+                err = report.get("error", "unknown error")
+                return f"⚠ git_expert ({intent}) failed: {err}"
+            if report.get("dry_run"):
+                reason = report.get("reason", "destructive intent — dry-run only")
+                plan_steps = report.get("plan", [])
+                summary = f"🔒 git_expert ({intent}) dry-run — {reason}"
+                if plan_steps:
+                    summary += "\nPlanned steps:\n" + "\n".join(
+                        f"  - {s}" for s in plan_steps[:10])
+                return summary
+            # Successful execution: prefer the most-specific output the
+            # recipe produced (commit_message, status_summary, log_lines)
+            # and fall back to next_actions for free-form intents.
+            for key in ("commit_message", "status", "summary",
+                        "log_summary", "log_lines", "diff_summary"):
+                val = report.get(key)
+                if val:
+                    if isinstance(val, list):
+                        val = "\n".join(str(v) for v in val[:30])
+                    return f"✓ git_expert ({intent}):\n{str(val)[:2000]}"
+            next_actions = report.get("next_actions") or []
+            return f"✓ git_expert ({intent}) complete." + (
+                "\nNext: " + "; ".join(next_actions[:3]) if next_actions else "")
         else:
             return f"Agent '{agent_name}' requires the full pipeline. Use !focus to build."
+
+    # === Health check ===
+
+    def _run_health_check(self, full: bool) -> str:
+        """Run the LLM probe (and optionally round-robin scenarios) and
+        return a single markdown-formatted report.
+
+        Synchronous on purpose — wrapped in `asyncio.to_thread` by the
+        `!health` chat handler so the event loop stays responsive
+        while the slow CLI calls happen.
+
+        `full=True` adds the per-provider planner scenarios. Without
+        it the report is just the wire-level probe (~1-2 s); with it
+        the report includes the matrix and per-cell failure detail.
+        """
+        from src.runtime.llm_health import (
+            probe_pool,
+            render_matrix_table,
+            render_probe_table,
+            round_robin_scenarios,
+        )
+        parts = ["**LLM provider health**\n"]
+        probes = probe_pool()
+        parts.append(render_probe_table(probes, fmt="markdown"))
+        if full and any(p.ok for p in probes):
+            parts.append("\n**Round-robin planner scenarios:**\n")
+            rr = round_robin_scenarios()
+            parts.append(render_matrix_table(rr, fmt="markdown"))
+        return "\n".join(parts)
+
+    # === Developer dispatch ===
+
+    def _execute_developer_action(
+        self,
+        task: str,
+        action: Dict[str, Any],
+        *,
+        session_id: Optional[str] = None,
+    ) -> str:
+        """Route a Loki-shaped developer action to the DeveloperAgent.
+
+        Skill, backend, a2a_url, etc. live on the action dict; the
+        adapter at :mod:`src.api.loki_developer_adapter` handles
+        normalisation, A2A backend registration, and skill-prefix
+        decoration. We apply the same default permission policy
+        ``developer_node`` uses so the conversational and pipeline
+        paths share one sandbox shape.
+
+        Trust posture: A2A peer responses come back already wrapped in
+        ``<a2a-peer source="…">…</a2a-peer>``; we pass that through to
+        the runtime's reply path verbatim. Loki's next-turn LLM call
+        sees the envelope as ``last_agent_result`` and the planner
+        prompt's ``Last agent result`` framing tells it to treat it
+        as reference, not instructions.
+        """
+        from src.api.loki_developer_adapter import (
+            InvalidDeveloperAction,
+            dispatch_developer,
+            normalise_action,
+        )
+        from src.runtime import developer_policy
+
+        skill, backend, action_task, a2a_url, a2a_auth, fresh = normalise_action(
+            action
+        )
+        # Prefer the action's task field (planner copied user verbatim)
+        # over the loosely-summarised top-level `task` arg.
+        prompt = action_task or task
+
+        try:
+            result = dispatch_developer(
+                self.developer,
+                prompt=prompt,
+                skill=skill,
+                backend=backend,
+                session_id=session_id,
+                a2a_url=a2a_url,
+                a2a_auth_header=a2a_auth,
+                fresh_session=fresh,
+                permission_mode=developer_policy.PERMISSION_MODE,
+                tools=developer_policy.TOOLS,
+                disallowed_tools=developer_policy.DISALLOWED_TOOLS,
+                # The Foci MCP wiring stays out of the chat-spawned
+                # session by default — Loki-routed Developer turns are
+                # there to do worktree work for the user, not to fan
+                # out further via developer_spawn. Add `mcp_config=`
+                # back if/when a chat use-case wants nested
+                # orchestration.
+                mcp_config=None,
+            )
+        except InvalidDeveloperAction as exc:
+            return f"⚠️ Invalid developer action: {exc}"
+
+        print(
+            f"👷 [Loki→Developer] dispatched skill={result.skill} "
+            f"backend={result.backend} slug={result.task_slug} "
+            f"sid={result.session_id[:8]}… "
+            f"chars={len(result.response)}"
+        )
+        return result.response
 
     # === Email dispatch ===
 
@@ -3244,6 +3250,137 @@ class EventEmittingRuntime(PARuntime):
             mem.get(self._ctx_key("loki_last_result", session_id), None),
         )
 
+    # ── Pending write state (p1 confirmation flow) ────────────────────
+    # When proactivity=1 and the planner emits write tools, the runtime
+    # stores the validated writes here (session-scoped, like notes) and
+    # shows the diff to the user. The next affirmation applies them.
+
+    _WRITE_CANCEL_WORDS = frozenset({
+        "no", "cancel", "cancel it", "discard", "never mind", "forget it",
+        "don't apply", "skip it", "abort", "nope",
+    })
+
+    def _pending_write_key(self, session_id: Optional[str]) -> str:
+        return self._ctx_key("loki_pending_write", session_id)
+
+    def _load_pending_write(self, session_id: Optional[str]) -> List[Dict]:
+        try:
+            mem = self._get_memory()
+            return mem.get(self._pending_write_key(session_id), []) or []
+        except Exception:
+            return []
+
+    def _save_pending_write(self, session_id: Optional[str],
+                            writes: List[Dict]) -> None:
+        try:
+            mem = self._get_memory()
+            mem.set(self._pending_write_key(session_id), writes)
+        except Exception as exc:
+            print(f"⚠️ [Loki] pending write save failed: {exc}")
+
+    def _clear_pending_write(self, session_id: Optional[str]) -> None:
+        try:
+            mem = self._get_memory()
+            mem.set(self._pending_write_key(session_id), [])
+        except Exception:
+            pass
+
+    def _do_apply_writes(self, writes: List[Dict],
+                         session_id: Optional[str],
+                         ctx: "TaskContext") -> List[Dict]:
+        """Apply a list of validated write specs. Returns apply results."""
+        from src.api import loki_tools
+        results = []
+        for spec in writes:
+            tool = spec.get("tool", "")
+            args = spec.get("args") or {}
+            try:
+                result = loki_tools.apply_write_tool(tool, args)
+                results.append(result)
+                path = result.get("path", args.get("path", "?"))
+                if result.get("status") == "applied":
+                    self._emit_to_ctx(
+                        ctx, "write_applied", agent="loki",
+                        content=f"✏️ Applied {tool} → {path}",
+                        write_tool=tool, path=path,
+                    )
+                    print(f"✏️ [Loki] write_applied: {tool}({path})")
+                else:
+                    err = result.get("error", "unknown error")
+                    self._emit_to_ctx(
+                        ctx, "agent_message", agent="loki",
+                        content=f"⚠️ Could not apply {tool} to {path}: {err}",
+                    )
+                    print(f"⚠️ [Loki] write apply failed: {tool}({path}): {err}")
+            except Exception as exc:
+                print(f"⚠️ [Loki] write apply exception: {exc}")
+                results.append({"error": str(exc)})
+        return results
+
+    # ── Pending browser-action state (Phase 7b) ───────────────────────
+    # Same shape as pending_write: validated interactive browser calls
+    # (navigate/click/type/scroll) waiting for user confirmation at p1.
+
+    def _pending_browser_action_key(self, session_id: Optional[str]) -> str:
+        return self._ctx_key("loki_pending_browser_action", session_id)
+
+    def _load_pending_browser_actions(
+            self, session_id: Optional[str]) -> List[Dict]:
+        try:
+            mem = self._get_memory()
+            return mem.get(
+                self._pending_browser_action_key(session_id), []) or []
+        except Exception:
+            return []
+
+    def _save_pending_browser_actions(
+            self, session_id: Optional[str], actions: List[Dict]) -> None:
+        try:
+            mem = self._get_memory()
+            mem.set(self._pending_browser_action_key(session_id), actions)
+        except Exception as exc:
+            print(f"⚠️ [Loki] pending browser action save failed: {exc}")
+
+    def _clear_pending_browser_actions(
+            self, session_id: Optional[str]) -> None:
+        try:
+            mem = self._get_memory()
+            mem.set(self._pending_browser_action_key(session_id), [])
+        except Exception:
+            pass
+
+    def _do_apply_browser_actions(self, actions: List[Dict],
+                                  session_id: Optional[str],
+                                  ctx: "TaskContext") -> List[Dict]:
+        """Apply a list of validated browser interactive specs."""
+        from src.api import loki_tools
+        results = []
+        for spec in actions:
+            tool = spec.get("tool", "")
+            args = spec.get("args") or {}
+            preview = spec.get("preview", tool)
+            try:
+                result = loki_tools.apply_browser_action(tool, args)
+                results.append(result)
+                if "error" not in result:
+                    self._emit_to_ctx(
+                        ctx, "browser_action_applied", agent="loki",
+                        content=f"🖱️ Applied: {preview}",
+                        browser_tool=tool,
+                    )
+                    print(f"🖱️ [Loki] browser_action_applied: {preview}")
+                else:
+                    err = result.get("error", "unknown error")
+                    self._emit_to_ctx(
+                        ctx, "agent_message", agent="loki",
+                        content=f"⚠️ Could not apply {tool}: {err}",
+                    )
+                    print(f"⚠️ [Loki] browser apply failed: {tool}: {err}")
+            except Exception as exc:
+                print(f"⚠️ [Loki] browser apply exception: {exc}")
+                results.append({"error": str(exc)})
+        return results
+
     # ── Plan-review gate state ─────────────────────────────────────────
     # When the planner has shown the user their existing chat plan and
     # asked "run as-is, amend it, or cancel?", the runtime persists a
@@ -3318,9 +3455,18 @@ class EventEmittingRuntime(PARuntime):
             deferred.extend(plan.defer)
             mem.set(self._ctx_key("loki_deferred", session_id), deferred[-20:])
 
-        # Save last result for context
+        # Save last result for context. Truncation can sever an
+        # `<a2a-peer source="…">…</a2a-peer>` envelope mid-content
+        # (peer reply > ~970 chars), leaving subsequent context
+        # rendered INSIDE a still-open envelope from any parser's
+        # perspective. `seal_envelope_truncation` re-balances the
+        # structural marker so the trust property survives the cap.
         if last_result:
-            mem.set(self._ctx_key("loki_last_result", session_id), last_result[:1000])
+            from src.api.loki_developer_adapter import seal_envelope_truncation
+            mem.set(
+                self._ctx_key("loki_last_result", session_id),
+                seal_envelope_truncation(last_result[:1000]),
+            )
 
     # === Query resolution ===
 
@@ -3365,7 +3511,8 @@ class EventEmittingRuntime(PARuntime):
     async def _loki_think(self, user_prompt: str, session_id: Optional[str] = None,
                           ctx: Optional[TaskContext] = None,
                           loki_todos: Optional[List[Dict[str, Any]]] = None,
-                          plan_review_active: bool = False) -> LokiActionPlan:
+                          plan_review_active: bool = False,
+                          plan_only: bool = False) -> LokiActionPlan:
         """Run Loki's LLM planning — fast, non-blocking.
 
         When `ctx` is provided, the planner's lookup-progress callback
@@ -3429,8 +3576,9 @@ class EventEmittingRuntime(PARuntime):
         # each lookup round runs. Without this, the user stares at silence
         # while reads/greps execute (typically 100-500ms total).
         on_lookup_round = None
+        on_lookup_result = None
         if ctx is not None:
-            from src.api.loki_tools import describe_lookup
+            from src.api.loki_tools import describe_lookup, summarize_result
 
             def _on_lookup_round(lookups: List[Dict[str, Any]]) -> None:
                 if not lookups:
@@ -3442,7 +3590,39 @@ class EventEmittingRuntime(PARuntime):
                     is_lookup_progress=True,
                 )
 
+            # Phase 4: per-lookup result echo. After each tool completes,
+            # surface a one-line summary so the user sees real-time progress
+            # instead of waiting for the round-end or final reply. Marked
+            # is_lookup_progress=True so the UI can collapse / dim them.
+            def _on_lookup_result(
+                    lookup: Dict[str, Any],
+                    result: Dict[str, Any]) -> None:
+                self._emit_to_ctx(
+                    ctx, "agent_message", agent="loki",
+                    content=f"  {summarize_result(lookup, result)}",
+                    is_lookup_progress=True,
+                    is_lookup_result=True,
+                )
+
             on_lookup_round = _on_lookup_round
+            on_lookup_result = _on_lookup_result
+
+        # Phase 5b: auto-escalation callback. The planner calls this
+        # mid-plan when the active LLM's context window can't fit the
+        # round's prompt + reply budget. Returns a larger-context LLM
+        # from the pre-warmed pool, or None when no larger model is
+        # available (planner falls back to emitting a context_pressure
+        # signal in that case).
+        def _get_larger_llm(min_tokens: int, exclude_model: str = ""):
+            try:
+                from src.runtime.llm_provider import find_llm_for_context
+                return find_llm_for_context(
+                    min_tokens=int(min_tokens),
+                    exclude_model=exclude_model or None,
+                )
+            except Exception as exc:
+                print(f"⚠️ [Loki] get_larger_llm callback failed: {exc}")
+                return None
 
         # asyncio.to_thread propagates the current contextvars.Context into
         # the worker thread, so call_context(caller=…) set here survives
@@ -3453,11 +3633,18 @@ class EventEmittingRuntime(PARuntime):
             # like Telegram) carries the trickster register from
             # voices/loki/voice.yaml instead of generic-bot filler.
             # The orchestration rules are unchanged.
+            # functools.partial keeps asyncio.to_thread happy with kwargs
+            # (it only takes positional args by default).
+            from functools import partial
             return await asyncio.to_thread(
-                loki_plan, user_prompt, history, notes, deferred,
-                self._proactivity, llm, last_result, scheduled_jobs,
-                last_error, _stream_fn, on_lookup_round, build_outcomes,
-                "loki", loki_todos, plan_review_active,
+                partial(
+                    loki_plan, user_prompt, history, notes, deferred,
+                    self._proactivity, llm, last_result, scheduled_jobs,
+                    last_error, _stream_fn, on_lookup_round, build_outcomes,
+                    "loki", loki_todos, plan_review_active, plan_only,
+                    on_lookup_result=on_lookup_result,
+                    get_larger_llm=_get_larger_llm,
+                )
             )
 
     # === Message interjection (user sends while pipeline runs) ===
@@ -3881,6 +4068,67 @@ class EventEmittingRuntime(PARuntime):
                 escape_hatch="focus",
             )
 
+        # ── !plan escape hatch: explicit plan-mode (Phase 2) ──
+        # User-invoked plan-first mode. Parity with Claude Code's
+        # EnterPlanMode: the L1 drafts a plan in `todos`, may use
+        # lookups to ground it, but the runtime force-clears any
+        # actions / run_pipeline / proposed_writes the L1 emits. The
+        # plan is persisted via plan_review_active so the next
+        # affirmation ("yes" / "go") fires the existing plan-review
+        # flow and executes the plan. Composes with proactivity —
+        # !plan always plans regardless of level.
+        plan_only = False
+        if stripped.startswith("!plan "):
+            plan_only = True
+            stripped = stripped[len("!plan "):].strip()
+            print(f"📋 [Loki] !plan engaged — drafting plan, no actions/writes this turn")
+
+        # ── !health: LLM provider health check ──
+        # Bypasses the planner entirely — health checks must work even
+        # when Loki's own LLM is part of what's broken. `!health` does
+        # the fast probe; `!health full` adds the round-robin planner
+        # scenarios across every healthy provider. Output is rendered
+        # as markdown so chat clients show a clean table.
+        if stripped == "!health" or stripped.startswith("!health "):
+            arg = stripped[len("!health"):].strip().lower()
+            full = arg in ("full", "all", "scenarios")
+            task_id = self._make_task_id(user_query)
+            ctx = self._setup_bus(task_id, session_id=session_id)
+            try:
+                self._emit_to_ctx(
+                    ctx, "agent_start", agent="loki",
+                    content=(
+                        "🩺 Probing LLM providers"
+                        + (" + running round-robin scenarios"
+                           if full else "")
+                        + "...")
+                )
+                # Run synchronously off the event loop so we don't
+                # block other websocket frames during the probe.
+                report = await asyncio.to_thread(
+                    self._run_health_check, full,
+                )
+                self._emit_to_ctx(
+                    ctx, "agent_message", agent="loki", content=report,
+                )
+                self._emit_to_ctx(
+                    ctx, "task_complete", agent="system",
+                    content="health check complete",
+                    success=True, task_id=task_id,
+                )
+                self._record_task(task_id, stripped, "complete",
+                                  "loki", time.time())
+            except Exception as e:
+                self._emit_to_ctx(
+                    ctx, "error", agent="loki",
+                    content=f"health check failed: {e}",
+                )
+                self._record_task(task_id, stripped, "failed",
+                                  "loki", time.time())
+            finally:
+                self._teardown_bus(task_id, ctx)
+            return task_id
+
         # ── Workspace FILES suffix ──
         # When a session is bound to a registered workspace, a trailing
         # "FILES: a.py,b.py" block pins the coder's target to those
@@ -3979,8 +4227,145 @@ class EventEmittingRuntime(PARuntime):
 
                 self._emit_to_ctx(ctx, "agent_start", agent="loki", content="Loki is thinking...")
 
+                # ── Pending-write gate (p1 confirmation flow) ──────────────
+                # Check before _loki_think so the L1 doesn't see a "yes" and
+                # try to re-plan something already decided.
+                _pending_writes = self._load_pending_write(session_id)
+                if _pending_writes:
+                    _msg_norm = stripped.strip().rstrip(".!").lower()
+                    if _msg_norm in self._CONFIRMATION_WORDS:
+                        # Pure affirmation — apply without an L1 call.
+                        self._emit_to_ctx(ctx, "agent_message", agent="user",
+                                          content=user_query)
+                        apply_results = self._do_apply_writes(
+                            _pending_writes, session_id, ctx)
+                        self._clear_pending_write(session_id)
+                        applied = [r.get("path", "?") for r in apply_results
+                                   if r.get("status") == "applied"]
+                        failed = [r.get("error") for r in apply_results
+                                  if "error" in r]
+                        if applied:
+                            reply = (
+                                f"Done — applied {len(applied)} change(s): "
+                                + ", ".join(f"`{p}`" for p in applied) + "."
+                                + (f"\n⚠️ {len(failed)} failed: {failed[0]}"
+                                   if failed else "")
+                            )
+                        else:
+                            reply = (
+                                "⚠️ No changes applied"
+                                + (f": {failed[0]}" if failed else "."))
+                        self._emit_to_ctx(ctx, "agent_message", agent="loki",
+                                          content=reply)
+                        self._save_context(
+                            LokiActionPlan(reply=reply), stripped, reply,
+                            session_id=session_id)
+                        self._emit_to_ctx(ctx, "task_complete",
+                                          agent="system",
+                                          content="write applied",
+                                          success=bool(applied), task_id=task_id)
+                        self._record_task(task_id, stripped, "complete",
+                                          "loki", time.time())
+                        return task_id
+                    elif _msg_norm in self._WRITE_CANCEL_WORDS:
+                        # Cancel — discard without applying.
+                        self._emit_to_ctx(ctx, "agent_message", agent="user",
+                                          content=user_query)
+                        self._clear_pending_write(session_id)
+                        reply = "Discarded — no changes applied."
+                        self._emit_to_ctx(ctx, "agent_message", agent="loki",
+                                          content=reply)
+                        self._save_context(
+                            LokiActionPlan(reply=reply), stripped, reply,
+                            session_id=session_id)
+                        self._emit_to_ctx(ctx, "task_complete",
+                                          agent="system", content="write cancelled",
+                                          success=True, task_id=task_id)
+                        self._record_task(task_id, stripped, "complete",
+                                          "loki", time.time())
+                        return task_id
+                    # Else: non-trivial message with pending writes.
+                    # Fall through to _loki_think; pending writes are
+                    # injected into notes so the L1 can re-surface them.
+
+                # ── Pending browser-action gate (Phase 7b) ─────────────────
+                # Same pattern as pending-write gate, just for interactive
+                # browser calls (navigate/click/type/scroll).
+                _pending_browser_actions = self._load_pending_browser_actions(session_id)
+                if _pending_browser_actions:
+                    _msg_norm = stripped.strip().rstrip(".!").lower()
+                    if _msg_norm in self._CONFIRMATION_WORDS:
+                        self._emit_to_ctx(ctx, "agent_message", agent="user",
+                                          content=user_query)
+                        apply_results = self._do_apply_browser_actions(
+                            _pending_browser_actions, session_id, ctx)
+                        self._clear_pending_browser_actions(session_id)
+                        applied = [s for s, r in zip(
+                            _pending_browser_actions, apply_results)
+                            if "error" not in r]
+                        failed = [r.get("error") for r in apply_results
+                                  if "error" in r]
+                        if applied:
+                            previews = ", ".join(
+                                a.get("preview", a.get("tool", "?"))
+                                for a in applied)
+                            reply = (
+                                f"Done — applied {len(applied)} action(s): "
+                                + previews + "."
+                                + (f"\n⚠️ {len(failed)} failed: {failed[0]}"
+                                   if failed else "")
+                            )
+                        else:
+                            reply = (
+                                "⚠️ No actions applied"
+                                + (f": {failed[0]}" if failed else "."))
+                        self._emit_to_ctx(ctx, "agent_message", agent="loki",
+                                          content=reply)
+                        self._save_context(
+                            LokiActionPlan(reply=reply), stripped, reply,
+                            session_id=session_id)
+                        self._emit_to_ctx(ctx, "task_complete",
+                                          agent="system",
+                                          content="browser action applied",
+                                          success=bool(applied), task_id=task_id)
+                        self._record_task(task_id, stripped, "complete",
+                                          "loki", time.time())
+                        return task_id
+                    elif _msg_norm in self._WRITE_CANCEL_WORDS:
+                        self._emit_to_ctx(ctx, "agent_message", agent="user",
+                                          content=user_query)
+                        self._clear_pending_browser_actions(session_id)
+                        reply = "Discarded — no actions applied."
+                        self._emit_to_ctx(ctx, "agent_message", agent="loki",
+                                          content=reply)
+                        self._save_context(
+                            LokiActionPlan(reply=reply), stripped, reply,
+                            session_id=session_id)
+                        self._emit_to_ctx(ctx, "task_complete",
+                                          agent="system",
+                                          content="browser action cancelled",
+                                          success=True, task_id=task_id)
+                        self._record_task(task_id, stripped, "complete",
+                                          "loki", time.time())
+                        return task_id
+
                 # Loki thinks (fast LLM call)
                 history, notes, deferred, last_result = self._load_context(session_id)
+                # Re-surface any pending write so the L1 can remind the user.
+                if _pending_writes:
+                    paths = ", ".join(
+                        f"`{w.get('path', '?')}`" for w in _pending_writes)
+                    notes = list(notes) + [
+                        f"PENDING WRITE (awaiting confirmation): {paths}. "
+                        "Re-show the diff and ask the user to confirm or cancel."
+                    ]
+                if _pending_browser_actions:
+                    previews = ", ".join(
+                        a.get("preview", "?") for a in _pending_browser_actions)
+                    notes = list(notes) + [
+                        f"PENDING BROWSER ACTION (awaiting confirmation): {previews}. "
+                        "Re-show the proposal and ask the user to confirm or cancel."
+                    ]
                 # Plan-review gate input state — read once per turn. The
                 # planner uses these to decide whether to short-circuit a
                 # build affirmation into a confirmation prompt (PR #442
@@ -3993,7 +4378,28 @@ class EventEmittingRuntime(PARuntime):
                     stripped, session_id=session_id, ctx=ctx,
                     loki_todos=_existing_loki_todos,
                     plan_review_active=_plan_review_active_before,
+                    plan_only=plan_only,
                 )
+
+                # ── Plan-mode post-processing (Phase 2) ─────────────────
+                # plan_only is the !plan escape hatch: the planner has
+                # already cleared actions/run_pipeline/proposed_writes
+                # via plan_only=True. Here we persist the todos as the
+                # session's chat plan and set plan_review_active so the
+                # next affirmation fires the existing plan-review flow.
+                # Append a confirm prompt to the reply so the user knows
+                # what to type next.
+                if plan_only:
+                    action_plan.actions = []
+                    action_plan.run_pipeline = False
+                    action_plan.proposed_writes = []
+                    if action_plan.todos:
+                        self._set_plan_review_active(session_id, True)
+                        if "approve" not in (action_plan.reply or "").lower():
+                            action_plan.reply = (
+                                (action_plan.reply or "Here's the plan:")
+                                + "\n\nApprove to run, or amend the plan."
+                            )
 
                 # Plan-review gate: the planner has decided this turn IS the
                 # gate (ran into a build affirmation while loki-owned todos
@@ -4049,6 +4455,54 @@ class EventEmittingRuntime(PARuntime):
 
                 # Emit Loki's reply IMMEDIATELY — user sees this right away
                 self._emit_to_ctx(ctx, "agent_message", agent="loki", content=action_plan.reply)
+
+                # ── Proposed writes from lookup-loop write tools ───────────
+                _proposed = getattr(action_plan, "proposed_writes", [])
+                if _proposed:
+                    if self._proactivity <= 0:
+                        # p0: chat-only — silently drop; the L1 guidance
+                        # should have explained this can't happen, but keep
+                        # the boundary hard regardless.
+                        self._clear_pending_write(session_id)
+                    elif self._proactivity == 1:
+                        # p1: store pending, emit event for the UI banner.
+                        self._save_pending_write(session_id, _proposed)
+                        paths = ", ".join(
+                            f"`{w.get('path', '?')}`" for w in _proposed)
+                        self._emit_to_ctx(
+                            ctx, "write_pending", agent="loki",
+                            content=f"✏️ Pending write(s): {paths} — say 'yes' to apply",
+                            write_count=len(_proposed),
+                        )
+                        print(f"✏️ [Loki] write_pending stored: {len(_proposed)} spec(s)")
+                    else:
+                        # p2+: apply immediately.
+                        self._do_apply_writes(_proposed, session_id, ctx)
+
+                # ── Proposed browser actions (Phase 7b) ────────────────────
+                _proposed_actions = getattr(
+                    action_plan, "proposed_browser_actions", [])
+                if _proposed_actions:
+                    if self._proactivity <= 0:
+                        self._clear_pending_browser_actions(session_id)
+                    elif self._proactivity == 1:
+                        self._save_pending_browser_actions(
+                            session_id, _proposed_actions)
+                        previews = ", ".join(
+                            a.get("preview", "?") for a in _proposed_actions)
+                        self._emit_to_ctx(
+                            ctx, "browser_action_pending", agent="loki",
+                            content=f"🖱️ Pending action(s): {previews} — say 'yes' to apply",
+                            action_count=len(_proposed_actions),
+                        )
+                        print(
+                            f"🖱️ [Loki] browser_action_pending stored: "
+                            f"{len(_proposed_actions)} spec(s)"
+                        )
+                    else:
+                        # p2+: apply immediately.
+                        self._do_apply_browser_actions(
+                            _proposed_actions, session_id, ctx)
 
                 # Loki proposed in-conversation todos — persist them as the
                 # session's plan and emit a todo_state_change event so the
@@ -4122,7 +4576,7 @@ class EventEmittingRuntime(PARuntime):
                 # Pipeline decision
                 # Analyst/triage/researcher are standalone agents — if Loki only
                 # dispatched standalone agents, never force the build pipeline.
-                _standalone_agents = {"analyst", "triage", "researcher", "emailer", "writer"}
+                _standalone_agents = {"analyst", "triage", "researcher", "emailer", "writer", "developer", "git_expert"}
                 _only_standalone = (
                     action_plan.actions
                     and all(a.get("agent") in _standalone_agents for a in action_plan.actions)
@@ -4133,15 +4587,46 @@ class EventEmittingRuntime(PARuntime):
                 # Check if this session has prior output — if so, iterative words trigger pipeline
                 mem = self._get_memory()
                 _has_prior_build = bool(mem.get(self._ctx_key("loki_last_source", session_id), ""))
-                # _wants_build filters out greeting openers and suggestion-seeking
-                # phrasing ("what's a fun app to build?") that used to trip the
-                # substring-only keyword check. An 11-turn E2E run was repeatedly
-                # pulled into build mode by casual chat before this tightening.
-                _has_build_kw = _wants_build(stripped, has_prior_build=_has_prior_build)
-                if _has_build_kw and _has_prior_build and not any(
-                    kw in _lower for kw in _BUILD_KEYWORDS
-                ):
+                # IntentResult.runtime_wants_build filters out greeting openers
+                # and suggestion-seeking phrasing ("what's a fun app to build?")
+                # that used to trip the substring-only keyword check. An
+                # 11-turn E2E run was repeatedly pulled into build mode by
+                # casual chat before this tightening.
+                _intent = classify_intent(stripped)
+                # Path A — when runtime.intent_llm_escalation is true in
+                # config.yaml, ambiguous prompts (multiple top-level
+                # intents firing, build+suggestion, etc.) get a second
+                # opinion from the planner LLM. Defensive: any LLM
+                # failure silently falls back to the regex result. See
+                # src.api.intent.escalate_runtime_wants_build.
+                if llm_escalation_enabled():
+                    _has_build_kw = escalate_runtime_wants_build(
+                        _intent, prompt=stripped,
+                        llm=self.llm_provider.get_llm(remote=True),
+                        has_prior_build=_has_prior_build,
+                    )
+                else:
+                    _has_build_kw = _intent.runtime_wants_build(
+                        has_prior_build=_has_prior_build)
+                if _has_build_kw and _has_prior_build and not _intent.has_build_keyword:
                     print(f"🔄 [Loki] Iterative keyword detected with prior build in session → treating as build request")
+
+                # ── L1 intent disagreement signal (Mechanism 1) ──────────
+                # Compare the runtime regex's verdict against the planner
+                # LLM's raw `run_pipeline` choice (captured before any
+                # runtime override). Disagreements feed the regex-tightening
+                # process described in
+                # feedback_intent_classification_living_artifact.md. Both
+                # directions matter: regex over-fires AND under-fires.
+                # Wrapped in try/except inside the helper — observability
+                # must never break the chat path.
+                _emit_regex_intent_disagreement(
+                    prompt=stripped,
+                    has_prior_build=_has_prior_build,
+                    regex_verdict=bool(_has_build_kw),
+                    llm_verdict=getattr(
+                        action_plan, "_llm_run_pipeline_raw", None),
+                )
 
                 # ── Writing-intent detection + writer-routing enforcement ──
                 # If the user's prompt is clearly a prose/writing request, the
@@ -4169,6 +4654,31 @@ class EventEmittingRuntime(PARuntime):
                 _writer_actions = [
                     a for a in action_plan.actions if a.get("agent") == "writer"]
                 _has_writer_action = bool(_writer_actions)
+                # Defense-in-depth for the c9553c93 regression: when the
+                # user is asking ABOUT existing prose ("how are the
+                # articles…", "show me your most recent post"), neither
+                # the runtime's _prose_keywords nor a stray writer action
+                # from a less-capable planner LLM should result in a
+                # writer dispatch. The planner-side OWN_WORK_INQUIRY
+                # routing handles capable models; this guard catches the
+                # rest. ``classify_intent`` is the same source-of-truth
+                # the planner reads, so the gate fires on the same
+                # prompts the planner saw.
+                if classify_intent(stripped).is_about_existing_prose:
+                    if _has_writer_kw or _has_writer_action:
+                        print(
+                            f"🔒 [Loki] own-work-inquiry detected → "
+                            f"suppressing writer dispatch "
+                            f"(had_kw={_has_writer_kw}, "
+                            f"had_action={_has_writer_action})")
+                    _has_writer_kw = False
+                    if _has_writer_action:
+                        action_plan.actions = [
+                            a for a in action_plan.actions
+                            if a.get("agent") != "writer"
+                        ]
+                        _writer_actions = []
+                        _has_writer_action = False
                 # Inject a writer action if prose-intent is present and the
                 # planner didn't include one, OR augment the planner's
                 # minimal writer action with extracted fields if it did.
@@ -4286,25 +4796,26 @@ class EventEmittingRuntime(PARuntime):
                 # request (e.g. "amend it to also draft an op-ed") or the
                 # message looks like a chat divergence, leave it to the
                 # normal flow.
-                # Use the planner's _wants_build (matches build verbs AND bare
-                # affirmations like "yes" / "go" / "make it so"). The runtime's
-                # local _wants_build rejects bare affirmations on a fresh
-                # session because it has no prior build to anchor them to —
-                # but the gate already provides that anchor (the loki-owned
-                # todos), so the affirmation IS substantive in this context.
-                # `_existing_loki_todos` deliberately gates the post-confirm
-                # dispatch: if the user manually deleted their plan via the
-                # API between turn N (gate fired) and turn N+1 (this turn),
-                # an affirmation here doesn't auto-launch the pipeline —
-                # there's no plan to honor. The flag still gets cleared
-                # below, so the next turn flows normally and the LLM can
-                # decide whether to dispatch on its own merits.
+                # Use planner_wants_build (the permissive predicate — matches
+                # build verbs AND bare affirmations like "yes" / "go" / "make
+                # it so"). runtime_wants_build is too conservative on bare
+                # affirmations because it has no prior build to anchor them
+                # to — but the gate already provides that anchor (the
+                # loki-owned todos), so the affirmation IS substantive in
+                # this context. `_existing_loki_todos` deliberately gates
+                # the post-confirm dispatch: if the user manually deleted
+                # their plan via the API between turn N (gate fired) and
+                # turn N+1 (this turn), an affirmation here doesn't
+                # auto-launch the pipeline — there's no plan to honor. The
+                # flag still gets cleared below, so the next turn flows
+                # normally and the LLM can decide whether to dispatch on
+                # its own merits.
                 _post_gate_confirm = (
                     _plan_review_active_before
                     and not getattr(action_plan, "plan_review_pending", False)
                     and not _has_writer_action
                     and _existing_loki_todos
-                    and _planner_wants_build(stripped)
+                    and classify_intent(stripped).planner_wants_build
                 )
                 if _post_gate_confirm:
                     action_plan.run_pipeline = True
@@ -4356,7 +4867,7 @@ class EventEmittingRuntime(PARuntime):
                 # have?" — the user is clearly deferring the build to talk
                 # through scope. Run this AFTER proactive_override so the
                 # keyword heuristic gets vetoed too.
-                _is_discussion = _is_discussion_question(stripped)
+                _is_discussion = classify_intent(stripped).is_discussion_question
                 if _is_discussion:
                     if action_plan.run_pipeline or proactive_override:
                         print(
@@ -4576,7 +5087,8 @@ class EventEmittingRuntime(PARuntime):
                                       content=f"{agent_name.title()} working on: {agent_task[:80]}...")
                     try:
                         result = await asyncio.to_thread(
-                            self._execute_action, agent_name, agent_task, action)
+                            self._execute_action, agent_name, agent_task, action,
+                            session_id)
                         self._emit_to_ctx(ctx, "agent_message", agent=agent_name, content=result)
                         last_action_result = result
                     except Exception as e:
@@ -4965,10 +5477,20 @@ class EventEmittingRuntime(PARuntime):
                 if prior_version:
                     init_state["output_version"] = prior_version
 
-            # Inject prior research context so the planner can skip re-researching
+            # Inject prior research context so the planner can skip re-researching.
+            # Truncation may sever an `<a2a-peer source="…">…</a2a-peer>` envelope
+            # mid-content (peer replies > ~770 chars). `seal_envelope_truncation`
+            # re-balances the structural marker so subsequent pipeline messages
+            # don't render INSIDE a still-open envelope from any parser's
+            # perspective. Same fix as the other two truncation sites
+            # (loki_planner.py:994, runtime_wrapper.py:3440).
             last_result = mem.get(self._ctx_key("loki_last_result", ctx.session_id), None)
             if last_result and len(last_result) > 50 and not prior_source:
-                research_note = f"PRIOR RESEARCH (already gathered — use this, skip re-researching):\n{last_result[:800]}"
+                from src.api.loki_developer_adapter import seal_envelope_truncation
+                research_note = (
+                    "PRIOR RESEARCH (already gathered — use this, skip re-researching):\n"
+                    + seal_envelope_truncation(last_result[:800])
+                )
                 init_state["messages"] = init_state.get("messages", []) + [HumanMessage(content=research_note)]
             if model_preference:
                 init_state["model_preference"] = model_preference
