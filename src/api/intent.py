@@ -195,6 +195,7 @@ _NOTIFICATION_RE = re.compile(
 #   3. "what did/have you write|publish|draft|post" + "which article…"
 #      — direct interrogatives about published output.
 _OWN_WORK_INQUIRY_RE = re.compile(
+    # Arm 1: status questions about prose work.
     r"\b(how(?:'s|\s+(?:is|are|did|does|have|has|have you been|"
     r"are you|is your|are your|are the|is the))|coming along|"
     r"going(?:\s+(?:with|on))?|progress\s+(?:on|with)|update\s+(?:on|"
@@ -202,18 +203,38 @@ _OWN_WORK_INQUIRY_RE = re.compile(
     r"op[-\s]?eds?|essay|essays|post|posts|piece|pieces|dispatch|"
     r"dispatches|editorial|editorials|showcase|showcases|writing|prose|"
     r"draft|drafts|publication|publications|publishing)\b"
-    r"|\b(show|list|share|see|read|view|find)\s+(?:me\s+)?(?:the\s+|"
+    # Arm 2: show / list / give / fetch / open / display ... <noun>.
+    # Noun set widened to include content-of-prose nouns (text, body,
+    # content, words, copy) so follow-ups like "show me the text" or
+    # "give me the body" hit the same routing as "show me the article".
+    # Verb set widened to include give/fetch/open/display/print/output/
+    # paste/cat which are the natural follow-ups in a chat session.
+    r"|\b(show|list|share|see|read|view|find|give|fetch|open|display|"
+    r"print|output|paste|cat|dump)\s+(?:me\s+|us\s+)?(?:the\s+|"
     r"your\s+|my\s+|our\s+|loki'?s?\s+|that\s+|some\s+|any\s+|a\s+)?"
     r"(?:recent\s+|latest\s+|last\s+|newest\s+|most\s+recent\s+|"
-    r"published\s+)?(article|articles|op[-\s]?ed|op[-\s]?eds|essay|"
-    r"essays|post|posts|piece|pieces|dispatch|dispatches|editorial|"
-    r"editorials|showcase|showcases|draft|drafts|publication|"
-    r"publications|writing)\b"
+    r"published\s+|full\s+|whole\s+)?(article|articles|op[-\s]?ed|"
+    r"op[-\s]?eds|essay|essays|post|posts|piece|pieces|dispatch|"
+    r"dispatches|editorial|editorials|showcase|showcases|draft|drafts|"
+    r"publication|publications|writing|text|body|content|contents|"
+    r"copy|words)\b"
+    # Arm 3: what did/have you write|publish|draft|post|produce|put out
     r"|\bwhat\s+(?:did|have)\s+you\s+(?:write|publish|draft|post|"
     r"produce|put\s+out)\b"
+    # Arm 4: which <noun>
     r"|\bwhich\s+(?:article|articles|op[-\s]?ed|op[-\s]?eds|essay|"
     r"essays|post|posts|piece|pieces|dispatch|dispatches|editorial|"
-    r"editorials|showcase|showcases|draft|drafts)\b",
+    r"editorials|showcase|showcases|draft|drafts)\b"
+    # Arm 5: what does '<title>' say|read|contain — interrogative
+    # about content of a named/quoted piece. The quotes mark it as a
+    # specific titled thing rather than a generic question.
+    r"|\bwhat(?:'s|\s+(?:is|does))\s+(?:in\s+)?['\"][^'\"\n]{2,120}['\"]"
+    r"\s*(?:say(?:s|ing)?|read|contain|about)?"
+    # Arm 6: <content-noun> of <something> — "text of 'X'", "body of
+    # the post", "contents of that draft". Strong signal that the user
+    # is asking for the bytes of a named piece.
+    r"|\b(text|body|content|contents|words|copy|full\s+text|"
+    r"whole\s+text)\s+of\b",
     re.IGNORECASE,
 )
 
