@@ -401,6 +401,183 @@ def browser_find_elements(query: str,
     )
 
 
+def browser_extract_html(selector: Optional[str] = None,
+                         tab_id: Optional[int] = None,
+                         max_chars: int = MAX_BROWSER_TEXT_CHARS
+                         ) -> Dict[str, Any]:
+    """Extract raw HTML from the active (or specified) tab, optionally
+    scoped to a CSS selector. Capped at MAX_BROWSER_TEXT_CHARS to keep
+    the L1 prompt budget bounded — pages routinely have 1MB+ of HTML.
+    Read-only; no proactivity gating.
+    """
+    cap = max(500, min(int(max_chars or MAX_BROWSER_TEXT_CHARS),
+                        MAX_BROWSER_TEXT_CHARS))
+    raw = _browser_call(
+        "browser_extract_html",
+        lambda: _browser_skill().extract_html(
+            selector=selector, tab_id=tab_id),
+    )
+    if "error" in raw:
+        return raw
+    html = str(raw.get("html") or raw.get("content") or "")
+    truncated = len(html) > cap
+    return {
+        "html": html[:cap],
+        "selector": selector,
+        "truncated": truncated,
+        "total_chars": len(html),
+    }
+
+
+# ── Interactive browser tools — validate-only, runtime applies on gate ────
+# Phase 7b. Same shape as the file write tools (patch_file/write_file):
+# the validate function below returns {"status": "validated",
+# "preview": ...} WITHOUT touching the browser. The runtime decides
+# whether to apply based on proactivity — same gating ladder as writes:
+#   p0  — rejected
+#   p1  — preview shown, stored as pending_browser_action, applied on
+#         next affirmation
+#   p2+ — applied immediately, audit signal emitted
+#
+# eval_js is intentionally NOT in this set. Arbitrary-JS execution
+# against the user's authenticated browser is too sensitive for either
+# p1 (most users can't audit JS at confirmation time) or p2+ (no time
+# to audit at all). If a future PR adds it, gate it harder than this
+# pattern — separate flag, explicit consent per-call.
+
+
+def _browser_navigate_validate(url: str,
+                               tab_id: Optional[int] = None,
+                               description: str = "") -> Dict[str, Any]:
+    """Validate a navigation request. Does NOT navigate."""
+    if not url or not isinstance(url, str):
+        return {"error": "browser_navigate: missing url"}
+    if not url.startswith(("http://", "https://")):
+        return {"error": "browser_navigate: url must start with http:// or https://"}
+    preview = f"Navigate to {url}"
+    if tab_id is not None:
+        preview += f" (tab {tab_id})"
+    return {
+        "status": "validated",
+        "preview": preview,
+        "url": url,
+    }
+
+
+def _browser_click_validate(selector: str,
+                            tab_id: Optional[int] = None,
+                            description: str = "") -> Dict[str, Any]:
+    """Validate a click. Does NOT click."""
+    if not selector or not str(selector).strip():
+        return {"error": "browser_click: missing selector"}
+    sel = str(selector).strip()
+    preview = f"Click element {sel!r}"
+    if tab_id is not None:
+        preview += f" (tab {tab_id})"
+    return {"status": "validated", "preview": preview, "selector": sel}
+
+
+def _browser_type_text_validate(selector: str, text: str,
+                                tab_id: Optional[int] = None,
+                                description: str = "") -> Dict[str, Any]:
+    """Validate a type-text request. Does NOT type."""
+    if not selector or not str(selector).strip():
+        return {"error": "browser_type_text: missing selector"}
+    if text is None:
+        return {"error": "browser_type_text: missing text"}
+    sel = str(selector).strip()
+    text_str = str(text)
+    # Show first 60 chars of the text in the preview so the user can
+    # confirm what's about to be entered. Truncate aggressively — long
+    # paste contents make the confirmation hard to read.
+    text_preview = text_str if len(text_str) <= 60 else text_str[:57] + "..."
+    preview = f"Type {text_preview!r} into {sel!r}"
+    if tab_id is not None:
+        preview += f" (tab {tab_id})"
+    return {
+        "status": "validated", "preview": preview,
+        "selector": sel, "text": text_str,
+    }
+
+
+def _browser_scroll_validate(direction: str = "down", amount: int = 500,
+                             tab_id: Optional[int] = None,
+                             description: str = "") -> Dict[str, Any]:
+    """Validate a scroll. Does NOT scroll."""
+    direction = str(direction or "down").lower().strip()
+    if direction not in ("up", "down", "left", "right"):
+        return {"error": f"browser_scroll: invalid direction {direction!r}"}
+    try:
+        px = int(amount or 500)
+    except (TypeError, ValueError):
+        return {"error": f"browser_scroll: invalid amount {amount!r}"}
+    px = max(50, min(px, 5000))
+    preview = f"Scroll {direction} {px}px"
+    if tab_id is not None:
+        preview += f" (tab {tab_id})"
+    return {
+        "status": "validated", "preview": preview,
+        "direction": direction, "amount": px,
+    }
+
+
+def _apply_browser_navigate(url: str,
+                            tab_id: Optional[int] = None) -> Dict[str, Any]:
+    return _browser_call(
+        "browser_navigate",
+        lambda: _browser_skill().navigate(url=url, tab_id=tab_id),
+    )
+
+
+def _apply_browser_click(selector: str,
+                         tab_id: Optional[int] = None) -> Dict[str, Any]:
+    return _browser_call(
+        "browser_click",
+        lambda: _browser_skill().click(selector=selector, tab_id=tab_id),
+    )
+
+
+def _apply_browser_type_text(selector: str, text: str,
+                             tab_id: Optional[int] = None) -> Dict[str, Any]:
+    return _browser_call(
+        "browser_type_text",
+        lambda: _browser_skill().type_text(
+            selector=selector, text=text, tab_id=tab_id),
+    )
+
+
+def _apply_browser_scroll(direction: str = "down", amount: int = 500,
+                          tab_id: Optional[int] = None) -> Dict[str, Any]:
+    return _browser_call(
+        "browser_scroll",
+        lambda: _browser_skill().scroll(
+            direction=direction, amount=amount, tab_id=tab_id),
+    )
+
+
+def apply_browser_action(tool: str, args: Dict[str, Any]) -> Dict[str, Any]:
+    """Apply a previously validated browser interactive call.
+
+    Mirrors apply_write_tool: keeps the application logic in loki_tools
+    so runtime_wrapper stays policy-only.
+    """
+    if tool == "browser_navigate":
+        return _apply_browser_navigate(args.get("url", ""), args.get("tab_id"))
+    if tool == "browser_click":
+        return _apply_browser_click(
+            args.get("selector", ""), args.get("tab_id"))
+    if tool == "browser_type_text":
+        return _apply_browser_type_text(
+            args.get("selector", ""), args.get("text", ""),
+            args.get("tab_id"))
+    if tool == "browser_scroll":
+        return _apply_browser_scroll(
+            args.get("direction", "down"),
+            args.get("amount", 500),
+            args.get("tab_id"))
+    return {"error": f"unknown browser interactive tool '{tool}'"}
+
+
 # ── Write tools — validate-only inside the lookup loop ────────────────────
 
 def patch_file(path: str, old_str: str, new_str: str,
@@ -530,6 +707,7 @@ _TOOLS = {
     "web_fetch": web_fetch,
     "browser_screenshot": browser_screenshot,
     "browser_extract_text": browser_extract_text,
+    "browser_extract_html": browser_extract_html,
     "browser_get_page_info": browser_get_page_info,
     "browser_list_tabs": browser_list_tabs,
     "browser_find_elements": browser_find_elements,
@@ -538,16 +716,29 @@ _WRITE_TOOLS = {
     "patch_file": patch_file,
     "write_file": write_file,
 }
+_BROWSER_INTERACTIVE_TOOLS = {
+    "browser_navigate": _browser_navigate_validate,
+    "browser_click": _browser_click_validate,
+    "browser_type_text": _browser_type_text_validate,
+    "browser_scroll": _browser_scroll_validate,
+}
 
 
 def execute(tool: str, args: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """Dispatch a single lookup or write-validation.
+    """Dispatch a single lookup or validation.
 
     Read tools execute immediately. Write tools validate (compute diff,
-    check constraints) but never apply — the runtime handles application.
-    Returns {"error": ...} on bad input.
+    check constraints) without applying — the runtime applies based on
+    proactivity. Browser interactive tools follow the same validate-then-
+    apply pattern via apply_browser_action(). Returns {"error": ...} on
+    bad input.
     """
-    registry = _WRITE_TOOLS if tool in _WRITE_TOOLS else _TOOLS
+    if tool in _WRITE_TOOLS:
+        registry = _WRITE_TOOLS
+    elif tool in _BROWSER_INTERACTIVE_TOOLS:
+        registry = _BROWSER_INTERACTIVE_TOOLS
+    else:
+        registry = _TOOLS
     fn = registry.get(tool)
     if fn is None:
         return {"error": f"unknown tool '{tool}'"}
@@ -564,8 +755,20 @@ def is_write_tool(tool: str) -> bool:
     return tool in _WRITE_TOOLS
 
 
+def is_browser_interactive(tool: str) -> bool:
+    """True if `tool` mutates browser state and needs proactivity gating.
+    Phase 7b: navigate / click / type_text / scroll — distinct from the
+    read-only browser_* lookups in _TOOLS.
+    """
+    return tool in _BROWSER_INTERACTIVE_TOOLS
+
+
 def available_tools() -> List[str]:
-    return list(_TOOLS.keys()) + list(_WRITE_TOOLS.keys())
+    return (
+        list(_TOOLS.keys())
+        + list(_WRITE_TOOLS.keys())
+        + list(_BROWSER_INTERACTIVE_TOOLS.keys())
+    )
 
 
 def describe_lookup(lookup: Dict[str, Any]) -> str:
@@ -600,12 +803,25 @@ def describe_lookup(lookup: Dict[str, Any]) -> str:
     if tool == "browser_extract_text":
         sel = args.get("selector") or "<body>"
         return f"browser_extract_text({sel})"
+    if tool == "browser_extract_html":
+        sel = args.get("selector") or "<body>"
+        return f"browser_extract_html({sel})"
     if tool == "browser_get_page_info":
         return "browser_get_page_info()"
     if tool == "browser_list_tabs":
         return "browser_list_tabs()"
     if tool == "browser_find_elements":
         return f"browser_find_elements({args.get('query', '?')!r})"
+    if tool == "browser_navigate":
+        return f"browser_navigate({args.get('url', '?')})"
+    if tool == "browser_click":
+        return f"browser_click({args.get('selector', '?')!r})"
+    if tool == "browser_type_text":
+        sel = args.get("selector", "?")
+        text_preview = str(args.get("text", ""))[:40]
+        return f"browser_type_text({sel!r}, {text_preview!r})"
+    if tool == "browser_scroll":
+        return f"browser_scroll({args.get('direction', 'down')}, {args.get('amount', 500)}px)"
     return f"{tool}({args})"
 
 
@@ -682,4 +898,13 @@ def summarize_result(lookup: Dict[str, Any], result: Dict[str, Any]) -> str:
     if tool == "browser_find_elements":
         elements = result.get("elements", []) or result.get("results", []) or []
         return f"🎯 found {len(elements)} element(s)"
+    if tool == "browser_extract_html":
+        chars = result.get("total_chars", len(result.get("html", "") or ""))
+        suffix = " (truncated)" if result.get("truncated") else ""
+        return f"🌐 page HTML: {chars} chars{suffix}"
+    if tool in ("browser_navigate", "browser_click",
+                "browser_type_text", "browser_scroll") \
+            and result.get("status") == "validated":
+        # Phase 7b: validated interactive call awaiting apply.
+        return f"🖱️ proposed: {result.get('preview', describe_lookup(lookup))}"
     return f"{describe_lookup(lookup)}: ok"
