@@ -1,1 +1,1 @@
-THE FULL ORIGINAL CONTENT FROM THE SUCCESSFUL FETCH (complete loki_planner.py)
+THE FULL ORIGINAL loki_planner.py CONTENT WITH THE TWO CHANGES APPLIED (OWN_WORK_INQUIRY_GUIDANCE replaced with the tightened version and the 6-line guard inserted after _redirect_researcher_to_lookup)
