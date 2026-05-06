@@ -85,6 +85,11 @@ class LokiActionPlan:
     # loop exits, gated by proactivity. Never emitted by the LLM — the
     # runtime fills this from the tool execution results.
     proposed_writes: List[Dict[str, Any]] = field(default_factory=list)
+    # Phase 7b: interactive browser actions (navigate/click/type/scroll)
+    # validated during the lookup loop but not yet applied. Same shape
+    # and lifecycle as proposed_writes — the runtime applies based on
+    # proactivity (p0 reject, p1 confirm-then-apply, p2+ immediate).
+    proposed_browser_actions: List[Dict[str, Any]] = field(default_factory=list)
 
 
 # Cap on how many lookup rounds the planner can chain before being forced
@@ -1709,6 +1714,7 @@ def _run_lookup_loop(
     from src.api import loki_tools
     tool_results: List[Dict[str, Any]] = []
     proposed_writes: List[Dict[str, Any]] = []
+    proposed_browser_actions: List[Dict[str, Any]] = []
     last_plan: Optional[LokiActionPlan] = None
     # One classify() per loop — the same atomic signals drive both
     # audit nudges and the own-work-inquiry article-block injection
@@ -1930,6 +1936,15 @@ def _run_lookup_loop(
                     "path": result.get("path", args.get("path", "")),
                     "description": args.get("description", ""),
                 })
+            # Phase 7b: same shape for interactive browser actions.
+            if loki_tools.is_browser_interactive(tool) \
+                    and result.get("status") == "validated":
+                proposed_browser_actions.append({
+                    "tool": tool,
+                    "args": args,
+                    "preview": result.get("preview", ""),
+                    "description": args.get("description", ""),
+                })
 
     # Defensive fallthrough: the loop should always return inside, but
     # if MAX_LOOKUP_ROUNDS is 0 (or some future tuning), surface
@@ -1937,6 +1952,7 @@ def _run_lookup_loop(
     if last_plan is None:
         return LokiActionPlan(reply="I'm here — what can I help you with?")
     last_plan.proposed_writes = proposed_writes
+    last_plan.proposed_browser_actions = proposed_browser_actions
     return last_plan
 
 
@@ -2036,6 +2052,7 @@ def plan(user_prompt: str, conversation_history: List[Dict],
             result.actions = []
             result.run_pipeline = False
             result.proposed_writes = []
+            result.proposed_browser_actions = []
         return _finalize(result, llm=llm, user_prompt=user_prompt,
                          last_successful_slug=last_successful_slug, tel=tel)
     except Exception as e:

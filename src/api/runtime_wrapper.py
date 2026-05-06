@@ -3317,6 +3317,70 @@ class EventEmittingRuntime(PARuntime):
                 results.append({"error": str(exc)})
         return results
 
+    # ── Pending browser-action state (Phase 7b) ───────────────────────
+    # Same shape as pending_write: validated interactive browser calls
+    # (navigate/click/type/scroll) waiting for user confirmation at p1.
+
+    def _pending_browser_action_key(self, session_id: Optional[str]) -> str:
+        return self._ctx_key("loki_pending_browser_action", session_id)
+
+    def _load_pending_browser_actions(
+            self, session_id: Optional[str]) -> List[Dict]:
+        try:
+            mem = self._get_memory()
+            return mem.get(
+                self._pending_browser_action_key(session_id), []) or []
+        except Exception:
+            return []
+
+    def _save_pending_browser_actions(
+            self, session_id: Optional[str], actions: List[Dict]) -> None:
+        try:
+            mem = self._get_memory()
+            mem.set(self._pending_browser_action_key(session_id), actions)
+        except Exception as exc:
+            print(f"⚠️ [Loki] pending browser action save failed: {exc}")
+
+    def _clear_pending_browser_actions(
+            self, session_id: Optional[str]) -> None:
+        try:
+            mem = self._get_memory()
+            mem.set(self._pending_browser_action_key(session_id), [])
+        except Exception:
+            pass
+
+    def _do_apply_browser_actions(self, actions: List[Dict],
+                                  session_id: Optional[str],
+                                  ctx: "TaskContext") -> List[Dict]:
+        """Apply a list of validated browser interactive specs."""
+        from src.api import loki_tools
+        results = []
+        for spec in actions:
+            tool = spec.get("tool", "")
+            args = spec.get("args") or {}
+            preview = spec.get("preview", tool)
+            try:
+                result = loki_tools.apply_browser_action(tool, args)
+                results.append(result)
+                if "error" not in result:
+                    self._emit_to_ctx(
+                        ctx, "browser_action_applied", agent="loki",
+                        content=f"🖱️ Applied: {preview}",
+                        browser_tool=tool,
+                    )
+                    print(f"🖱️ [Loki] browser_action_applied: {preview}")
+                else:
+                    err = result.get("error", "unknown error")
+                    self._emit_to_ctx(
+                        ctx, "agent_message", agent="loki",
+                        content=f"⚠️ Could not apply {tool}: {err}",
+                    )
+                    print(f"⚠️ [Loki] browser apply failed: {tool}: {err}")
+            except Exception as exc:
+                print(f"⚠️ [Loki] browser apply exception: {exc}")
+                results.append({"error": str(exc)})
+        return results
+
     # ── Plan-review gate state ─────────────────────────────────────────
     # When the planner has shown the user their existing chat plan and
     # asked "run as-is, amend it, or cancel?", the runtime persists a
@@ -4224,6 +4288,67 @@ class EventEmittingRuntime(PARuntime):
                     # Fall through to _loki_think; pending writes are
                     # injected into notes so the L1 can re-surface them.
 
+                # ── Pending browser-action gate (Phase 7b) ─────────────────
+                # Same pattern as pending-write gate, just for interactive
+                # browser calls (navigate/click/type/scroll).
+                _pending_browser_actions = self._load_pending_browser_actions(session_id)
+                if _pending_browser_actions:
+                    _msg_norm = stripped.strip().rstrip(".!").lower()
+                    if _msg_norm in self._CONFIRMATION_WORDS:
+                        self._emit_to_ctx(ctx, "agent_message", agent="user",
+                                          content=user_query)
+                        apply_results = self._do_apply_browser_actions(
+                            _pending_browser_actions, session_id, ctx)
+                        self._clear_pending_browser_actions(session_id)
+                        applied = [s for s, r in zip(
+                            _pending_browser_actions, apply_results)
+                            if "error" not in r]
+                        failed = [r.get("error") for r in apply_results
+                                  if "error" in r]
+                        if applied:
+                            previews = ", ".join(
+                                a.get("preview", a.get("tool", "?"))
+                                for a in applied)
+                            reply = (
+                                f"Done — applied {len(applied)} action(s): "
+                                + previews + "."
+                                + (f"\n⚠️ {len(failed)} failed: {failed[0]}"
+                                   if failed else "")
+                            )
+                        else:
+                            reply = (
+                                "⚠️ No actions applied"
+                                + (f": {failed[0]}" if failed else "."))
+                        self._emit_to_ctx(ctx, "agent_message", agent="loki",
+                                          content=reply)
+                        self._save_context(
+                            LokiActionPlan(reply=reply), stripped, reply,
+                            session_id=session_id)
+                        self._emit_to_ctx(ctx, "task_complete",
+                                          agent="system",
+                                          content="browser action applied",
+                                          success=bool(applied), task_id=task_id)
+                        self._record_task(task_id, stripped, "complete",
+                                          "loki", time.time())
+                        return task_id
+                    elif _msg_norm in self._WRITE_CANCEL_WORDS:
+                        self._emit_to_ctx(ctx, "agent_message", agent="user",
+                                          content=user_query)
+                        self._clear_pending_browser_actions(session_id)
+                        reply = "Discarded — no actions applied."
+                        self._emit_to_ctx(ctx, "agent_message", agent="loki",
+                                          content=reply)
+                        self._save_context(
+                            LokiActionPlan(reply=reply), stripped, reply,
+                            session_id=session_id)
+                        self._emit_to_ctx(ctx, "task_complete",
+                                          agent="system",
+                                          content="browser action cancelled",
+                                          success=True, task_id=task_id)
+                        self._record_task(task_id, stripped, "complete",
+                                          "loki", time.time())
+                        return task_id
+
                 # Loki thinks (fast LLM call)
                 history, notes, deferred, last_result = self._load_context(session_id)
                 # Re-surface any pending write so the L1 can remind the user.
@@ -4233,6 +4358,13 @@ class EventEmittingRuntime(PARuntime):
                     notes = list(notes) + [
                         f"PENDING WRITE (awaiting confirmation): {paths}. "
                         "Re-show the diff and ask the user to confirm or cancel."
+                    ]
+                if _pending_browser_actions:
+                    previews = ", ".join(
+                        a.get("preview", "?") for a in _pending_browser_actions)
+                    notes = list(notes) + [
+                        f"PENDING BROWSER ACTION (awaiting confirmation): {previews}. "
+                        "Re-show the proposal and ask the user to confirm or cancel."
                     ]
                 # Plan-review gate input state — read once per turn. The
                 # planner uses these to decide whether to short-circuit a
@@ -4346,6 +4478,31 @@ class EventEmittingRuntime(PARuntime):
                     else:
                         # p2+: apply immediately.
                         self._do_apply_writes(_proposed, session_id, ctx)
+
+                # ── Proposed browser actions (Phase 7b) ────────────────────
+                _proposed_actions = getattr(
+                    action_plan, "proposed_browser_actions", [])
+                if _proposed_actions:
+                    if self._proactivity <= 0:
+                        self._clear_pending_browser_actions(session_id)
+                    elif self._proactivity == 1:
+                        self._save_pending_browser_actions(
+                            session_id, _proposed_actions)
+                        previews = ", ".join(
+                            a.get("preview", "?") for a in _proposed_actions)
+                        self._emit_to_ctx(
+                            ctx, "browser_action_pending", agent="loki",
+                            content=f"🖱️ Pending action(s): {previews} — say 'yes' to apply",
+                            action_count=len(_proposed_actions),
+                        )
+                        print(
+                            f"🖱️ [Loki] browser_action_pending stored: "
+                            f"{len(_proposed_actions)} spec(s)"
+                        )
+                    else:
+                        # p2+: apply immediately.
+                        self._do_apply_browser_actions(
+                            _proposed_actions, session_id, ctx)
 
                 # Loki proposed in-conversation todos — persist them as the
                 # session's plan and emit a todo_state_change event so the
