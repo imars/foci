@@ -1,0 +1,68 @@
+{
+  "name": "loki-vscode",
+  "displayName": "Loki",
+  "description": "VS Code client for the Loki agent (Foci). Send prompts and stream replies in a sidebar.",
+  "version": "0.1.0",
+  "publisher": "foci",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [],
+  "main": "./out/extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "loki",
+          "title": "Loki",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "loki": [
+        {
+          "type": "webview",
+          "id": "loki.chat",
+          "name": "Chat"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "loki.sendPrompt",
+        "title": "Loki: Send Prompt",
+        "category": "Loki"
+      },
+      {
+        "command": "loki.focusChat",
+        "title": "Loki: Focus Chat",
+        "category": "Loki"
+      }
+    ],
+    "configuration": {
+      "title": "Loki",
+      "properties": {
+        "loki.serverUrl": {
+          "type": "string",
+          "default": "http://localhost:8080",
+          "description": "Base URL of the running Loki server."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "esbuild src/extension.ts --bundle --platform=node --target=node18 --external:vscode --outfile=out/extension.js",
+    "watch": "npm run build -- --watch",
+    "vscode:prepublish": "npm run build"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "@types/vscode": "^1.85.0",
+    "esbuild": "^0.20.0",
+    "typescript": "^5.3.0"
+  }
+}
