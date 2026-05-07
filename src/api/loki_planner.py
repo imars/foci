@@ -1236,12 +1236,48 @@ def _extract_local_path(task: str) -> Optional[str]:
     return m.group(1) if m else None
 
 
+# Phrases that signal "the user wants to inspect existing on-disk
+# research output", not start a fresh research run. Distinct from
+# _FILE_PATH_RE — these don't quote a path but describe a category
+# ("our researcher's reports", "recent reports", "past research").
+# Dispatching researcher on these is the c9553c93 / f647519c failure
+# mode: a fresh fabricated report when the user wanted the existing
+# files read. Redirect to a glob-then-read pipeline.
+_PAST_RESEARCH_RE = re.compile(
+    r"\b(?:"
+    # "our|the|your|loki's <adj?> research(er's?)? reports?"
+    r"(?:our|the|your|my|loki'?s?)\s+(?:recent\s+|past\s+|prior\s+|"
+    r"previous\s+|earlier\s+|old\s+|existing\s+)?"
+    r"(?:research(?:er)?'?s?\s+)?reports?"
+    # "recent|past|prior|previous research" / "recent reports"
+    r"|(?:recent|past|prior|previous|earlier|old|existing)\s+"
+    r"(?:research(?:er)?'?s?\s+)?reports?"
+    r"|(?:recent|past|prior|previous|earlier)\s+research"
+    # "what did the researcher find" / "what did our researcher find"
+    r"|what\s+did\s+(?:the|our|my)\s+researcher\s+(?:find|say|report)"
+    # "are the reports hallucinated/accurate" — quality probe
+    r"|(?:are|is)\s+(?:the|our|those)\s+(?:research\s+)?reports?\s+"
+    r"(?:hallucinated|accurate|good|reliable|fabricated|true)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _researcher_task_is_inspection(task: str) -> bool:
+    """True if the researcher task string describes inspecting existing
+    on-disk reports rather than fetching new external info."""
+    if not task:
+        return False
+    return bool(_PAST_RESEARCH_RE.search(task))
+
+
 def _redirect_researcher_to_lookup(plan: LokiActionPlan) -> int:
-    """Mutate `plan`: convert researcher actions that name local files
-    into read_file lookups. Returns the number of redirects performed.
+    """Mutate `plan`: convert researcher actions that target on-disk
+    output (specific paths OR phrases like "our researcher's reports")
+    into read_file / glob lookups. Returns the redirect count.
 
     Defense-in-depth for the L1 routing guidance — the prompt already
-    tells the LLM not to dispatch researcher for local files, but a
+    tells the LLM not to dispatch researcher for these cases, but a
     structural guard catches the cases where the prompt fails.
     """
     if not plan.actions:
@@ -1252,19 +1288,32 @@ def _redirect_researcher_to_lookup(plan: LokiActionPlan) -> int:
         if action.get("agent") != "researcher":
             keep.append(action)
             continue
-        path = _extract_local_path(action.get("task", ""))
-        if path is None:
+        task = action.get("task", "") or ""
+        path = _extract_local_path(task)
+        if path is not None:
+            # Specific path — redirect to read_file.
+            plan.lookups.append({
+                "tool": "read_file",
+                "args": {"path": path, "max_lines": 200},
+            })
+            redirects += 1
+            print(
+                f"🔀 [Loki Planner] redirected researcher→read_file: {path}"
+            )
+        elif _researcher_task_is_inspection(task):
+            # Category reference — redirect to a glob over the report
+            # corpus. The next lookup round can read specific files.
+            plan.lookups.append({
+                "tool": "glob",
+                "args": {"pattern": "out/**/research_reports/*.yaml"},
+            })
+            redirects += 1
+            print(
+                f"🔀 [Loki Planner] redirected researcher→glob "
+                f"(inspect-existing): {task[:60]!r}"
+            )
+        else:
             keep.append(action)
-            continue
-        # Redirect: drop the researcher action, add a read_file lookup.
-        plan.lookups.append({
-            "tool": "read_file",
-            "args": {"path": path, "max_lines": 200},
-        })
-        redirects += 1
-        print(
-            f"🔀 [Loki Planner] redirected researcher→read_file: {path}"
-        )
     plan.actions = keep
     return redirects
 
