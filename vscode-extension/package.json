@@ -38,9 +38,36 @@
         "category": "Loki"
       },
       {
+        "command": "loki.sendSelection",
+        "title": "Loki: Send Selection",
+        "category": "Loki"
+      },
+      {
+        "command": "loki.newSession",
+        "title": "Loki: New Session",
+        "category": "Loki"
+      },
+      {
         "command": "loki.focusChat",
         "title": "Loki: Focus Chat",
         "category": "Loki"
+      }
+    ],
+    "menus": {
+      "editor/context": [
+        {
+          "command": "loki.sendSelection",
+          "when": "editorTextFocus",
+          "group": "navigation@99"
+        }
+      ]
+    },
+    "keybindings": [
+      {
+        "command": "loki.sendSelection",
+        "key": "ctrl+alt+l",
+        "mac": "cmd+alt+l",
+        "when": "editorTextFocus"
       }
     ],
     "configuration": {

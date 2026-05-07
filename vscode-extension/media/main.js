@@ -1,10 +1,12 @@
 (function () {
   const vscode = acquireVsCodeApi();
   const statusEl = document.getElementById("status");
+  const sessionEl = document.getElementById("session");
   const logEl = document.getElementById("log");
   const form = document.getElementById("form");
   const input = document.getElementById("input");
   const cancelBtn = document.getElementById("cancel");
+  const newSessionBtn = document.getElementById("newSession");
 
   function appendBlock(cls, label, text) {
     const wrap = document.createElement("div");
@@ -36,11 +38,31 @@
     statusEl.textContent = "Cancelled.";
   });
 
+  newSessionBtn.addEventListener("click", () => {
+    vscode.postMessage({ type: "newSession" });
+  });
+
+  // Submit on Cmd/Ctrl+Enter, newline on Enter.
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+      e.preventDefault();
+      form.requestSubmit();
+    }
+  });
+
   window.addEventListener("message", (e) => {
     const msg = e.data;
     if (!msg) return;
     if (msg.type === "status") {
       statusEl.textContent = msg.text;
+    } else if (msg.type === "session") {
+      sessionEl.textContent = msg.sessionId
+        ? "Session " + String(msg.sessionId).slice(0, 8)
+        : "No session";
+      sessionEl.title = msg.sessionId || "No session yet";
+    } else if (msg.type === "reset") {
+      logEl.textContent = "";
+      statusEl.textContent = "New session.";
     } else if (msg.type === "userPrompt") {
       appendBlock("user", "You", msg.text);
     } else if (msg.type === "event") {

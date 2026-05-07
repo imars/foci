@@ -3,9 +3,11 @@ import { FociClient, PipelineEvent } from "./fociClient";
 
 export function activate(context: vscode.ExtensionContext) {
   const client = new FociClient(getServerUrl());
-  const provider = new LokiChatViewProvider(context.extensionUri, client);
+  const status = new StatusBar();
+  const provider = new LokiChatViewProvider(context.extensionUri, client, status);
 
   context.subscriptions.push(
+    status,
     vscode.window.registerWebviewViewProvider(LokiChatViewProvider.viewType, provider)
   );
 
@@ -35,6 +37,37 @@ export function activate(context: vscode.ExtensionContext) {
       provider.runPrompt(prompt);
     })
   );
+
+  context.subscriptions.push(
+    vscode.commands.registerCommand("loki.sendSelection", async () => {
+      const editor = vscode.window.activeTextEditor;
+      if (!editor) {
+        vscode.window.showWarningMessage("Loki: no active editor.");
+        return;
+      }
+      const selection = editor.selection;
+      const text = selection.isEmpty
+        ? editor.document.getText()
+        : editor.document.getText(selection);
+      if (!text.trim()) {
+        vscode.window.showWarningMessage("Loki: nothing to send.");
+        return;
+      }
+      const ask = await vscode.window.showInputBox({
+        prompt: "What should Loki do with this code?",
+        placeHolder: "e.g. explain this, find bugs, refactor…",
+      });
+      if (ask === undefined) return; // user dismissed
+      await vscode.commands.executeCommand("loki.chat.focus");
+      provider.runPrompt(buildSelectionPrompt(editor, selection, text, ask));
+    })
+  );
+
+  context.subscriptions.push(
+    vscode.commands.registerCommand("loki.newSession", () => {
+      provider.resetSession();
+    })
+  );
 }
 
 export function deactivate() {}
@@ -46,15 +79,64 @@ function getServerUrl(): string {
   ).replace(/\/$/, "");
 }
 
+function buildSelectionPrompt(
+  editor: vscode.TextEditor,
+  selection: vscode.Selection,
+  text: string,
+  ask: string
+): string {
+  const fileName = vscode.workspace.asRelativePath(editor.document.uri);
+  const lang = editor.document.languageId || "";
+  const range = selection.isEmpty
+    ? `(full file)`
+    : `lines ${selection.start.line + 1}-${selection.end.line + 1}`;
+  const ask_ = ask.trim() || "Explain this code.";
+  return `${ask_}\n\nContext: \`${fileName}\` ${range}\n\n\`\`\`${lang}\n${text}\n\`\`\``;
+}
+
+class StatusBar {
+  private item: vscode.StatusBarItem;
+  constructor() {
+    this.item = vscode.window.createStatusBarItem(
+      vscode.StatusBarAlignment.Right,
+      100
+    );
+    this.item.command = "loki.focusChat";
+    this.set("idle");
+    this.item.show();
+  }
+  set(state: "idle" | "submitting" | "streaming" | "error", detail = "") {
+    const icons = {
+      idle: "$(circle-outline)",
+      submitting: "$(sync~spin)",
+      streaming: "$(sync~spin)",
+      error: "$(error)",
+    };
+    const labels = {
+      idle: "Loki",
+      submitting: "Loki: submitting",
+      streaming: "Loki: streaming",
+      error: "Loki: error",
+    };
+    this.item.text = `${icons[state]} ${labels[state]}`;
+    this.item.tooltip = detail || labels[state];
+  }
+  dispose() {
+    this.item.dispose();
+  }
+}
+
 class LokiChatViewProvider implements vscode.WebviewViewProvider {
   public static readonly viewType = "loki.chat";
 
   private view: vscode.WebviewView | undefined;
   private activeStream: AbortController | undefined;
+  private sessionId: string | undefined;
 
   constructor(
     private readonly extensionUri: vscode.Uri,
-    private readonly client: FociClient
+    private readonly client: FociClient,
+    private readonly status: StatusBar
   ) {}
 
   resolveWebviewView(view: vscode.WebviewView) {
@@ -71,12 +153,41 @@ class LokiChatViewProvider implements vscode.WebviewViewProvider {
       } else if (msg?.type === "cancel") {
         this.activeStream?.abort();
         this.activeStream = undefined;
+        this.status.set("idle", "cancelled");
+      } else if (msg?.type === "newSession") {
+        this.resetSession();
       }
     });
+
+    this.postSession();
   }
 
   postStatus(text: string) {
     this.view?.webview.postMessage({ type: "status", text });
+  }
+
+  resetSession() {
+    this.activeStream?.abort();
+    this.activeStream = undefined;
+    this.sessionId = undefined;
+    this.view?.webview.postMessage({ type: "reset" });
+    this.postSession();
+    this.status.set("idle", "new session");
+  }
+
+  private postSession() {
+    this.view?.webview.postMessage({
+      type: "session",
+      sessionId: this.sessionId ?? null,
+    });
+  }
+
+  private async ensureSession(): Promise<string> {
+    if (this.sessionId) return this.sessionId;
+    const id = await this.client.createSession("VS Code");
+    this.sessionId = id;
+    this.postSession();
+    return id;
   }
 
   runPrompt(prompt: string) {
@@ -91,8 +202,11 @@ class LokiChatViewProvider implements vscode.WebviewViewProvider {
 
     void (async () => {
       try {
+        this.status.set("submitting");
         view.webview.postMessage({ type: "status", text: "Submitting…" });
-        const taskId = await this.client.submitTask(prompt);
+        const sessionId = await this.ensureSession();
+        const taskId = await this.client.submitTask(prompt, sessionId);
+        this.status.set("streaming", `task ${taskId.slice(0, 8)}`);
         view.webview.postMessage({
           type: "status",
           text: `Streaming task ${taskId.slice(0, 8)}…`,
@@ -103,20 +217,24 @@ class LokiChatViewProvider implements vscode.WebviewViewProvider {
             view.webview.postMessage({ type: "event", event });
           },
           onError: (err) => {
+            this.status.set("error", err.message);
             view.webview.postMessage({
               type: "status",
               text: `Stream error: ${err.message}`,
             });
           },
           onEnd: () => {
+            this.status.set("idle", "done");
             view.webview.postMessage({ type: "status", text: "Done." });
             this.activeStream = undefined;
           },
         });
       } catch (err) {
+        const message = (err as Error).message;
+        this.status.set("error", message);
         view.webview.postMessage({
           type: "status",
-          text: `Failed: ${(err as Error).message}`,
+          text: `Failed: ${message}`,
         });
       }
     })();
@@ -141,6 +259,10 @@ class LokiChatViewProvider implements vscode.WebviewViewProvider {
   <title>Loki</title>
 </head>
 <body>
+  <div id="header">
+    <span id="session" title="Current Loki session">No session</span>
+    <button type="button" id="newSession" title="Start a new session">New</button>
+  </div>
   <div id="status">Idle.</div>
   <div id="log" role="log" aria-live="polite"></div>
   <form id="form">

@@ -28,6 +28,28 @@ export class FociClient {
     this.baseUrl = url.replace(/\/$/, "");
   }
 
+  /** Create a new Foci session and return its id. */
+  async createSession(title = "VS Code"): Promise<string> {
+    const res = await fetch(`${this.baseUrl}/api/sessions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title }),
+    });
+    if (!res.ok) {
+      const text = await safeText(res);
+      throw new Error(
+        `POST /api/sessions failed: ${res.status} ${res.statusText} ${text}`
+      );
+    }
+    const body = (await res.json()) as { id?: string };
+    if (!body.id) {
+      throw new Error(
+        `POST /api/sessions returned no id: ${JSON.stringify(body)}`
+      );
+    }
+    return body.id;
+  }
+
   async submitTask(prompt: string, sessionId?: string): Promise<string> {
     const res = await fetch(`${this.baseUrl}/api/tasks`, {
       method: "POST",
