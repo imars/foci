@@ -3381,79 +3381,82 @@ class EventEmittingRuntime(PARuntime):
                 results.append({"error": str(exc)})
         return results
 
-    # ── Conversational article pin (2026-05-07 grounding follow-up) ───
-    # When the L1's reply mentions a specific article path from
-    # loki-site/articles/news/, persist that path as the "pinned
-    # article" for this session. On the next turn, if the user's
-    # follow-up is a bare-pronoun inquiry ("show me the text", "what
-    # does it say"), the pinned path gets injected into the planner
-    # context so the model uses the right path instead of guessing.
+    # ── Conversational path pin (2026-05-07 grounding follow-up) ─────
+    # When the L1's reply mentions a specific local file path, persist
+    # it as the "pinned path" for this session. On the next turn, if
+    # the user's follow-up is a bare-pronoun inquiry ("show me the
+    # text", "what does it say", "open it"), the pin is injected into
+    # the planner context so the L1 uses the right path instead of
+    # guessing or asking which file.
     #
-    # Closes the friction observed after PR #511 — even with the
-    # widened OWN_WORK_INQUIRY regex, "Please show me the text" still
-    # made the L1 stumble because it had to pick from the full
-    # article list without a clear antecedent.
+    # General mechanism — covers any of Loki's project files (src/,
+    # tests/, out/, loki-site/, config/, scripts/, docs/, data/,
+    # models/, voices/, skills/) plus markdown / yaml / json / etc.
+    # Closes the friction observed after PR #511 where bare follow-ups
+    # ("the text", "the body", "it") had no antecedent in the prompt.
 
-    # Match loki-site/articles/news/<YYYY-MM-DD>-<slug>.md anywhere in
-    # a reply. Anchored on the directory prefix so unrelated paths
-    # don't get pinned.
-    _ARTICLE_PATH_RE = _re.compile(
-        r"\bloki-site/articles/news/\d{4}-\d{2}-\d{2}-[\w-]+\.md\b"
-    )
+    def _pinned_path_key(self, session_id: Optional[str]) -> str:
+        return self._ctx_key("loki_pinned_path", session_id)
 
-    def _pinned_article_key(self, session_id: Optional[str]) -> str:
-        return self._ctx_key("loki_pinned_article", session_id)
-
-    def _load_pinned_article(self, session_id: Optional[str]
-                             ) -> Optional[Dict[str, str]]:
+    def _load_pinned_path(self, session_id: Optional[str]
+                          ) -> Optional[Dict[str, str]]:
         try:
             mem = self._get_memory()
-            return mem.get(self._pinned_article_key(session_id)) or None
+            return mem.get(self._pinned_path_key(session_id)) or None
         except Exception:
             return None
 
-    def _save_pinned_article(self, session_id: Optional[str],
-                             path: str, headline: str = "") -> None:
+    def _save_pinned_path(self, session_id: Optional[str],
+                          path: str, headline: str = "") -> None:
         try:
             mem = self._get_memory()
             mem.set(
-                self._pinned_article_key(session_id),
+                self._pinned_path_key(session_id),
                 {"path": path, "headline": headline},
             )
         except Exception as exc:
-            print(f"⚠️ [Loki] pinned article save failed: {exc}")
+            print(f"⚠️ [Loki] pinned path save failed: {exc}")
 
-    def _clear_pinned_article(self, session_id: Optional[str]) -> None:
+    def _clear_pinned_path(self, session_id: Optional[str]) -> None:
         try:
             mem = self._get_memory()
-            mem.set(self._pinned_article_key(session_id), None)
+            mem.set(self._pinned_path_key(session_id), None)
         except Exception:
             pass
 
-    def _scan_for_article_pin(self, *texts: str) -> Optional[str]:
-        """Scan the given strings for the LAST loki-site article path
-        mention. Returns the path or None. The 'last' rule lets the
-        runtime track topic shifts within a single reply that mentions
-        multiple articles."""
+    def _scan_for_path_pin(self, *texts: str) -> Optional[str]:
+        """Scan the given strings for the LAST local-file path mention.
+        Reuses loki_planner._FILE_PATH_RE so the dir/extension allowlist
+        is shared with the researcher-redirect guard. The 'last' rule
+        lets the runtime track topic shifts within a single reply that
+        mentions multiple files — usually the final mention is the one
+        being focused on."""
+        try:
+            from src.api.loki_planner import _FILE_PATH_RE
+        except Exception:
+            return None
         last_match = None
         for t in texts:
             if not t:
                 continue
-            for m in self._ARTICLE_PATH_RE.finditer(t):
-                last_match = m.group(0)
+            for m in _FILE_PATH_RE.finditer(t):
+                last_match = m.group(1)
         return last_match
 
-    def _maybe_pin_article(self, session_id: Optional[str],
-                            reply: str, last_result: Optional[str]) -> None:
-        """Update the pinned article if the reply mentions one. Called
+    def _maybe_pin_path(self, session_id: Optional[str],
+                         reply: str, last_result: Optional[str]) -> None:
+        """Update the pinned path if the reply mentions one. Called
         from _save_context. Only updates on a hit — a turn that doesn't
-        mention any article keeps the existing pin (might still be the
+        mention any path keeps the existing pin (might still be the
         topic for the next bare-pronoun follow-up)."""
-        path = self._scan_for_article_pin(reply or "", last_result or "")
+        path = self._scan_for_path_pin(reply or "", last_result or "")
         if path is None:
             return
-        # Best-effort headline extraction for the prompt-side hint —
-        # read the markdown's first H1 if available.
+        # Best-effort headline / first-line extraction so the prompt-side
+        # hint can include a human-readable label. For markdown the
+        # extractor pulls the H1; for other file types it just yields
+        # the first non-blank line. Either way, falls back to "" on any
+        # error so a missing file doesn't break the pin.
         headline = ""
         try:
             from src.api.loki_planner import _extract_first_headline
@@ -3462,7 +3465,7 @@ class EventEmittingRuntime(PARuntime):
             headline = _extract_first_headline(project_root / path)
         except Exception:
             pass
-        self._save_pinned_article(session_id, path, headline)
+        self._save_pinned_path(session_id, path, headline)
 
     # ── Plan-review gate state ─────────────────────────────────────────
     # When the planner has shown the user their existing chat plan and
@@ -3551,14 +3554,14 @@ class EventEmittingRuntime(PARuntime):
                 seal_envelope_truncation(last_result[:1000]),
             )
 
-        # 2026-05-07: pin the most-recently-mentioned article path so
-        # the next bare-pronoun follow-up ("show me the text") can be
-        # routed to the right file without guessing. Best-effort —
-        # never throws.
+        # 2026-05-07: pin the most-recently-mentioned local file path
+        # so the next bare-pronoun follow-up ("show me the text",
+        # "what does it say", "open it") routes to the right file
+        # without the L1 guessing. Best-effort — never throws.
         try:
-            self._maybe_pin_article(session_id, reply, last_result)
+            self._maybe_pin_path(session_id, reply, last_result)
         except Exception as exc:
-            print(f"⚠️ [Loki] article pin update failed: {exc}")
+            print(f"⚠️ [Loki] path pin update failed: {exc}")
 
     # === Query resolution ===
 
@@ -4458,28 +4461,30 @@ class EventEmittingRuntime(PARuntime):
                         f"PENDING BROWSER ACTION (awaiting confirmation): {previews}. "
                         "Re-show the proposal and ask the user to confirm or cancel."
                     ]
-                # 2026-05-07: conversational article pin. If the prior
-                # turn's reply mentioned a specific article, surface it
-                # so bare-pronoun follow-ups ("show me the text", "what
-                # does it say") route to the right file instead of the
-                # L1 guessing a path or asking which one.
-                _pinned = self._load_pinned_article(session_id)
+                # 2026-05-07: conversational path pin. If the prior
+                # turn's reply mentioned a specific local file path,
+                # surface it as the antecedent for bare-pronoun
+                # follow-ups ("show me the text", "what does it say",
+                # "open it", "the contents", "the code"). General
+                # across any file type — articles, source code,
+                # configs, tests, research reports.
+                _pinned = self._load_pinned_path(session_id)
                 if _pinned and _pinned.get("path"):
                     headline = _pinned.get("headline", "")
                     note = (
-                        f"PINNED ARTICLE (just discussed last turn): "
+                        f"PINNED PATH (just discussed last turn): "
                         f"`{_pinned['path']}`"
                     )
                     if headline:
                         note += f" — {headline}"
                     note += (
-                        ". For follow-up text/body/contents requests "
-                        "(\"show me the text\", \"what does it say\", "
-                        "\"give me the body\"), THIS is the article — "
-                        "emit a read_file lookup against this exact path. "
-                        "Do NOT guess a different path; do NOT ask which "
-                        "article unless the user explicitly names a "
-                        "different one."
+                        ". For follow-up requests that reference \"it\", "
+                        "\"the text\", \"the body\", \"the contents\", "
+                        "\"the code\", \"that file\", or similar bare "
+                        "pronouns, THIS is the file — emit a read_file "
+                        "lookup against this exact path. Do NOT guess a "
+                        "different path; do NOT ask which file unless "
+                        "the user explicitly names a different one."
                     )
                     notes = list(notes) + [note]
                 # Plan-review gate input state — read once per turn. The
