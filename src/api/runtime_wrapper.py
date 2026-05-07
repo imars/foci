@@ -3381,6 +3381,89 @@ class EventEmittingRuntime(PARuntime):
                 results.append({"error": str(exc)})
         return results
 
+    # ── Conversational article pin (2026-05-07 grounding follow-up) ───
+    # When the L1's reply mentions a specific article path from
+    # loki-site/articles/news/, persist that path as the "pinned
+    # article" for this session. On the next turn, if the user's
+    # follow-up is a bare-pronoun inquiry ("show me the text", "what
+    # does it say"), the pinned path gets injected into the planner
+    # context so the model uses the right path instead of guessing.
+    #
+    # Closes the friction observed after PR #511 — even with the
+    # widened OWN_WORK_INQUIRY regex, "Please show me the text" still
+    # made the L1 stumble because it had to pick from the full
+    # article list without a clear antecedent.
+
+    # Match loki-site/articles/news/<YYYY-MM-DD>-<slug>.md anywhere in
+    # a reply. Anchored on the directory prefix so unrelated paths
+    # don't get pinned.
+    _ARTICLE_PATH_RE = _re.compile(
+        r"\bloki-site/articles/news/\d{4}-\d{2}-\d{2}-[\w-]+\.md\b"
+    )
+
+    def _pinned_article_key(self, session_id: Optional[str]) -> str:
+        return self._ctx_key("loki_pinned_article", session_id)
+
+    def _load_pinned_article(self, session_id: Optional[str]
+                             ) -> Optional[Dict[str, str]]:
+        try:
+            mem = self._get_memory()
+            return mem.get(self._pinned_article_key(session_id)) or None
+        except Exception:
+            return None
+
+    def _save_pinned_article(self, session_id: Optional[str],
+                             path: str, headline: str = "") -> None:
+        try:
+            mem = self._get_memory()
+            mem.set(
+                self._pinned_article_key(session_id),
+                {"path": path, "headline": headline},
+            )
+        except Exception as exc:
+            print(f"⚠️ [Loki] pinned article save failed: {exc}")
+
+    def _clear_pinned_article(self, session_id: Optional[str]) -> None:
+        try:
+            mem = self._get_memory()
+            mem.set(self._pinned_article_key(session_id), None)
+        except Exception:
+            pass
+
+    def _scan_for_article_pin(self, *texts: str) -> Optional[str]:
+        """Scan the given strings for the LAST loki-site article path
+        mention. Returns the path or None. The 'last' rule lets the
+        runtime track topic shifts within a single reply that mentions
+        multiple articles."""
+        last_match = None
+        for t in texts:
+            if not t:
+                continue
+            for m in self._ARTICLE_PATH_RE.finditer(t):
+                last_match = m.group(0)
+        return last_match
+
+    def _maybe_pin_article(self, session_id: Optional[str],
+                            reply: str, last_result: Optional[str]) -> None:
+        """Update the pinned article if the reply mentions one. Called
+        from _save_context. Only updates on a hit — a turn that doesn't
+        mention any article keeps the existing pin (might still be the
+        topic for the next bare-pronoun follow-up)."""
+        path = self._scan_for_article_pin(reply or "", last_result or "")
+        if path is None:
+            return
+        # Best-effort headline extraction for the prompt-side hint —
+        # read the markdown's first H1 if available.
+        headline = ""
+        try:
+            from src.api.loki_planner import _extract_first_headline
+            from pathlib import Path as _Path
+            project_root = _Path(__file__).resolve().parent.parent.parent
+            headline = _extract_first_headline(project_root / path)
+        except Exception:
+            pass
+        self._save_pinned_article(session_id, path, headline)
+
     # ── Plan-review gate state ─────────────────────────────────────────
     # When the planner has shown the user their existing chat plan and
     # asked "run as-is, amend it, or cancel?", the runtime persists a
@@ -3467,6 +3550,15 @@ class EventEmittingRuntime(PARuntime):
                 self._ctx_key("loki_last_result", session_id),
                 seal_envelope_truncation(last_result[:1000]),
             )
+
+        # 2026-05-07: pin the most-recently-mentioned article path so
+        # the next bare-pronoun follow-up ("show me the text") can be
+        # routed to the right file without guessing. Best-effort —
+        # never throws.
+        try:
+            self._maybe_pin_article(session_id, reply, last_result)
+        except Exception as exc:
+            print(f"⚠️ [Loki] article pin update failed: {exc}")
 
     # === Query resolution ===
 
@@ -4366,6 +4458,30 @@ class EventEmittingRuntime(PARuntime):
                         f"PENDING BROWSER ACTION (awaiting confirmation): {previews}. "
                         "Re-show the proposal and ask the user to confirm or cancel."
                     ]
+                # 2026-05-07: conversational article pin. If the prior
+                # turn's reply mentioned a specific article, surface it
+                # so bare-pronoun follow-ups ("show me the text", "what
+                # does it say") route to the right file instead of the
+                # L1 guessing a path or asking which one.
+                _pinned = self._load_pinned_article(session_id)
+                if _pinned and _pinned.get("path"):
+                    headline = _pinned.get("headline", "")
+                    note = (
+                        f"PINNED ARTICLE (just discussed last turn): "
+                        f"`{_pinned['path']}`"
+                    )
+                    if headline:
+                        note += f" — {headline}"
+                    note += (
+                        ". For follow-up text/body/contents requests "
+                        "(\"show me the text\", \"what does it say\", "
+                        "\"give me the body\"), THIS is the article — "
+                        "emit a read_file lookup against this exact path. "
+                        "Do NOT guess a different path; do NOT ask which "
+                        "article unless the user explicitly names a "
+                        "different one."
+                    )
+                    notes = list(notes) + [note]
                 # Plan-review gate input state — read once per turn. The
                 # planner uses these to decide whether to short-circuit a
                 # build affirmation into a confirmation prompt (PR #442
