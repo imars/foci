@@ -69,8 +69,11 @@
       const ev = msg.event || {};
       const label = ev.agent ? `${ev.agent} · ${ev.event_type}` : ev.event_type;
       const text = ev.content || "";
-      if (text || ev.event_type !== "agent_start") {
-        appendBlock("agent", label, text || JSON.stringify(ev.metadata || {}));
+      const meta = ev.metadata && Object.keys(ev.metadata).length
+        ? JSON.stringify(ev.metadata)
+        : "";
+      if (text || (meta && ev.event_type !== "agent_start")) {
+        appendBlock("agent", label, text || meta);
       }
     }
   });

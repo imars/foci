@@ -1,4 +1,5 @@
 import * as vscode from "vscode";
+import { randomBytes } from "crypto";
 import { FociClient, PipelineEvent } from "./fociClient";
 
 export function activate(context: vscode.ExtensionContext) {
@@ -46,6 +47,18 @@ export function activate(context: vscode.ExtensionContext) {
         return;
       }
       const selection = editor.selection;
+      if (selection.isEmpty) {
+        // Don't silently ship the entire buffer (could contain secrets);
+        // require explicit opt-in for whole-file sends.
+        const fileName = vscode.workspace.asRelativePath(editor.document.uri);
+        const lineCount = editor.document.lineCount;
+        const choice = await vscode.window.showWarningMessage(
+          `No selection — send the entire file (${fileName}, ${lineCount} lines)?`,
+          { modal: true },
+          "Send whole file"
+        );
+        if (choice !== "Send whole file") return;
+      }
       const text = selection.isEmpty
         ? editor.document.getText()
         : editor.document.getText(selection);
@@ -159,83 +172,119 @@ class LokiChatViewProvider implements vscode.WebviewViewProvider {
       }
     });
 
+    view.onDidDispose(() => {
+      // Webview gone (sidebar collapsed or extension reloaded). Drop the
+      // reference and abort any active stream so its callbacks don't try
+      // to postMessage to a disposed webview.
+      if (this.view === view) {
+        this.view = undefined;
+      }
+      this.activeStream?.abort();
+      this.activeStream = undefined;
+    });
+
     this.postSession();
   }
 
+  /**
+   * Best-effort postMessage to the *current* webview. Always reads
+   * this.view (not a captured local) so async callbacks survive a
+   * collapse/reopen of the sidebar without targeting a disposed view.
+   */
+  private post(message: unknown): void {
+    void this.view?.webview.postMessage(message);
+  }
+
   postStatus(text: string) {
-    this.view?.webview.postMessage({ type: "status", text });
+    this.post({ type: "status", text });
   }
 
   resetSession() {
     this.activeStream?.abort();
     this.activeStream = undefined;
     this.sessionId = undefined;
-    this.view?.webview.postMessage({ type: "reset" });
+    this.post({ type: "reset" });
     this.postSession();
     this.status.set("idle", "new session");
   }
 
   private postSession() {
-    this.view?.webview.postMessage({
+    this.post({
       type: "session",
       sessionId: this.sessionId ?? null,
     });
   }
 
-  private async ensureSession(): Promise<string> {
+  private async ensureSession(signal: AbortSignal): Promise<string> {
     if (this.sessionId) return this.sessionId;
-    const id = await this.client.createSession("VS Code");
+    const title = vscode.workspace.name
+      ? `VS Code · ${vscode.workspace.name}`
+      : "VS Code";
+    const id = await this.client.createSession(title, signal);
     this.sessionId = id;
     this.postSession();
     return id;
   }
 
   runPrompt(prompt: string) {
-    if (!this.view) {
-      void vscode.commands.executeCommand("loki.chat.focus");
-    }
-    const view = this.view;
-    if (!view) return;
-
+    // Abort any prior in-flight chain (POST + SSE) BEFORE we kick off
+    // a new one, and create the new controller synchronously so a
+    // second prompt arriving during our awaits will properly cancel us.
     this.activeStream?.abort();
-    view.webview.postMessage({ type: "userPrompt", text: prompt });
+    const controller = new AbortController();
+    this.activeStream = controller;
+    const signal = controller.signal;
+
+    this.post({ type: "userPrompt", text: prompt });
 
     void (async () => {
       try {
         this.status.set("submitting");
-        view.webview.postMessage({ type: "status", text: "Submitting…" });
-        const sessionId = await this.ensureSession();
-        const taskId = await this.client.submitTask(prompt, sessionId);
+        this.post({ type: "status", text: "Submitting…" });
+        const sessionId = await this.ensureSession(signal);
+        if (signal.aborted) return;
+        const taskId = await this.client.submitTask(prompt, sessionId, signal);
+        if (signal.aborted) return;
         this.status.set("streaming", `task ${taskId.slice(0, 8)}`);
-        view.webview.postMessage({
+        this.post({
           type: "status",
           text: `Streaming task ${taskId.slice(0, 8)}…`,
         });
 
-        this.activeStream = this.client.streamEvents(taskId, {
-          onEvent: (event: PipelineEvent) => {
-            view.webview.postMessage({ type: "event", event });
+        this.client.streamEvents(
+          taskId,
+          {
+            onEvent: (event: PipelineEvent) => {
+              this.post({ type: "event", event });
+            },
+            onError: (err) => {
+              this.status.set("error", err.message);
+              this.post({
+                type: "status",
+                text: `Stream error: ${err.message}`,
+              });
+              if (this.activeStream === controller) {
+                this.activeStream = undefined;
+              }
+            },
+            onEnd: () => {
+              this.status.set("idle", "done");
+              this.post({ type: "status", text: "Done." });
+              if (this.activeStream === controller) {
+                this.activeStream = undefined;
+              }
+            },
           },
-          onError: (err) => {
-            this.status.set("error", err.message);
-            view.webview.postMessage({
-              type: "status",
-              text: `Stream error: ${err.message}`,
-            });
-          },
-          onEnd: () => {
-            this.status.set("idle", "done");
-            view.webview.postMessage({ type: "status", text: "Done." });
-            this.activeStream = undefined;
-          },
-        });
+          signal
+        );
       } catch (err) {
+        if ((err as Error).name === "AbortError" || signal.aborted) return;
         const message = (err as Error).message;
         this.status.set("error", message);
-        view.webview.postMessage({
-          type: "status",
-          text: `Failed: ${message}`,
-        });
+        this.post({ type: "status", text: `Failed: ${message}` });
+        if (this.activeStream === controller) {
+          this.activeStream = undefined;
+        }
       }
     })();
   }
@@ -279,9 +328,6 @@ class LokiChatViewProvider implements vscode.WebviewViewProvider {
 }
 
 function randomNonce(): string {
-  const chars =
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-  let out = "";
-  for (let i = 0; i < 32; i++) out += chars[Math.floor(Math.random() * chars.length)];
-  return out;
+  // CSP nonces must be unguessable — use a CSPRNG, not Math.random.
+  return randomBytes(16).toString("base64");
 }

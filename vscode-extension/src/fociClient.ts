@@ -29,11 +29,12 @@ export class FociClient {
   }
 
   /** Create a new Foci session and return its id. */
-  async createSession(title = "VS Code"): Promise<string> {
+  async createSession(title = "VS Code", signal?: AbortSignal): Promise<string> {
     const res = await fetch(`${this.baseUrl}/api/sessions`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ title }),
+      signal,
     });
     if (!res.ok) {
       const text = await safeText(res);
@@ -50,11 +51,16 @@ export class FociClient {
     return body.id;
   }
 
-  async submitTask(prompt: string, sessionId?: string): Promise<string> {
+  async submitTask(
+    prompt: string,
+    sessionId?: string,
+    signal?: AbortSignal
+  ): Promise<string> {
     const res = await fetch(`${this.baseUrl}/api/tasks`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ prompt, session_id: sessionId ?? null }),
+      signal,
     });
     if (!res.ok) {
       const text = await safeText(res);
@@ -69,12 +75,12 @@ export class FociClient {
 
   /**
    * Open the SSE stream for a task and dispatch parsed events.
-   * Returns an AbortController so the caller can cancel.
+   * Caller provides an AbortSignal (typically from a controller that
+   * also covers the preceding POSTs, so a single .abort() unwinds the
+   * whole submit→stream chain).
    */
-  streamEvents(taskId: string, handlers: StreamHandlers): AbortController {
-    const controller = new AbortController();
-    void this.runStream(taskId, handlers, controller.signal);
-    return controller;
+  streamEvents(taskId: string, handlers: StreamHandlers, signal: AbortSignal): void {
+    void this.runStream(taskId, handlers, signal);
   }
 
   private async runStream(
@@ -101,13 +107,17 @@ export class FociClient {
         if (done) break;
         buffer += decoder.decode(value, { stream: true });
 
-        // SSE messages are separated by blank lines.
-        let sep: number;
-        while ((sep = buffer.indexOf("\n\n")) !== -1) {
+        // SSE messages are separated by blank lines. Accept LF or CRLF
+        // so a proxy that re-wraps the stream doesn't break parsing.
+        const match = /(\r?\n)\1/.exec(buffer);
+        let m: RegExpExecArray | null = match;
+        while (m) {
+          const sep = m.index;
           const raw = buffer.slice(0, sep);
-          buffer = buffer.slice(sep + 2);
+          buffer = buffer.slice(sep + m[0].length);
           const event = parseSseFrame(raw);
           if (event) handlers.onEvent(event);
+          m = /(\r?\n)\1/.exec(buffer);
         }
       }
       handlers.onEnd?.();
@@ -121,7 +131,7 @@ export class FociClient {
 function parseSseFrame(frame: string): PipelineEvent | null {
   // Each frame is one or more lines like `data: <json>` (Loki only uses data:).
   const dataLines: string[] = [];
-  for (const line of frame.split("\n")) {
+  for (const line of frame.split(/\r?\n/)) {
     if (line.startsWith("data:")) {
       dataLines.push(line.slice(5).replace(/^ /, ""));
     }
