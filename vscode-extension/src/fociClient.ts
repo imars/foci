@@ -1,7 +1,8 @@
 /**
- * Loki HTTP/SSE client.
+ * Foci HTTP/SSE client.
  *
- * Talks to the Loki server's /api/tasks (POST) and /api/tasks/{id}/events (SSE).
+ * Connects to a running Foci server (which hosts Loki and the rest of the
+ * agent surface). Talks to /api/tasks (POST) and /api/tasks/{id}/events (SSE).
  * Node 18+ has global fetch + ReadableStream, so we don't need a third-party
  * SSE library — we parse the text/event-stream format inline.
  */
@@ -20,7 +21,7 @@ export type StreamHandlers = {
   onEnd?: () => void;
 };
 
-export class LokiClient {
+export class FociClient {
   constructor(private baseUrl: string) {}
 
   setBaseUrl(url: string) {

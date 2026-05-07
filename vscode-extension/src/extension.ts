@@ -1,8 +1,8 @@
 import * as vscode from "vscode";
-import { LokiClient, PipelineEvent } from "./lokiClient";
+import { FociClient, PipelineEvent } from "./fociClient";
 
 export function activate(context: vscode.ExtensionContext) {
-  const client = new LokiClient(getServerUrl());
+  const client = new FociClient(getServerUrl());
   const provider = new LokiChatViewProvider(context.extensionUri, client);
 
   context.subscriptions.push(
@@ -54,7 +54,7 @@ class LokiChatViewProvider implements vscode.WebviewViewProvider {
 
   constructor(
     private readonly extensionUri: vscode.Uri,
-    private readonly client: LokiClient
+    private readonly client: FociClient
   ) {}
 
   resolveWebviewView(view: vscode.WebviewView) {
