@@ -1,0 +1,123 @@
+body {
+  font-family: var(--vscode-font-family);
+  font-size: var(--vscode-font-size);
+  color: var(--vscode-foreground);
+  background: var(--vscode-sideBar-background);
+  margin: 0;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  box-sizing: border-box;
+}
+
+#header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+
+#session {
+  font-size: 0.85em;
+  opacity: 0.85;
+  font-family: var(--vscode-editor-font-family);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#newSession {
+  flex: 0 0 auto;
+  padding: 2px 8px;
+  font-size: 0.85em;
+}
+
+#status {
+  font-size: 0.85em;
+  opacity: 0.7;
+  margin-bottom: 6px;
+}
+
+#log {
+  flex: 1;
+  overflow-y: auto;
+  border: 1px solid var(--vscode-panel-border);
+  border-radius: 4px;
+  padding: 6px;
+  margin-bottom: 8px;
+  background: var(--vscode-editor-background);
+}
+
+.msg {
+  margin-bottom: 8px;
+  padding: 6px 8px;
+  border-radius: 4px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.msg.user {
+  background: var(--vscode-textBlockQuote-background);
+  border-left: 3px solid var(--vscode-textLink-foreground);
+}
+
+.msg.agent {
+  background: var(--vscode-editorWidget-background);
+  border-left: 3px solid var(--vscode-charts-green, #4caf50);
+}
+
+.msg-head {
+  font-weight: 600;
+  font-size: 0.8em;
+  opacity: 0.75;
+  margin-bottom: 2px;
+}
+
+.msg-body {
+  font-family: var(--vscode-editor-font-family);
+}
+
+#form {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+textarea {
+  width: 100%;
+  font-family: var(--vscode-editor-font-family);
+  font-size: var(--vscode-font-size);
+  color: var(--vscode-input-foreground);
+  background: var(--vscode-input-background);
+  border: 1px solid var(--vscode-input-border, transparent);
+  border-radius: 4px;
+  padding: 6px;
+  box-sizing: border-box;
+  resize: vertical;
+}
+
+.row {
+  display: flex;
+  gap: 6px;
+}
+
+button {
+  flex: 1;
+  padding: 4px 8px;
+  background: var(--vscode-button-background);
+  color: var(--vscode-button-foreground);
+  border: none;
+  border-radius: 2px;
+  cursor: pointer;
+}
+
+button:hover {
+  background: var(--vscode-button-hoverBackground);
+}
+
+#cancel {
+  background: var(--vscode-button-secondaryBackground);
+  color: var(--vscode-button-secondaryForeground);
+}
