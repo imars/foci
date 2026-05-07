@@ -81,6 +81,51 @@ export function activate(context: vscode.ExtensionContext) {
       provider.resetSession();
     })
   );
+
+  context.subscriptions.push(
+    vscode.commands.registerCommand("loki.pickSession", async () => {
+      try {
+        const sessions = await client.listSessions();
+        if (sessions.length === 0) {
+          vscode.window.showInformationMessage("No existing Loki sessions.");
+          return;
+        }
+        const items: (vscode.QuickPickItem & { id: string })[] = sessions.map(
+          (s) => ({
+            id: s.id,
+            label: s.title || `Session #${s.index}`,
+            description: s.id.slice(0, 8),
+            detail: `updated ${formatRelative(s.updated_at)}${
+              s.pinned ? " · pinned" : ""
+            }`,
+          })
+        );
+        const pick = await vscode.window.showQuickPick(items, {
+          placeHolder: "Resume an existing Loki session",
+          matchOnDescription: true,
+          matchOnDetail: true,
+        });
+        if (!pick) return;
+        await vscode.commands.executeCommand("loki.chat.focus");
+        await provider.adoptSession(pick.id);
+      } catch (err) {
+        vscode.window.showErrorMessage(
+          `Loki: failed to list sessions — ${(err as Error).message}`
+        );
+      }
+    })
+  );
+}
+
+function formatRelative(epochSeconds: number): string {
+  const ms = Date.now() - epochSeconds * 1000;
+  if (ms < 60_000) return "just now";
+  const m = Math.floor(ms / 60_000);
+  if (m < 60) return `${m}m ago`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h}h ago`;
+  const d = Math.floor(h / 24);
+  return `${d}d ago`;
 }
 
 export function deactivate() {}
@@ -208,6 +253,36 @@ class LokiChatViewProvider implements vscode.WebviewViewProvider {
     this.status.set("idle", "new session");
   }
 
+  /**
+   * Adopt an existing Foci session id. Doesn't replay the persisted events
+   * (their schema is web-UI-defined) — just pins the id so subsequent
+   * prompts continue the conversation server-side and shows a banner with
+   * how many prior events exist.
+   */
+  async adoptSession(sessionId: string): Promise<void> {
+    this.activeStream?.abort();
+    this.activeStream = undefined;
+    this.sessionId = sessionId;
+    this.view?.webview.postMessage({ type: "reset" });
+    this.postSession();
+    this.status.set("idle", `session ${sessionId.slice(0, 8)}`);
+
+    let priorCount = 0;
+    let title = "";
+    try {
+      const detail = await this.client.getSession(sessionId);
+      priorCount = (detail.events ?? []).length;
+      title = detail.title || "";
+    } catch {
+      // Non-fatal; just skip the count.
+    }
+    this.view?.webview.postMessage({
+      type: "banner",
+      text: `Resumed ${title ? `"${title}"` : `session ${sessionId.slice(0, 8)}`}` +
+        ` (${priorCount} prior event${priorCount === 1 ? "" : "s"} — not replayed).`,
+    });
+  }
+
   private postSession() {
     this.post({
       type: "session",
@@ -256,6 +331,16 @@ class LokiChatViewProvider implements vscode.WebviewViewProvider {
           {
             onEvent: (event: PipelineEvent) => {
               this.post({ type: "event", event });
+            },
+            onReconnect: (attempt, err) => {
+              this.status.set(
+                "submitting",
+                `reconnect ${attempt}: ${err.message}`
+              );
+              this.post({
+                type: "status",
+                text: `Reconnecting (attempt ${attempt})…`,
+              });
             },
             onError: (err) => {
               this.status.set("error", err.message);

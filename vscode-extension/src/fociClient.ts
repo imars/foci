@@ -17,15 +17,62 @@ export type PipelineEvent = {
 
 export type StreamHandlers = {
   onEvent: (event: PipelineEvent) => void;
+  /** Called on transient errors that triggered a reconnect attempt. */
+  onReconnect?: (attempt: number, error: Error) => void;
+  /** Called when the stream gives up after exhausting retries. */
   onError?: (error: Error) => void;
+  /** Called once the server emits stream_end (terminal). */
   onEnd?: () => void;
 };
+
+export type SessionSummary = {
+  id: string;
+  title: string;
+  index: number;
+  created_at: number;
+  updated_at: number;
+  pinned?: boolean;
+  workspace_id?: string | null;
+};
+
+export type SessionDetail = SessionSummary & {
+  events: unknown[];
+  task_ids: string[];
+};
+
+const STREAM_END_TYPE = "stream_end";
+const MAX_SSE_RETRIES = 5;
+const SSE_BACKOFF_MS = [250, 500, 1000, 2000, 4000];
 
 export class FociClient {
   constructor(private baseUrl: string) {}
 
   setBaseUrl(url: string) {
     this.baseUrl = url.replace(/\/$/, "");
+  }
+
+  /** List existing sessions (lightweight; no events). */
+  async listSessions(): Promise<SessionSummary[]> {
+    const res = await fetch(`${this.baseUrl}/api/sessions`);
+    if (!res.ok) {
+      throw new Error(
+        `GET /api/sessions failed: ${res.status} ${res.statusText}`
+      );
+    }
+    return (await res.json()) as SessionSummary[];
+  }
+
+  /** Get a single session including its persisted events. */
+  async getSession(sessionId: string): Promise<SessionDetail> {
+    const res = await fetch(
+      `${this.baseUrl}/api/sessions/${encodeURIComponent(sessionId)}`
+    );
+    if (!res.ok) {
+      throw new Error(
+        `GET /api/sessions/${sessionId} failed: ${res.status} ${res.statusText}`
+      );
+    }
+    return (await res.json()) as SessionDetail;
   }
 
   /** Create a new Foci session and return its id. */
@@ -88,42 +135,89 @@ export class FociClient {
     handlers: StreamHandlers,
     signal: AbortSignal
   ): Promise<void> {
-    try {
-      const res = await fetch(`${this.baseUrl}/api/tasks/${taskId}/events`, {
-        method: "GET",
-        headers: { Accept: "text/event-stream" },
-        signal,
-      });
-      if (!res.ok || !res.body) {
-        throw new Error(`SSE open failed: ${res.status} ${res.statusText}`);
-      }
+    let cursor = 0;
+    let attempt = 0;
 
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder("utf-8");
-      let buffer = "";
-
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-
-        // SSE messages are separated by blank lines. Accept LF or CRLF
-        // so a proxy that re-wraps the stream doesn't break parsing.
-        const match = /(\r?\n)\1/.exec(buffer);
-        let m: RegExpExecArray | null = match;
-        while (m) {
-          const sep = m.index;
-          const raw = buffer.slice(0, sep);
-          buffer = buffer.slice(sep + m[0].length);
-          const event = parseSseFrame(raw);
-          if (event) handlers.onEvent(event);
-          m = /(\r?\n)\1/.exec(buffer);
+    while (true) {
+      try {
+        const ended = await this.pumpOnce(taskId, cursor, handlers, signal, (n) => {
+          cursor = n;
+        });
+        if (ended === "stream_end") {
+          handlers.onEnd?.();
+          return;
         }
+        // ended === "aborted"
+        return;
+      } catch (err) {
+        if ((err as Error).name === "AbortError" || signal.aborted) return;
+        if (attempt >= MAX_SSE_RETRIES) {
+          handlers.onError?.(err as Error);
+          return;
+        }
+        const delay = SSE_BACKOFF_MS[Math.min(attempt, SSE_BACKOFF_MS.length - 1)];
+        attempt += 1;
+        handlers.onReconnect?.(attempt, err as Error);
+        const napped = await sleep(delay, signal);
+        if (!napped) return; // aborted during sleep
       }
-      handlers.onEnd?.();
-    } catch (err) {
-      if ((err as Error).name === "AbortError") return;
-      handlers.onError?.(err as Error);
+    }
+  }
+
+  /**
+   * One connection's worth of pumping. Returns "stream_end" if the server
+   * sent the terminal sentinel, "aborted" if the AbortSignal fired, or
+   * throws on any other end (so the outer loop retries).
+   */
+  private async pumpOnce(
+    taskId: string,
+    fromCursor: number,
+    handlers: StreamHandlers,
+    signal: AbortSignal,
+    setCursor: (n: number) => void
+  ): Promise<"stream_end" | "aborted"> {
+    const url =
+      `${this.baseUrl}/api/tasks/${encodeURIComponent(taskId)}/events` +
+      (fromCursor > 0 ? `?cursor=${fromCursor}` : "");
+    const res = await fetch(url, {
+      method: "GET",
+      headers: { Accept: "text/event-stream" },
+      signal,
+    });
+    if (!res.ok || !res.body) {
+      throw new Error(`SSE open failed: ${res.status} ${res.statusText}`);
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let buffer = "";
+    let cursor = fromCursor;
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (signal.aborted) return "aborted";
+      if (done) {
+        // Connection closed without stream_end — let outer loop retry from cursor.
+        throw new Error("SSE connection closed before stream_end");
+      }
+      buffer += decoder.decode(value, { stream: true });
+
+      // SSE frames are separated by blank lines. Accept LF or CRLF so a
+      // proxy that re-wraps the stream doesn't break parsing.
+      while (true) {
+        const m = /(\r?\n)\1/.exec(buffer);
+        if (!m) break;
+        const raw = buffer.slice(0, m.index);
+        buffer = buffer.slice(m.index + m[0].length);
+        const event = parseSseFrame(raw);
+        if (!event) continue;
+        if (event.event_type === STREAM_END_TYPE) {
+          return "stream_end";
+        }
+        cursor += 1;
+        setCursor(cursor);
+        handlers.onEvent(event);
+      }
     }
   }
 }
@@ -143,6 +237,25 @@ function parseSseFrame(frame: string): PipelineEvent | null {
   } catch {
     return { event_type: "raw", content: payload };
   }
+}
+
+/**
+ * Resolve true if the wait completed, false if the signal aborted first.
+ * Pulled out so the reconnect loop can give up cleanly mid-backoff.
+ */
+function sleep(ms: number, signal: AbortSignal): Promise<boolean> {
+  return new Promise((resolve) => {
+    if (signal.aborted) return resolve(false);
+    const t = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve(true);
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(t);
+      resolve(false);
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 async function safeText(res: Response): Promise<string> {

@@ -47,7 +47,14 @@
       {
         "command": "loki.newSession",
         "title": "Loki: New Session",
-        "category": "Loki"
+        "category": "Loki",
+        "icon": "$(add)"
+      },
+      {
+        "command": "loki.pickSession",
+        "title": "Loki: Resume Session…",
+        "category": "Loki",
+        "icon": "$(history)"
       },
       {
         "command": "loki.focusChat",
@@ -61,6 +68,18 @@
           "command": "loki.sendSelection",
           "when": "editorTextFocus",
           "group": "navigation@99"
+        }
+      ],
+      "view/title": [
+        {
+          "command": "loki.pickSession",
+          "when": "view == loki.chat",
+          "group": "navigation@1"
+        },
+        {
+          "command": "loki.newSession",
+          "when": "view == loki.chat",
+          "group": "navigation@2"
         }
       ]
     },
