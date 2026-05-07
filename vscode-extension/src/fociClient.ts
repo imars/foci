@@ -44,6 +44,18 @@ const STREAM_END_TYPE = "stream_end";
 const MAX_SSE_RETRIES = 5;
 const SSE_BACKOFF_MS = [250, 500, 1000, 2000, 4000];
 
+/**
+ * Thrown when the SSE endpoint returns a non-2xx response. Carries the
+ * HTTP status so the reconnect loop can short-circuit on 4xx (task gone,
+ * unauthorized) instead of burning the full retry budget.
+ */
+export class SseOpenError extends Error {
+  constructor(public readonly status: number, public readonly statusText: string) {
+    super(`SSE open failed: ${status} ${statusText}`);
+    this.name = "SseOpenError";
+  }
+}
+
 export class FociClient {
   constructor(private baseUrl: string) {}
 
@@ -151,6 +163,18 @@ export class FociClient {
         return;
       } catch (err) {
         if ((err as Error).name === "AbortError" || signal.aborted) return;
+        // Don't burn the retry budget on responses the server is unlikely
+        // to start serving differently a moment from now (404 task GC'd,
+        // 401 auth flipped, 410 gone, etc.). 5xx and network errors fall
+        // through to the backoff loop.
+        if (
+          err instanceof SseOpenError &&
+          err.status >= 400 &&
+          err.status < 500
+        ) {
+          handlers.onError?.(err);
+          return;
+        }
         if (attempt >= MAX_SSE_RETRIES) {
           handlers.onError?.(err as Error);
           return;
@@ -185,7 +209,7 @@ export class FociClient {
       signal,
     });
     if (!res.ok || !res.body) {
-      throw new Error(`SSE open failed: ${res.status} ${res.statusText}`);
+      throw new SseOpenError(res.status, res.statusText);
     }
 
     const reader = res.body.getReader();
@@ -214,9 +238,12 @@ export class FociClient {
         if (event.event_type === STREAM_END_TYPE) {
           return "stream_end";
         }
+        // Deliver before advancing the cursor: if onEvent throws, the
+        // outer loop's reconnect will replay this event from the server
+        // rather than skipping it.
+        handlers.onEvent(event);
         cursor += 1;
         setCursor(cursor);
-        handlers.onEvent(event);
       }
     }
   }

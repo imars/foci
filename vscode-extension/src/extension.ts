@@ -260,11 +260,16 @@ class LokiChatViewProvider implements vscode.WebviewViewProvider {
    * how many prior events exist.
    */
   async adoptSession(sessionId: string): Promise<void> {
-    this.activeStream?.abort();
-    this.activeStream = undefined;
-    this.sessionId = sessionId;
-    this.view?.webview.postMessage({ type: "reset" });
-    this.postSession();
+    // Picking the session you're already on shouldn't abort an active
+    // stream or wipe the log — just show the banner.
+    const sameSession = this.sessionId === sessionId;
+    if (!sameSession) {
+      this.activeStream?.abort();
+      this.activeStream = undefined;
+      this.sessionId = sessionId;
+      this.post({ type: "reset" });
+      this.postSession();
+    }
     this.status.set("idle", `session ${sessionId.slice(0, 8)}`);
 
     let priorCount = 0;
@@ -276,9 +281,13 @@ class LokiChatViewProvider implements vscode.WebviewViewProvider {
     } catch {
       // Non-fatal; just skip the count.
     }
-    this.view?.webview.postMessage({
+    // If the user picked another session while getSession() was in
+    // flight, this banner would describe a stale session — drop it.
+    if (this.sessionId !== sessionId) return;
+    this.post({
       type: "banner",
-      text: `Resumed ${title ? `"${title}"` : `session ${sessionId.slice(0, 8)}`}` +
+      text:
+        `Resumed ${title ? `"${title}"` : `session ${sessionId.slice(0, 8)}`}` +
         ` (${priorCount} prior event${priorCount === 1 ? "" : "s"} — not replayed).`,
     });
   }
