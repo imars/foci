@@ -371,7 +371,7 @@ Respond with ONLY valid JSON (no markdown, no backticks):
 {{"reply": "your conversational response", "actions": [{{"agent": "name", "task": "description"}}], "notes": ["things to remember"], "defer": [{{"agent": "name", "task": "description"}}], "run_pipeline": false, "set_proactivity": null, "model_preference": null, "coding_mode": null, "language": null, "schedule": null, "lookups": [], "todos": []}}
 
 Core field rules:
-- reply: ALWAYS present unless emitting lookups. Concise, conversational.
+- reply: ALWAYS present unless emitting lookups. Concise, conversational. PLAIN MARKDOWN — no HTML tags, never `<a href="...">` or `<div>` or `<span>`. Reference files as `path/to/file.md`; URLs as bare or `[label](https://example.com)`. `https://loki-site/...` is a hallucination — `loki-site/` is a repo directory, not a domain.
 - actions: empty for casual chat; include agents that help RIGHT NOW.
 - run_pipeline: true when user wants something BUILT/CREATED/PRODUCED. False for chat, observability, prose-only requests, schedule-only requests.
 - notes: things worth remembering across turns.
@@ -418,7 +418,9 @@ The context block above already contains a "Your published articles" section wit
 - If you want to give a richer answer than the headlines support, emit a `read_file` lookup against one of the filenames from the list (use `max_lines: 30` — headline + lede is enough). Do NOT glob first; the list is already pre-computed.
 - If the "Your published articles" block is missing or empty, the directory is empty — say so plainly. Don't substitute a story.
 
-If the user explicitly asks you to ALSO write something new in the same turn ("show me the latest, then draft a follow-up"), reply with the real list first to ground yourself, THEN dispatch writer with the list as context."""
+If the user explicitly asks you to ALSO write something new in the same turn ("show me the latest, then draft a follow-up"), reply with the real list first to ground yourself, THEN dispatch writer with the list as context.
+
+When asked for the TEXT / BODY / CONTENTS of an article (or any file you read), INCLUDE THE CONTENT in your reply — quote the actual text from the read_file result, in plain Markdown. Do NOT substitute a link to the file. Do NOT emit `<a href="...">` tags. Do NOT invent a URL like `https://loki-site/...` (that path is a local repo directory, not a domain). The user wants the bytes you just read, not a pointer."""
 
 
 WRITER_GUIDANCE = """[WRITER GUIDANCE — the user wants prose]
@@ -1628,6 +1630,44 @@ def _emit_planner_timing(tel: _Telemetry) -> None:
         pass
 
 
+# 2026-05-07 — strip HTML tags from the planner's reply. The L1
+# occasionally emits `<a href="https://loki-site/...">title</a>`
+# instead of just quoting the article text (session 93e8c85d). The
+# CORE_PROMPT now forbids HTML, but a runtime sanitizer is cheap
+# defense-in-depth.
+#
+# Only handles the specific tags we've actually seen leak. Preserves
+# inner text so a stray `<a href=...>label</a>` becomes `label`.
+# Markdown code spans (`<a>` inside backticks) are left alone — we
+# only strip when the tag is followed by a real attribute body.
+_HTML_LINK_RE = re.compile(
+    r"<a\s+[^>]*>(.*?)</a>", re.IGNORECASE | re.DOTALL,
+)
+_HTML_BARE_TAGS_RE = re.compile(
+    r"</?(?:div|span|button|img|br|hr|p|h[1-6])(?:\s+[^>]*)?/?>",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_reply_html(reply: str) -> str:
+    """Strip stray HTML tags from a chat reply, preserving inner text.
+
+    Targets the specific failure mode where the L1 wraps an article
+    reference in an `<a href="...">` tag with a fabricated URL. The
+    href is dropped; the link text survives. Also strips a small set
+    of other block/inline tags (div/span/etc.) that have no business
+    in a plain-Markdown reply.
+
+    Idempotent: a clean reply (no tags) returns unchanged. Cheap:
+    short-circuits when there's no `<` in the input.
+    """
+    if not reply or "<" not in reply:
+        return reply
+    cleaned = _HTML_LINK_RE.sub(r"\1", reply)
+    cleaned = _HTML_BARE_TAGS_RE.sub("", cleaned)
+    return cleaned
+
+
 def _finalize(plan_obj: LokiActionPlan, *,
               llm,
               user_prompt: str,
@@ -1640,6 +1680,10 @@ def _finalize(plan_obj: LokiActionPlan, *,
     fires even when preference application throws (it shouldn't, but the
     closure version preserved this and so do we).
     """
+    # Sanitize HTML in the reply BEFORE downstream processing so the
+    # cleaned text is what gets emitted, saved, and shown to the user.
+    if plan_obj is not None and plan_obj.reply:
+        plan_obj.reply = _sanitize_reply_html(plan_obj.reply)
     try:
         return _maybe_apply_preference(
             _stamp(plan_obj, last_successful_slug),
