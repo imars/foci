@@ -23,9 +23,18 @@ running Loki server instead of native messaging.
   with file path + line range as context.
 - **Files written by Loki** — `output_written` pipeline events render
   as distinct file rows inline in the chat. Coder/tester writes
-  (`<task_slug>/v<version>/<filename>`) are clickable: opens the file
-  in VS Code if a workspace folder contains a matching `out/<path>`,
-  otherwise falls back to `GET /api/output/<path>` in the OS browser.
+  (`<task_slug>/v<version>/<filename>`) are clickable. The host
+  resolves them in this order:
+  1. **Local editor tab** — only for known text extensions, only when
+     a `file://` workspace folder contains a matching `out/<path>`,
+     and only after a normalised-prefix check confirms the resolved
+     path is still anchored under that folder's `out/` directory.
+  2. **OS handler** (`vscode.env.openExternal` of
+     `GET /api/output/<path>`) for everything else: binaries, missing
+     local checkout, remote workspaces (Codespaces, dev containers).
+     This is the **common path** for users not running VS Code on a
+     Foci checkout. The OS picks the right viewer (Preview, Acrobat,
+     browser, etc.).
   Researcher/architect inline YAML artifacts render non-clickable.
 - **SSE auto-reconnect** — if the stream drops mid-task the client
   reopens with `?cursor=N` so no events are dropped. Up to 5 retries

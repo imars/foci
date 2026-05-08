@@ -83,7 +83,10 @@ body {
   padding: 6px 8px;
   border-radius: 4px;
   background: var(--vscode-editorWidget-background);
-  border-left: 3px solid var(--vscode-charts-orange, #cc8400);
+  /* Theme-aware accent — works in light, dark, and high-contrast.
+     (Earlier draft used --vscode-charts-orange which isn't defined
+     in every theme and falls through to a hardcoded literal.) */
+  border-left: 3px solid var(--vscode-textLink-foreground);
 }
 
 .file-head {

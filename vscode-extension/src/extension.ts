@@ -1,6 +1,20 @@
 import * as vscode from "vscode";
 import { randomBytes } from "crypto";
+import * as path from "path";
 import { FociClient, PipelineEvent } from "./fociClient";
+
+/**
+ * Extensions we'll try to render in a text editor tab. Anything else
+ * (binary formats, archives, media) routes through env.openExternal so
+ * the OS handler picks the right viewer.
+ */
+const TEXT_EXTENSIONS = new Set([
+  ".html", ".htm", ".css", ".js", ".jsx", ".ts", ".tsx", ".json", ".jsonl",
+  ".yaml", ".yml", ".toml", ".md", ".markdown", ".txt", ".csv", ".tsv",
+  ".py", ".rb", ".go", ".rs", ".java", ".c", ".cpp", ".h", ".hpp",
+  ".sh", ".bash", ".zsh", ".env", ".ini", ".cfg", ".conf", ".log",
+  ".xml", ".svg", ".vue", ".sql",
+]);
 
 export function activate(context: vscode.ExtensionContext) {
   const client = new FociClient(getServerUrl());
@@ -137,6 +151,44 @@ function getServerUrl(): string {
   ).replace(/\/$/, "");
 }
 
+/**
+ * Reject anything that isn't a clean relative descent. Returns the
+ * cleaned segment list on success, or null if the input is unsafe.
+ *
+ * Defended against:
+ *   - `..` segments (literal AND percent-encoded variants).
+ *   - Absolute paths (leading `/` or Windows drive letters).
+ *   - Backslash separators.
+ *   - Empty segments / double slashes.
+ *   - Null bytes.
+ *
+ * The server's /api/output handler also enforces its own traversal
+ * guard, but we shouldn't be asking it to fs.stat anything we
+ * already know is suspect — and the local-folder open path doesn't
+ * pass through the server at all.
+ */
+function sanitizeRelativePath(input: string): string[] | null {
+  if (typeof input !== "string" || input.length === 0) return null;
+  if (input.includes("\0")) return null;
+  // Decode any single layer of percent-encoding so `%2e%2e` traversal
+  // can't sneak past the literal substring check.
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(input);
+  } catch {
+    return null;
+  }
+  if (decoded.includes("\0")) return null;
+  // Normalise separators, then split.
+  const normalised = decoded.replace(/\\/g, "/");
+  if (/^([a-zA-Z]:)?\//.test(normalised)) return null; // absolute
+  const segments = normalised.split("/");
+  for (const seg of segments) {
+    if (seg === "" || seg === "." || seg === "..") return null;
+  }
+  return segments;
+}
+
 function buildSelectionPrompt(
   editor: vscode.TextEditor,
   selection: vscode.Selection,
@@ -248,35 +300,72 @@ class LokiChatViewProvider implements vscode.WebviewViewProvider {
 
   /**
    * Resolve an output path emitted by the pipeline (relative to the
-   * Foci server's out/ dir) and open it. Tries workspace folders first
-   * — if any of them contains a matching `out/<path>` we open it as a
-   * regular editor tab. Otherwise we fall back to the server's
-   * /api/output/<path> URL via the OS handler.
+   * Foci server's out/ dir) and open it. Behaviour:
+   *
+   *   1. Reject paths that aren't a clean relative descent of `out/`
+   *      (..-segments, absolute, leading separators, encoded escapes,
+   *      empty segments, null bytes).
+   *   2. For text extensions, try each `file://` workspace folder's
+   *      out/<path>; if one resolves AND the resolved fsPath is still
+   *      under <folder>/out, open as an editor tab.
+   *   3. Otherwise fall back to env.openExternal of the server's
+   *      /api/output/<path> URL — the OS handler picks the right
+   *      viewer (Preview, Acrobat, browser, etc.) for binaries.
+   *
+   * The fallback path is the common case for users not running VS Code
+   * inside a checkout that hosts Foci's out/ dir; that's expected.
    */
   private async openOutput(relativePath: string): Promise<void> {
-    // Defence against `..` traversal — the server checks too, but we
-    // shouldn't try to fs.stat any path outside of what we expect.
-    if (relativePath.includes("..")) {
-      vscode.window.showErrorMessage(`Loki: refusing suspicious path ${relativePath}`);
+    const segments = sanitizeRelativePath(relativePath);
+    if (!segments) {
+      vscode.window.showErrorMessage(
+        `Loki: refusing malformed path ${relativePath}`
+      );
       return;
     }
-    const folders = vscode.workspace.workspaceFolders ?? [];
-    for (const folder of folders) {
-      const candidate = vscode.Uri.joinPath(folder.uri, "out", relativePath);
-      try {
-        await vscode.workspace.fs.stat(candidate);
-        const doc = await vscode.workspace.openTextDocument(candidate);
-        await vscode.window.showTextDocument(doc, { preview: true });
-        return;
-      } catch {
-        // Not in this folder; try the next.
+    const cleanRel = segments.join("/");
+    const last = segments[segments.length - 1] ?? "";
+    const ext = path.extname(last).toLowerCase();
+    const isText = TEXT_EXTENSIONS.has(ext);
+
+    if (isText) {
+      const folders = vscode.workspace.workspaceFolders ?? [];
+      for (const folder of folders) {
+        // Remote-Containers / Codespaces / vscode-vfs use other schemes;
+        // a fs.stat hit there doesn't mean the user can open it as a
+        // local editor tab consistent with our promise. Stick to file://
+        // and let those users use the env.openExternal fallback.
+        if (folder.uri.scheme !== "file") continue;
+
+        const outDirPath = path.join(folder.uri.fsPath, "out");
+        const candidatePath = path.resolve(outDirPath, cleanRel);
+        // Belt-and-braces: even after sanitizing, confirm the resolved
+        // absolute path is still anchored at <folder>/out. (Covers any
+        // platform-specific normalization quirks we missed.)
+        if (
+          candidatePath !== outDirPath &&
+          !candidatePath.startsWith(outDirPath + path.sep)
+        ) {
+          continue;
+        }
+        const candidate = vscode.Uri.file(candidatePath);
+        try {
+          const stat = await vscode.workspace.fs.stat(candidate);
+          if (stat.type !== vscode.FileType.File) continue;
+          const doc = await vscode.workspace.openTextDocument(candidate);
+          await vscode.window.showTextDocument(doc, { preview: true });
+          return;
+        } catch {
+          // Not in this folder; try the next.
+        }
       }
     }
-    // No local checkout — open the server's HTTP endpoint externally.
-    const url = `${getServerUrl()}/api/output/${relativePath
-      .split("/")
-      .map(encodeURIComponent)
-      .join("/")}`;
+
+    // Fallback (binaries, no local checkout, or a remote workspace):
+    // hand off to the server's HTTP endpoint via the OS handler.
+    const url =
+      `${getServerUrl()}/api/output/` +
+      segments.map(encodeURIComponent).join("/");
     void vscode.env.openExternal(vscode.Uri.parse(url));
   }
 

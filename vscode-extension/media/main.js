@@ -26,17 +26,24 @@
   }
 
   function appendFile(ev) {
-    // Coder/tester writes go to out/<task_slug>/v<version>/<filename>
-    // and are reachable via GET /api/output/<path>. Researcher/architect
-    // emit inline YAML artifacts (no on-disk path) — render those as
-    // non-clickable info rows.
+    // Events without task_slug/version render as non-clickable info
+    // rows (researcher/architect emit transient YAML artifacts that
+    // live only in metadata.artifact_content; coder/tester writes
+    // include both fields and are reachable via /api/output/<path>).
     const meta = ev.metadata || {};
-    const filename = meta.filename || ev.content || "";
-    const taskSlug = meta.task_slug || "";
+    const filename = (meta.filename || ev.content || "").trim();
+    const taskSlug = (meta.task_slug || "").trim();
     const version = meta.version;
-    const artifacts = Array.isArray(meta.artifacts) ? meta.artifacts : [];
-    const entries = artifacts.length ? artifacts : [filename];
-    const onDisk = Boolean(taskSlug && (version || version === 0));
+    const hasVersion = version != null && version !== "";
+    const onDisk = Boolean(taskSlug && hasVersion);
+
+    const rawEntries = Array.isArray(meta.artifacts) && meta.artifacts.length
+      ? meta.artifacts
+      : [filename];
+    const entries = rawEntries
+      .map((e) => (typeof e === "string" ? e.trim() : ""))
+      .filter(Boolean);
+    if (entries.length === 0) return; // malformed; skip silently
 
     const wrap = document.createElement("div");
     wrap.className = "file-block";
