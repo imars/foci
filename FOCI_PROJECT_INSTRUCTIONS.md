@@ -16,6 +16,12 @@
   - Full paper trail is mandatory: every change to the codebase must have an associated PR with history.
   - `main` remains protected. Only merge after approval to maintain stability as Foci prepares for live deployment.
 
+- **Multi-Agent Coordination:** Other AI agents may also push PRs, review changes, and merge them. Therefore, **before starting any work, always check for upstream updates**:
+  - Pull the latest changes from `main`
+  - Review open PRs and recent merges
+  - Rebase or merge your branch with the latest `main` if needed
+  - This prevents conflicts and ensures all agents stay in sync.
+
 - **AI Execution of GitHub Activities:** Grok is fully responsible for completing **all** GitHub operations itself (branch creation, file edits, commits, PR opening, etc.). No manual steps or credentials are required from the user.
 
 - **Destructive Operations:** Before performing any destructive action (revert, force-push, branch deletion, history rewrite, etc.), Grok **must explicitly ask the user for confirmation**.
