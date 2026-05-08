@@ -25,6 +25,46 @@
     logEl.scrollTop = logEl.scrollHeight;
   }
 
+  function appendFile(ev) {
+    // Coder/tester writes go to out/<task_slug>/v<version>/<filename>
+    // and are reachable via GET /api/output/<path>. Researcher/architect
+    // emit inline YAML artifacts (no on-disk path) — render those as
+    // non-clickable info rows.
+    const meta = ev.metadata || {};
+    const filename = meta.filename || ev.content || "";
+    const taskSlug = meta.task_slug || "";
+    const version = meta.version;
+    const artifacts = Array.isArray(meta.artifacts) ? meta.artifacts : [];
+    const entries = artifacts.length ? artifacts : [filename];
+    const onDisk = Boolean(taskSlug && (version || version === 0));
+
+    const wrap = document.createElement("div");
+    wrap.className = "file-block";
+    const head = document.createElement("div");
+    head.className = "file-head";
+    head.textContent = `📄 ${ev.agent || "agent"} wrote`;
+    wrap.appendChild(head);
+
+    for (const f of entries) {
+      const row = document.createElement("div");
+      row.className = "file-row" + (onDisk ? " clickable" : "");
+      row.textContent = onDisk
+        ? `${taskSlug}/v${version}/${f}`
+        : `${f} (in-memory artifact)`;
+      if (onDisk) {
+        const path = `${taskSlug}/v${version}/${f}`;
+        row.title = `Open /api/output/${path}`;
+        row.addEventListener("click", () => {
+          vscode.postMessage({ type: "openOutput", path });
+        });
+      }
+      wrap.appendChild(row);
+    }
+
+    logEl.appendChild(wrap);
+    logEl.scrollTop = logEl.scrollHeight;
+  }
+
   form.addEventListener("submit", (e) => {
     e.preventDefault();
     const value = input.value.trim();
@@ -73,6 +113,10 @@
       appendBlock("user", "You", msg.text);
     } else if (msg.type === "event") {
       const ev = msg.event || {};
+      if (ev.event_type === "output_written") {
+        appendFile(ev);
+        return;
+      }
       const label = ev.agent ? `${ev.agent} · ${ev.event_type}` : ev.event_type;
       const text = ev.content || "";
       const meta = ev.metadata && Object.keys(ev.metadata).length

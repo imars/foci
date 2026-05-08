@@ -21,14 +21,23 @@ running Loki server instead of native messaging.
 - **Send Selection** (`Loki: Send Selection`, `Cmd/Ctrl+Alt+L`, or the
   editor context menu) — wraps the editor selection in a fenced block
   with file path + line range as context.
+- **Files written by Loki** — `output_written` pipeline events render
+  as distinct file rows inline in the chat. Coder/tester writes
+  (`<task_slug>/v<version>/<filename>`) are clickable: opens the file
+  in VS Code if a workspace folder contains a matching `out/<path>`,
+  otherwise falls back to `GET /api/output/<path>` in the OS browser.
+  Researcher/architect inline YAML artifacts render non-clickable.
 - **SSE auto-reconnect** — if the stream drops mid-task the client
   reopens with `?cursor=N` so no events are dropped. Up to 5 retries
   with exponential backoff (250ms → 4s); status bar shows the attempt.
+  4xx responses (404 task gone, 401 unauthorized) short-circuit
+  instead of burning the retry budget.
 - Status bar item indicating idle / submitting / streaming / error;
   click to focus the chat.
 
-Out of scope (later increments): API-key auth, "Send Selection" with
-inline diff application, vsce publish flow.
+Out of scope (later increments): API-key auth, inline diff application
+for output_written events (currently opens the written file as-is),
+vsce publish flow.
 
 ## Develop
 

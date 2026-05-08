@@ -214,6 +214,8 @@ class LokiChatViewProvider implements vscode.WebviewViewProvider {
         this.status.set("idle", "cancelled");
       } else if (msg?.type === "newSession") {
         this.resetSession();
+      } else if (msg?.type === "openOutput" && typeof msg.path === "string") {
+        void this.openOutput(msg.path);
       }
     });
 
@@ -242,6 +244,40 @@ class LokiChatViewProvider implements vscode.WebviewViewProvider {
 
   postStatus(text: string) {
     this.post({ type: "status", text });
+  }
+
+  /**
+   * Resolve an output path emitted by the pipeline (relative to the
+   * Foci server's out/ dir) and open it. Tries workspace folders first
+   * — if any of them contains a matching `out/<path>` we open it as a
+   * regular editor tab. Otherwise we fall back to the server's
+   * /api/output/<path> URL via the OS handler.
+   */
+  private async openOutput(relativePath: string): Promise<void> {
+    // Defence against `..` traversal — the server checks too, but we
+    // shouldn't try to fs.stat any path outside of what we expect.
+    if (relativePath.includes("..")) {
+      vscode.window.showErrorMessage(`Loki: refusing suspicious path ${relativePath}`);
+      return;
+    }
+    const folders = vscode.workspace.workspaceFolders ?? [];
+    for (const folder of folders) {
+      const candidate = vscode.Uri.joinPath(folder.uri, "out", relativePath);
+      try {
+        await vscode.workspace.fs.stat(candidate);
+        const doc = await vscode.workspace.openTextDocument(candidate);
+        await vscode.window.showTextDocument(doc, { preview: true });
+        return;
+      } catch {
+        // Not in this folder; try the next.
+      }
+    }
+    // No local checkout — open the server's HTTP endpoint externally.
+    const url = `${getServerUrl()}/api/output/${relativePath
+      .split("/")
+      .map(encodeURIComponent)
+      .join("/")}`;
+    void vscode.env.openExternal(vscode.Uri.parse(url));
   }
 
   resetSession() {
