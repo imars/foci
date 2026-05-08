@@ -145,6 +145,33 @@ class TestSanitizeReplyHtml:
         bad = "<a href='x'>**bold label**</a>"
         assert _sanitize_reply_html(bad) == "**bold label**"
 
+    def test_strips_attributeless_a_tag(self):
+        """Edge case: `<a>label</a>` with no attributes. Defense for
+        future L1 output even though the typical failing case has href."""
+        bad = "<a>label</a>"
+        assert _sanitize_reply_html(bad) == "label"
+
+    @pytest.mark.parametrize("tag", [
+        "script", "style", "iframe", "form", "input",
+        "textarea", "noscript", "embed", "object", "svg",
+    ])
+    def test_strips_security_sensitive_tags(self, tag):
+        """Defense-in-depth: tags that downstream renderers might
+        execute or treat specially (script, iframe, form, etc.) are
+        stripped even if the L1 somehow emits them. Inner text
+        (which is plain prose — no semantic value to a user) survives."""
+        bad = f"<{tag}>nested content</{tag}>"
+        cleaned = _sanitize_reply_html(bad)
+        assert f"<{tag}" not in cleaned.lower()
+        assert f"</{tag}" not in cleaned.lower()
+        assert "nested content" in cleaned
+
+    def test_strips_uppercase_tags(self):
+        """Case-insensitive: <SCRIPT>, <Div>, etc. all caught."""
+        bad = "<SCRIPT>alert(1)</SCRIPT> <DIV>x</DIV>"
+        cleaned = _sanitize_reply_html(bad)
+        assert "<" not in cleaned
+
     def test_preserves_markdown_links(self):
         """Markdown link syntax is NOT HTML — the sanitizer must not
         touch it."""

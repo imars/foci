@@ -1641,10 +1641,19 @@ def _emit_planner_timing(tel: _Telemetry) -> None:
 # Markdown code spans (`<a>` inside backticks) are left alone — we
 # only strip when the tag is followed by a real attribute body.
 _HTML_LINK_RE = re.compile(
-    r"<a\s+[^>]*>(.*?)</a>", re.IGNORECASE | re.DOTALL,
+    # Match `<a>` with or without attributes — `<a>x</a>` and
+    # `<a href=...>x</a>` both get stripped (preserving inner text).
+    r"<a(?:\s+[^>]*)?>(.*?)</a>", re.IGNORECASE | re.DOTALL,
 )
 _HTML_BARE_TAGS_RE = re.compile(
-    r"</?(?:div|span|button|img|br|hr|p|h[1-6])(?:\s+[^>]*)?/?>",
+    # Block tags first (formatting noise the L1 sometimes emits) +
+    # security-sensitive tags (script/style/iframe/form/svg/etc.) so
+    # any chat surface that downstream renders Markdown → HTML can't
+    # be poisoned by raw L1 output. The sanitizer drops the tag and
+    # leaves whatever was inside it as plain text.
+    r"</?(?:div|span|button|img|br|hr|p|h[1-6]"
+    r"|script|style|iframe|form|input|textarea|noscript|embed|object|svg)"
+    r"(?:\s+[^>]*)?/?>",
     re.IGNORECASE,
 )
 
