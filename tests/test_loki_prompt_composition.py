@@ -374,5 +374,12 @@ def test_chat_prompt_meaningfully_shorter_than_full_kitchen_sink():
         + "\n\n" + PACKAGES_HINT
         + "\n\n" + REFLECTIONS_HINT
     )
-    # Chat-only must be at least 30% shorter than the kitchen-sink version.
-    assert len(chat_prompt) < 0.7 * len(full_prompt)
+    # Chat-only must be meaningfully shorter than the kitchen-sink
+    # version — at least 25% smaller. Threshold loosened from 0.70 to
+    # 0.75 in 2026-05-07 to make room for the no-HTML / no-fabricated-
+    # URL output rules in CORE_PROMPT (PR for session 93e8c85d). Those
+    # rules apply to every reply, so they belong in CORE; growing CORE
+    # bloats both chat-only AND kitchen-sink by the same amount, which
+    # narrows the ratio mechanically. 0.75 still represents a clear
+    # token saving on chat-only turns.
+    assert len(chat_prompt) < 0.75 * len(full_prompt)
