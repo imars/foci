@@ -63,6 +63,12 @@
     } else if (msg.type === "reset") {
       logEl.textContent = "";
       statusEl.textContent = "New session.";
+    } else if (msg.type === "banner") {
+      const wrap = document.createElement("div");
+      wrap.className = "banner";
+      wrap.textContent = msg.text;
+      logEl.appendChild(wrap);
+      logEl.scrollTop = logEl.scrollHeight;
     } else if (msg.type === "userPrompt") {
       appendBlock("user", "You", msg.text);
     } else if (msg.type === "event") {
