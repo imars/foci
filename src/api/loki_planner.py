@@ -1440,7 +1440,16 @@ def _streaming_enabled() -> bool:
 
 
 def _invoke_planner_llm(prompt: str, llm, stream_fn) -> str:
-    """Single LLM call. Streams when available, else .invoke()."""
+    """Single LLM call. Streams when available, else .invoke().
+
+    Retries the non-streaming `invoke` once on retriable errors
+    (timeouts, rate-limits, connection resets) — these are the dominant
+    cause of intermittent fallbacks to the canned "I'm here — what can
+    I help you with?" reply (see issue #517). Streaming is not retried
+    because partial output may already have been emitted to the user.
+    Non-retriable exceptions (validation, permission, internal) propagate
+    unchanged so the caller's classifier can pick the right user reply.
+    """
     streamed_text = None
     if stream_fn is not None and _streaming_enabled() \
             and hasattr(llm, "stream"):
@@ -1451,14 +1460,39 @@ def _invoke_planner_llm(prompt: str, llm, stream_fn) -> str:
             streamed_text = None
     if streamed_text is not None:
         return streamed_text.strip()
-    response = llm.invoke(prompt)
+
+    def _do_invoke():
+        response = llm.invoke(prompt)
+        try:
+            from src.utils.llm_utils import accumulate_token_usage
+            model_name = getattr(llm, "model_name", "") or \
+                getattr(llm, "model", "")
+            accumulate_token_usage(response, model_name=str(model_name))
+        except Exception:
+            pass
+        return response.content.strip()
+
     try:
-        from src.utils.llm_utils import accumulate_token_usage
-        model_name = getattr(llm, "model_name", "") or getattr(llm, "model", "")
-        accumulate_token_usage(response, model_name=str(model_name))
-    except Exception:
-        pass
-    return response.content.strip()
+        return _do_invoke()
+    except Exception as exc:
+        # Classify before retrying — only retry transient faults. Failure
+        # to classify (or any exception during classification) is treated
+        # as non-retriable so we never hide programmer errors.
+        retriable = False
+        try:
+            from src.types.agent_error import classify_exception
+            err = classify_exception(exc, agent="loki",
+                                     context={"phase": "plan_invoke"})
+            retriable = bool(err.retriable)
+        except Exception:
+            retriable = False
+        if not retriable:
+            raise
+        print(
+            f"⚠️ [Loki Planner] LLM invoke failed (retriable), "
+            f"retrying once: {type(exc).__name__}: {exc}"
+        )
+        return _do_invoke()
 
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -2106,7 +2140,28 @@ def plan(user_prompt: str, conversation_history: List[Dict],
                          last_successful_slug=last_successful_slug, tel=tel)
     except Exception as e:
         _emit_planner_error(e)
+        # Pick the user-facing reply based on whether the failure looks
+        # transient. Retriable → tell the user we hit a model error so
+        # they retry instead of treating Loki as if it ignored them
+        # (issue #517). Non-retriable → keep the conversational fallback,
+        # which is the right register when the failure is a config /
+        # validation / permission problem the user can't act on.
+        retriable = False
         try:
+            from src.types.agent_error import classify_exception
+            err = classify_exception(e, agent="loki",
+                                     context={"phase": "plan"})
+            retriable = bool(err.retriable)
+        except Exception:
+            retriable = False
+        try:
+            if retriable:
+                return LokiActionPlan(
+                    reply=(
+                        "I had trouble reaching the model just now — "
+                        "try that again in a moment."
+                    ),
+                )
             return LokiActionPlan(
                 reply="I'm here — what can I help you with?",
             )

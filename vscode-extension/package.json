@@ -1,0 +1,116 @@
+{
+  "name": "loki-vscode",
+  "displayName": "Loki",
+  "description": "VS Code client for the Loki agent (Foci). Send prompts and stream replies in a sidebar.",
+  "version": "0.1.0",
+  "publisher": "foci",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "loki",
+          "title": "Loki",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "loki": [
+        {
+          "type": "webview",
+          "id": "loki.chat",
+          "name": "Chat"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "loki.sendPrompt",
+        "title": "Loki: Send Prompt",
+        "category": "Loki"
+      },
+      {
+        "command": "loki.sendSelection",
+        "title": "Loki: Send Selection",
+        "category": "Loki"
+      },
+      {
+        "command": "loki.newSession",
+        "title": "Loki: New Session",
+        "category": "Loki",
+        "icon": "$(add)"
+      },
+      {
+        "command": "loki.pickSession",
+        "title": "Loki: Resume Session…",
+        "category": "Loki",
+        "icon": "$(history)"
+      },
+      {
+        "command": "loki.focusChat",
+        "title": "Loki: Focus Chat",
+        "category": "Loki"
+      }
+    ],
+    "menus": {
+      "editor/context": [
+        {
+          "command": "loki.sendSelection",
+          "when": "editorTextFocus",
+          "group": "navigation@99"
+        }
+      ],
+      "view/title": [
+        {
+          "command": "loki.pickSession",
+          "when": "view == loki.chat",
+          "group": "navigation@1"
+        },
+        {
+          "command": "loki.newSession",
+          "when": "view == loki.chat",
+          "group": "navigation@2"
+        }
+      ]
+    },
+    "keybindings": [
+      {
+        "command": "loki.sendSelection",
+        "key": "ctrl+alt+l",
+        "mac": "cmd+alt+l",
+        "when": "editorTextFocus"
+      }
+    ],
+    "configuration": {
+      "title": "Loki",
+      "properties": {
+        "loki.serverUrl": {
+          "type": "string",
+          "default": "http://localhost:8080",
+          "description": "Base URL of the running Loki server."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "esbuild src/extension.ts --bundle --platform=node --target=node18 --external:vscode --outfile=out/extension.js",
+    "watch": "npm run build -- --watch",
+    "vscode:prepublish": "npm run build"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "@types/vscode": "^1.85.0",
+    "esbuild": "^0.28.0",
+    "typescript": "^5.3.0"
+  }
+}
