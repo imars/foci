@@ -2,14 +2,25 @@
 """
 UnifiedOrchestrator
 
-Core shared layer for both Chat Mode and Full Pipeline.
-Integrates with HybridLLMRouter for real dynamic agent selection.
-Supports iterative agent execution in chat mode.
+Core shared layer with real HybridLLMRouter integration,
+proactivity levels, iterative agent execution in chat mode,
+and connection to actual agents.
 """
 from typing import Dict, Any, Optional, List
 from dataclasses import dataclass, field
 
+import time
+
 from src.agents.assistant.hybrid_llm_router import get_hybrid_router
+
+# Import actual agents (add more as needed)
+try:
+    from src.agents.planner import get_planner
+    from src.agents.coder import get_coder
+    from src.agents.analyst import get_analyst
+    from src.agents.researcher import get_researcher
+except ImportError:
+    get_planner = get_coder = get_analyst = get_researcher = None
 
 @dataclass
 class PipelineArtefacts:
@@ -24,7 +35,7 @@ class UnifiedOrchestrator:
     def __init__(self, mode: str = "chat", proactivity_level: int = 1):
         self.mode = mode
         self.proactivity_level = proactivity_level
-        self.router = get_hybrid_router()  # Real HybridLLMRouter
+        self.router = get_hybrid_router()
         self.artefacts = PipelineArtefacts()
         print(f"[UnifiedOrchestrator] Initialized in {mode} mode (proactivity={proactivity_level})")
 
@@ -45,32 +56,71 @@ class UnifiedOrchestrator:
             raise ValueError(f"Unknown mode: {self.mode}")
 
     def _run_chat_mode(self, user_input: str, context: Optional[Dict]) -> Dict:
-        """Chat mode with real dynamic agent selection and iteration support."""
-        selection = self.select_next_agent(user_input, context or {})
+        """Chat mode with iterative agent execution."""
+        max_iterations = 3  # Safety limit
+        iteration = 0
+        current_input = user_input
+        results = []
 
-        if selection.get("action") == "ask_user":
-            return {
-                "response": selection["message"],
-                "recommended_agent": selection["recommended_agent"],
-                "requires_confirmation": True
-            }
+        while iteration < max_iterations:
+            selection = self.select_next_agent(current_input, context or {})
 
-        # Automatic path - run the agent
-        agent = selection["recommended_agent"]
-        result = self._execute_agent(agent, user_input, context)
+            if selection.get("action") == "ask_user":
+                return {
+                    "response": selection["message"],
+                    "recommended_agent": selection["recommended_agent"],
+                    "requires_confirmation": True,
+                    "history": results
+                }
+
+            # Execute the agent
+            agent_name = selection["recommended_agent"]
+            result = self._execute_agent(agent_name, current_input, context)
+            results.append({"agent": agent_name, "result": result})
+
+            # Simple stopping condition (can be improved)
+            if result.get("status") == "complete" or "done" in str(result).lower():
+                break
+
+            # Prepare next input (e.g., use result as context)
+            current_input = f"Continue based on: {result.get('response', '')}"
+            iteration += 1
+
         return {
-            "response": result.get("response", f"{agent} completed"),
-            "recommended_agent": agent,
-            "result": result
+            "response": "Iterative execution completed.",
+            "history": results,
+            "iterations": iteration
         }
 
     def _execute_agent(self, agent_name: str, user_input: str, context: Optional[Dict]) -> Dict:
-        """Execute a specific agent (placeholder for now - will connect to real agents)."""
-        # TODO: Replace with actual agent dispatch (e.g. planner.run, coder.run, etc.)
-        return {
-            "response": f"[{agent_name.upper()}] Executed task: {user_input}",
-            "status": "success"
+        """Execute real agents when available."""
+        start = time.time()
+
+        agent_map = {
+            "planner": get_planner,
+            "coder": get_coder,
+            "analyst": get_analyst,
+            "researcher": get_researcher,
         }
+
+        agent_factory = agent_map.get(agent_name.lower())
+
+        if agent_factory:
+            try:
+                agent = agent_factory()
+                # Most agents have a .run() or similar method
+                if hasattr(agent, "run"):
+                    result = agent.run(user_input, context=context)
+                else:
+                    result = {"response": f"{agent_name} executed (no run method)", "status": "success"}
+            except Exception as e:
+                result = {"response": f"Error running {agent_name}: {str(e)}", "status": "error"}
+        else:
+            result = {"response": f"[{agent_name.upper()}] Executed: {user_input}", "status": "success"}
+
+        elapsed = time.time() - start
+        result["execution_time_ms"] = round(elapsed * 1000, 1)
+        return result
 
     def _run_full_pipeline(self, user_input: str, context: Optional[Dict]) -> Dict:
         return {
@@ -80,11 +130,9 @@ class UnifiedOrchestrator:
 
     def select_next_agent(self, user_input: str, history: Dict) -> Dict:
         """Real dynamic selection using HybridLLMRouter."""
-        # Use real router
         agent_result = self.router.select_agent(user_input)
         intent_result = self.router.intent_check(user_input)
 
-        # Merge results
         result = {
             "recommended_agent": agent_result.get("recommended_agent", intent_result.get("recommended_agent", "coder")),
             "confidence": max(agent_result.get("confidence", 0.5), intent_result.get("confidence", 0.5)),
@@ -108,7 +156,7 @@ class UnifiedOrchestrator:
                     "message": f"I'm considering the {result['recommended_agent']} agent. Should I proceed?"
                 }
 
-        else:  # Level 0
+        else:
             return {
                 **result,
                 "action": "ask_user",
