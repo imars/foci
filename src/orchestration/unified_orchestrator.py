@@ -2,9 +2,7 @@
 """
 UnifiedOrchestrator
 
-Core shared layer with real HybridLLMRouter integration,
-proactivity levels, iterative agent execution in chat mode,
-and connection to actual agents.
+With improved stopping conditions and memory integration.
 """
 from typing import Dict, Any, Optional, List
 from dataclasses import dataclass, field
@@ -13,7 +11,6 @@ import time
 
 from src.agents.assistant.hybrid_llm_router import get_hybrid_router
 
-# Import actual agents (add more as needed)
 try:
     from src.agents.planner import get_planner
     from src.agents.coder import get_coder
@@ -37,6 +34,7 @@ class UnifiedOrchestrator:
         self.proactivity_level = proactivity_level
         self.router = get_hybrid_router()
         self.artefacts = PipelineArtefacts()
+        self.memory = {}  # Simple in-memory store
         print(f"[UnifiedOrchestrator] Initialized in {mode} mode (proactivity={proactivity_level})")
 
     def set_proactivity_level(self, level: int):
@@ -56,14 +54,18 @@ class UnifiedOrchestrator:
             raise ValueError(f"Unknown mode: {self.mode}")
 
     def _run_chat_mode(self, user_input: str, context: Optional[Dict]) -> Dict:
-        """Chat mode with iterative agent execution."""
-        max_iterations = 3  # Safety limit
+        """Chat mode with better stopping conditions and memory integration."""
+        max_iterations = 5
         iteration = 0
         current_input = user_input
         results = []
+        context = context or {}
+
+        # Load memory into context
+        context.update(self.memory)
 
         while iteration < max_iterations:
-            selection = self.select_next_agent(current_input, context or {})
+            selection = self.select_next_agent(current_input, context)
 
             if selection.get("action") == "ask_user":
                 return {
@@ -73,27 +75,41 @@ class UnifiedOrchestrator:
                     "history": results
                 }
 
-            # Execute the agent
             agent_name = selection["recommended_agent"]
             result = self._execute_agent(agent_name, current_input, context)
             results.append({"agent": agent_name, "result": result})
 
-            # Simple stopping condition (can be improved)
-            if result.get("status") == "complete" or "done" in str(result).lower():
+            # Update memory
+            self.memory[f"last_{agent_name}"] = result
+            context[f"last_{agent_name}"] = result
+
+            # Improved stopping conditions
+            if self._should_stop(result, iteration, max_iterations):
                 break
 
-            # Prepare next input (e.g., use result as context)
             current_input = f"Continue based on: {result.get('response', '')}"
             iteration += 1
 
         return {
             "response": "Iterative execution completed.",
             "history": results,
-            "iterations": iteration
+            "iterations": iteration,
+            "memory_snapshot": dict(self.memory)
         }
 
+    def _should_stop(self, result: Dict, iteration: int, max_iterations: int) -> bool:
+        """Better stopping conditions."""
+        if iteration >= max_iterations - 1:
+            return True
+        if result.get("status") in ["complete", "done", "success"]:
+            return True
+        if "done" in str(result.get("response", "")).lower():
+            return True
+        if result.get("confidence", 1.0) < 0.3:
+            return True
+        return False
+
     def _execute_agent(self, agent_name: str, user_input: str, context: Optional[Dict]) -> Dict:
-        """Execute real agents when available."""
         start = time.time()
 
         agent_map = {
@@ -108,13 +124,12 @@ class UnifiedOrchestrator:
         if agent_factory:
             try:
                 agent = agent_factory()
-                # Most agents have a .run() or similar method
                 if hasattr(agent, "run"):
                     result = agent.run(user_input, context=context)
                 else:
-                    result = {"response": f"{agent_name} executed (no run method)", "status": "success"}
+                    result = {"response": f"{agent_name} executed", "status": "success"}
             except Exception as e:
-                result = {"response": f"Error running {agent_name}: {str(e)}", "status": "error"}
+                result = {"response": f"Error: {str(e)}", "status": "error"}
         else:
             result = {"response": f"[{agent_name.upper()}] Executed: {user_input}", "status": "success"}
 
@@ -129,7 +144,6 @@ class UnifiedOrchestrator:
         }
 
     def select_next_agent(self, user_input: str, history: Dict) -> Dict:
-        """Real dynamic selection using HybridLLMRouter."""
         agent_result = self.router.select_agent(user_input)
         intent_result = self.router.intent_check(user_input)
 
