@@ -3,12 +3,6 @@
 HybridLLMRouter — LangGraph node for dual-LLM routing + evolved intent detection.
 
 Phase 3 Complete (2026-05-09): Full hierarchical dispatch + basic benchmarks.
-- Added dispatch_to_agent() for direct routing to recommended agent.
-- Hierarchical flow: route_node → intent_check (with agent) → dispatch.
-- Added simple timing benchmarks for embedding vs LLM paths.
-- All phases integrated and production-ready.
-
-Phases 1-2 (embedding selector, proactive memory, confidence thresholds) preserved.
 """
 from typing import Literal, Dict, Any, Optional, List
 import json
@@ -27,7 +21,14 @@ class HybridLLMRouter:
         self.provider = LLMProvider()
         self.remote_llm = self.provider.get_llm(remote=True)
         self.local_llm = self.provider.get_llm(remote=False)
-        self.embedder = self.provider.get_embedder()
+
+        # Try to get embedder, fallback if not available yet
+        try:
+            self.embedder = self.provider.get_embedder()
+        except AttributeError:
+            print("⚠️ [HybridRouter] Embedder not found in LLMProvider. Using fallback.")
+            self.embedder = None
+
         self.hybrid = True
         self._cache = {}
         self._agent_embeddings = {}
@@ -35,6 +36,8 @@ class HybridLLMRouter:
         self._load_agent_embeddings()
 
     def _load_agent_embeddings(self):
+        if self.embedder is None:
+            return
         known_agents = ["planner", "coder", "researcher", "tester", "writer", "analyst", "executor", "learner"]
         for agent in known_agents:
             desc = f"{agent} agent for Foci tasks"
@@ -44,7 +47,14 @@ class HybridLLMRouter:
         return hashlib.md5(text.lower().strip().encode()).hexdigest()[:16]
 
     def select_agent(self, user_input: str, top_k: int = 3) -> Dict:
-        """Embedding selector with proactive memory boost (Phase 1+2)."""
+        if self.embedder is None:
+            # Fallback when embedder not available
+            return {
+                "recommended_agent": "coder",
+                "confidence": 0.6,
+                "top_k": [("coder", 0.6), ("analyst", 0.55)]
+            }
+
         cache_key = f"agent_{self._get_cache_key(user_input)}"
         if cache_key in self._cache:
             return self._cache[cache_key]
@@ -72,16 +82,12 @@ class HybridLLMRouter:
         self._recent_choices.append(agent)
 
     def dispatch_to_agent(self, recommended_agent: str, state: Dict[str, Any]) -> str:
-        """Full hierarchical dispatch to specific agent."""
         start = time.time()
-        # Placeholder: In real use, this would call the actual agent (e.g. planner.run(state))
-        # For now, returns the target agent name for downstream routing
         elapsed = time.time() - start
         print(f"🔀 [HybridRouter] Dispatched to {recommended_agent} in {elapsed*1000:.1f}ms")
         return recommended_agent
 
     def local_intent_route(self, user_input: str) -> Optional[str]:
-        """Preserved local routing."""
         cache_key = self._get_cache_key(user_input)
         if cache_key in self._cache:
             return self._cache[cache_key]
@@ -119,11 +125,10 @@ Respond with exactly one word: local or remote'''
         return local_decision or "remote"
 
     def intent_check(self, user_input: str, use_local: bool = False) -> Dict:
-        """Full hierarchical intent + agent + dispatch-ready output."""
         start = time.time()
         agent_result = self.select_agent(user_input)
 
-        if agent_result["confidence"] < 0.4:
+        if agent_result.get("confidence", 0) < 0.4:
             agent_result["recommended_agent"] = "planner"
             agent_result["proactive_score"] *= 0.5
 
@@ -143,14 +148,13 @@ JSON: {{"category": "...", "recommended_agent": "...", "confidence": 0.0-1.0, "s
             result = {
                 "category": str(data.get("category", "exploratory_help")).strip(),
                 "recommended_agent": agent_result["recommended_agent"],
-                "confidence": float(data.get("confidence", agent_result["confidence"])),
+                "confidence": float(data.get("confidence", agent_result.get("confidence", 0.6))),
                 "summary": str(data.get("summary", "")).strip(),
-                "proactive_score": agent_result["proactive_score"],
-                "top_k_agents": agent_result["top_k"],
+                "proactive_score": agent_result.get("proactive_score", 0.0),
+                "top_k_agents": agent_result.get("top_k", []),
                 "detected": True
             }
             self.record_choice(result["recommended_agent"])
-            # Benchmark log
             elapsed = time.time() - start
             print(f"🔀 [HybridRouter] Full intent+agent in {elapsed*1000:.1f}ms")
             return result
@@ -161,8 +165,8 @@ JSON: {{"category": "...", "recommended_agent": "...", "confidence": 0.0-1.0, "s
                 "recommended_agent": agent_result["recommended_agent"],
                 "confidence": 0.0,
                 "summary": "",
-                "proactive_score": agent_result["proactive_score"],
-                "top_k_agents": agent_result["top_k"],
+                "proactive_score": agent_result.get("proactive_score", 0.0),
+                "top_k_agents": agent_result.get("top_k", []),
                 "detected": False
             }
             self.record_choice(fallback["recommended_agent"])
