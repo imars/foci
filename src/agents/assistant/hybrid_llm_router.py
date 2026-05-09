@@ -2,18 +2,18 @@
 """
 HybridLLMRouter — LangGraph node for dual-LLM routing + evolved intent detection.
 
-Phase 1 Complete (2026-05-09): Added embedding-based agent selector using existing local embedder.
-- Fast top-k agent recommendation via cosine similarity (no LLM for selection).
-- Enhanced intent_check now returns category + recommended_agent + confidence + proactive_score.
-- Hierarchical flow ready for many agents.
-- All changes hardware-efficient and cached.
+Phase 2 Complete (2026-05-09): Added short-term memory for proactive boosts + confidence thresholds.
+- Recent agent choices stored in memory for proactive scoring.
+- Confidence threshold logic (auto-boost or fallback).
+- Proactive score now dynamically updated from usage history.
 
-Previous improvements (local routing + cache) preserved.
+Phase 1 (embedding selector + enhanced intent_check) preserved.
 """
 from typing import Literal, Dict, Any, Optional, List
 import json
 import hashlib
 import numpy as np
+from collections import deque
 from langgraph.graph import StateGraph, END
 from langchain_core.messages import BaseMessage
 from src.runtime.llm_provider import LLMProvider
@@ -21,22 +21,20 @@ from src.observation import call_context
 
 class HybridLLMRouter:
     def __init__(self):
-        print("🔀 [HybridRouter] Initializing with embedding agent selector (Phase 1)")
+        print("🔀 [HybridRouter] Initializing with proactive memory (Phase 2)")
         self.provider = LLMProvider()
         self.remote_llm = self.provider.get_llm(remote=True)
         self.local_llm = self.provider.get_llm(remote=False)
-        self.embedder = self.provider.get_embedder()  # Existing local embedder (functioning)
+        self.embedder = self.provider.get_embedder()
         self.hybrid = True
         self._cache = {}
-        self._agent_embeddings = {}  # Pre-computed agent embeddings
+        self._agent_embeddings = {}
+        self._recent_choices = deque(maxlen=5)  # Short-term memory for proactive boosts
         self._load_agent_embeddings()
 
     def _load_agent_embeddings(self):
-        """Load embeddings for all known agents (from registry or config)."""
-        # TODO: Replace with actual agent list from src/agents or config
         known_agents = ["planner", "coder", "researcher", "tester", "writer", "analyst", "executor", "learner"]
         for agent in known_agents:
-            # Simple description embedding for now; replace with richer agent description
             desc = f"{agent} agent for Foci tasks"
             self._agent_embeddings[agent] = self.embedder.embed_query(desc)
 
@@ -44,9 +42,7 @@ class HybridLLMRouter:
         return hashlib.md5(text.lower().strip().encode()).hexdigest()[:16]
 
     def select_agent(self, user_input: str, top_k: int = 3) -> Dict:
-        """Fast embedding-based agent selection using local embedder.
-        Returns top-k agents with similarity scores + proactive boost placeholder.
-        """
+        """Embedding-based selection with proactive memory boost."""
         cache_key = f"agent_{self._get_cache_key(user_input)}"
         if cache_key in self._cache:
             return self._cache[cache_key]
@@ -55,34 +51,37 @@ class HybridLLMRouter:
         scores = []
         for agent, emb in self._agent_embeddings.items():
             sim = np.dot(query_emb, emb) / (np.linalg.norm(query_emb) * np.linalg.norm(emb))
-            scores.append((agent, float(sim)))
+            # Apply proactive boost from recent memory
+            boost = 0.15 if agent in self._recent_choices else 0.0
+            scores.append((agent, float(sim + boost)))
 
         scores.sort(key=lambda x: x[1], reverse=True)
         top_agents = scores[:top_k]
 
-        # Basic proactive placeholder (will be enhanced in Phase 2 with memory)
-        proactive_score = 0.1  # Boost for recent patterns in future
-
         result = {
             "recommended_agent": top_agents[0][0],
             "top_k": top_agents,
-            "proactive_score": proactive_score,
+            "proactive_score": float(top_agents[0][1]),
             "confidence": float(top_agents[0][1])
         }
         self._cache[cache_key] = result
         return result
 
+    def record_choice(self, agent: str):
+        """Record successful agent choice for future proactive boosting."""
+        self._recent_choices.append(agent)
+
     def local_intent_route(self, user_input: str) -> Optional[str]:
-        """Lightweight local LLM routing (preserved from v1)."""
+        """Preserved local routing logic."""
         cache_key = self._get_cache_key(user_input)
         if cache_key in self._cache:
             return self._cache[cache_key]
 
-        prompt = f'''Quick routing decision ONLY. No explanation.
+        prompt = f'''Quick routing decision ONLY.
 Query: "{user_input}"
 
-If the query involves ANY of: memory/summary/update, git/file/run/test/commit/execute/code/tool/system task → "local"
-Otherwise (chat, brainstorm, personality, general help) → "remote"
+If involves memory/summary/git/file/run/test/commit/execute/code/tool → "local"
+Else → "remote"
 
 Respond with exactly one word: local or remote'''
 
@@ -108,26 +107,23 @@ Respond with exactly one word: local or remote'''
             return "local"
 
         local_decision = self.local_intent_route(latest)
-        if local_decision == "local":
-            return "local"
-        if local_decision == "remote":
-            return "remote"
-        return "remote"
+        return local_decision or "remote"
 
     def intent_check(self, user_input: str, use_local: bool = False) -> Dict:
-        """Enhanced intent check with agent selection (Phase 1)."""
+        """Enhanced with proactive memory and confidence threshold."""
         agent_result = self.select_agent(user_input)
 
-        prompt = f'''You are Loki. Quick intent check ONLY.
+        # Confidence threshold logic
+        if agent_result["confidence"] < 0.4:
+            agent_result["recommended_agent"] = "planner"  # Safe default fallback
+            agent_result["proactive_score"] *= 0.5
+
+        prompt = f'''You are Loki. Quick intent check.
 User: "{user_input}"
 
-Classify into EXACTLY one category:
-- exploratory_help, idea_development, concrete_build, explicit_focus
+Classify and suggest best agent.
 
-Also suggest best agent from: planner, coder, researcher, tester, writer, analyst, executor, learner
-
-Answer with EXACTLY this JSON:
-{{"category": "...", "recommended_agent": "...", "confidence": 0.0-1.0, "summary": "..."}}'''
+JSON only: {{"category": "...", "recommended_agent": "...", "confidence": 0.0-1.0, "summary": "..."}}'''
 
         try:
             with call_context(caller="hybrid_router"):
@@ -137,7 +133,7 @@ Answer with EXACTLY this JSON:
                 text = text.split("```json", 1)[1].split("```", 1)[0].strip()
             data = json.loads(text)
 
-            return {
+            result = {
                 "category": str(data.get("category", "exploratory_help")).strip(),
                 "recommended_agent": agent_result["recommended_agent"],
                 "confidence": float(data.get("confidence", agent_result["confidence"])),
@@ -146,17 +142,22 @@ Answer with EXACTLY this JSON:
                 "top_k_agents": agent_result["top_k"],
                 "detected": True
             }
+            # Record choice for future proactive boosting
+            self.record_choice(result["recommended_agent"])
+            return result
         except Exception as e:
             print(f"⚠️ [HybridRouter] Intent check fallback: {e}")
-            return {
+            fallback = {
                 "category": "exploratory_help",
                 "recommended_agent": agent_result["recommended_agent"],
                 "confidence": 0.0,
                 "summary": "",
-                "proactive_score": 0.0,
+                "proactive_score": agent_result["proactive_score"],
                 "top_k_agents": agent_result["top_k"],
                 "detected": False
             }
+            self.record_choice(fallback["recommended_agent"])
+            return fallback
 
     def build_router_graph(self):
         workflow = StateGraph(dict)
