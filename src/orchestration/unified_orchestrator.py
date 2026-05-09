@@ -2,7 +2,7 @@
 """
 UnifiedOrchestrator
 
-With improved stopping conditions and memory integration.
+Integrated with advanced MemoryManager.
 """
 from typing import Dict, Any, Optional, List
 from dataclasses import dataclass, field
@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 import time
 
 from src.agents.assistant.hybrid_llm_router import get_hybrid_router
+from src.memory.memory_manager import get_memory_manager
 
 try:
     from src.agents.planner import get_planner
@@ -33,8 +34,8 @@ class UnifiedOrchestrator:
         self.mode = mode
         self.proactivity_level = proactivity_level
         self.router = get_hybrid_router()
+        self.memory_manager = get_memory_manager()
         self.artefacts = PipelineArtefacts()
-        self.memory = {}  # Simple in-memory store
         print(f"[UnifiedOrchestrator] Initialized in {mode} mode (proactivity={proactivity_level})")
 
     def set_proactivity_level(self, level: int):
@@ -54,15 +55,16 @@ class UnifiedOrchestrator:
             raise ValueError(f"Unknown mode: {self.mode}")
 
     def _run_chat_mode(self, user_input: str, context: Optional[Dict]) -> Dict:
-        """Chat mode with better stopping conditions and memory integration."""
+        """Chat mode with advanced memory."""
         max_iterations = 5
         iteration = 0
         current_input = user_input
         results = []
         context = context or {}
 
-        # Load memory into context
-        context.update(self.memory)
+        # Get relevant memories
+        memory_context = self.memory_manager.get_relevant_context(user_input)
+        context.update(memory_context)
 
         while iteration < max_iterations:
             selection = self.select_next_agent(current_input, context)
@@ -79,26 +81,31 @@ class UnifiedOrchestrator:
             result = self._execute_agent(agent_name, current_input, context)
             results.append({"agent": agent_name, "result": result})
 
-            # Update memory
-            self.memory[f"last_{agent_name}"] = result
-            context[f"last_{agent_name}"] = result
+            # Store in memory manager
+            self.memory_manager.add_memory(
+                key=f"{agent_name}_{iteration}",
+                value=result,
+                memory_type="episodic"
+            )
 
-            # Improved stopping conditions
             if self._should_stop(result, iteration, max_iterations):
                 break
 
             current_input = f"Continue based on: {result.get('response', '')}"
             iteration += 1
 
+        # Consolidate memory periodically
+        if iteration > 2:
+            self.memory_manager.consolidate_memory()
+
         return {
             "response": "Iterative execution completed.",
             "history": results,
             "iterations": iteration,
-            "memory_snapshot": dict(self.memory)
+            "memory_context": memory_context
         }
 
     def _should_stop(self, result: Dict, iteration: int, max_iterations: int) -> bool:
-        """Better stopping conditions."""
         if iteration >= max_iterations - 1:
             return True
         if result.get("status") in ["complete", "done", "success"]:
