@@ -4,6 +4,13 @@
 
 **CRITICAL: You MUST read and strictly follow these instructions in EVERY conversation about Foci.**
 
+## Project Structure (Important Clarification)
+
+- **Foci**: The overall library and multi-agent orchestration system.
+- **Loki**: The primary Personal Assistant (PA) agent within Foci. Loki handles user interactions, intent classification/routing, and coordinates with other agents and swarms.
+
+This distinction should be used explicitly in all discussions, documentation, and code references.
+
 ## Core Workflow Rules (Always Follow)
 
 - **Never edit `main` directly.** Always create a new feature branch from the latest `main` before making changes.
@@ -37,6 +44,6 @@
 
 ## Project Goals
 
-Foci is an AI personal assistant that orchestrates focused agent swarms around versioned, measurable goals using Git collaboration. The goal is to build reliable, efficient, and reviewable systems while preparing for live deployment.
+Foci is an AI personal assistant library that orchestrates focused agent swarms around versioned, measurable goals using Git collaboration. Loki serves as the main PA agent interface. The goal is to build reliable, efficient, and reviewable systems while preparing for live deployment.
 
 **You are now aligned. Proceed with the conversation.**
