@@ -3,17 +3,13 @@
 UnifiedOrchestrator
 
 Core shared layer for both Chat Mode and Full Pipeline.
-Supports dynamic agent selection with proactivity levels.
-
-Proactivity Levels:
-- 0: High interactivity (always ask user)
-- 1: Chat mode default (auto only if high confidence)
-- 2: Fully automatic
-
-Never fully automatic - always allow user interjection.
+Integrates with HybridLLMRouter for real dynamic agent selection.
+Supports iterative agent execution in chat mode.
 """
 from typing import Dict, Any, Optional, List
 from dataclasses import dataclass, field
+
+from src.agents.assistant.hybrid_llm_router import get_hybrid_router
 
 @dataclass
 class PipelineArtefacts:
@@ -28,6 +24,7 @@ class UnifiedOrchestrator:
     def __init__(self, mode: str = "chat", proactivity_level: int = 1):
         self.mode = mode
         self.proactivity_level = proactivity_level
+        self.router = get_hybrid_router()  # Real HybridLLMRouter
         self.artefacts = PipelineArtefacts()
         print(f"[UnifiedOrchestrator] Initialized in {mode} mode (proactivity={proactivity_level})")
 
@@ -48,7 +45,7 @@ class UnifiedOrchestrator:
             raise ValueError(f"Unknown mode: {self.mode}")
 
     def _run_chat_mode(self, user_input: str, context: Optional[Dict]) -> Dict:
-        """Chat mode with dynamic agent selection."""
+        """Chat mode with real dynamic agent selection and iteration support."""
         selection = self.select_next_agent(user_input, context or {})
 
         if selection.get("action") == "ask_user":
@@ -58,12 +55,21 @@ class UnifiedOrchestrator:
                 "requires_confirmation": True
             }
 
-        # Automatic execution path
+        # Automatic path - run the agent
         agent = selection["recommended_agent"]
+        result = self._execute_agent(agent, user_input, context)
         return {
-            "response": f"Running {agent} agent...",
+            "response": result.get("response", f"{agent} completed"),
             "recommended_agent": agent,
-            "requires_confirmation": False
+            "result": result
+        }
+
+    def _execute_agent(self, agent_name: str, user_input: str, context: Optional[Dict]) -> Dict:
+        """Execute a specific agent (placeholder for now - will connect to real agents)."""
+        # TODO: Replace with actual agent dispatch (e.g. planner.run, coder.run, etc.)
+        return {
+            "response": f"[{agent_name.upper()}] Executed task: {user_input}",
+            "status": "success"
         }
 
     def _run_full_pipeline(self, user_input: str, context: Optional[Dict]) -> Dict:
@@ -73,39 +79,43 @@ class UnifiedOrchestrator:
         }
 
     def select_next_agent(self, user_input: str, history: Dict) -> Dict:
-        """Dynamic agent selection based on proactivity level."""
-        # Placeholder - will integrate real HybridLLMRouter later
-        agent_result = {
-            "recommended_agent": "coder",
-            "confidence": 0.72,
-            "top_k": [("coder", 0.72), ("analyst", 0.65)]
+        """Real dynamic selection using HybridLLMRouter."""
+        # Use real router
+        agent_result = self.router.select_agent(user_input)
+        intent_result = self.router.intent_check(user_input)
+
+        # Merge results
+        result = {
+            "recommended_agent": agent_result.get("recommended_agent", intent_result.get("recommended_agent", "coder")),
+            "confidence": max(agent_result.get("confidence", 0.5), intent_result.get("confidence", 0.5)),
+            "top_k": agent_result.get("top_k", []),
+            "category": intent_result.get("category", "exploratory_help")
         }
 
-        confidence = agent_result["confidence"]
+        confidence = result["confidence"]
         level = self.proactivity_level
 
         if level == 2:
-            return agent_result
+            return result
 
         elif level == 1:
             if confidence >= 0.65 and not self._is_large_or_risky(user_input):
-                return agent_result
+                return result
             else:
                 return {
-                    **agent_result,
+                    **result,
                     "action": "ask_user",
-                    "message": f"I'm considering the {agent_result['recommended_agent']} agent. Should I proceed?"
+                    "message": f"I'm considering the {result['recommended_agent']} agent. Should I proceed?"
                 }
 
-        else:  # Level 0 - high interactivity
+        else:  # Level 0
             return {
-                **agent_result,
+                **result,
                 "action": "ask_user",
-                "message": f"Would you like me to use the {agent_result['recommended_agent']} agent next?"
+                "message": f"Would you like me to use the {result['recommended_agent']} agent next?"
             }
 
     def _is_large_or_risky(self, user_input: str) -> bool:
-        """Simple heuristic for large/risky tasks."""
         risky_keywords = ["build", "create", "implement", "full", "production", "deploy"]
         return any(kw in user_input.lower() for kw in risky_keywords)
 
