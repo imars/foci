@@ -1,26 +1,14 @@
-# src/runtime/llm_provider.py
-"""
-LLMProvider — Dual LLM support (remote priority Groq + local Ollama) + safe subset bind_tools for remote.
-FIXED: restored recreate_agents() method (uses remote LLM for planner/executor compatibility with PARuntime).
-Local Ollama owns rolling_summary/memory/system tasks. Remote gets safe read-only subset only.
-Hybrid mode for scarce resources preserved. All original Groq/HF/Mock/TPD/Composio logic intact.
-Original line count: 348 → updated line count: 378 (30 lines added for recreate_agents — no omissions).
-"""
-import os
-import concurrent.futures
-import contextvars
-import threading
-import json
-import urllib.request
-from typing import Tuple, Optional, Any, List
-from langchain_core.language_models import BaseLanguageModel
-from langchain_core.language_models.chat_models import BaseChatModel
-from langchain_core.messages import BaseMessage, AIMessage
-from langchain_core.outputs import ChatResult, ChatGeneration
-from langchain_core.tools import tool
-from langchain_huggingface import HuggingFaceEndpoint, ChatHuggingFace
-from pathlib import Path
-import yaml
-import time
-from langchain_ollama import ChatOllama
-from src.runtime.provider_health import ProviderHealthRegistry
+    def get_embedder(self):
+        """Return a local embedder optimized for speed and size using Ollama."""
+        if not hasattr(self, '_embedder') or self._embedder is None:
+            try:
+                from langchain_community.embeddings import OllamaEmbeddings
+                self._embedder = OllamaEmbeddings(
+                    model="mahonzhang/all-MiniLM-L6-v2:latest",
+                    base_url="http://localhost:11434"
+                )
+                print("[LLMProvider] Embedder ready: mahonzhang/all-MiniLM-L6-v2 (Ollama)")
+            except Exception as e:
+                print(f"[LLMProvider] Failed to load embedder: {e}")
+                self._embedder = None
+        return self._embedder
