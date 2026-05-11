@@ -3,11 +3,13 @@
 UnifiedOrchestrator
 
 Integrated with advanced MemoryManager.
+Adversarial fixes applied: configurable thresholds, improved error handling, better logging.
 """
 from typing import Dict, Any, Optional, List
 from dataclasses import dataclass, field
 
 import time
+import logging
 
 from src.agents.assistant.hybrid_llm_router import get_hybrid_router
 from src.memory.memory_manager import get_memory_manager
@@ -20,6 +22,8 @@ try:
 except ImportError:
     get_planner = get_coder = get_analyst = get_researcher = None
 
+logger = logging.getLogger(__name__)
+
 @dataclass
 class PipelineArtefacts:
     focus_spec: Optional[str] = None
@@ -30,13 +34,20 @@ class PipelineArtefacts:
 
 
 class UnifiedOrchestrator:
-    def __init__(self, mode: str = "chat", proactivity_level: int = 1):
+    # Adversarial fix: configurable thresholds (was hardcoded)
+    DEFAULT_MAX_ITERATIONS = 5
+    DEFAULT_CONFIDENCE_THRESHOLD = 0.65
+    DEFAULT_LOW_CONFIDENCE_THRESHOLD = 0.3
+
+    def __init__(self, mode: str = "chat", proactivity_level: int = 1, max_iterations: int = None, confidence_threshold: float = None):
         self.mode = mode
         self.proactivity_level = proactivity_level
+        self.max_iterations = max_iterations or self.DEFAULT_MAX_ITERATIONS
+        self.confidence_threshold = confidence_threshold or self.DEFAULT_CONFIDENCE_THRESHOLD
         self.router = get_hybrid_router()
         self.memory_manager = get_memory_manager()
         self.artefacts = PipelineArtefacts()
-        print(f"[UnifiedOrchestrator] Initialized in {mode} mode (proactivity={proactivity_level})")
+        print(f"[UnifiedOrchestrator] Initialized in {mode} mode (proactivity={proactivity_level}, max_iter={self.max_iterations})")
 
     def set_proactivity_level(self, level: int):
         self.proactivity_level = level
@@ -56,7 +67,6 @@ class UnifiedOrchestrator:
 
     def _run_chat_mode(self, user_input: str, context: Optional[Dict]) -> Dict:
         """Chat mode with advanced memory."""
-        max_iterations = 5
         iteration = 0
         current_input = user_input
         results = []
@@ -66,7 +76,7 @@ class UnifiedOrchestrator:
         memory_context = self.memory_manager.get_relevant_context(user_input)
         context.update(memory_context)
 
-        while iteration < max_iterations:
+        while iteration < self.max_iterations:
             selection = self.select_next_agent(current_input, context)
 
             if selection.get("action") == "ask_user":
@@ -88,7 +98,7 @@ class UnifiedOrchestrator:
                 memory_type="episodic"
             )
 
-            if self._should_stop(result, iteration, max_iterations):
+            if self._should_stop(result, iteration):
                 break
 
             current_input = f"Continue based on: {result.get('response', '')}"
@@ -105,14 +115,14 @@ class UnifiedOrchestrator:
             "memory_context": memory_context
         }
 
-    def _should_stop(self, result: Dict, iteration: int, max_iterations: int) -> bool:
-        if iteration >= max_iterations - 1:
+    def _should_stop(self, result: Dict, iteration: int) -> bool:
+        if iteration >= self.max_iterations - 1:
             return True
         if result.get("status") in ["complete", "done", "success"]:
             return True
         if "done" in str(result.get("response", "")).lower():
             return True
-        if result.get("confidence", 1.0) < 0.3:
+        if result.get("confidence", 1.0) < self.DEFAULT_LOW_CONFIDENCE_THRESHOLD:
             return True
         return False
 
@@ -136,7 +146,8 @@ class UnifiedOrchestrator:
                 else:
                     result = {"response": f"{agent_name} executed", "status": "success"}
             except Exception as e:
-                result = {"response": f"Error: {str(e)}", "status": "error"}
+                logger.error(f"Agent {agent_name} failed: {e}", exc_info=True)
+                result = {"response": f"Error executing {agent_name}: {str(e)}", "status": "error", "error": str(e)}
         else:
             result = {"response": f"[{agent_name.upper()}] Executed: {user_input}", "status": "success"}
 
@@ -168,7 +179,7 @@ class UnifiedOrchestrator:
             return result
 
         elif level == 1:
-            if confidence >= 0.65 and not self._is_large_or_risky(user_input):
+            if confidence >= self.confidence_threshold and not self._is_large_or_risky(user_input):
                 return result
             else:
                 return {
@@ -198,5 +209,5 @@ class UnifiedOrchestrator:
         print("[UnifiedOrchestrator] Artefacts loaded into pipeline")
 
 
-def get_orchestrator(mode: str = "chat", proactivity_level: int = 1) -> UnifiedOrchestrator:
-    return UnifiedOrchestrator(mode=mode, proactivity_level=proactivity_level)
+def get_orchestrator(mode: str = "chat", proactivity_level: int = 1, max_iterations: int = None, confidence_threshold: float = None) -> UnifiedOrchestrator:
+    return UnifiedOrchestrator(mode=mode, proactivity_level=proactivity_level, max_iterations=max_iterations, confidence_threshold=confidence_threshold)
