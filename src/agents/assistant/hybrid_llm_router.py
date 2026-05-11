@@ -3,6 +3,7 @@
 HybridLLMRouter — LangGraph node for dual-LLM routing + evolved intent detection.
 
 Phase 3 Complete (2026-05-09): Full hierarchical dispatch + basic benchmarks.
+Adversarial fix: simple rate limiting (TPM-style) to prevent abuse.
 """
 from typing import Literal, Dict, Any, Optional, List
 import json
@@ -33,7 +34,20 @@ class HybridLLMRouter:
         self._cache = {}
         self._agent_embeddings = {}
         self._recent_choices = deque(maxlen=5)
+        self._rate_limit = {"calls": 0, "last_reset": time.time(), "limit": 60, "window": 60}  # 60 calls/min
         self._load_agent_embeddings()
+
+    def _check_rate_limit(self):
+        """Simple rate limiting (adversarial fix)."""
+        now = time.time()
+        if now - self._rate_limit["last_reset"] > self._rate_limit["window"]:
+            self._rate_limit["calls"] = 0
+            self._rate_limit["last_reset"] = now
+        if self._rate_limit["calls"] >= self._rate_limit["limit"]:
+            print("⏳ [HybridRouter] Rate limit hit — backing off 2s")
+            time.sleep(2)
+            self._rate_limit["calls"] = 0
+        self._rate_limit["calls"] += 1
 
     def _load_agent_embeddings(self):
         if self.embedder is None:
@@ -47,6 +61,7 @@ class HybridLLMRouter:
         return hashlib.md5(text.lower().strip().encode()).hexdigest()[:16]
 
     def select_agent(self, user_input: str, top_k: int = 3) -> Dict:
+        self._check_rate_limit()
         if self.embedder is None:
             # Fallback when embedder not available
             return {
@@ -88,6 +103,7 @@ class HybridLLMRouter:
         return recommended_agent
 
     def local_intent_route(self, user_input: str) -> Optional[str]:
+        self._check_rate_limit()
         cache_key = self._get_cache_key(user_input)
         if cache_key in self._cache:
             return self._cache[cache_key]
@@ -112,6 +128,7 @@ Respond with exactly one word: local or remote'''
             return None
 
     def route_node(self, state: Dict[str, Any]) -> Literal["remote", "local", END]:
+        self._check_rate_limit()
         messages = state.get("messages", [])
         latest = messages[-1].content if messages else ""
         latest_lower = latest.lower()
@@ -125,6 +142,7 @@ Respond with exactly one word: local or remote'''
         return local_decision or "remote"
 
     def intent_check(self, user_input: str, use_local: bool = False) -> Dict:
+        self._check_rate_limit()
         start = time.time()
         agent_result = self.select_agent(user_input)
 
