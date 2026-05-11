@@ -84,7 +84,7 @@ _REMOTE_PROVIDERS = [
     ("cerebras",    "CEREBRAS_API_KEY",     "https://api.cerebras.ai/v1",                                      "priority_cerebras",    "llama3.1-8b",                        None),
     ("mistral",     "MISTRAL_API_KEY",      "https://api.mistral.ai/v1",                                       "priority_mistral",     "mistral-small-latest",               None),
     ("google",      "GOOGLE_API_KEY",       "https://generativelanguage.googleapis.com/v1beta/openai/",        "priority_google",      "gemini-2.5-flash",                   None),
-    ("nvidia",      "NVIDIA_API_KEY",       "https://integrate.api.nvidia.com/v1",                             "priority_nvidia",      "nvidia/llama-3.3-70b-instruct",      None),
+    ("nvidia",      "NVIDIA_API_KEY",       "https://integrate.api.nvidia.com/v1",                             "priority_nvidia",     "nvidia/llama-3.3-70b-instruct",      None),
     ("deepinfra",   "DEEPINFRA_API_KEY",    "https://api.deepinfra.com/v1/openai",                             "priority_deepinfra",   "meta-llama/Llama-3.3-70B-Instruct",  None),
     ("cloudflare",  "CLOUDFLARE_API_KEY",   "https://api.cloudflare.com/client/v4/accounts/{account}/ai/v1",   "priority_cloudflare",  "@cf/meta/llama-3.2-3b-instruct",     "CLOUDFLARE_ACCOUNT_ID"),
     ("sambanova",   "SAMBANOVA_API_KEY",    "https://api.sambanova.ai/v1",                                     "priority_sambanova",   "Meta-Llama-3.3-70B-Instruct",        None),
@@ -979,7 +979,7 @@ class LLMProvider:
             def safe_list_files(directory: str = "out") -> list:
                 """List files in directory (read-only).
 
-                If the directory is under ``out/`` and doesn't exist,
+                If the directory is under ``out/`` and doesn't exist, 
                 falls back to a slug-aware resolver that fuzzy-matches
                 the mentioned basename against real task slug dirs
                 (e.g. ``out/pomodoro`` → ``out/pomodoro-timer``). A
@@ -1081,6 +1081,21 @@ class LLMProvider:
 
     def get_tools(self) -> List:
         return self.composio_tools
+
+    def get_embedder(self):
+        """Return a local embedder optimized for speed and size using Ollama."""
+        if not hasattr(self, '_embedder') or self._embedder is None:
+            try:
+                from langchain_community.embeddings import OllamaEmbeddings
+                self._embedder = OllamaEmbeddings(
+                    model="mahonzhang/all-MiniLM-L6-v2:latest",
+                    base_url="http://localhost:11434"
+                )
+                print("[LLMProvider] Embedder ready: mahonzhang/all-MiniLM-L6-v2 (Ollama)")
+            except Exception as e:
+                print(f"[LLMProvider] Failed to load embedder: {e}")
+                self._embedder = None
+        return self._embedder
 
 
 # Backward compatibility singleton for imports in coder.py etc.
