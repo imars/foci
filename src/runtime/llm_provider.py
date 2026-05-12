@@ -6,7 +6,7 @@ Local Ollama owns rolling_summary/memory/system tasks. Remote gets safe read-onl
 Hybrid mode for scarce resources preserved. All original Groq/HF/Mock/TPD/Composio logic intact.
 Original line count: 348 → updated line count: 378 (30 lines added for recreate_agents — no omissions).
 
-CircuitBreaker integration: wraps remote/local LLM calls for resilience.
+CircuitBreaker + ChaosEngine integration: wraps LLM calls for full resilience (circuit breaker + fault injection).
 """
 import os
 import concurrent.futures
@@ -26,7 +26,8 @@ import yaml
 import time
 from langchain_ollama import ChatOllama
 from src.runtime.provider_health import ProviderHealthRegistry
-from src.runtime.circuit_breaker import get_llm_circuit, get_agent_circuit  # CircuitBreaker integration
+from src.runtime.chaos_engine import get_chaos_engine  # Chaos + Fault Injection
+from src.runtime.circuit_breaker import get_llm_circuit  # CircuitBreaker integration
 
 # Try to import adapter if it exists (exact original delegation preserved)
 try:
@@ -516,7 +517,7 @@ class HistoryTruncatingWrapper(BaseChatModel):
         object.__setattr__(self, "_tpd_exhausted", False)
         object.__setattr__(self, "_rate_lock", threading.Lock())
         object.__setattr__(self, "rate_limits", {
-            "groq": {"tpm_limit": 12000, "last_check": 0, "tokens_this_minute": 0),
+            "groq": {"tpm_limit": 12000, "last_check": 0, "tokens_this_minute": 0],
             "hf": {"tpm_limit": 30000, "last_check": 0, "tokens_this_minute": 0],
             "cerebras": {"tpm_limit": 60000, "last_check": 0, "tokens_this_minute": 0],
             "mistral": {"tpm_limit": 500000, "last_check": 0, "tokens_this_minute": 0],
@@ -572,6 +573,8 @@ class HistoryTruncatingWrapper(BaseChatModel):
         health = ProviderHealthRegistry.get_instance()
         _provider = self._detect_provider()
         self._check_rate_limit(_provider, messages)
+        chaos = get_chaos_engine()  # Chaos + Fault Injection
+        circuit = get_llm_circuit()  # CircuitBreaker
 
         if getattr(self, "_tpd_exhausted", False):
             print("🔄 [LLMWrapper] TPD exhausted – using permanent MockLLM")
@@ -594,9 +597,7 @@ class HistoryTruncatingWrapper(BaseChatModel):
             _start = time.time()
             if _spread_target:
                 _sname, _sllm = _spread_target
-                # CircuitBreaker wrap (adversarial integration)
-                circuit = get_llm_circuit()
-                result = circuit.call(_sllm.invoke, messages, **kwargs)
+                result = circuit.call(chaos.maybe_inject, _sllm.invoke, messages, **kwargs)  # Circuit + Chaos wrap
                 _latency = (time.time() - _start) * 1000
                 health.record_success(_sname, _latency)
                 _est_tokens = _estimate_tokens(messages) + len(getattr(result, 'content', '') or '') // 4
@@ -608,9 +609,7 @@ class HistoryTruncatingWrapper(BaseChatModel):
                                     result=chat_result, latency_ms=_latency)
                 return chat_result
             elif hasattr(self.llm, "_generate"):
-                # CircuitBreaker wrap
-                circuit = get_llm_circuit()
-                result = circuit.call(self.llm._generate, messages, stop=stop, **kwargs)
+                result = circuit.call(chaos.maybe_inject, self.llm._generate, messages, stop=stop, **kwargs)  # Circuit + Chaos wrap
                 _latency = (time.time() - _start) * 1000
                 health.record_success(_provider, _latency)
                 health.record_robin_usage(_provider, _estimate_tokens(messages))
@@ -618,9 +617,7 @@ class HistoryTruncatingWrapper(BaseChatModel):
                                     result=result, latency_ms=_latency)
                 return result
             else:
-                # CircuitBreaker wrap
-                circuit = get_llm_circuit()
-                result = circuit.call(self.llm.invoke, messages, **kwargs)
+                result = circuit.call(chaos.maybe_inject, self.llm.invoke, messages, **kwargs)  # Circuit + Chaos wrap
                 _latency = (time.time() - _start) * 1000
                 health.record_success(_provider, _latency)
                 health.record_robin_usage(_provider, _estimate_tokens(messages))
@@ -903,7 +900,7 @@ class LLMProvider:
         # === HF FALLBACK ===
         if not self.llm and hf_token:
             _hf_model = cfg.get("priority_huggingface", ["Qwen/Qwen2.5-7B-Instruct"])[0]
-            base_llm = HuggingFaceEndpoint(repo_id="_hf_model", task="text-generation", huggingfacehub_api_token=hf_token)
+            base_llm = HuggingFaceEndpoint(repo_id=_hf_model, task="text-generation", huggingfacehub_api_token=hf_token)
             self.llm = ChatHuggingFace(llm=base_llm)
             print(f"✅ REMOTE LLM ready → HF ({_hf_model})")
 
@@ -933,7 +930,7 @@ class LLMProvider:
                         # Lightweight check: verify model exists via API, no inference
                         req = urllib.request.Request(f"{ollama_host}/api/show",
                                                      data=json.dumps({"name": local_model}).encode(),
-                                                     headers={"Content-Type": "application/json"})
+                                                     headers={"Content-Type": "application/json"])
                         urllib.request.urlopen(req, timeout=3)
                         self.llm = ChatOllama(model=local_model, base_url=ollama_host, temperature=0.3, timeout=120)
                         print(f"✅ PRIMARY LLM set to local Ollama ({local_model}) — no remote API keys found")
@@ -957,7 +954,7 @@ class LLMProvider:
                 try:
                     req = urllib.request.Request(f"{ollama_host}/api/show",
                                                  data=json.dumps({"name": local_model}).encode(),
-                                                 headers={"Content-Type": "application/json"})
+                                                 headers={"Content-Type": "application/json"])
                     urllib.request.urlopen(req, timeout=3)
                     self.local_llm = ChatOllama(model=local_model, base_url=ollama_host, temperature=0.3, timeout=120)
                     print(f"✅ LOCAL LLM ready → Ollama ({local_model})")
@@ -991,7 +988,7 @@ class LLMProvider:
                 If the directory is under ``out/`` and doesn't exist, 
                 falls back to a slug-aware resolver that fuzzy-matches
                 the mentioned basename against real task slug dirs
-                (e.g. ``out/pomodoro`` → ``out/pomodoro-timer``). A
+                (e.g. ``out/pomodoro`` → "out/pomodoro-timer"). A
                 correction notice is prepended as the first entry so
                 callers don't silently trust a rewritten path.
                 """
