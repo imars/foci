@@ -93,6 +93,8 @@ class EventType(str, enum.Enum):
     # with estimates here; fix at the extractor when a provider is proven
     # to surface usage and the miner still reads zero.
     PROVIDER_CALL = "provider_call"
+    # Monitoring (post-#532): CircuitBreaker state transitions + alerts
+    CIRCUIT_STATE_CHANGE = "circuit_state_change"
 
 
 @dataclass
@@ -191,7 +193,7 @@ class ObservationWriter:
     def write(self, obs: Observation) -> None:
         """Append one record. Any failure is logged and swallowed."""
         try:
-            path = self.path_for()
+            path = path_for()
             path.parent.mkdir(parents=True, exist_ok=True)
             line = obs.to_jsonl()
             with open(path, "a", encoding="utf-8") as f:
