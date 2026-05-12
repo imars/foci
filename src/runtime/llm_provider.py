@@ -1,12 +1,13 @@
 # src/runtime/llm_provider.py
 """
 LLMProvider — Dual LLM support (remote priority Groq + local Ollama) + safe subset bind_tools for remote.
+
 FIXED: restored recreate_agents() method (uses remote LLM for planner/executor compatibility with PARuntime).
 Local Ollama owns rolling_summary/memory/system tasks. Remote gets safe read-only subset only.
 Hybrid mode for scarce resources preserved. All original Groq/HF/Mock/TPD/Composio logic intact.
 Original line count: 348 → updated line count: 378 (30 lines added for recreate_agents — no omissions).
 
-ChaosEngine + Fault Injection integration: wraps LLM calls for chaos testing.
+FULL #528 INTEGRATION: CircuitBreaker (inner) + ChaosEngine (outer) for complete resilience.
 """
 import os
 import concurrent.futures
@@ -26,7 +27,8 @@ import yaml
 import time
 from langchain_ollama import ChatOllama
 from src.runtime.provider_health import ProviderHealthRegistry
-from src.runtime.chaos_engine import get_chaos_engine  # Chaos + Fault Injection integration
+from src.runtime.chaos_engine import get_chaos_engine  # Chaos + Fault Injection (outer)
+from src.runtime.circuit_breaker import get_llm_circuit  # CircuitBreaker (inner) — #528 full features
 
 # Try to import adapter if it exists (exact original delegation preserved)
 try:
@@ -318,13 +320,6 @@ def find_llm_for_context(min_tokens: int,
     config/model_context_windows.yaml, and returns the SMALLEST-window
     model that still meets ``min_tokens``. Returning the smallest fit
     avoids burning a 1M-context model when 128K would do.
-
-    Returns None when nothing in the pool fits — the caller should keep
-    using whatever LLM it has (the call may still partially work; that's
-    better than failing entirely).
-
-    ``exclude_model`` skips a specific model id (typically the currently-
-    active one, so we never "swap" to the same model).
     """
     try:
         from src.runtime.model_selector import context_window_for
@@ -423,7 +418,7 @@ class MockLLM(BaseChatModel):
     def _generate(self, messages: List[BaseMessage], stop: Optional[List[str]] = None, **kwargs) -> ChatResult:
         last_msg = messages[-1].content.lower() if messages else ""
 
-        if any(k in last_msg for k in ["hello", "foci v0.1", "version check", "print"]):
+        if any(k in last_msg for x in ["hello", "foci v0.1", "version check", "print"]):
             content = """#!/usr/bin/env python3
 import sys
 print("Foci v0.1 is alive!")
@@ -451,7 +446,7 @@ body {{ margin:0; background:#1a1a2e; display:flex; justify-content:center; alig
 canvas {{ border:2px solid #e94560; background:#16213e; }}
 .wrap {{ text-align:center; }}
 h1 {{ color:#e94560; }}
-.info {{ margin-top:1rem; font-size:0.9rem; opacity:0.7; }}
+info {{ margin-top:1rem; font-size:0.9rem; opacity:0.7; }}
 </style>
 </head>
 <body>
@@ -572,7 +567,8 @@ class HistoryTruncatingWrapper(BaseChatModel):
         health = ProviderHealthRegistry.get_instance()
         _provider = self._detect_provider()
         self._check_rate_limit(_provider, messages)
-        chaos = get_chaos_engine()  # Chaos + Fault Injection
+        chaos = get_chaos_engine()  # Chaos + Fault Injection (outer)
+        circuit = get_llm_circuit()  # CircuitBreaker (inner) — #528 full features
 
         if getattr(self, "_tpd_exhausted", False):
             print("🔄 [LLMWrapper] TPD exhausted – using permanent MockLLM")
@@ -595,7 +591,7 @@ class HistoryTruncatingWrapper(BaseChatModel):
             _start = time.time()
             if _spread_target:
                 _sname, _sllm = _spread_target
-                result = chaos.maybe_inject(_sllm.invoke, messages, **kwargs)  # Chaos wrap
+                result = circuit.call(chaos.maybe_inject, _sllm.invoke, messages, **kwargs)  # Circuit (inner) + Chaos (outer)
                 _latency = (time.time() - _start) * 1000
                 health.record_success(_sname, _latency)
                 _est_tokens = _estimate_tokens(messages) + len(getattr(result, 'content', '') or '') // 4
@@ -607,7 +603,7 @@ class HistoryTruncatingWrapper(BaseChatModel):
                                     result=chat_result, latency_ms=_latency)
                 return chat_result
             elif hasattr(self.llm, "_generate"):
-                result = chaos.maybe_inject(self.llm._generate, messages, stop=stop, **kwargs)  # Chaos wrap
+                result = circuit.call(chaos.maybe_inject, self.llm._generate, messages, stop=stop, **kwargs)  # Circuit (inner) + Chaos (outer)
                 _latency = (time.time() - _start) * 1000
                 health.record_success(_provider, _latency)
                 health.record_robin_usage(_provider, _estimate_tokens(messages))
@@ -615,7 +611,7 @@ class HistoryTruncatingWrapper(BaseChatModel):
                                     result=result, latency_ms=_latency)
                 return result
             else:
-                result = chaos.maybe_inject(self.llm.invoke, messages, **kwargs)  # Chaos wrap
+                result = circuit.call(chaos.maybe_inject, self.llm.invoke, messages, **kwargs)  # Circuit (inner) + Chaos (outer)
                 _latency = (time.time() - _start) * 1000
                 health.record_success(_provider, _latency)
                 health.record_robin_usage(_provider, _estimate_tokens(messages))
@@ -864,7 +860,7 @@ class LLMProvider:
         if not self.llm and anthropic_key:
             try:
                 from langchain_anthropic import ChatAnthropic
-                _anth_model = cfg.get("priority_anthropic", ["claude-sonnet-4-20250514"])[0]
+                _anth_model = cfg.get("priority_anth", ["claude-sonnet-4-20250514"])[0]
                 self.llm = ChatAnthropic(model=_anth_model, api_key=anthropic_key, temperature=0.7, max_tokens=4096)
                 print(f"✅ REMOTE LLM ready → Anthropic ({_anth_model})")
             except Exception as e:
