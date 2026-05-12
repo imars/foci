@@ -43,6 +43,26 @@ For Claude Desktop or any MCP-compatible client (adapt for Grok when supported):
 }
 ```
 
+## Troubleshooting: "Invalid JSON: EOF while parsing a value"
+
+**This is expected behavior**, not a bug.
+
+The error you saw:
+```
+Installed 33 packages in 93ms
+ERROR:mcp.server.lowlevel.server:Received exception from stream: 1 validation error for JSONRPCMessage
+  Invalid JSON: EOF while parsing a value at line 2 column 0
+```
+
+**Cause:** `mcp-server-git` is a **stdio MCP server**. It expects a client (Claude Desktop, Cursor, future Grok MCP host, etc.) to speak JSON-RPC over stdin/stdout. When you run `uvx mcp-server-git` directly in a terminal, there is no client → immediate EOF → validation error.
+
+**Correct usage:**
+- Configure it **inside your MCP client's settings** (see config example above). Do **not** run the command manually in terminal.
+- The "Installed 33 packages..." line is normal (uvx first-run cache).
+- Once configured in a client, the server starts silently when the client needs Git tools.
+
+**Advanced (debug only):** You can test manually with proper JSON-RPC input, but this is rarely needed.
+
 ## Integration Notes for Foci
 - Add to Loki's tool/MCP registry or skills.
 - Enables agents to perform git operations (status, diff, log, commit, branch, search) in swarms.
@@ -56,7 +76,7 @@ For Claude Desktop or any MCP-compatible client (adapt for Grok when supported):
 
 ## Paper Trail
 - Branch: feat/local-git-connector-mcp (created from latest main post-#532)
-- This doc added via API commit.
-- PR will be opened for review.
+- Updated with troubleshooting for the exact EOF/JSON error reported.
+- PR #534
 
-**Next steps on this branch:** Review open PRs impact, add example skill/config, test integration plan.
+**Next steps on this branch:** Add example skill/config for Loki, test with a real MCP client if available.
