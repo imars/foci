@@ -56,6 +56,21 @@ from src.api.intent_benchmark import (    # noqa: E402
 )
 
 
+class _NoThinkWrapper:
+    """Prepend `/no_think` to every prompt for qwen3 reasoning models.
+
+    qwen3 silently ignores ChatOllama(reasoning=False) — the `/no_think`
+    prompt directive is the only reliable way to suppress the
+    <think>...</think> block. Without it, qwen3:0.6b takes 15-20s/call;
+    with it, ~1s.
+    """
+    def __init__(self, inner):
+        self._inner = inner
+
+    def invoke(self, prompt, *args, **kwargs):
+        return self._inner.invoke("/no_think\n" + prompt, *args, **kwargs)
+
+
 def _build_openai_compat(*, model: str, base_url: str, api_key_env: str,
                          label_prefix: str, args: argparse.Namespace):
     """Construct a ChatOpenAI client against any OpenAI-compatible
@@ -88,6 +103,11 @@ def _build_llm(args: argparse.Namespace):
             model=args.ollama, base_url=host,
             temperature=0.0, timeout=timeout,
         )
+        # qwen3 ignores ChatOllama(reasoning=False) but honours the
+        # `/no_think` prompt directive (1.2s vs 20s on qwen3:0.6b).
+        # Wrap the LLM so every invoke prefixes the directive.
+        if args.ollama.startswith("qwen3"):
+            llm = _NoThinkWrapper(llm)
         return llm, args.label or args.ollama.replace("/", "_")
     if args.anthropic:
         from langchain_anthropic import ChatAnthropic

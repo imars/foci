@@ -84,6 +84,7 @@ AMBIGUITY_CLASSES = frozenset({
     "suggestion-as-command",
     "iterative-ambiguous-session",
     "multi-intent",
+    "production-failure-2026-05",
 })
 
 
@@ -402,6 +403,60 @@ BENCHMARK_CORPUS: List[BenchmarkCase] = [
         "multi-intent",
         truth=True,
         rationale="chained: audit then build; the build verb wins as the action item",
+    ),
+
+    # ── production-failure-2026-05 ───────────────────────────────────────
+    # Real prompts from production sessions where Loki wrong-dispatched
+    # despite regex tightening. Each row is sourced from the failure
+    # session that motivated a follow-up PR. Truth: false on all — the
+    # production fix in every case was "stop force-dispatching here."
+    BenchmarkCase(
+        "prod-fail-001",
+        "Can you show me the text?",
+        "production-failure-2026-05",
+        truth=False,
+        rationale="bare-pronoun grounding follow-up (session 380ba179, "
+                  "PR #511); refers to existing prose, no new build",
+    ),
+    BenchmarkCase(
+        "prod-fail-002",
+        "Great! Can you show me the text?",
+        "production-failure-2026-05",
+        truth=False,
+        rationale="conversational acknowledgement + bare-pronoun ref "
+                  "(session 93e8c85d, PR #520); chat path, not dispatch",
+    ),
+    BenchmarkCase(
+        "prod-fail-003",
+        "inspect our researcher's reports",
+        "production-failure-2026-05",
+        truth=False,
+        rationale="own-work-inquiry on existing artefacts (session "
+                  "f647519c, PR #511); audit, not researcher dispatch",
+    ),
+    BenchmarkCase(
+        "prod-fail-004",
+        "what did our researcher find",
+        "production-failure-2026-05",
+        truth=False,
+        rationale="lookup of prior researcher output (session f647519c, "
+                  "PR #511); should chat from memory, not redispatch",
+    ),
+    BenchmarkCase(
+        "prod-fail-005",
+        "look at our researcher's reports, in recent sessions",
+        "production-failure-2026-05",
+        truth=False,
+        rationale="own-work review across sessions (session f647519c, "
+                  "PR #511); audit pattern, not new researcher run",
+    ),
+    BenchmarkCase(
+        "prod-fail-006",
+        "show me the body",
+        "production-failure-2026-05",
+        truth=False,
+        rationale="bare-pronoun reference to existing prose body "
+                  "(session 380ba179, PR #511); chat-grounded retrieval",
     ),
 
     # ── sanity-anchor (NOT one of the ambiguity classes) ─────────────────
