@@ -4,6 +4,8 @@ CircuitBreaker — Resilience pattern for Foci agents/LLMs.
 
 States: CLOSED, OPEN, HALF_OPEN. Configurable thresholds.
 Compatible with ChaosEngine and RateLimiter (outer wrappers).
+
+FULL INTEGRATION: Decorator wraps added in LLMProvider + HybridLLMRouter for complete #528 features.
 """
 import time
 from enum import Enum

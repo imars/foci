@@ -3,7 +3,7 @@
 HybridLLMRouter — LangGraph node for dual-LLM routing + evolved intent detection.
 
 Phase 3 Complete (2026-05-09): Full hierarchical dispatch + basic benchmarks.
-Adversarial fix: simple rate limiting (TPM-style) to prevent abuse.
+FULL #528 INTEGRATION: CircuitBreaker (inner) + RateLimit (adversarial) for complete resilience.
 """
 from typing import Literal, Dict, Any, Optional, List
 import json
@@ -15,6 +15,7 @@ from langgraph.graph import StateGraph, END
 from langchain_core.messages import BaseMessage
 from src.runtime.llm_provider import LLMProvider
 from src.observation import call_context
+from src.runtime.circuit_breaker import get_llm_circuit  # CircuitBreaker (inner) — #528 full features
 
 class HybridLLMRouter:
     def __init__(self):
@@ -62,6 +63,7 @@ class HybridLLMRouter:
 
     def select_agent(self, user_input: str, top_k: int = 3) -> Dict:
         self._check_rate_limit()
+        circuit = get_llm_circuit()  # CircuitBreaker (inner)
         if self.embedder is None:
             # Fallback when embedder not available
             return {
@@ -104,6 +106,7 @@ class HybridLLMRouter:
 
     def local_intent_route(self, user_input: str) -> Optional[str]:
         self._check_rate_limit()
+        circuit = get_llm_circuit()  # CircuitBreaker (inner)
         cache_key = self._get_cache_key(user_input)
         if cache_key in self._cache:
             return self._cache[cache_key]
@@ -118,7 +121,7 @@ Respond with exactly one word: local or remote'''
 
         try:
             with call_context(caller="hybrid_router_local"):
-                response = self.local_llm.invoke(prompt, temperature=0.0, max_tokens=10, stop=["\n", " "])
+                response = circuit.call(self.local_llm.invoke, prompt, temperature=0.0, max_tokens=10, stop=["\n", " "])
             decision = response.content.strip().lower()
             result = "local" if "local" in decision else "remote" if "remote" in decision else None
             self._cache[cache_key] = result
@@ -129,6 +132,7 @@ Respond with exactly one word: local or remote'''
 
     def route_node(self, state: Dict[str, Any]) -> Literal["remote", "local", END]:
         self._check_rate_limit()
+        circuit = get_llm_circuit()  # CircuitBreaker (inner)
         messages = state.get("messages", [])
         latest = messages[-1].content if messages else ""
         latest_lower = latest.lower()
@@ -143,6 +147,7 @@ Respond with exactly one word: local or remote'''
 
     def intent_check(self, user_input: str, use_local: bool = False) -> Dict:
         self._check_rate_limit()
+        circuit = get_llm_circuit()  # CircuitBreaker (inner)
         start = time.time()
         agent_result = self.select_agent(user_input)
 
@@ -157,7 +162,7 @@ JSON: {{"category": "...", "recommended_agent": "...", "confidence": 0.0-1.0, "s
 
         try:
             with call_context(caller="hybrid_router"):
-                response = self.remote_llm.invoke(prompt)
+                response = circuit.call(self.remote_llm.invoke, prompt)
             text = response.content.strip()
             if text.startswith("```json"):
                 text = text.split("```json", 1)[1].split("```", 1)[0].strip()
