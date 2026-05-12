@@ -5,7 +5,7 @@ CircuitBreaker — Resilience pattern for Foci agents/LLMs.
 States: CLOSED, OPEN, HALF_OPEN. Configurable thresholds.
 Compatible with ChaosEngine and RateLimiter (outer wrappers).
 
-FULL INTEGRATION: Decorator wraps added in LLMProvider + HybridLLMRouter for complete #528 features.
+MONITORING: State changes + alerts emitted for circuit/chaos events.
 """
 import time
 from enum import Enum
@@ -27,13 +27,15 @@ class CircuitBreaker:
         self.last_failure_time = 0
         self.state = CircuitState.CLOSED
         self.half_open_calls = 0
+        self._monitor = {"state_changes": 0, "opens": 0, "recovers": 0}  # Basic monitoring
 
     def call(self, func: Callable, *args, **kwargs) -> Any:
         if self.state == CircuitState.OPEN:
             if time.time() - self.last_failure_time > self.recovery_timeout:
                 self.state = CircuitState.HALF_OPEN
                 self.half_open_calls = 0
-                print(f"🔄 [CircuitBreaker:{self.name}] Half-open — testing recovery")
+                self._monitor["state_changes"] += 1
+                print(f"🔄 [CircuitBreaker:{self.name}] Half-open — testing recovery [monitor: {self._monitor}]")
             else:
                 raise Exception(f"Circuit open for {self.name} — service unavailable")
 
@@ -44,14 +46,18 @@ class CircuitBreaker:
                 if self.half_open_calls >= self.half_open_max_calls:
                     self.state = CircuitState.CLOSED
                     self.failure_count = 0
-                    print(f"✅ [CircuitBreaker:{self.name}] Recovered to CLOSED")
+                    self._monitor["state_changes"] += 1
+                    self._monitor["recovers"] += 1
+                    print(f"✅ [CircuitBreaker:{self.name}] Recovered to CLOSED [monitor: {self._monitor}]")
             return result
         except Exception as e:
             self.failure_count += 1
             self.last_failure_time = time.time()
             if self.failure_count >= self.failure_threshold:
                 self.state = CircuitState.OPEN
-                print(f"🚨 [CircuitBreaker:{self.name}] Opened after {self.failure_count} failures")
+                self._monitor["state_changes"] += 1
+                self._monitor["opens"] += 1
+                print(f"🚨 [CircuitBreaker:{self.name}] Opened after {self.failure_count} failures [monitor: {self._monitor}] — ALERT: circuit open")
             raise e
 
 _llm_circuit = CircuitBreaker("llm")
