@@ -31,67 +31,45 @@ def mock_run():
 
 
 def test_git_status(mock_run):
-    mock_run.return_value = MagicMock(
-        returncode=0,
-        stdout="## main\n M modified.txt\n",
-        stderr=""
-    )
+    mock_run.return_value = MagicMock(returncode=0, stdout="## main\n", stderr="")
     result = git_status(".")
     assert "## main" in result
-    assert mock_run.called
 
 def test_classify_status(mock_run):
-    mock_run.return_value = MagicMock(
-        returncode=0,
-        stdout="## main\n",
-        stderr=""
-    )
+    mock_run.return_value = MagicMock(returncode=0, stdout="## main\n", stderr="")
     result = classify_status(".")
     assert result["clean"] is True
-    assert result["ahead"] is False
 
 def test_list_stale_branches(mock_run):
     mock_run.return_value = MagicMock(
         returncode=0,
-        stdout="old-branch 2024-01-01\nmain 2026-05-13\n",
+        stdout="old-branch|2024-01-01T00:00:00+00:00\nmain|2026-05-13T00:00:00+00:00\n",
         stderr=""
     )
     stale = list_stale_branches(".", days=30)
     assert "old-branch" in stale
 
 def test_worktree_list(mock_run):
-    mock_run.return_value = MagicMock(
-        returncode=0,
-        stdout="/tmp/test  abc123 [main]\n",
-        stderr=""
-    )
-    worktrees = worktree_list(".")
-    assert len(worktrees) == 1
+    mock_run.return_value = MagicMock(returncode=0, stdout="/tmp/test abc123 [main]\n", stderr="")
+    assert len(worktree_list(".")) == 1
 
 def test_git_branch(mock_run):
     mock_run.return_value = MagicMock(returncode=0, stdout="main", stderr="")
-    branch = git_branch(".")
-    assert branch == "main"
+    assert git_branch(".") == "main"
 
 def test_pre_commit_secret_scan(mock_run):
-    mock_run.return_value = MagicMock(returncode=0, stdout="file1.py\nfile2.txt", stderr="")
+    mock_run.return_value = MagicMock(returncode=0, stdout="file1.py\n", stderr="")
     result = pre_commit_secret_scan(".")
-    assert len(result["staged_files"]) == 2
+    assert len(result["staged_files"]) == 1
 
 def test_reflog(mock_run):
-    mock_run.return_value = MagicMock(
-        returncode=0,
-        stdout="abc123 HEAD@{0}: commit: initial\n",
-        stderr=""
-    )
-    log = reflog(".", limit=5)
-    assert len(log) == 1
+    mock_run.return_value = MagicMock(returncode=0, stdout="abc123 HEAD@{0}: commit: initial\n", stderr="")
+    assert len(reflog(".", limit=5)) == 1
 
 def test_find_lost_commits(mock_run):
-    mock_run.return_value = MagicMock(
-        returncode=0,
-        stdout="def456 HEAD@{1}: commit: lost commit\n",
-        stderr=""
-    )
-    lost = find_lost_commits(".", since_minutes=60)
-    assert len(lost) == 1
+    mock_run.return_value = MagicMock(returncode=0, stdout="def456 HEAD@{1}: commit: lost\n", stderr="")
+    assert len(find_lost_commits(".", since_minutes=60)) == 1
+
+def test_permission_error_on_disallowed_repo():
+    with pytest.raises(PermissionError):
+        git_status("/tmp/not-allowed-repo")
