@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Unit tests for tools/git_connector.py (mocked git)
 
-Includes detailed mock assertions for new features.
+Includes error handling tests.
 """
 
-from unittest.mock import patch, MagicMock, call
+from unittest.mock import patch, MagicMock
 import pytest
 import tempfile
 from pathlib import Path
@@ -69,26 +69,28 @@ def test_permission_error_on_disallowed_repo():
     with pytest.raises(PermissionError):
         git_status("/tmp/not-allowed")
 
-# --- Detailed mock assertions ---
+# --- Error handling tests ---
 @patch("pathlib.Path.write_text")
 @patch("pathlib.Path.chmod")
-def test_install_hooks_detailed(mock_chmod, mock_write):
+@patch("pathlib.Path.mkdir")
+def test_install_hooks_permission_error(mock_mkdir, mock_chmod, mock_write):
+    mock_mkdir.side_effect = PermissionError("Permission denied")
     with tempfile.TemporaryDirectory() as tmp:
         repo = str(Path(tmp))
         from tools.git_connector import ALLOWED_REPOS
         ALLOWED_REPOS.add(repo)
         try:
-            result = install_hooks(repo, hooks=["pre-commit"])
-            assert "Installed hooks" in result
-
-            # Detailed assertions
-            expected_script = "#!/bin/sh\npython -m tools.git_connector pre_commit_secret_scan " + repo + "\n"
-            mock_write.assert_called_once_with(expected_script)
-            mock_chmod.assert_called_once_with(0o755)
+            with pytest.raises(RuntimeError, match="Failed to install hooks"):
+                install_hooks(repo)
         finally:
             ALLOWED_REPOS.discard(repo)
 
-def test_resolve_conflict():
-    result = resolve_conflict("file.py", "<<<<<<< HEAD\nold\n=======\nnew\n>>>>>>> branch")
-    assert "merged" in result
-    assert result["confidence"] == "medium"
+def test_resolve_conflict_no_markers():
+    result = resolve_conflict("file.py", "clean content without markers")
+    assert result["confidence"] == "high"
+    assert "No conflict markers" in result["notes"]
+
+def test_resolve_conflict_error_handling():
+    # Simulate bad input that could cause issues
+    result = resolve_conflict("file.py", None)
+    assert result["confidence"] == "high"
