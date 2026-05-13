@@ -4,7 +4,6 @@
 Recommended Git mocking libraries:
 - pytest-subprocess (best for declarative subprocess/git mocking)
 - unittest.mock (current, zero-dependency, sufficient)
-- GitPython + mock (if switching to high-level GitPython client)
 
 Current implementation uses unittest.mock for speed and isolation.
 """
