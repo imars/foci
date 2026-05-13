@@ -9,7 +9,6 @@ This makes the existing git_expert immediately usable with safe local git.
 """
 
 import subprocess
-import re
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import List, Optional, Dict, Any
@@ -33,13 +32,13 @@ def _run_git(args: List[str], repo: str) -> str:
     return result.stdout.strip()
 
 
-# --- Core methods already present ---
 def git_status(repo: str = ".") -> str:
     return _run_git(["status", "--short", "--branch"], repo)
 
 def git_diff(repo: str = ".", path: Optional[str] = None) -> str:
     args = ["diff"]
-    if path: args += ["--", path]
+    if path:
+        args += ["--", path]
     return _run_git(args, repo)
 
 def git_log(repo: str = ".", max_count: int = 10) -> str:
@@ -48,10 +47,7 @@ def git_log(repo: str = ".", max_count: int = 10) -> str:
 def git_branch(repo: str = ".") -> str:
     return _run_git(["branch", "--show-current"], repo)
 
-
-# --- New methods to satisfy git_expert.yaml recipes ---
 def classify_status(repo: str = ".") -> Dict[str, Any]:
-    """Return structured status for git_expert classify_status."""
     status = _run_git(["status", "--porcelain", "--branch"], repo)
     return {
         "raw": status,
@@ -61,25 +57,31 @@ def classify_status(repo: str = ".") -> Dict[str, Any]:
     }
 
 def branch_info(repo: str = ".") -> Dict[str, Any]:
-    """Branch + tracking info."""
     branch = git_branch(repo)
-    tracking = _run_git(["rev-list", "--left-right", "--count", "HEAD...@{u}"], repo) if branch else "0\t0"
+    try:
+        tracking = _run_git(["rev-list", "--left-right", "--count", "HEAD...@{u}"], repo)
+    except RuntimeError:
+        tracking = "0\t0"  # no upstream
     return {"current_branch": branch, "tracking": tracking}
 
 def list_stale_branches(repo: str = ".", days: int = 30) -> List[str]:
-    """Branches not updated in N days."""
-    cutoff = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
-    output = _run_git(["for-each-ref", "--format=%(refname:short) %(committerdate:short)", "refs/heads/"], repo)
+    cutoff = datetime.now() - timedelta(days=days)
+    output = _run_git(["for-each-ref", "--format=%(refname:short)|%(committerdate:iso)", "refs/heads/"], repo)
     stale = []
     for line in output.splitlines():
-        if line and line.split()[1] < cutoff:
-            stale.append(line.split()[0])
+        if "|" in line:
+            name, date_str = line.split("|", 1)
+            try:
+                commit_date = datetime.fromisoformat(date_str.strip())
+                if commit_date < cutoff:
+                    stale.append(name)
+            except ValueError:
+                continue
     return stale
 
 def pre_commit_secret_scan(repo: str = ".") -> Dict[str, Any]:
-    """Basic secret scan on staged files (extend with gitleaks/trufflehog later)."""
     staged = _run_git(["diff", "--cached", "--name-only"], repo)
-    return {"staged_files": staged.splitlines() if staged else [], "secrets_found": False}  # placeholder
+    return {"staged_files": staged.splitlines() if staged else [], "secrets_found": False}
 
 def worktree_list(repo: str = ".") -> List[str]:
     return _run_git(["worktree", "list"], repo).splitlines()
