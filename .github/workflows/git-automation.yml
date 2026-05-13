@@ -1,0 +1,46 @@
+name: Git Automation (Hooks + CI + Conflict Resolution)
+
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  git-checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt || true
+
+      - name: Run git connector checks
+        run: |
+          python -m tools.git_connector classify_status .
+          python -m tools.git_connector list_stale_branches . --days 14
+          python -m tools.git_connector pre_commit_secret_scan .
+
+      - name: Merge readiness (via git_expert)
+        if: github.event_name == 'pull_request'
+        run: |
+          echo "Would call git_expert merge_readiness here"
+
+  conflict-resolution:
+    runs-on: ubuntu-latest
+    if: github.event.pull_request
+    steps:
+      - uses: actions/checkout@v4
+      - name: Detect conflicts
+        run: |
+          if git diff --check; then
+            echo "No conflicts"
+          else
+            echo "Conflicts detected - would trigger git_expert resolve_conflict"
+          fi
