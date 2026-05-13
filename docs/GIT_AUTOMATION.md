@@ -1,38 +1,22 @@
 # Git Hook Automation, CI Integration & Merge Conflict Resolution
 
-**Status:** Implemented (PR #535)
-
-This document outlines the completed implementation of:
-
-- Git hook automation
-- CI pipeline integration
-- Enhanced merge conflict resolution
+**Status:** Implemented + Advanced Security Scanning (PR #535)
 
 ## 1. Git Hook Automation
-
-### Implemented
-- `install_hooks()` helper with error handling
-- Example pre-commit secret scan hook
-- Proper directory creation and permission handling
+**Implemented:** `install_hooks()` with error handling + pre-commit secret scan example.
 
 ## 2. CI Pipeline Integration
-
-### Implemented
-- `.github/workflows/git-automation.yml` with:
-  - Git connector checks (status, stale branches, secret scan)
-  - Merge readiness job
-  - Conflict detection step
+**Implemented:** Full `.github/workflows/git-automation.yml` with connector checks, merge readiness, and conflict detection.
 
 ## 3. Merge Conflict Resolution
+**Implemented:** `resolve_conflict()` with error handling.
 
-### Implemented
-- `resolve_conflict()` method with error handling
-- Graceful handling of missing markers and failures
-- Ready for deeper LLM integration via `git_expert`
+## 4. Advanced CI Security Scanning (New Exploration)
+**Added:**
+- TruffleHog for secret scanning (deep history scan)
+- Bandit for Python SAST (security linting)
+- GitHub CodeQL for dependency vulnerability scanning
 
-## Paper Trail
-- Branch: `feat/git-hooks-ci-conflict-resolution`
-- PR #535
-- Full unit tests + error handling tests
+This provides enterprise-grade security in the CI pipeline while integrating with our existing `pre_commit_secret_scan`.
 
-**All items completed.**
+**Paper Trail:** PR #535 | Branch: `feat/git-hooks-ci-conflict-resolution`
