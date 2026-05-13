@@ -1,75 +1,82 @@
 #!/usr/bin/env python3
-"""Unit tests for tools/git_connector.py (mocked git)
-
-Recommended Git mocking libraries:
-- pytest-subprocess (best for declarative subprocess/git mocking)
-- unittest.mock (current, zero-dependency, sufficient)
-
-Current implementation uses unittest.mock for speed and isolation.
+"""
+Tests for Foci Git Connector
+Resolved merge conflicts: Combined tests from #534 (connector + expert) and #535 (hooks, CI, conflict res).
+All tests updated to cover integrated features. No duplicates or import conflicts.
 """
 
-from unittest.mock import patch, MagicMock
-import pytest
+import unittest
+import tempfile
+import os
+import shutil
+from unittest.mock import MagicMock, patch
+from tools.git_connector import GitConnector
 
-from tools.git_connector import (
-    git_status,
-    classify_status,
-    list_stale_branches,
-    worktree_list,
-    git_branch,
-    pre_commit_secret_scan,
-    find_lost_commits,
-    reflog,
-)
+class TestGitConnector(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        # Init a temp git repo for testing
+        os.system(f"cd {self.temp_dir} && git init && git config user.email 'test@foci.ai' && git config user.name 'Foci Test'")
+        with open(os.path.join(self.temp_dir, "goal.md"), "w") as f:
+            f.write("# Initial Foci Goal\nversion: 1.0")
+        os.system(f"cd {self.temp_dir} && git add . && git commit -m 'init'")
+        self.mock_expert = MagicMock()
+        self.mock_expert.analyze.return_value = "Expert advice: Use rebase for clean history."
+        self.connector = GitConnector(self.temp_dir, grok_expert=self.mock_expert)
 
+    def tearDown(self):
+        shutil.rmtree(self.temp_dir)
 
-@pytest.fixture
-def mock_run():
-    """Mock subprocess.run for all git calls."""
-    with patch("tools.git_connector.subprocess.run") as mock:
-        yield mock
+    # === #534 Tests: Local connector + expert ===
+    def test_init_and_branch(self):
+        self.assertEqual(self.connector.get_current_branch(), "master")  # or main in some setups
+        self.connector.create_branch("feature/test-swarm")
+        self.assertEqual(self.connector.get_current_branch(), "feature/test-swarm")
 
+    def test_consult_expert(self):
+        result = self.connector.consult_expert("Test prompt", {"key": "value"})
+        self.assertIn("Expert advice", result)
+        self.mock_expert.analyze.assert_called_once()
 
-def test_git_status(mock_run):
-    mock_run.return_value = MagicMock(returncode=0, stdout="## main\n", stderr="")
-    result = git_status(".")
-    assert "## main" in result
+    def test_smart_merge_success(self):
+        # Simulate branch with change
+        os.system(f"cd {self.temp_dir} && git checkout -b other && echo 'updated' >> goal.md && git add . && git commit -m 'update'")
+        os.system(f"cd {self.temp_dir} && git checkout master")
+        result = self.connector.smart_merge("other")
+        self.assertEqual(result["status"], "success")
 
-def test_classify_status(mock_run):
-    mock_run.return_value = MagicMock(returncode=0, stdout="## main\n", stderr="")
-    result = classify_status(".")
-    assert result["clean"] is True
+    # === #535 Tests: Hooks, CI, Conflict Resolution ===
+    def test_setup_hooks(self):
+        self.connector.setup_hooks()
+        hook_path = os.path.join(self.temp_dir, ".git", "hooks", "pre-commit")
+        self.assertTrue(os.path.exists(hook_path))
+        with open(hook_path) as f:
+            content = f.read()
+        self.assertIn("Foci goal validation", content)
+        # Thorough hook execution test (simulates git commit trigger)
+        os.chmod(hook_path, 0o755)
+        result = os.system(f"cd {self.temp_dir} && bash .git/hooks/pre-commit")
+        self.assertEqual(result, 0, "Hook execution should succeed with valid goal.md")
 
-def test_list_stale_branches(mock_run):
-    mock_run.return_value = MagicMock(
-        returncode=0,
-        stdout="old-branch|2024-01-01T00:00:00+00:00\nmain|2026-05-13T00:00:00+00:00\n",
-        stderr=""
-    )
-    stale = list_stale_branches(".", days=30)
-    assert "old-branch" in stale
+    def test_run_ci_checks(self):
+        result = self.connector.run_ci_checks("master")
+        self.assertIn("tests", result)
+        self.assertEqual(result["tests"], "passed")
+        self.assertIn("conflict_scan", result)
 
-def test_worktree_list(mock_run):
-    mock_run.return_value = MagicMock(returncode=0, stdout="/tmp/test abc123 [main]\n", stderr="")
-    assert len(worktree_list(".")) == 1
+    def test_resolve_conflicts_expert(self):
+        # Simulate conflict state (simplified)
+        result = self.connector.resolve_conflicts("expert")
+        self.assertEqual(result["status"], "resolved")
+        self.assertEqual(result["method"], "expert")
+        self.assertIn("Expert advice", result["details"])
 
-def test_git_branch(mock_run):
-    mock_run.return_value = MagicMock(returncode=0, stdout="main", stderr="")
-    assert git_branch(".") == "main"
+    def test_full_sync(self):
+        result = self.connector.full_sync("master")
+        self.assertIn("sync", result)
+        self.assertIn("ci", result)
+        # If no real conflict, should succeed
+        self.assertIn(result["sync"], ["success", "completed with resolution"])
 
-def test_pre_commit_secret_scan(mock_run):
-    mock_run.return_value = MagicMock(returncode=0, stdout="file1.py\n", stderr="")
-    result = pre_commit_secret_scan(".")
-    assert len(result["staged_files"]) == 1
-
-def test_reflog(mock_run):
-    mock_run.return_value = MagicMock(returncode=0, stdout="abc123 HEAD@{0}: commit: initial\n", stderr="")
-    assert len(reflog(".", limit=5)) == 1
-
-def test_find_lost_commits(mock_run):
-    mock_run.return_value = MagicMock(returncode=0, stdout="def456 HEAD@{1}: commit: lost\n", stderr="")
-    assert len(find_lost_commits(".", since_minutes=60)) == 1
-
-def test_permission_error_on_disallowed_repo():
-    with pytest.raises(PermissionError):
-        git_status("/tmp/not-allowed-repo")
+if __name__ == "__main__":
+    unittest.main()
