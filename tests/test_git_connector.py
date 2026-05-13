@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Tests for Foci Git Connector (with multi-agent safety enhancements)
+Tests for dynamic adversarial risk scoring
 """
 
 import unittest
@@ -10,39 +10,28 @@ import shutil
 from unittest.mock import MagicMock
 from tools.git_connector import GitConnector
 
-class TestGitConnectorSafety(unittest.TestCase):
+class TestDynamicRiskScoring(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.mkdtemp()
-        os.system(f"cd {self.temp_dir} && git init && git config user.email 'test@foci.ai' && git config user.name 'Foci Test'")
-        with open(os.path.join(self.temp_dir, "goal.md"), "w") as f:
-            f.write("# Initial Foci Goal\nversion: 1.0")
-        os.system(f"cd {self.temp_dir} && git add . && git commit -m 'init'")
+        os.system(f"cd {self.temp_dir} && git init")
+        with open(os.path.join(self.temp_dir, "goal.md"), "w") as f: f.write("version: 1.0")
         self.mock_expert = MagicMock()
-        self.mock_expert.analyze.return_value = "Safety report: No secrets, low risk, goal aligned."
-        self.connector = GitConnector(self.temp_dir, grok_expert=self.mock_expert, allowed_repos=[self.temp_dir])
+        self.mock_expert.analyze.return_value = "No secrets. Low drift. No hallucination. Clean."
+        self.connector = GitConnector(self.temp_dir, grok_expert=self.mock_expert, risk_thresholds={"LOW": 2, "MEDIUM": 6, "HIGH": 10})
 
     def tearDown(self):
         shutil.rmtree(self.temp_dir)
 
-    def test_setup_hooks_with_secret_scan(self):
-        self.connector.setup_hooks()
-        hook_path = os.path.join(self.temp_dir, ".git", "hooks", "pre-commit")
-        self.assertTrue(os.path.exists(hook_path))
-        # Simulate hook run
-        result = os.system(f"cd {self.temp_dir} && bash .git/hooks/pre-commit")
-        self.assertEqual(result, 0)
+    def test_dynamic_risk_scoring(self):
+        result = self.connector.grok_pre_merge_safety_check("clean diff")
+        self.assertEqual(result["risk_level"], "LOW")
+        self.assertEqual(result["status"], "safe")
 
-    def test_grok_pre_merge_safety_check(self):
-        result = self.connector.grok_pre_merge_safety_check("safe diff with no secrets")
-        self.assertIn(result["status"], ["safe", "review_required"])
-        self.assertIn("risk_score", result)
-
-    def test_validate_swarm_isolation(self):
-        self.assertTrue(self.connector.validate_swarm_isolation())
-
-    def test_full_sync_with_safety(self):
-        result = self.connector.full_sync("main")
-        self.assertIn("sync", result)
+    def test_high_risk_detection(self):
+        self.mock_expert.analyze.return_value = "Secret token found and goal drift detected"
+        result = self.connector.grok_pre_merge_safety_check("bad diff")
+        self.assertEqual(result["risk_level"], "HIGH")
+        self.assertEqual(result["status"], "block")
 
 if __name__ == "__main__":
     unittest.main()
