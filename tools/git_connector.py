@@ -90,7 +90,7 @@ def reflog(repo: str = ".", limit: int = 10) -> List[str]:
     return _run_git(["reflog", f"-n{limit}"], repo).splitlines()
 
 # --- Git Hook Automation with Error Handling ---
-def install_hooks(repo: str = ".", hooks: List[str] = None):
+def install_hooks(repo: str = ".", hooks: List[str] = None) -> str:
     """Install example hooks with proper error handling."""
     if hooks is None:
         hooks = ["pre-commit"]
@@ -102,8 +102,8 @@ def install_hooks(repo: str = ".", hooks: List[str] = None):
         hooks_dir.mkdir(parents=True, exist_ok=True)
         for hook in hooks:
             hook_file = hooks_dir / hook
-            expected_script = f"#!/bin/sh\npython -m tools.git_connector pre_commit_secret_scan {repo}\n
-            hook_file.write_text(expected_script)
+            script = f"#!/bin/sh\npython -m tools.git_connector pre_commit_secret_scan {repo}\n"
+            hook_file.write_text(script)
             hook_file.chmod(0o755)
         return f"Installed hooks: {hooks}"
     except PermissionError as e:
@@ -116,7 +116,7 @@ def resolve_conflict(file_path: str, conflicted_content: str, repo: str = ".") -
     """Resolve conflict with basic error handling."""
     if not conflicted_content or "<<<<<<<" not in conflicted_content:
         return {
-            "merged": conflicted_content,
+            "merged": conflicted_content or "",
             "confidence": "high",
             "notes": "No conflict markers found"
         }
@@ -129,7 +129,7 @@ def resolve_conflict(file_path: str, conflicted_content: str, repo: str = ".") -
         }
     except Exception as e:
         return {
-            "merged": conflicted_content,
+            "merged": conflicted_content or "",
             "confidence": "low",
             "notes": f"Resolution failed: {str(e)}"
         }
