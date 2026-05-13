@@ -1,9 +1,7 @@
 #!/usr/bin/env python3
 """Unit tests for tools/git_connector.py (mocked git)
 
-Includes tests for new parallel features:
-- install_hooks()
-- resolve_conflict()
+Includes tests for new parallel features with mock assertions.
 """
 
 from unittest.mock import patch, MagicMock
@@ -71,17 +69,19 @@ def test_permission_error_on_disallowed_repo():
     with pytest.raises(PermissionError):
         git_status("/tmp/not-allowed")
 
-# --- New tests for parallel features ---
-def test_install_hooks():
+# --- New tests with mock assertions ---
+@patch("pathlib.Path.write_text")
+@patch("pathlib.Path.chmod")
+def test_install_hooks(mock_chmod, mock_write):
     with tempfile.TemporaryDirectory() as tmp:
         repo = str(Path(tmp))
-        # Temporarily allow for test
         from tools.git_connector import ALLOWED_REPOS
         ALLOWED_REPOS.add(repo)
         try:
             result = install_hooks(repo, hooks=["pre-commit"])
             assert "Installed hooks" in result
-            assert (Path(repo) / ".git" / "hooks" / "pre-commit").exists()
+            mock_write.assert_called_once()
+            mock_chmod.assert_called_once_with(0o755)
         finally:
             ALLOWED_REPOS.discard(repo)
 
