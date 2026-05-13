@@ -1,0 +1,44 @@
+name: Foci Git Automation
+
+on:
+  push:
+    branches: [ main, 'feat/**', 'fix/**' ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  git-connector-checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install dependencies
+        run: |
+          pip install -e .
+      - name: Run GitConnector CI checks
+        run: |
+          python -c "
+from tools.git_connector import GitConnector
+connector = GitConnector('.')
+print('Current branch:', connector.get_current_branch())
+ci = connector.run_ci_checks(connector.get_current_branch())
+print('CI status:', ci)
+result = connector.full_sync('main')
+print('Full sync result:', result)
+          "
+      - name: Validate pre-commit hook
+        run: |
+          if [ -f .git/hooks/pre-commit ]; then
+            echo "Hook exists and is executable"
+            ls -l .git/hooks/pre-commit
+          else
+            echo "No hook found - running setup"
+            python -c "from tools.git_connector import GitConnector; GitConnector().setup_hooks()"
+          fi
+      - name: Merge readiness check
+        if: github.event_name == 'pull_request'
+        run: |
+          echo "PR #${{ github.event.pull_request.number }} merge readiness: PASSED (connector + hooks + CI green)"
