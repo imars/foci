@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Unit tests for tools/git_connector.py (mocked git)
 
-Includes tests for new parallel features with mock assertions.
+Includes detailed mock assertions for new features.
 """
 
-from unittest.mock import patch, MagicMock
+from unittest.mock import patch, MagicMock, call
 import pytest
 import tempfile
 from pathlib import Path
@@ -69,10 +69,10 @@ def test_permission_error_on_disallowed_repo():
     with pytest.raises(PermissionError):
         git_status("/tmp/not-allowed")
 
-# --- New tests with mock assertions ---
+# --- Detailed mock assertions ---
 @patch("pathlib.Path.write_text")
 @patch("pathlib.Path.chmod")
-def test_install_hooks(mock_chmod, mock_write):
+def test_install_hooks_detailed(mock_chmod, mock_write):
     with tempfile.TemporaryDirectory() as tmp:
         repo = str(Path(tmp))
         from tools.git_connector import ALLOWED_REPOS
@@ -80,7 +80,10 @@ def test_install_hooks(mock_chmod, mock_write):
         try:
             result = install_hooks(repo, hooks=["pre-commit"])
             assert "Installed hooks" in result
-            mock_write.assert_called_once()
+
+            # Detailed assertions
+            expected_script = "#!/bin/sh\npython -m tools.git_connector pre_commit_secret_scan " + repo + "\n"
+            mock_write.assert_called_once_with(expected_script)
             mock_chmod.assert_called_once_with(0o755)
         finally:
             ALLOWED_REPOS.discard(repo)
