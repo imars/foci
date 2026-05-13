@@ -1,56 +1,45 @@
 #!/usr/bin/env python3
 """
-Grok Connector for Foci
-Integrates GitConnector (local git + hooks/CI/conflict resolution) with git_expert (Grok-powered analysis).
-Enables Loki-orchestrated agent swarms to use versioned Git goals, automated PRs, and expert advice.
+GrokConnector - Native installation wrapper for Grok
 
-Foci protocol compliant.
+Makes the full Foci GitConnector (with safety, expert, dynamic scoring) easily usable inside Grok.
+
+Usage in Grok:
+    from tools.grok_connector import GrokConnector
+    gc = GrokConnector()
+    gc.run_git_command("status")
+    gc.create_goal_branch("feature/my-swarm")
 """
 
-from typing import Dict, Any, Optional
 from tools.git_connector import GitConnector
 
 class GrokConnector:
+    """Thin wrapper optimized for Grok function calling / skill system."""
+
     def __init__(self, repo_path: str = ".", grok_expert=None):
-        self.git = GitConnector(repo_path, grok_expert=grok_expert)
-        self.grok_expert = grok_expert
+        self.connector = GitConnector(repo_path=repo_path, grok_expert=grok_expert)
 
-    def version_goal(self, goal_content: str, version: str) -> str:
-        """Create/update versioned goal.md and commit via GitConnector."""
-        with open(f"{self.git.repo_path}/goal.md", "w") as f:
-            f.write(f"{goal_content}\nversion: {version}")
-        return self.git.commit_changes(f"feat: version goal {version} for swarm")
+    def run_git_command(self, command: str, *args) -> str:
+        """Execute any git command safely."""
+        return self.connector._run_git([command] + list(args))
 
-    def create_swarm_pr(self, branch: str, title: str, body: str) -> Dict:
-        """Use GitConnector + expert to prepare and suggest PR for swarm goal."""
-        self.git.create_branch(branch)
-        # Expert advice on PR content
-        advice = self.git.consult_expert(
-            f"Draft PR for Foci swarm goal: {title}",
-            {"goal_version": version, "branch": branch}
-        ) if self.grok_expert else "Expert unavailable"
-        return {
-            "branch": branch,
-            "suggested_title": title,
-            "expert_advice": advice,
-            "status": "ready for PR creation via GitHub API"
-        }
+    def create_goal_branch(self, branch_name: str) -> str:
+        """Create and checkout a new goal-focused branch."""
+        self.connector.create_branch(branch_name)
+        return f"Created goal branch: {branch_name}"
 
-    def expert_git_op(self, operation: str, context: Dict) -> str:
-        """Delegate any Git op to expert for analysis/advice (e.g., conflict, merge strategy)."""
-        return self.git.consult_expert(f"Perform {operation} on Foci swarm repo", context)
+    def consult_grok_expert(self, prompt: str) -> str:
+        """Direct access to Grok expert for Git decisions."""
+        return self.connector.consult_expert(prompt, {"source": "grok_connector"})
 
-    def full_swarm_sync(self) -> Dict:
-        """Run full GitConnector sync + expert review for swarm health."""
-        sync_result = self.git.full_sync("main")
-        expert_review = self.expert_git_op("swarm health check", sync_result)
-        return {
-            "sync": sync_result,
-            "expert_review": expert_review,
-            "swarm_ready": sync_result.get("sync") == "success"
-        }
+    def full_safety_sync(self, target: str = "main") -> dict:
+        """Run full sync with all safety checks (recommended for Grok)."""
+        return self.connector.full_sync(target)
 
-if __name__ == "__main__":
-    connector = GrokConnector()
-    print("GrokConnector ready (Git + expert integrated for Foci)")
-    print(connector.full_swarm_sync())
+    def pre_merge_safety_check(self, diff: str = "") -> dict:
+        """Run dynamic adversarial risk scoring before merge."""
+        return self.connector.grok_pre_merge_safety_check(diff)
+
+# Auto-registration hint for Grok skill system
+GROK_SKILL_NAME = "foci_git_connector"
+GROK_SKILL_DESCRIPTION = "Full Git operations + safety for Foci agent swarms (versioned goals, expert review, dynamic risk scoring)"
