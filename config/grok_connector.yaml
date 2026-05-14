@@ -1,0 +1,25 @@
+# GrokConnector Configuration
+# Used when loading the connector inside Grok / Loki
+
+connector:
+  repo_path: "."
+  allowed_repos:
+    - "."
+    - "/home/workdir/foci"
+
+  # Dynamic risk scoring thresholds
+  risk_thresholds:
+    LOW: 2
+    MEDIUM: 6
+    HIGH: 10
+
+  # Expert settings
+  use_grok_expert: true
+
+  # Safety
+  enable_secret_scanning: true
+  enable_swarm_isolation: true
+
+# Environment variable overrides:
+# GROK_CONNECTOR_REPO_PATH
+# GROK_CONNECTOR_RISK_LOW=2
