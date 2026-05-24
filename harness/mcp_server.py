@@ -1,8 +1,8 @@
 import sys
 from pathlib import Path
 
-# Robust path setup for shared venv at dev/projects/agents/foci-venv/
-# and project at dev/projects/agents/foci (src layout or root)
+# Safe setup: only add src internally (after stdlib loads)
+# Prevents shadowing of built-in 'types' module
 project_root = Path(__file__).parent.parent.resolve()
 sys.path.insert(0, str(project_root))
 sys.path.insert(0, str(project_root / "src"))
@@ -14,7 +14,7 @@ except ImportError:
 
 app = FastAPI(title='Foci Model Context Protocol (MCP) Harness Server', version='0.1.0', description='MCP server for testing Foci by Grok using Model Context Protocol.')
 
-# ... (rest of endpoints unchanged for brevity - /health, /goals, /swarms, /metrics, /context, /git/pr)
+# Pydantic + endpoints (unchanged)
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 from typing import List, Dict, Any

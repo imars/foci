@@ -4,14 +4,14 @@ AI personal assistant that orchestrates temporary, tightly-scoped swarms around 
 
 ## Model Context Protocol (MCP) Test Harness
 
-**Run command for shared venv (foci-venv):**
+**Correct run command (shared foci-venv, avoids types shadowing):**
 ```bash
 cd /Users/ian/dev/projects/agents/foci
-PYTHONPATH=src:. uvicorn harness.mcp_server:app --reload --port 8000
+PYTHONPATH=. uvicorn harness.mcp_server:app --reload --port 8000
 ```
 
-- /context : Core Model Context Protocol endpoint
-- All other endpoints for goals, swarms, metrics, Git simulation
-- PR #545 (updated with venv fix)
+- The server now safely adds `src` internally.
+- /context is the Model Context Protocol endpoint.
+- PR #545 updated.
 
-Test with the curl examples from previous messages.
+Test with curl examples from earlier.
