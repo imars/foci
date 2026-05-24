@@ -9,7 +9,6 @@ try:
     loki = Loki()
     USING_REAL_LOKI = True
 except ImportError:
-    # Mock for testing the MCP harness when foci package not in venv
     class MockLoki:
         def create_goal(self, description, success_criteria, version="v1.0"):
             return type('obj', (object,), {'id': 'goal-mock', 'to_dict': lambda s: {'id': 'goal-mock', 'description': description, 'progress': 0.0}})()
@@ -22,12 +21,13 @@ except ImportError:
     loki = MockLoki()
     USING_REAL_LOKI = False
 
-app = FastAPI(title='Foci Model Context Protocol (MCP) Harness Server', version='0.1.0', description='MCP server for testing Foci by Grok (Model Context Protocol). Works with or without full Foci package.')
-
-# ... rest of code (endpoints unchanged)
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 from typing import List, Dict, Any
+
+app = FastAPI(title='Foci Model Context Protocol (MCP) Harness Server', version='0.1.0', description='MCP server for testing Foci by Grok (Model Context Protocol). Works with or without full Foci package.')
+
+loki = loki  # already defined above
 
 class GoalCreate(BaseModel):
     description: str
