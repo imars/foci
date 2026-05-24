@@ -1,0 +1,100 @@
+# ========================================
+# .claudeignore - Optimized for Claude Code
+# ========================================
+
+# Dependencies & Packages
+node_modules/
+bower_components/
+vendor/
+.pnpm-store/
+.yarn/
+
+# Virtual Environments
+.venv/
+venv/
+env/
+ENV/
+__pycache__/
+*.pyc
+*.pyo
+
+# Build Outputs & Dist
+dist/
+build/
+out/
+.next/
+.nuxt/
+.output/
+target/
+bin/
+obj/
+
+# Package Locks (usually not needed unless debugging)
+package-lock.json
+yarn.lock
+pnpm-lock.yaml
+Cargo.lock
+Gemfile.lock
+
+# Data & Large Files
+*.sqlite
+*.db
+*.sqlite3
+data/
+*.csv
+*.parquet
+*.hdf5
+*.npz
+
+# Logs & Temporary Files
+logs/
+*.log
+*.tmp
+*.temp
+tmp/
+temp/
+.cache/
+
+# IDE / Editor / OS Files
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# Environment & Secrets (security + tokens)
+.env
+.env.*
+.env.local
+.env.*.local
+*.key
+*.pem
+secrets/
+credentials/
+
+# Documentation & Generated
+*.md~                  # temp markdown backups
+coverage/
+htmlcov/
+site/
+docs/_build/
+public/
+
+# Misc / Heavy files
+*.min.js
+*.bundle.js
+*.min.css
+*.map
+*.jpg
+*.jpeg
+*.png
+*.gif
+*.svg   # keep only if you edit SVGs often
+*.woff
+*.woff2
+*.ttf
+
+# Claude-specific (optional)
+.claude/cache/
+.claude/sessions/
