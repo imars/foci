@@ -1,21 +1,33 @@
 import sys
 from pathlib import Path
 
-# Correct for src layout + PYTHONPATH=.
-# Adding src/ makes 'foci' importable as top-level package
 project_root = Path(__file__).parent.parent.resolve()
 sys.path.insert(0, str(project_root / "src"))
 
-from foci.loki import Loki
+try:
+    from foci.loki import Loki
+    loki = Loki()
+    USING_REAL_LOKI = True
+except ImportError:
+    # Mock for testing the MCP harness when foci package not in venv
+    class MockLoki:
+        def create_goal(self, description, success_criteria, version="v1.0"):
+            return type('obj', (object,), {'id': 'goal-mock', 'to_dict': lambda s: {'id': 'goal-mock', 'description': description, 'progress': 0.0}})()
+        def spawn_swarm(self, goal_id, num_agents=3, focus='task'):
+            return type('obj', (object,), {'id': 'swarm-mock', 'status': 'active'})()
+        def measure_progress(self, goal_id):
+            return {'goal': {'id': goal_id, 'progress': 0.5}, 'swarm_metrics': None}
+        def simulate_git_pr(self, goal_id, branch):
+            return {'pr_id': 'pr-mock', 'status': 'open'}
+    loki = MockLoki()
+    USING_REAL_LOKI = False
 
-app = FastAPI(title='Foci Model Context Protocol (MCP) Harness Server', version='0.1.0', description='MCP server for testing Foci by Grok using Model Context Protocol.')
+app = FastAPI(title='Foci Model Context Protocol (MCP) Harness Server', version='0.1.0', description='MCP server for testing Foci by Grok (Model Context Protocol). Works with or without full Foci package.')
 
-# Pydantic models + endpoints
+# ... rest of code (endpoints unchanged)
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 from typing import List, Dict, Any
-
-loki = Loki()
 
 class GoalCreate(BaseModel):
     description: str
@@ -33,18 +45,18 @@ class ContextRequest(BaseModel):
 
 @app.get('/health')
 def health_check():
-    return {'status': 'healthy', 'protocol': 'Model Context Protocol (MCP)', 'service': 'foci-mcp-harness'}
+    return {'status': 'healthy', 'protocol': 'Model Context Protocol (MCP)', 'using_real_loki': USING_REAL_LOKI}
 
 @app.post('/goals')
 def create_goal(g: GoalCreate):
     goal = loki.create_goal(g.description, g.success_criteria, g.version)
-    return goal.to_dict() if hasattr(goal, 'to_dict') else {'id': getattr(goal, 'id', 'goal-new'), 'description': g.description}
+    return goal.to_dict() if hasattr(goal, 'to_dict') else {'id': 'goal-mock', 'description': g.description}
 
 @app.post('/swarms')
 def spawn_swarm(s: SwarmSpawn):
     try:
         swarm = loki.spawn_swarm(s.goal_id, s.num_agents, s.focus)
-        return {'swarm_id': getattr(swarm, 'id', 'swarm-new'), 'num_agents': s.num_agents, 'status': getattr(swarm, 'status', 'active')}
+        return {'swarm_id': getattr(swarm, 'id', 'swarm-mock'), 'num_agents': s.num_agents, 'status': getattr(swarm, 'status', 'active')}
     except Exception as e:
         raise HTTPException(404, str(e))
 
@@ -61,9 +73,7 @@ def provide_context(req: ContextRequest):
 
 @app.post('/git/pr')
 def create_pr(goal_id: str, branch: str = 'feature/test'):
-    pr = loki.simulate_git_pr(goal_id, branch) if hasattr(loki, 'simulate_git_pr') else {'pr_id': 'pr-sim', 'status': 'open'}
-    if isinstance(pr, dict) and 'error' in pr:
-        raise HTTPException(404, pr['error'])
+    pr = loki.simulate_git_pr(goal_id, branch)
     return pr
 
 if __name__ == '__main__':
