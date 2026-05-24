@@ -4,14 +4,14 @@ AI personal assistant that orchestrates temporary, tightly-scoped swarms around 
 
 ## Model Context Protocol (MCP) Test Harness
 
-**Correct run command (shared foci-venv, avoids types shadowing):**
+**Run command (shared foci-venv, src layout):**
 ```bash
 cd /Users/ian/dev/projects/agents/foci
 PYTHONPATH=. uvicorn harness.mcp_server:app --reload --port 8000
 ```
 
-- The server now safely adds `src` internally.
-- /context is the Model Context Protocol endpoint.
-- PR #545 updated.
+- Server adds `src/` internally for correct `from foci.loki import Loki`.
+- /context = Model Context Protocol endpoint.
+- PR #545 ready.
 
-Test with curl examples from earlier.
+Use the curl tests from previous messages.

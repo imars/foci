@@ -1,20 +1,16 @@
 import sys
 from pathlib import Path
 
-# Safe setup: only add src internally (after stdlib loads)
-# Prevents shadowing of built-in 'types' module
+# Correct for src layout + PYTHONPATH=.
+# Adding src/ makes 'foci' importable as top-level package
 project_root = Path(__file__).parent.parent.resolve()
-sys.path.insert(0, str(project_root))
 sys.path.insert(0, str(project_root / "src"))
 
-try:
-    from foci.loki import Loki
-except ImportError:
-    from src.foci.loki import Loki
+from foci.loki import Loki
 
 app = FastAPI(title='Foci Model Context Protocol (MCP) Harness Server', version='0.1.0', description='MCP server for testing Foci by Grok using Model Context Protocol.')
 
-# Pydantic + endpoints (unchanged)
+# Pydantic models + endpoints
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 from typing import List, Dict, Any
