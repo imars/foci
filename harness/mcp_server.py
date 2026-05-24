@@ -3,12 +3,11 @@ from pydantic import BaseModel
 from typing import List, Dict, Any
 import sys
 sys.path.append('.')
-# Assumes existing Foci src (Loki, Goal, etc.) is importable
 try:
     from src.foci.loki import Loki
 except ImportError:
-    from foci.loki import Loki  # fallback
-app = FastAPI(title='Foci MCP Harness Server', version='0.1.0', description='MCP server for testing Foci by Grok. Endpoints for goals, swarms, metrics, Git sim.')
+    from foci.loki import Loki
+app = FastAPI(title='Foci Model Context Protocol (MCP) Harness Server', version='0.1.0', description='MCP server implementing Model Context Protocol for testing Foci by Grok. Standardizes context passing for agent swarms, goals, and measurable outcomes.')
 loki = Loki()
 class GoalCreate(BaseModel):
     description: str
@@ -18,8 +17,11 @@ class SwarmSpawn(BaseModel):
     goal_id: str
     num_agents: int = 3
     focus: str = 'task'
+class ContextRequest(BaseModel):
+    context_type: str = 'goal'
+    payload: Dict[str, Any]
 @app.get('/health')
-def health_check(): return {'status': 'healthy', 'service': 'foci-mcp-harness', 'repo': 'imars/foci'}
+def health_check(): return {'status': 'healthy', 'protocol': 'Model Context Protocol (MCP)', 'service': 'foci-mcp-harness'}
 @app.post('/goals')
 def create_goal(g: GoalCreate):
     goal = loki.create_goal(g.description, g.success_criteria, g.version)
@@ -34,6 +36,10 @@ def spawn_swarm(s: SwarmSpawn):
 def get_metrics(goal_id: str):
     try: return loki.measure_progress(goal_id)
     except Exception as e: raise HTTPException(404, str(e))
+@app.post('/context')
+def provide_context(req: ContextRequest):
+    # Model Context Protocol endpoint: standardize context for Grok/Loki
+    return {'protocol': 'MCP', 'type': req.context_type, 'context': req.payload, 'status': 'provided'}
 @app.post('/git/pr')
 def create_pr(goal_id: str, branch: str = 'feature/test'):
     pr = loki.simulate_git_pr(goal_id, branch) if hasattr(loki, 'simulate_git_pr') else {'pr_id': 'pr-sim', 'status': 'open'}

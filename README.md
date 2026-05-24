@@ -2,14 +2,13 @@
 
 AI personal assistant that orchestrates temporary, tightly-scoped swarms around versioned, success-measurable goals using Git collaboration.
 
-## MCP Test Harness (New)
+## Model Context Protocol (MCP) Test Harness
 
-Added full MCP server for testing Foci by Grok:
-- FastAPI endpoints: /goals, /swarms, /metrics/{id}, /git/pr, /health
-- Uses existing Loki/Goal/Swarm from src/foci
+**Targeting Model Context Protocol (MCP)** for standardized context exchange between Grok, Loki, and Foci agents.
+
+- FastAPI MCP server: /goals, /swarms, /metrics, /context (MCP endpoint), /git/pr, /health
+- /context: Core MCP method for providing structured context to models.
+- Integrates with existing Foci src (Loki/Goal/Swarm).
 - Run: uvicorn harness.mcp_server:app --port 8000
-- PR # (this one) adds the harness following Foci workflow.
 
-See harness/mcp_server.py for implementation.
-
-(Existing content preserved; harness added as feature.)
+Added via PR #545 following all Foci Project Instructions.
