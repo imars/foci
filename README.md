@@ -4,11 +4,14 @@ AI personal assistant that orchestrates temporary, tightly-scoped swarms around 
 
 ## Model Context Protocol (MCP) Test Harness
 
-**Targeting Model Context Protocol (MCP)** for standardized context exchange between Grok, Loki, and Foci agents.
+**Run command for shared venv (foci-venv):**
+```bash
+cd /Users/ian/dev/projects/agents/foci
+PYTHONPATH=src:. uvicorn harness.mcp_server:app --reload --port 8000
+```
 
-- FastAPI MCP server: /goals, /swarms, /metrics, /context (MCP endpoint), /git/pr, /health
-- /context: Core MCP method for providing structured context to models.
-- Integrates with existing Foci src (Loki/Goal/Swarm).
-- Run: uvicorn harness.mcp_server:app --port 8000
+- /context : Core Model Context Protocol endpoint
+- All other endpoints for goals, swarms, metrics, Git simulation
+- PR #545 (updated with venv fix)
 
-Added via PR #545 following all Foci Project Instructions.
+Test with the curl examples from previous messages.
