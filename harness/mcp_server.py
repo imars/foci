@@ -10,7 +10,7 @@ import json
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("mcp_server")
 
-app = FastAPI(title='Foci MCP Harness Server (Secure Public)', version='0.2.5')
+app = FastAPI(title='Foci MCP Harness Server (Secure Public)', version='0.2.6')
 
 # Security: API Key (set via env)
 API_KEY = os.getenv('API_KEY', 'dev-only-insecure-key')
@@ -54,23 +54,48 @@ class SwarmSpawn(BaseModel):
 
 @app.get('/health')
 def health_check():
-    return {'status': 'healthy', 'service': 'foci-mcp-harness', 'secure': True, 'version': '0.2.5'}
+    return {'status': 'healthy', 'service': 'foci-mcp-harness', 'secure': True, 'version': '0.2.6'}
 
-# Public manifest endpoint for Grok custom connector installation
-# Support both GET and POST (Grok sends POST first during install)
+# JSON-RPC 2.0 handler for Grok MCP connector (initialize method)
 @app.api_route('/', methods=['GET', 'POST'])
 @app.api_route('/manifest', methods=['GET', 'POST'])
 async def connector_manifest(request: Request):
     logger.info(f"GROK CONNECTOR REQUEST to {request.url.path} ({request.method})")
     logger.info(f"Headers: {dict(request.headers)}")
+
     try:
         body = await request.json()
         logger.info(f"Body: {body}")
-    except:
-        logger.info("Body: (no JSON body or empty)")
+
+        # Handle JSON-RPC initialize method
+        if body.get('jsonrpc') == '2.0' and body.get('method') == 'initialize':
+            request_id = body.get('id', 0)
+            result = {
+                'protocolVersion': '2025-03-26',
+                'capabilities': {
+                    'experimental': {
+                        'uiRendering': {'supportedMimeTypes': ['text/html']}
+                    }
+                },
+                'serverInfo': {
+                    'name': 'Foci MCP Harness',
+                    'version': '0.2.6'
+                }
+            }
+            response = {
+                'jsonrpc': '2.0',
+                'id': request_id,
+                'result': result
+            }
+            logger.info(f"Returning JSON-RPC initialize response: {response}")
+            return response
+    except Exception as e:
+        logger.info(f"Body parsing error or no JSON: {e}")
+
+    # Fallback manifest for non-JSON-RPC requests
     manifest = {
         "name": "Foci MCP Harness",
-        "version": "0.2.5",
+        "version": "0.2.6",
         "description": "MCP server exposing Foci agent library, goal orchestration, and Git collaboration workflows for Grok/Loki testing.",
         "endpoints": {
             "health": "/health",
