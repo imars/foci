@@ -9,7 +9,7 @@ import logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("mcp_server")
 
-app = FastAPI(title='Foci MCP Harness Server (Secure Public)', version='0.2.3')
+app = FastAPI(title='Foci MCP Harness Server (Secure Public)', version='0.2.4')
 
 # Security: API Key (set via env)
 API_KEY = os.getenv('API_KEY', 'dev-only-insecure-key')
@@ -53,17 +53,18 @@ class SwarmSpawn(BaseModel):
 
 @app.get('/health')
 def health_check():
-    return {'status': 'healthy', 'service': 'foci-mcp-harness', 'secure': True, 'version': '0.2.3'}
+    return {'status': 'healthy', 'service': 'foci-mcp-harness', 'secure': True, 'version': '0.2.4'}
 
 # Public manifest endpoint for Grok custom connector installation
-@app.get('/')
-@app.get('/manifest')
+# Support both GET and POST (Grok sends POST first during install)
+@app.api_route('/', methods=['GET', 'POST'])
+@app.api_route('/manifest', methods=['GET', 'POST'])
 async def connector_manifest(request: Request):
-    logger.info(f"GROK CONNECTOR REQUEST to {request.url.path}")
+    logger.info(f"GROK CONNECTOR REQUEST to {request.url.path} ({request.method})")
     logger.info(f"Headers: {dict(request.headers)}")
     manifest = {
         "name": "Foci MCP Harness",
-        "version": "0.2.3",
+        "version": "0.2.4",
         "description": "MCP server exposing Foci agent library, goal orchestration, and Git collaboration workflows for Grok/Loki testing.",
         "endpoints": {
             "health": "/health",
