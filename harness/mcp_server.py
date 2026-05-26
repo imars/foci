@@ -1,13 +1,17 @@
-from fastapi import FastAPI, HTTPException, Depends, Header
+from fastapi import FastAPI, HTTPException, Depends, Header, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from typing import List, Dict, Any, Optional
 import os
 import sys
+import logging
 sys.path.append('.')
 from src.foci.loki import Loki
 
-app = FastAPI(title='Foci MCP Harness Server (Secure Public)', version='0.2.1')
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("mcp_server")
+
+app = FastAPI(title='Foci MCP Harness Server (Secure Public)', version='0.2.2')
 
 # Security: API Key (set via env)
 API_KEY = os.getenv('API_KEY', 'dev-only-insecure-key')
@@ -40,16 +44,17 @@ class SwarmSpawn(BaseModel):
 
 @app.get('/health')
 def health_check():
-    return {'status': 'healthy', 'service': 'foci-mcp-harness', 'secure': True, 'version': '0.2.1'}
+    return {'status': 'healthy', 'service': 'foci-mcp-harness', 'secure': True, 'version': '0.2.2'}
 
 # Public manifest endpoint for Grok custom connector installation
-# This allows Grok to discover and validate the connector without requiring API key
 @app.get('/')
 @app.get('/manifest')
-def connector_manifest():
-    return {
+async def connector_manifest(request: Request):
+    logger.info(f"GROK CONNECTOR REQUEST to {request.url.path}")
+    logger.info(f"Headers: {dict(request.headers)}")
+    manifest = {
         "name": "Foci MCP Harness",
-        "version": "0.2.1",
+        "version": "0.2.2",
         "description": "MCP server exposing Foci agent library, goal orchestration, and Git collaboration workflows for Grok/Loki testing.",
         "endpoints": {
             "health": "/health",
@@ -59,8 +64,11 @@ def connector_manifest():
             "git_pr": "/git/pr (requires X-API-Key)"
         },
         "auth": "X-API-Key header required for all functional endpoints except /health and /manifest",
-        "docs": "/docs"
+        "docs": "/docs",
+        "openapi_url": "/openapi.json"
     }
+    logger.info(f"Returning manifest: {manifest}")
+    return manifest
 
 @app.post('/goals', dependencies=[Depends(verify_api_key)])
 def create_goal(g: GoalCreate):
